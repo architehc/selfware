@@ -56,6 +56,14 @@ android {
         }
         debug {
             isMinifyEnabled = false
+            // Include x86_64 alongside arm64-v8a only when CI pre-stages jniLibs/x86_64/
+            // so the exact SHA-256-bound staged debug APK executes natively under Linux KVM
+            // while release builds remain strictly arm64-v8a-only.
+            if (file("src/main/jniLibs/x86_64/libselfware_mobile_jni.so").exists()) {
+                ndk {
+                    abiFilters += "x86_64"
+                }
+            }
         }
     }
 

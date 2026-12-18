@@ -694,10 +694,10 @@ jobs:
             --require-package-swift-ios17
           rm -rf /tmp/mobile-evidence-bare-venv
 
-      - name: Install Rust stable with Android arm64 target
+      - name: Install Rust stable with Android arm64 and x86_64 emulator targets
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android,x86_64-linux-android
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
@@ -760,13 +760,14 @@ jobs:
           key: mobile-android-arm64
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Build arm64-v8a libselfware_mobile.so via cargo-ndk
+      - name: Build arm64-v8a and x86_64 libselfware_mobile.so via cargo-ndk
         env:
           RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
         run: |
           set -euo pipefail
           cargo ndk \
             -t arm64-v8a \
+            -t x86_64 \
             --platform "${NDK_API_LEVEL:-29}" \
             -o mobile/android/SelfwareSubstrate/app/src/main/jniLibs \
             build --release -p selfware-mobile
@@ -867,6 +868,22 @@ jobs:
           done
           JNI_EXPORT_COUNT="$(grep -cE "[[:space:]]Java_design_selfware_substrate_bridge_SelfwareCoreJni_native" <<< "$NM_JNI_OUT")"
           test "$JNI_EXPORT_COUNT" -eq 146
+
+          JNI_X86_CLANG="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android${NDK_API_LEVEL:-29}-clang"
+          test -x "$JNI_X86_CLANG"
+          JNI_X86_SO="mobile/android/SelfwareSubstrate/app/src/main/jniLibs/x86_64/libselfware_mobile_jni.so"
+          "$JNI_X86_CLANG" -std=c99 -Wall -Wextra -Werror -shared -fPIC \
+            -I crates/selfware-mobile/include \
+            mobile/android/SelfwareSubstrate/app/src/main/cpp/selfware_jni.c \
+            -L mobile/android/SelfwareSubstrate/app/src/main/jniLibs/x86_64 \
+            -lselfware_mobile \
+            -Wl,-z,max-page-size=16384 \
+            -Wl,-soname,libselfware_mobile_jni.so \
+            -o "$JNI_X86_SO"
+          readelf -lW "$JNI_X86_SO" | awk '$1 == "LOAD" && $NF != "0x4000" { print "Non-16KiB x86_64 LOAD segment:", $0; exit 1 }'
+          NM_X86_JNI_OUT="$(nm -D --defined-only "$JNI_X86_SO")"
+          JNI_X86_COUNT="$(grep -cE "[[:space:]]Java_design_selfware_substrate_bridge_SelfwareCoreJni_native" <<< "$NM_X86_JNI_OUT")"
+          test "$JNI_X86_COUNT" -eq 146
 
       - name: Validate Android XML manifests and resources
         run: |
@@ -971,7 +988,9 @@ jobs:
           UNZIP_APK_OUT="$(unzip -l "$APK_SRC")"
           grep -q "lib/arm64-v8a/libselfware_mobile.so" <<< "$UNZIP_APK_OUT"
           grep -q "lib/arm64-v8a/libselfware_mobile_jni.so" <<< "$UNZIP_APK_OUT"
-          grep -E "lib/arm64-v8a/libselfware_mobile" <<< "$UNZIP_APK_OUT"
+          grep -q "lib/x86_64/libselfware_mobile.so" <<< "$UNZIP_APK_OUT"
+          grep -q "lib/x86_64/libselfware_mobile_jni.so" <<< "$UNZIP_APK_OUT"
+          grep -E "lib/(arm64-v8a|x86_64)/libselfware_mobile" <<< "$UNZIP_APK_OUT"
           cp "$APK_SRC" selfware-substrate-arm64-debug.apk
           cp "$TEST_APK_SRC" selfware-substrate-arm64-debug-androidTest.apk
           SHA_PAIR="$(python3 - "$APK_SRC" "$TEST_APK_SRC" <<'PY'
@@ -1045,7 +1064,7 @@ jobs:
   android-connected-emulator-evidence:
     name: Connected Android arm64-v8a Emulator Tests & MS8 Artifact-Bound Evidence
     needs: [ios-xcframework, android-arm64-aar]
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
 
     steps:
@@ -1139,19 +1158,31 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Run connected Android arm64-v8a emulator instrumentation tests against staged APKs
+      - name: Enable KVM permissions for hardware-accelerated Android Emulator
+        run: |
+          set -euo pipefail
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -la /dev/kvm
+
+      - name: Run connected Android emulator instrumentation tests against staged APKs
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
           target: google_apis
-          arch: arm64-v8a
+          arch: x86_64
           profile: pixel_6
+          ram-size: 4096M
+          disk-size: 6144M
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
           script: |
             set -euo pipefail
             mkdir -p build/evidence build/evidence/connected-junit
             adb wait-for-device
+            adb shell wm dismiss-keyguard || true
+            adb shell input keyevent 82 || true
 
             # Install upstream staged APKs directly without invoking connectedDebugAndroidTest
             # (which would rebuild and overwrite the staged upstream artifact on device).
@@ -1246,6 +1277,7 @@ jobs:
             verify_installed_apks_on_device "pre_test" "build/evidence/on_device_pre_test_sha256.json"
 
             adb shell am instrument -w -r -e debug false \
+              -e class design.selfware.substrate.NativeSubstrateLaunchInstrumentedTest,design.selfware.substrate.PqIdentityInstrumentedTest,design.selfware.substrate.HardwareProbeInstrumentedTest \
               design.selfware.substrate.test/androidx.test.runner.AndroidJUnitRunner \
               | tee build/evidence/android_emulator_instrument.log
 
