@@ -1975,5 +1975,18 @@ mod tests {
         let roundtrip: DiffusionDenoiseResult =
             serde_json::from_str(&json_str).expect("deserialize DiffusionDenoiseResult JSON");
         assert_eq!(roundtrip, res);
+
+        // Regression test for repeating f64 latency quotients (e.g. 197918 / 13 = 15224.461538461539)
+        // that differed by 1 ULP under serde_json's approximate float parser without `float_roundtrip`.
+        let mut boundary_res = res.clone();
+        boundary_res.total_latency_us = 197_918;
+        boundary_res.us_per_token =
+            boundary_res.total_latency_us as f64 / boundary_res.tokens.len() as f64;
+        let boundary_json = boundary_res
+            .to_json_string()
+            .expect("serialize boundary DiffusionDenoiseResult JSON");
+        let boundary_roundtrip: DiffusionDenoiseResult =
+            serde_json::from_str(&boundary_json).expect("deserialize boundary JSON");
+        assert_eq!(boundary_roundtrip, boundary_res);
     }
 }
