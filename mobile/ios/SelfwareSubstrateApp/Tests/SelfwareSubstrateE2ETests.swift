@@ -1631,7 +1631,17 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
             safeArea: UIEdgeInsets(top: 24, left: 0, bottom: 20, right: 0),
             settleSeconds: 0.12
         )
-        assertZeroChrome(in: switchSheetSession, label: "T3-01 Switch App sheet")
+        assertZeroChrome(in: switchSheetSession, label: "T3-01 Switch App sheet", allowTextFields: true)
+        XCTAssertTrue(
+            collectViews(ofType: UITextField.self, in: switchSheetSession.hostView).isEmpty,
+            "Root canvas beneath Switch App sheet must have zero docked UITextField composer chrome"
+        )
+        let switcherFields = collectViews(ofType: UITextField.self, in: switchSheetSession.window)
+        XCTAssertEqual(switcherFields.count, 1, "Expected exactly 1 studio search UITextField inside Switch App sheet")
+        XCTAssertTrue(
+            (switcherFields.first?.placeholder ?? "").localizedCaseInsensitiveContains("search"),
+            "Switch App sheet UITextField must be the studio search bar, got '\(switcherFields.first?.placeholder ?? "")'"
+        )
         XCTAssertGreaterThan(renderSrgbRgbaSnapshot(of: switchSheetSession.hostView).pngSize, 4096)
         switchSheetSession.teardown()
 

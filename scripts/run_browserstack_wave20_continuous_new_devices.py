@@ -181,10 +181,19 @@ def discover_untested_priority_device_keys(
     """Run `browserstack_brand_coverage_planner` against live/cached catalog to select new devices."""
     catalog_devs = planner.parse_catalog(
         list(raw_catalog),
-        exclude_beta=True,
         exclude_zero_limit=True,
     )
-    tested_records, loaded_files = planner.discover_tested_devices(list(summaries_roots))
+    tested_by_key: Dict[str, Any] = {}
+    loaded_files: List[str] = []
+    for root_dir in summaries_roots:
+        recs, files = planner.discover_tested_devices(root_dir)
+        loaded_files.extend(files)
+        for rec in recs:
+            k = wave9.normalize_device_key(rec.device_key)
+            prev = tested_by_key.get(k)
+            if prev is None or (rec.is_passing and not prev.is_passing):
+                tested_by_key[k] = rec
+    tested_records = list(tested_by_key.values())
     already_norm = {wave9.normalize_device_key(k) for k in already_verified_keys if k.strip()}
 
     plan = planner.build_coverage_plan(
@@ -196,7 +205,7 @@ def discover_untested_priority_device_keys(
         min_android_os=min_android_os,
         min_ios_os=min_ios_os,
         include_beta=False,
-        recheck_specs=[],
+        regression_rechecks=(),
         catalog_source="live_browserstack_catalog",
     )
     keys: List[str] = []
@@ -640,16 +649,22 @@ def execute_wave20_platform(
                 )
 
             mp4_path: Optional[pathlib.Path] = None
+            min_expected_dur = max(
+                (float(m.get("elapsed_sec") or 0.0) for m in first_milestones),
+                default=0.0,
+            ) * 0.55
             if isinstance(video_url, str) and video_url.startswith("http"):
                 clean_video_url = video_url.split("#")[0]
                 cand_mp4 = dev_dir / "session_video.mp4"
-                for _ in range(5):
+                for attempt in range(7):
                     if (
                         wave9._download_asset(clean_video_url, cand_mp4, user, key)
                         and cand_mp4.stat().st_size >= 4096
                     ):
                         mp4_path = cand_mp4
-                        break
+                        probed = wave9._probe_video_duration(cand_mp4)
+                        if min_expected_dur <= 10.0 or probed >= min_expected_dur or attempt == 6:
+                            break
                     time.sleep(3.5)
                 if mp4_path is not None:
                     dur = wave9._probe_video_duration(mp4_path)

@@ -7441,11 +7441,7 @@ impl FgV7AutomatonState {
 
     #[inline]
     fn tool_allowed_now(&self, tool_name: &str) -> bool {
-        if tool_name == "sculpt_ui_surface" && !self.active_app_present && !self.seen_recall_in_turn
-        {
-            return false;
-        }
-        true
+        !(tool_name == "sculpt_ui_surface" && !self.active_app_present && !self.seen_recall_in_turn)
     }
 
     fn feed_bytes(&mut self, bytes: &[u8]) -> bool {

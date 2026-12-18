@@ -388,6 +388,35 @@ class ControlPlaneP0P1SecurityUnitTest {
         }
     }
 
+    @Test
+    fun p0_2_singleActiveTransferConcurrentCompletionNeverThrowsNoSuchElementException() {
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            repeat(200) {
+                val controller = AirGapTransferPolicyController(
+                    initialHardLocked = false,
+                    initialDownloadWindowUnlocked = true
+                )
+                val started = CountDownLatch(1)
+                val handle = controller.beginTransferOrThrow("gguf", "https://huggingface.co/m.gguf")
+                val worker = pool.submit(Callable {
+                    handle.executeTransfer {
+                        started.countDown()
+                        Thread.yield()
+                    }
+                })
+                assertTrue(started.await(2, TimeUnit.SECONDS))
+                val receipt = controller.engageHardLockAndAwaitQuiescence(timeoutMs = 1_500L)
+                worker.get(2, TimeUnit.SECONDS)
+                assertTrue(receipt.locked)
+                assertEquals(0, receipt.activeRemaining)
+                assertTrue(receipt.quiesced)
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
     // =========================================================================
     // 3. P0 #3: Transactional, Nonce-Bound, Hardware-Attested Remote Approval
     // =========================================================================

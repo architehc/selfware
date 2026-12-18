@@ -1820,6 +1820,7 @@ public struct PqOfflineShamirQrSheet: View {
                 }
                 .padding(16)
             }
+            .scrollDismissesKeyboard(.immediately)
         }
         .background(SelfwarePalette.canvas.ignoresSafeArea())
         .accessibilityElement(children: .contain)

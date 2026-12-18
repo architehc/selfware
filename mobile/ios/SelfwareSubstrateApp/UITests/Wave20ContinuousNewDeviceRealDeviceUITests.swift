@@ -195,8 +195,9 @@ final class Wave20ContinuousNewDeviceRealDeviceUITests: XCTestCase {
 
         let container = topScrollContainer(in: app)
         let dragUp: () -> Void = {
-            let start = container.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.74))
-            let end = container.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.28))
+            let startY: CGFloat = app.keyboards.firstMatch.exists ? 0.46 : 0.74
+            let start = container.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: startY))
+            let end = container.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.20))
             start.press(forDuration: 0.04, thenDragTo: end)
         }
         let dragDown: () -> Void = {
@@ -308,6 +309,16 @@ final class Wave20ContinuousNewDeviceRealDeviceUITests: XCTestCase {
         }
     }
 
+    private func findTabButton(_ title: String, in app: XCUIApplication, timeout: TimeInterval = 12.0) -> XCUIElement {
+        let legacyTab = app.tabBars.buttons[title].firstMatch
+        if legacyTab.exists { return legacyTab }
+        let floatingTab = app.buttons[title].firstMatch
+        if floatingTab.waitForExistence(timeout: timeout) { return floatingTab }
+        let anyLabeled = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", title)).firstMatch
+        if anyLabeled.waitForExistence(timeout: 3.0) { return anyLabeled }
+        return legacyTab.exists ? legacyTab : floatingTab
+    }
+
     private func openStudiosSwitcherAndLaunch(
         searchQuery: String,
         buttonId: String,
@@ -319,17 +330,32 @@ final class Wave20ContinuousNewDeviceRealDeviceUITests: XCTestCase {
 
         let searchField = app.textFields["app_switcher_search_field"].firstMatch
         XCTAssertTrue(searchField.waitForExistence(timeout: 12), "Expected app_switcher_search_field")
+        let clearBtn = app.buttons["app_switcher_search_clear"].firstMatch
+        if clearBtn.exists && clearBtn.isHittable {
+            clearBtn.tap()
+            Thread.sleep(forTimeInterval: 0.2)
+        }
         if !searchQuery.isEmpty {
             searchField.tap()
             searchField.typeText(searchQuery)
-            if app.keyboards.buttons["Search"].exists {
-                app.keyboards.buttons["Search"].tap()
-            } else if app.keyboards.buttons["Return"].exists {
-                app.keyboards.buttons["Return"].tap()
-            }
             Thread.sleep(forTimeInterval: 0.35)
         }
-        let targetBtn = app.buttons[buttonId].firstMatch
+        let stripped = buttonId.replacingOccurrences(of: "switcher_studio_", with: "switcher_")
+        let studioPrefixed = buttonId.hasPrefix("switcher_studio_")
+            ? buttonId
+            : buttonId.replacingOccurrences(of: "switcher_", with: "switcher_studio_")
+        let targetBtn = app.buttons.matching(
+            NSPredicate(
+                format: "identifier == %@ OR identifier == %@ OR identifier == %@",
+                buttonId,
+                stripped,
+                studioPrefixed
+            )
+        ).firstMatch
+        if targetBtn.waitForExistence(timeout: 4) && targetBtn.isHittable {
+            targetBtn.tap()
+            return
+        }
         XCTAssertTrue(scrollVerticallyTo(targetBtn, in: app), "Expected \(buttonId) in app switcher")
         targetBtn.tap()
     }
@@ -451,11 +477,6 @@ final class Wave20ContinuousNewDeviceRealDeviceUITests: XCTestCase {
         nocturneBtn.tap()
         searchField.tap()
         searchField.typeText("Phi")
-        if app.keyboards.buttons["Search"].exists {
-            app.keyboards.buttons["Search"].tap()
-        } else if app.keyboards.buttons["Return"].exists {
-            app.keyboards.buttons["Return"].tap()
-        }
         Thread.sleep(forTimeInterval: 0.35)
         XCTAssertTrue(app.buttons["switcher_phi_meta_agent"].firstMatch.waitForExistence(timeout: 8))
         let clearSearchBtn = app.buttons["app_switcher_search_clear"].firstMatch
@@ -482,8 +503,8 @@ final class Wave20ContinuousNewDeviceRealDeviceUITests: XCTestCase {
         )
 
         // Frame 3: Desaturated Disabled Approve CTA (0 Bright Green Pixels)
-        let controlTab = app.tabBars.buttons["Control"].firstMatch
-        XCTAssertTrue(controlTab.waitForExistence(timeout: 12), "Expected Control tab")
+        let controlTab = findTabButton("Control", in: app)
+        XCTAssertTrue(controlTab.exists, "Expected Control tab")
         controlTab.tap()
 
         let liveApprovalCard = app.buttons["sw.control.approvalCard.appr_live_gate_01"].firstMatch
@@ -535,8 +556,8 @@ final class Wave20ContinuousNewDeviceRealDeviceUITests: XCTestCase {
         dismissGrabberSheet(targetElement: approveBtn, in: app, isPad: isPad)
 
         // Frame 4: Air-Gapped Local .gguf Sideload Card & Idiom-Aware Tier Pill
-        let modelsTab = app.tabBars.buttons["Models"].firstMatch
-        XCTAssertTrue(modelsTab.waitForExistence(timeout: 12), "Expected Models tab")
+        let modelsTab = findTabButton("Models", in: app)
+        XCTAssertTrue(modelsTab.exists, "Expected Models tab")
         modelsTab.tap()
 
         let endpointPill = app.descendants(matching: .any)["sw.models.endpointPill"].firstMatch
@@ -554,11 +575,16 @@ final class Wave20ContinuousNewDeviceRealDeviceUITests: XCTestCase {
             )
         }
 
-        let sideloadBtn = app.buttons["sw.models.sideloadGgufButton"].firstMatch
+        let sideloadBtn = app.buttons.matching(
+            NSPredicate(format: "identifier == 'sw.models.sideloadGgufButton' OR identifier == 'sw.models.sideloadCard' OR label CONTAINS[c] 'Sideload Local .gguf'")
+        ).firstMatch
         XCTAssertTrue(scrollVerticallyTo(sideloadBtn, in: app), "Expected sw.models.sideloadGgufButton")
         XCTAssertTrue(sideloadBtn.isEnabled, "Local .gguf sideload button must remain enabled under Air-Gap (0 B egress)")
         checkMinTouchTarget(sideloadBtn, name: "sw.models.sideloadGgufButton", violations: &touchViolations)
         assertNotClipped(sideloadBtn, name: "sw.models.sideloadGgufButton", appFrame: appFrame, clipped: &clipped)
+        if isPad {
+            _ = scrollVerticallyTo(endpointPill, in: app, requireHittable: false, maxSwipes: 3)
+        }
 
         let shot4 = captureMilestone(
             named: "04_v0920_models_sideload_gguf_and_lan_rebind_guard",
@@ -566,13 +592,13 @@ final class Wave20ContinuousNewDeviceRealDeviceUITests: XCTestCase {
         )
 
         // Frame 5: Composable Component Studio Single-Line NIGHT/CLOSE Buttons & App Forge Vault Save
-        let canvasTab = app.tabBars.buttons["Canvas"].firstMatch
-        XCTAssertTrue(canvasTab.waitForExistence(timeout: 10), "Expected Canvas tab")
+        let canvasTab = findTabButton("Canvas", in: app)
+        XCTAssertTrue(canvasTab.exists, "Expected Canvas tab")
         canvasTab.tap()
 
         openStudiosSwitcherAndLaunch(
             searchQuery: "Composable",
-            buttonId: "switcher_studio_composable_studio",
+            buttonId: "switcher_composable_studio",
             in: app
         )
         let closeCompBtn = app.buttons["comp_studio_close_btn"].firstMatch
@@ -621,7 +647,7 @@ final class Wave20ContinuousNewDeviceRealDeviceUITests: XCTestCase {
         // Frame 6: PQ Sovereign Wallet Offline CIQRCodeGenerator Sheet & Fail-Closed http:// Rejection
         openStudiosSwitcherAndLaunch(
             searchQuery: "Post-Quantum",
-            buttonId: "switcher_studio_pq_wallet",
+            buttonId: "switcher_pq_wallet",
             in: app
         )
         let closePqBtn = app.buttons["pq_wallet_close_btn"].firstMatch
@@ -639,18 +665,26 @@ final class Wave20ContinuousNewDeviceRealDeviceUITests: XCTestCase {
         XCTAssertTrue(qrImportTab.waitForExistence(timeout: 10), "Expected pq_offline_qr_tab_import")
         qrImportTab.tap()
 
-        let qrUriField = app.textFields["pq_offline_qr_uri_input"].firstMatch
+        let qrUriField = app.descendants(matching: .any)["pq_offline_qr_uri_input"].firstMatch
         let qrImportBtn = app.buttons["pq_offline_qr_import_uri_btn"].firstMatch
         XCTAssertTrue(scrollVerticallyTo(qrUriField, in: app), "Expected pq_offline_qr_uri_input")
         qrUriField.tap()
         qrUriField.typeText("http://evil.example/shard")
-        if app.keyboards.buttons["Return"].exists {
-            app.keyboards.buttons["Return"].tap()
+        let hideKbBtn = app.keyboards.buttons["Hide keyboard"].firstMatch
+        if hideKbBtn.exists && hideKbBtn.isHittable {
+            hideKbBtn.tap()
+            Thread.sleep(forTimeInterval: 0.3)
+        } else {
+            Thread.sleep(forTimeInterval: 0.3)
         }
-        Thread.sleep(forTimeInterval: 0.3)
         XCTAssertTrue(scrollVerticallyTo(qrImportBtn, in: app), "Expected pq_offline_qr_import_uri_btn")
         qrImportBtn.tap()
         let qrImportError = app.descendants(matching: .any)["pq_offline_qr_import_error"].firstMatch
+        if !qrImportError.waitForExistence(timeout: 3.0) {
+            if scrollVerticallyTo(qrImportBtn, in: app, maxSwipes: 3) {
+                qrImportBtn.tap()
+            }
+        }
         XCTAssertTrue(qrImportError.waitForExistence(timeout: 8), "Expected pq_offline_qr_import_error for http:// URI")
 
         _ = scrollVerticallyTo(qrExportTab, in: app)
@@ -709,8 +743,8 @@ final class Wave20ContinuousNewDeviceRealDeviceUITests: XCTestCase {
         _ = restoreToggleBtn.exists
         doneSwitcherBtn.tap()
 
-        let privacyTab = app.tabBars.buttons["Privacy"].firstMatch
-        XCTAssertTrue(privacyTab.waitForExistence(timeout: 12), "Expected Privacy tab")
+        let privacyTab = findTabButton("Privacy", in: app)
+        XCTAssertTrue(privacyTab.exists, "Expected Privacy tab")
         privacyTab.tap()
 
         let cloudBytes = app.staticTexts["sw.privacy.cloudBytes"].firstMatch

@@ -4539,6 +4539,30 @@ class AirGapTransferPolicyController(
     }
 
     /**
+     * Captures a race-free snapshot of [activeTransfers] via explicit `hasNext()`/`next()` iteration.
+     * Avoids Kotlin `Collection.toList()`'s `size == 1 -> iterator().next()` optimization, which can
+     * throw [NoSuchElementException] if a worker removes the sole active transfer concurrently.
+     */
+    private fun snapshotActiveTransfers(): List<Map.Entry<String, CancellableTransfer>> {
+        val out = ArrayList<Map.Entry<String, CancellableTransfer>>()
+        for (entry in activeTransfers.entries) {
+            out.add(entry)
+        }
+        return out
+    }
+
+    private fun snapshotRegisteredNativeHandles(extraHandle: Long): Set<Long> {
+        val out = LinkedHashSet<Long>()
+        if (extraHandle != 0L) {
+            out.add(extraHandle)
+        }
+        for (h in registeredNativeHandles) {
+            out.add(h)
+        }
+        return out
+    }
+
+    /**
      * Atomically engages Air-Gap Hard Lock, disconnects/cancels EVERY active HTTP / coroutine
      * transfer, signals native Rust cancellation, and awaits quiescence (`activeCount == 0`) (`P0 #2`).
      */
@@ -4551,7 +4575,7 @@ class AirGapTransferPolicyController(
         hardLocked.set(true)
 
         var cancelledCount = 0
-        val snapshot = activeTransfers.entries.toList()
+        val snapshot = snapshotActiveTransfers()
         for ((id, transfer) in snapshot) {
             if (transfer.cancelNow()) {
                 cancelledCount += 1
@@ -4562,10 +4586,7 @@ class AirGapTransferPolicyController(
         }
 
         var nativeCancelled = false
-        val handlesToCancel = buildSet {
-            if (nativeHandle != 0L) add(nativeHandle)
-            addAll(registeredNativeHandles)
-        }
+        val handlesToCancel = snapshotRegisteredNativeHandles(nativeHandle)
         for (h in handlesToCancel) {
             val hookResult = nativeCancelHook?.invoke(h) ?: false
             val jniResult = SelfwareCoreJni.cancelActive(h)
@@ -4578,7 +4599,7 @@ class AirGapTransferPolicyController(
         quiescenceMutex.withLock {
             while (activeTransfers.isNotEmpty()) {
                 // Reap any entries whose attached coroutine job has completed without explicit close().
-                for ((id, transfer) in activeTransfers.entries.toList()) {
+                for ((id, transfer) in snapshotActiveTransfers()) {
                     transfer.cancelNow()
                     if (!transfer.isWorkerExecuting) {
                         activeTransfers.remove(id, transfer)

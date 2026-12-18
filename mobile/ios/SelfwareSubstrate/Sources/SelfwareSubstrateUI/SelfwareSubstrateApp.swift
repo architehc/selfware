@@ -3325,6 +3325,7 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .composableStudio, .composableStudioNight: return "Workflows · Reminders · Productivity · General Charts · 0 B Cloud"
         case .controlPlane: return "Execution Modes · PDVR Swarm · HW-Signed Diffs · Pinned LAN"
         case .defaultAppsShowcase: return "10 Built-In Phone Apps · 30 Evolution Pathways · 0\u{00A0}B Cloud"
+        case .pqWallet: return "Post-Quantum ML-DSA-65 · Offline SWPQP1 Shamir QR · 0 B Cloud"
         default: return studioTitle
         }
     }
@@ -3391,6 +3392,7 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .composableStudio, .composableStudioNight: return "16\u{00A0}COMPS"
         case .controlPlane: return "HW-SIGNED"
         case .defaultAppsShowcase: return "10\u{00A0}APPS"
+        case .pqWallet: return "ML-DSA-65"
         default: return "LOCAL"
         }
     }
@@ -4876,6 +4878,7 @@ public struct SubstrateRootView: View {
             ScrollView {
                 appSwitcherListContent
             }
+            .scrollDismissesKeyboard(.immediately)
             .accessibilityIdentifier("app_switcher_scroll_view")
         }
         .background(resolvedShellCanvasColor.ignoresSafeArea())
@@ -4901,6 +4904,8 @@ public struct SubstrateRootView: View {
             .swipeArcade,
             .topChartsWidgets,
             .phiMetaAgent,
+            .composableStudio,
+            .pqWallet,
             .controlPlane,
         ].filter { matchesStudioSheet($0) }
         let showLanMeshCard = matchesStudioSheet(.sovereignLanMesh)
