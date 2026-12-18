@@ -125,8 +125,15 @@ pub(crate) fn read_workspace_activity(root: &Path) -> Value {
 }
 
 fn empty(now: u64, reason: &str) -> Value {
-    json!({"status":"unavailable","reason":reason,"observed_at_ms":now,
-        "agents":[],"truncated":false})
+    let signal_state = if reason == "no_capture" {
+        crate::phi::policy::PhiSignalState::ObservedSignals.as_str()
+    } else if reason == "stale_only" {
+        crate::phi::policy::PhiSignalState::Warning.as_str()
+    } else {
+        crate::phi::policy::PhiSignalState::Degraded.as_str()
+    };
+    json!({"status":"unavailable","reason":reason,"signal_state":signal_state,
+        "observed_at_ms":now,"agents":[],"truncated":false})
 }
 
 fn opaque(value: &str) -> String {
@@ -629,8 +636,22 @@ fn assemble_activity_response(
     } else {
         ("available", None)
     };
-    json!({"status":status,"reason":reason,"observed_at_ms":now,
-        "agents":agents,"truncated":truncated})
+    let top_signal_state = if status == "incomplete"
+        || agents.iter().any(|a| {
+            a["signal_state"].as_str() == Some("degraded")
+                || (a["status"].as_str() != Some("available")
+                    && a["status"].as_str() != Some("stale"))
+        }) {
+        crate::phi::policy::PhiSignalState::Degraded.as_str()
+    } else if agents.iter().any(|a| {
+        a["status"].as_str() == Some("stale") || a["signal_state"].as_str() == Some("warning")
+    }) {
+        crate::phi::policy::PhiSignalState::Warning.as_str()
+    } else {
+        crate::phi::policy::PhiSignalState::ObservedSignals.as_str()
+    };
+    json!({"status":status,"reason":reason,"signal_state":top_signal_state,
+        "observed_at_ms":now,"agents":agents,"truncated":truncated})
 }
 
 fn summarize(capture: Capture, now: u64) -> Value {
@@ -718,13 +739,18 @@ fn summarize(capture: Capture, now: u64) -> Value {
         status = "incomplete";
         reason = Some("capture_in_future");
     }
-    let obs_complete = status == "available";
-    let signal_state = if !obs_complete
-        || journal_signal_class == crate::phi::observer::ObservedSignalClass::Degraded
-    {
+    let obs_complete = status == "available"
+        && journal_signal_class != crate::phi::observer::ObservedSignalClass::Degraded;
+    let signal_state = if !obs_complete {
         crate::phi::policy::PhiSignalState::Degraded.as_str()
-    } else if posture_counts.6 > 0
+    } else if matches!(
+        capture.phase,
+        Phase::Failed | Phase::Partial | Phase::Abandoned
+    ) || posture_counts.6 > 0
         || posture_counts.0 > 0
+        || posture_counts.1 > 0
+        || posture_counts.2 > 0
+        || posture_counts.3 > 0
         || journal_signal_class == crate::phi::observer::ObservedSignalClass::Warning
     {
         crate::phi::policy::PhiSignalState::Warning.as_str()
@@ -732,7 +758,7 @@ fn summarize(capture: Capture, now: u64) -> Value {
         crate::phi::policy::PhiSignalState::ObservedSignals.as_str()
     };
     let policy = crate::phi::policy::PhiPolicy::from_env();
-    let fox_posture = crate::phi::policy::derive_fox_posture_from_counts_with_completeness(
+    let mut fox_posture = crate::phi::policy::derive_fox_posture_from_counts_with_completeness(
         posture_counts.0,
         posture_counts.1,
         posture_counts.2,
@@ -745,6 +771,27 @@ fn summarize(capture: Capture, now: u64) -> Value {
         &policy,
         crate::phi::policy::PresenceChannel::Ambient,
     );
+    if signal_state == crate::phi::policy::PhiSignalState::Degraded.as_str()
+        && matches!(
+            fox_posture.emotion,
+            crate::phi::policy::FoxEmotion::Flow | crate::phi::policy::FoxEmotion::Greeting
+        )
+    {
+        fox_posture.emotion = crate::phi::policy::FoxEmotion::Guard;
+        if fox_posture.note.is_none() {
+            fox_posture.note = Some("observation incomplete or uncertain".to_string());
+        }
+    } else if signal_state == crate::phi::policy::PhiSignalState::Warning.as_str()
+        && matches!(
+            fox_posture.emotion,
+            crate::phi::policy::FoxEmotion::Flow | crate::phi::policy::FoxEmotion::Greeting
+        )
+    {
+        fox_posture.emotion = crate::phi::policy::FoxEmotion::Skeptical;
+        if fox_posture.note.is_none() {
+            fox_posture.note = Some("warning or unverified signals remain".to_string());
+        }
+    }
     json!({"agent_id":opaque(&format!("{}\0{}", capture.session_id, capture.agent_id)),"task_id":opaque(&capture.task_id),
         "session_id":opaque(&capture.session_id),"status":status,"reason":reason,
         "signal_state":signal_state,
@@ -803,8 +850,11 @@ struct ObservedSignalSummary {
     agent_count: usize,
     running_agents: usize,
     failed_agents: usize,
+    partial_or_abandoned_agents: usize,
     incomplete_agents: usize,
     stale_agents: usize,
+    warning_signal_agents: usize,
+    degraded_signal_agents: usize,
     failed_runs: usize,
     passed_runs: usize,
     unknown_runs: usize,
@@ -812,6 +862,7 @@ struct ObservedSignalSummary {
     unattributed_mutations: usize,
     possible_unrecorded_mutations: usize,
     outstanding: usize,
+    removal_obligations: usize,
     unreviewed_lines: usize,
     untested_lines: usize,
     gate_passed: bool,
@@ -825,13 +876,18 @@ impl ObservedSignalSummary {
                 self.activity_reason.as_deref(),
                 Some(
                     "unsafe_path"
+                        | "unsafe_capture"
                         | "unreadable_dir"
+                        | "capture_read_failed"
+                        | "workspace_unavailable"
                         | "capture_limit"
                         | "rejected_captures"
+                        | "invalid_capture"
                         | "uncertain_evidence"
                 )
             )
             || self.incomplete_agents > 0
+            || self.degraded_signal_agents > 0
             || self.unknown_runs > 0
             || self.unknown_size_obligations > 0
             || self.unattributed_mutations > 0
@@ -843,8 +899,11 @@ impl ObservedSignalSummary {
             crate::phi::policy::PhiSignalState::Degraded.as_str()
         } else if !self.gate_passed
             || self.failed_agents > 0
+            || self.partial_or_abandoned_agents > 0
+            || self.warning_signal_agents > 0
             || self.failed_runs > 0
             || self.outstanding > 0
+            || self.removal_obligations > 0
             || self.unreviewed_lines > 0
             || self.untested_lines > 0
             || self.stale_agents > 0
@@ -871,6 +930,11 @@ fn summarize_observed_signals(
         gate_findings,
         ..Default::default()
     };
+    match activity_body["signal_state"].as_str() {
+        Some("degraded") => summary.degraded_signal_agents += 1,
+        Some("warning") => summary.warning_signal_agents += 1,
+        _ => {}
+    }
     if let Some(agents) = activity_body["agents"].as_array() {
         summary.agent_count = agents.len();
         for agent in agents {
@@ -883,10 +947,17 @@ fn summarize_observed_signals(
             if status != "available" {
                 summary.incomplete_agents += 1;
             }
+            match agent["signal_state"].as_str() {
+                Some("degraded") => summary.degraded_signal_agents += 1,
+                Some("warning") => summary.warning_signal_agents += 1,
+                _ => {}
+            }
             if phase == "running" {
                 summary.running_agents += 1;
             } else if phase == "failed" {
                 summary.failed_agents += 1;
+            } else if phase == "partial" || phase == "abandoned" {
+                summary.partial_or_abandoned_agents += 1;
             }
             if let Some(ev) = agent["evidence"].as_object() {
                 summary.failed_runs +=
@@ -909,6 +980,10 @@ fn summarize_observed_signals(
                     .unwrap_or(0) as usize;
                 summary.outstanding +=
                     ev.get("outstanding").and_then(Value::as_u64).unwrap_or(0) as usize;
+                summary.removal_obligations += ev
+                    .get("removal_obligations")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
                 summary.unreviewed_lines += ev
                     .get("unreviewed_lines")
                     .and_then(Value::as_u64)
@@ -1073,8 +1148,14 @@ pub(crate) fn classify_signal_emotion(
 fn derive_signal_emotion(signals: &ObservedSignalSummary, has_citations: bool) -> &'static str {
     classify_signal_emotion(
         !signals.gate_passed || signals.failed_agents > 0 || signals.failed_runs > 0,
-        signals.unreviewed_lines > 0 || signals.untested_lines > 0 || signals.outstanding > 0,
-        signals.incomplete_agents > 0 || signals.unknown_runs > 0,
+        signals.unreviewed_lines > 0
+            || signals.untested_lines > 0
+            || signals.outstanding > 0
+            || signals.removal_obligations > 0
+            || signals.partial_or_abandoned_agents > 0
+            || signals.warning_signal_agents > 0
+            || signals.stale_agents > 0,
+        signals.has_degraded_signals(),
         signals.running_agents > 0,
         has_citations,
     )
@@ -1493,6 +1574,9 @@ fn derive_local_chat_verification_note(
         }
         "structural" => {
             "Grounded in complete local workspace snapshots and observed activity captures (structural citation range verified); no new test runs were executed by this chat turn."
+        }
+        "warning" => {
+            "Observed local workspace or activity signals report active warnings (failing gates/runs, stale captures, or unreviewed/untested debt); no new test runs were executed by this chat turn."
         }
         _ => {
             "Derived from observed local workspace and activity signals; no new test runs were executed by this chat turn."
@@ -1972,10 +2056,8 @@ fn synthesize_local_bot_turn(
         && !citations.is_empty()
     {
         "structural"
-    } else if signals.has_degraded_signals() {
-        "degraded"
     } else {
-        "observed_signals"
+        signals.signal_state()
     };
 
     (
@@ -1996,6 +2078,15 @@ async fn chat(
 ) -> ApiResult<Json<Value>> {
     require_session(&headers, &server)?;
     super::require_loopback_origin(&headers, &server)?;
+
+    let mode = body.mode.as_deref().unwrap_or("local_signals");
+    // Admit `grounded_model` turns against assistant task concurrency BEFORE any
+    // workspace file reads, activity directory scans, or evidence assembly.
+    let _grounded_task_permit = if mode == "grounded_model" {
+        Some(server.try_acquire_assistant_task_permit()?)
+    } else {
+        None
+    };
 
     let trimmed_message = body.message.trim();
     if trimmed_message.is_empty() {
@@ -2113,7 +2204,6 @@ async fn chat(
     let signals = summarize_observed_signals(&activity_body, gate_passed, gate_findings);
 
     let intent = body.intent.as_deref().unwrap_or("chat");
-    let mode = body.mode.as_deref().unwrap_or("local_signals");
     let history_context = if body.history.is_empty() {
         String::new()
     } else {
@@ -2267,7 +2357,6 @@ async fn chat(
                 "grounded_model chat mode requires a readable workspace document path",
             ));
         }
-        let _task_permit = server.try_acquire_assistant_task_permit()?;
         let _assistant_guard = server.assistant_lock.lock().await;
         if let (Some(doc), Some(expected_hash)) =
             (doc_snapshot.as_ref(), body.expected_hash.as_deref())
@@ -2423,7 +2512,7 @@ async fn chat(
 
 use crate::phi::arena::{
     generate_formal_drill, generate_formal_drill_json, generate_graph_drill, load_arena_profile,
-    read_rsi_umbrella_summary, save_arena_profile, verify_phi_formal_invariants,
+    read_rsi_umbrella_summary, update_arena_profile_locked, verify_phi_formal_invariants,
 };
 
 async fn arena_status(
@@ -2447,18 +2536,35 @@ async fn arena_status(
     let validation = validate_graph(&graph);
     let signals = summarize_observed_signals(&activity_body, validation.valid, Vec::new());
     let drill = generate_graph_drill(&graph, profile.drills_completed as usize);
+    let rsi_signal_state = rsi_umbrella["signal_state"]
+        .as_str()
+        .unwrap_or("observed_signals");
+    let profile_degraded = profile.load_error.is_some() || profile.save_error.is_some();
+    let merged_signal_state = if profile_degraded
+        || signals.signal_state() == "degraded"
+        || rsi_signal_state == "degraded"
+    {
+        "degraded"
+    } else if signals.signal_state() == "warning" || rsi_signal_state == "warning" {
+        "warning"
+    } else {
+        "observed_signals"
+    };
 
     Ok(Json(json!({
+        "trust_state": merged_signal_state,
         "profile": profile.to_public_json(),
         "drill": drill,
         "formal": verify_phi_formal_invariants(),
         "rsi_umbrella": rsi_umbrella,
         "signals": {
             "activity_status": signals.activity_status,
-            "signal_state": signals.signal_state(),
+            "signal_state": merged_signal_state,
             "agent_count": signals.agent_count,
             "running_agents": signals.running_agents,
+            "stale_agents": signals.stale_agents,
             "failed_runs": signals.failed_runs,
+            "removal_obligations": signals.removal_obligations,
             "unreviewed_lines": signals.unreviewed_lines,
             "untested_lines": signals.untested_lines,
             "gate_passed": signals.gate_passed,
@@ -2496,28 +2602,33 @@ async fn arena_drill(
 
     let graph = server.graph_snapshot().map_err(internal_error)?;
     let root = server.project_root.clone();
-    let mut profile = tokio::task::spawn_blocking({
-        let root = root.clone();
-        move || load_arena_profile(&root)
-    })
-    .await
-    .map_err(internal_error)?;
-
-    let mut correct = false;
-    let mut xp_gained = 0u64;
-    let mut unlocked = Vec::new();
-    let current_seed = body.seed.unwrap_or(profile.drills_completed as usize);
-    let mut next_seed = current_seed;
-    let mut should_save = false;
     let is_formal = body.kind.as_deref() == Some("formal_proof") || action == "formal_drill";
 
-    match action {
+    let map_persist_err = |err: std::io::Error, ws: &Path| {
+        tracing::error!(
+            workspace = %ws.display(),
+            error = %err,
+            "arena_drill failed to durably persist arena_profile.json"
+        );
+        internal_error(format!("failed to persist arena profile: {err}"))
+    };
+
+    let (profile, correct, xp_gained, unlocked, next_seed) = match action {
         "laser_lock" => {
-            profile.citations_inspected = profile.citations_inspected.saturating_add(1);
-            xp_gained = 15;
-            profile.xp = profile.xp.saturating_add(xp_gained);
-            unlocked = profile.refresh_badges();
-            should_save = true;
+            let save_root = root.clone();
+            let (prof, (unlocked, next_seed)) = tokio::task::spawn_blocking(move || {
+                update_arena_profile_locked(&save_root, |profile| {
+                    let seed = body.seed.unwrap_or(profile.drills_completed as usize);
+                    profile.citations_inspected = profile.citations_inspected.saturating_add(1);
+                    profile.xp = profile.xp.saturating_add(15);
+                    let unlocked = profile.refresh_badges();
+                    (unlocked, seed)
+                })
+            })
+            .await
+            .map_err(internal_error)?
+            .map_err(|e| map_persist_err(e, &server.project_root))?;
+            (prof, false, 15u64, unlocked, next_seed)
         }
         "answer_drill" => {
             let choice = body
@@ -2534,45 +2645,46 @@ async fn arena_drill(
                     .ok_or_else(|| internal_error("generated graph drill missing correct_index"))?
                     as usize
             };
-            next_seed = drill_seed.wrapping_add(1);
+            let next_seed = drill_seed.wrapping_add(1);
             if choice == server_expected {
-                correct = true;
-                xp_gained = if is_formal { 50 } else { 35 };
-                profile.drills_completed = profile.drills_completed.saturating_add(1);
-                profile.xp = profile.xp.saturating_add(xp_gained);
-                profile.best_streak =
-                    ((profile.best_streak + 0.25).min(3.0) * 100.0).round() / 100.0;
-                unlocked = profile.refresh_badges();
-                if is_formal && profile.unlock("formal_sentinel") {
-                    unlocked.push(json!({
-                        "id": "formal_sentinel",
-                        "title": crate::phi::arena::achievement_badge_title("formal_sentinel"),
-                    }));
-                }
-                should_save = true;
+                let gained = if is_formal { 50u64 } else { 35u64 };
+                let save_root = root.clone();
+                let (prof, unlocked) = tokio::task::spawn_blocking(move || {
+                    update_arena_profile_locked(&save_root, move |profile| {
+                        profile.drills_completed = profile.drills_completed.saturating_add(1);
+                        profile.xp = profile.xp.saturating_add(gained);
+                        profile.best_streak =
+                            ((profile.best_streak + 0.25).min(3.0) * 100.0).round() / 100.0;
+                        let mut unlocked = profile.refresh_badges();
+                        if is_formal && profile.unlock("formal_sentinel") {
+                            unlocked.push(json!({
+                                "id": "formal_sentinel",
+                                "title": crate::phi::arena::achievement_badge_title("formal_sentinel"),
+                            }));
+                        }
+                        unlocked
+                    })
+                })
+                .await
+                .map_err(internal_error)?
+                .map_err(|e| map_persist_err(e, &server.project_root))?;
+                (prof, true, gained, unlocked, next_seed)
+            } else {
+                let prof = tokio::task::spawn_blocking(move || load_arena_profile(&root))
+                    .await
+                    .map_err(internal_error)?;
+                (prof, false, 0u64, Vec::new(), next_seed)
             }
         }
         "next_drill" | "formal_drill" => {
-            next_seed = current_seed.wrapping_add(1);
+            let prof = tokio::task::spawn_blocking(move || load_arena_profile(&root))
+                .await
+                .map_err(internal_error)?;
+            let current_seed = body.seed.unwrap_or(prof.drills_completed as usize);
+            (prof, false, 0u64, Vec::new(), current_seed.wrapping_add(1))
         }
-        _ => {}
-    }
-
-    if should_save {
-        let save_root = server.project_root.clone();
-        let save_prof = profile.clone();
-        tokio::task::spawn_blocking(move || save_arena_profile(&save_root, &save_prof))
-            .await
-            .map_err(internal_error)?
-            .map_err(|err| {
-                tracing::error!(
-                    workspace = %server.project_root.display(),
-                    error = %err,
-                    "arena_drill failed to durably persist arena_profile.json"
-                );
-                internal_error(format!("failed to persist arena profile: {err}"))
-            })?;
-    }
+        _ => unreachable!("action validated above"),
+    };
 
     let drill = if is_formal {
         generate_formal_drill_json(next_seed)
@@ -3011,7 +3123,42 @@ mod tests {
         assert_eq!(citations[0]["end_line"], 3);
         assert_eq!(citations[0]["content_hash"], expected_hash);
 
-        // 5. Write a failed activity capture and query "whats_red" -> emotion "error"
+        // 5. Clean workspace before any failed capture reports `"observed_signals"`, whereas writing
+        //    a failed activity capture (`phase: "failed"`, `failed_runs: 1`, `outstanding: 2`,
+        //    `unreviewed_lines: 8`, `untested_lines: 8`) emits emotion `"error"` and preserves
+        //    `"warning"` trust/signal state instead of collapsing to `"observed_signals"`.
+        let clean_red_req = server
+            .router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/phi/chat")
+                    .header("content-type", "application/json")
+                    .header(super::super::SESSION_HEADER, server.session_token())
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "message": "What's red?",
+                            "intent": "whats_red"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clean_red_req.status(), 200);
+        let clean_red_payload: Value = serde_json::from_slice(
+            &to_bytes(clean_red_req.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(clean_red_payload["trust_state"], "observed_signals");
+        assert_eq!(
+            clean_red_payload["signals"]["signal_state"],
+            "observed_signals"
+        );
+
         write(root.path(), 0, &capture(root.path(), 0, now_ms()));
         let red_req = server
             .router()
@@ -3036,7 +3183,8 @@ mod tests {
         let red_bytes = to_bytes(red_req.into_body(), 64 * 1024).await.unwrap();
         let red_payload: Value = serde_json::from_slice(&red_bytes).unwrap();
         assert_eq!(red_payload["emotion"], "error");
-        assert_eq!(red_payload["trust_state"], "observed_signals");
+        assert_eq!(red_payload["trust_state"], "warning");
+        assert_eq!(red_payload["signals"]["signal_state"], "warning");
         assert_eq!(red_payload["signals"]["failed_runs"], 1);
         assert!(red_payload["reply"]
             .as_str()
@@ -4578,5 +4726,304 @@ mod tests {
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             "failed arena profile save must propagate HTTP 500 instead of pretending progress was saved"
         );
+
+        // 3. Every Phi warning signal condition (`!gate_passed`, `failed_agents > 0`,
+        //    `failed_runs > 0`, `outstanding > 0`, `unreviewed_lines > 0`, `untested_lines > 0`,
+        //    `stale_agents > 0`) emits `trust_state == "warning"` in `synthesize_local_bot_turn`,
+        //    and concurrent HTTP `laser_lock` drill requests serialize without losing XP!
+        let base_clean = ObservedSignalSummary {
+            activity_status: "available".to_string(),
+            gate_passed: true,
+            ..Default::default()
+        };
+        let (_, _, _, _, _, _, clean_ts) = synthesize_local_bot_turn(
+            root.path(),
+            "whats_red",
+            "status",
+            &base_clean,
+            None,
+            None,
+            None,
+            &[],
+            true,
+        );
+        assert_eq!(clean_ts, "observed_signals");
+
+        let warning_cases = [
+            ObservedSignalSummary {
+                gate_passed: false,
+                ..ObservedSignalSummary {
+                    activity_status: "available".to_string(),
+                    ..Default::default()
+                }
+            },
+            ObservedSignalSummary {
+                failed_agents: 1,
+                gate_passed: true,
+                activity_status: "available".to_string(),
+                ..Default::default()
+            },
+            ObservedSignalSummary {
+                failed_runs: 1,
+                gate_passed: true,
+                activity_status: "available".to_string(),
+                ..Default::default()
+            },
+            ObservedSignalSummary {
+                outstanding: 1,
+                gate_passed: true,
+                activity_status: "available".to_string(),
+                ..Default::default()
+            },
+            ObservedSignalSummary {
+                unreviewed_lines: 1,
+                gate_passed: true,
+                activity_status: "available".to_string(),
+                ..Default::default()
+            },
+            ObservedSignalSummary {
+                untested_lines: 1,
+                gate_passed: true,
+                activity_status: "available".to_string(),
+                ..Default::default()
+            },
+            ObservedSignalSummary {
+                stale_agents: 1,
+                gate_passed: true,
+                activity_status: "available".to_string(),
+                ..Default::default()
+            },
+        ];
+        for (idx, sig) in warning_cases.iter().enumerate() {
+            let (_, _, _, _, _, _, ts) = synthesize_local_bot_turn(
+                root.path(),
+                "whats_red",
+                "status",
+                sig,
+                None,
+                None,
+                None,
+                &[],
+                true,
+            );
+            assert_eq!(
+                ts, "warning",
+                "warning signal case #{idx} ({sig:?}) must emit trust_state == 'warning'"
+            );
+        }
+
+        // Remove corrupt arena_profile.json and fire 12 concurrent HTTP `laser_lock` requests:
+        std::fs::remove_file(root.path().join(".selfware/phi/arena_profile.json")).unwrap();
+        let mut futs = Vec::new();
+        for _ in 0..12 {
+            let router = server.router();
+            let tok = server.session_token().to_string();
+            futs.push(tokio::spawn(async move {
+                let resp = router
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("POST")
+                            .uri("/api/phi/arena/drill")
+                            .header("content-type", "application/json")
+                            .header(super::super::SESSION_HEADER, tok)
+                            .body(Body::from(
+                                serde_json::to_vec(&json!({ "action": "laser_lock" })).unwrap(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), axum::http::StatusCode::OK);
+            }));
+        }
+        for f in futs {
+            f.await.unwrap();
+        }
+        let persisted = load_arena_profile(root.path());
+        assert_eq!(persisted.citations_inspected, 12);
+        assert_eq!(persisted.xp, 12 * 15);
+    }
+
+    #[tokio::test]
+    async fn phi_activity_chat_and_arena_preserve_warning_states_from_journal_removals_phases_and_rsi(
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(root.path().join("src/b.rs"), "pub fn b() { a(); }\n").unwrap();
+
+        // Connected 2-node graph so `validate_graph` passes (`gate_passed == true`),
+        // isolating warning propagation purely to activity/RSI warning signals.
+        let mut graph = crate::evolve::Graph::default();
+        graph
+            .nodes
+            .push(crate::evolve::Node::code("src/a.rs", "src/a.rs"));
+        graph
+            .nodes
+            .push(crate::evolve::Node::code("src/b.rs", "src/b.rs"));
+        graph.edges.push(crate::evolve::Edge {
+            from: "src/b.rs".to_string(),
+            to: "src/a.rs".to_string(),
+            edge_type: crate::evolve::EdgeType::DependsOn,
+        });
+        assert!(super::validate_graph(&graph).valid);
+
+        let server =
+            EvolveServer::with_config(graph, root.path(), &crate::config::Config::default())
+                .unwrap();
+        let now = now_ms();
+
+        // 1. Capture with `phase: "partial"` (0 failed runs, 0 debt counters) must emit
+        //    `"warning"` (never `"observed_signals"`) across `/api/phi/activity`, `/api/phi/chat`,
+        //    and `/api/phi/arena`.
+        let partial_capture = json!({
+            "schema_version": 1,
+            "agent_id": "agent-partial",
+            "task_id": "task-partial",
+            "session_id": "session-partial",
+            "workspace_root": root.path().canonicalize().unwrap(),
+            "recorded_at_ms": now,
+            "phase": "partial",
+            "evidence": {
+                "outstanding": 0,
+                "unreviewed_lines": 0,
+                "untested_lines": 0,
+                "removal_obligations": 0,
+                "unknown_size_obligations": 0,
+                "unattributed": [],
+                "possible_unrecorded_mutations": 0,
+                "citations": [],
+                "observations": []
+            }
+        });
+        write(root.path(), 0, &partial_capture);
+        let act_partial = read_activity(root.path(), now + 5);
+        assert_eq!(act_partial["signal_state"], "warning");
+        assert_eq!(act_partial["agents"][0]["signal_state"], "warning");
+        let partial_summary = summarize_observed_signals(&act_partial, true, Vec::new());
+        assert_eq!(partial_summary.signal_state(), "warning");
+
+        // 2. Completed capture with `removal_obligations: 1` (and 0 other debt counters)
+        //    must preserve `"warning"` end-to-end through `summarize_observed_signals` and `/api/phi/chat`.
+        let removal_capture = json!({
+            "schema_version": 1,
+            "agent_id": "agent-partial",
+            "task_id": "task-removal",
+            "session_id": "session-partial",
+            "workspace_root": root.path().canonicalize().unwrap(),
+            "recorded_at_ms": now + 10,
+            "phase": "completed",
+            "evidence": {
+                "outstanding": 0,
+                "unreviewed_lines": 0,
+                "untested_lines": 0,
+                "removal_obligations": 1,
+                "unknown_size_obligations": 0,
+                "unattributed": [],
+                "possible_unrecorded_mutations": 0,
+                "citations": ["removal unverified src/a.rs"],
+                "observations": []
+            }
+        });
+        write(root.path(), 1, &removal_capture);
+        let act_removal = read_activity(root.path(), now + 20);
+        assert_eq!(act_removal["signal_state"], "warning");
+        assert_eq!(act_removal["agents"][0]["signal_state"], "warning");
+
+        let chat_resp = server
+            .router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/phi/chat")
+                    .header("content-type", "application/json")
+                    .header(super::super::SESSION_HEADER, server.session_token())
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "message": "What's red?",
+                            "intent": "whats_red"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(chat_resp.status(), 200);
+        let chat_json: Value =
+            serde_json::from_slice(&to_bytes(chat_resp.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(chat_json["trust_state"], "warning");
+        assert_eq!(chat_json["signals"]["signal_state"], "warning");
+        assert_eq!(chat_json["emotion"], "skeptical");
+
+        // 3. Remove activity captures (`no_capture`), write an RSI warning state
+        //    (`consecutive_failures: 1`), and verify `GET /api/phi/arena` preserves `"warning"`.
+        std::fs::remove_dir_all(root.path().join(".selfware/phi/activity")).unwrap();
+        std::fs::create_dir_all(root.path().join(".selfware")).unwrap();
+        std::fs::write(
+            root.path().join(".selfware/rsi_state.json"),
+            r#"{"total_iterations":3,"consecutive_failures":1,"max_iterations":10,"max_consecutive_failures":5}"#,
+        )
+        .unwrap();
+        let arena_resp = server
+            .router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/phi/arena")
+                    .header(super::super::SESSION_HEADER, server.session_token())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(arena_resp.status(), 200);
+        let arena_json: Value =
+            serde_json::from_slice(&to_bytes(arena_resp.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(arena_json["rsi_umbrella"]["signal_state"], "warning");
+        assert_eq!(arena_json["signals"]["signal_state"], "warning");
+        assert_eq!(arena_json["trust_state"], "warning");
+
+        // 4. Audit-16: Capture with `passed_runs >= 1` AND `journal_signal_class == Warning` (or `Degraded`)
+        //    must NEVER retain `fox_posture.emotion == "flow"`.
+        let now2 = now_ms();
+        let warning_with_pass = json!({
+            "schema_version": 1,
+            "agent_id": "agent-warn-pass",
+            "task_id": "task-warn-pass",
+            "session_id": "session-warn-pass",
+            "workspace_root": root.path().canonicalize().unwrap(),
+            "recorded_at_ms": now2,
+            "phase": "completed",
+            "evidence": {
+                "outstanding": 0,
+                "unreviewed_lines": 0,
+                "untested_lines": 0,
+                "removal_obligations": 1,
+                "unknown_size_obligations": 0,
+                "unattributed": [],
+                "possible_unrecorded_mutations": 0,
+                "citations": [],
+                "observations": [{
+                    "turn": 1,
+                    "tool": "cargo_test",
+                    "command": "cargo test --lib",
+                    "kind": "run_finished",
+                    "outcome": "Passed",
+                    "may_have_mutated": false,
+                    "reason": null,
+                    "call_id": "c-pass"
+                }]
+            }
+        });
+        write(root.path(), 1, &warning_with_pass);
+        let act2 = read_activity(root.path(), now2 + 5);
+        assert_eq!(act2["agents"][0]["signal_state"], "warning");
+        assert_ne!(
+            act2["agents"][0]["fox_posture"]["emotion"], "flow",
+            "warning signal_state must never keep fox_posture.emotion == flow"
+        );
+        assert_eq!(act2["agents"][0]["fox_posture"]["emotion"], "skeptical");
     }
 }

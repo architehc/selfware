@@ -64,9 +64,11 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
         assert 'echo "$SUDO_PW"' not in script_text
         assert "unset SUDO_PW" in script_text
 
-        # Unlock must not duplicate DOCKER-USER (`iptables -D DOCKER-USER ${line#-A }`) or mask errors with `|| true`.
+        # Unlock must not duplicate DOCKER-USER (`iptables -D DOCKER-USER ${line#-A }`), split rules via `read -r -a rule_args`, or mask errors with `|| true`.
         assert "iptables -D DOCKER-USER ${line#-A }" not in script_text
-        assert 'iptables -D "${rule_args[@]}"' in script_text
+        assert "read -r -a rule_args" not in script_text
+        assert 'run_iptables -D DOCKER-USER "${rule_tokens[@]:2}"' in script_text
+        assert 'run_ip6tables -D DOCKER-USER "${rule_tokens[@]:2}"' in script_text
         assert "failed to remove all DOCKER-USER rules" in script_text
 
         # `iptables-save` must NEVER be masked by `|| true` or piped directly with `|| true`.
@@ -234,6 +236,16 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
                 bin_dir / "docker",
                 "#!/bin/bash\n"
                 "echo \"$*\" >> \"$STATE_DIR/docker.log\"\n"
+                "if [ \"${1:-}\" = \"network\" ] && [ \"${2:-}\" = \"inspect\" ]; then\n"
+                "  if [ \"${3:-}\" = \"--format\" ]; then\n"
+                "    case \"${4:-}\" in\n"
+                "      *EnableIPv6*) echo 'false' ;;\n"
+                "      *Subnet*) echo '172.29.0.0/24' ;;\n"
+                "    esac\n"
+                "  else\n"
+                "    echo '[{\"EnableIPv6\":false,\"IPAM\":{\"Config\":[{\"Subnet\":\"172.29.0.0/24\"}]}}]'\n"
+                "  fi\n"
+                "fi\n"
                 "exit 0\n",
             )
             _write_exec(bin_dir / "dig", "#!/bin/bash\necho '203.0.113.10'\n")
@@ -324,6 +336,273 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
             assert res_sym.returncode != 0
             assert "symlink" in res_sym.stderr.lower()
 
+    def test_contained_verify_lockdown_enforces_exact_subnet_dest_and_rejects_untagged_accept(self):
+        with tempfile.TemporaryDirectory(prefix="slice10_lockdown_exact_") as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            docker_log = root / "docker.log"
+            chain_v4 = root / "v4.chain"
+            chain_v6 = root / "v6.chain"
+
+            _write_exec(
+                bin_dir / "sudo",
+                "#!/bin/bash\n"
+                "if [ \"${1:-}\" = \"-S\" ]; then shift; fi\n"
+                "if [ \"${1:-}\" = \"-p\" ]; then shift 2; fi\n"
+                "if [ \"${1:-}\" = \"iptables\" ] && [ \"${2:-}\" = \"-S\" ]; then\n"
+                "  cat \"$STATE_DIR/v4.chain\"\n"
+                "  exit 0\n"
+                "fi\n"
+                "if [ \"${1:-}\" = \"ip6tables\" ] && [ \"${2:-}\" = \"-S\" ]; then\n"
+                "  cat \"$STATE_DIR/v6.chain\"\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 0\n",
+            )
+            _write_exec(
+                bin_dir / "docker",
+                "#!/bin/bash\n"
+                "echo \"$*\" >> \"$STATE_DIR/docker.log\"\n"
+                "if [ \"${1:-}\" = \"network\" ] && [ \"${2:-}\" = \"inspect\" ]; then\n"
+                "  if [ \"${3:-}\" = \"--format\" ]; then\n"
+                "    case \"${4:-}\" in\n"
+                "      *EnableIPv6*) printf '%s\\n' \"${MOCK_IPV6_ENABLED:-false}\" ;;\n"
+                "      *Subnet*)\n"
+                "        [ -n \"${MOCK_NET_SUBNET:-}\" ] && printf '%s\\n' \"$MOCK_NET_SUBNET\"\n"
+                "        [ -n \"${MOCK_IPV6_SUBNET:-}\" ] && printf '%s\\n' \"$MOCK_IPV6_SUBNET\"\n"
+                "        exit 0\n"
+                "        ;;\n"
+                "    esac\n"
+                "    exit 0\n"
+                "  fi\n"
+                "  if [ -n \"${MOCK_NET_JSON:-}\" ]; then\n"
+                "    printf '%s\\n' \"$MOCK_NET_JSON\"\n"
+                "  fi\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 0\n",
+            )
+            _write_exec(bin_dir / "dig", "#!/bin/bash\necho '203.0.113.10'\n")
+
+            tag = "selfware-contained:contained-egress"
+            good_accept = (
+                f'-A DOCKER-USER -s 172.29.0.0/24 -d 203.0.113.10/32 -p tcp -m tcp --dport 8443 '
+                f'-m comment --comment "{tag}" -j ACCEPT'
+            )
+            good_drop = f'-A DOCKER-USER -s 172.29.0.0/24 -m comment --comment "{tag}" -j DROP'
+
+            def _run_contained(
+                v4_rules: list[str],
+                *,
+                net_subnet: str = "172.29.0.0/24",
+                ipv6_enabled: str = "false",
+                ipv6_subnet: str = "",
+                v6_rules=None,
+                net_json: str = "",
+            ) -> subprocess.CompletedProcess:
+                if docker_log.exists():
+                    docker_log.unlink()
+                chain_v4.write_text("\n".join(["-N DOCKER-USER", *v4_rules]) + "\n")
+                chain_v6.write_text("\n".join(["-N DOCKER-USER", *(v6_rules or ["-A DOCKER-USER -j RETURN"])]) + "\n")
+                env = os.environ.copy()
+                env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+                env["STATE_DIR"] = str(root)
+                env["SELFWARE_CONTAINER_RUNTIME"] = "docker"
+                env["SELFWARE_ENDPOINT"] = "https://llm.example.com:8443/v1"
+                env["MOCK_NET_SUBNET"] = net_subnet
+                env["MOCK_IPV6_ENABLED"] = ipv6_enabled
+                env["MOCK_IPV6_SUBNET"] = ipv6_subnet
+                if net_json:
+                    env["MOCK_NET_JSON"] = net_json
+                else:
+                    env.pop("MOCK_NET_JSON", None)
+                env.pop("ALLOWED_HOST", None)
+                env.pop("ALLOWED_PORT", None)
+                return subprocess.run(
+                    ["bash", str(REPO_ROOT / "deploy/contained/run-contained.sh"), "run", "echo probe"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            def _assert_blocked(res: subprocess.CompletedProcess, label: str) -> None:
+                self.assertNotEqual(res.returncode, 0, f"expected fail-closed for {label}: {res.stdout}\n{res.stderr}")
+                logged = docker_log.read_text() if docker_log.exists() else ""
+                self.assertNotIn("run --rm", logged, f"container must NEVER launch when {label} fails verification")
+
+            # 1. Empty / missing IPv4 subnet from `docker network inspect` -> fails closed
+            _assert_blocked(
+                _run_contained([good_accept, good_drop, "-A DOCKER-USER -j RETURN"], net_subnet=""),
+                "empty network inspect subnet",
+            )
+
+            # 2. Exact subnet mismatch between `docker network inspect` and DOCKER-USER rules -> fails closed
+            for mismatched_inspect_subnet in ("172.30.0.0/24", "172.29.0.0/16", "172.29.0.0/25"):
+                _assert_blocked(
+                    _run_contained(
+                        [good_accept, good_drop, "-A DOCKER-USER -j RETURN"],
+                        net_subnet=mismatched_inspect_subnet,
+                    ),
+                    f"network inspect subnet mismatch ({mismatched_inspect_subnet})",
+                )
+            # Also fail if ACCEPT matches live subnet while DROP has wrong subnet
+            _assert_blocked(
+                _run_contained(
+                    [
+                        good_accept,
+                        f'-A DOCKER-USER -s 172.30.0.0/24 -m comment --comment "{tag}" -j DROP',
+                        "-A DOCKER-USER -j RETURN",
+                    ]
+                ),
+                "tagged DROP rule with mismatched subnet",
+            )
+
+            # 3. Wrong, wider, or missing `-d $TARGET_IP/32` on tagged ACCEPT (or extra wider tagged ACCEPT) -> fails closed
+            bad_tagged_accept_cases = [
+                (
+                    "missing -d",
+                    [
+                        f'-A DOCKER-USER -s 172.29.0.0/24 -p tcp -m tcp --dport 8443 -m comment --comment "{tag}" -j ACCEPT',
+                        good_drop,
+                        "-A DOCKER-USER -j RETURN",
+                    ],
+                ),
+                (
+                    "wrong -d IP",
+                    [
+                        f'-A DOCKER-USER -s 172.29.0.0/24 -d 198.51.100.99/32 -p tcp -m tcp --dport 8443 -m comment --comment "{tag}" -j ACCEPT',
+                        good_drop,
+                        "-A DOCKER-USER -j RETURN",
+                    ],
+                ),
+                (
+                    "wider /24 -d CIDR",
+                    [
+                        f'-A DOCKER-USER -s 172.29.0.0/24 -d 203.0.113.0/24 -p tcp -m tcp --dport 8443 -m comment --comment "{tag}" -j ACCEPT',
+                        good_drop,
+                        "-A DOCKER-USER -j RETURN",
+                    ],
+                ),
+                (
+                    "wrong protocol udp",
+                    [
+                        f'-A DOCKER-USER -s 172.29.0.0/24 -d 203.0.113.10/32 -p udp --dport 8443 -m comment --comment "{tag}" -j ACCEPT',
+                        good_drop,
+                        "-A DOCKER-USER -j RETURN",
+                    ],
+                ),
+                (
+                    "leftover wider tagged ACCEPT alongside valid tagged ACCEPT",
+                    [
+                        good_accept,
+                        f'-A DOCKER-USER -s 172.29.0.0/24 -d 198.51.100.5/32 -p tcp --dport 443 -m comment --comment "{tag}" -j ACCEPT',
+                        good_drop,
+                        "-A DOCKER-USER -j RETURN",
+                    ],
+                ),
+                (
+                    "narrowed tagged DROP with -p tcp",
+                    [
+                        good_accept,
+                        f'-A DOCKER-USER -s 172.29.0.0/24 -p tcp -m comment --comment "{tag}" -j DROP',
+                        "-A DOCKER-USER -j RETURN",
+                    ],
+                ),
+            ]
+            for label, rules in bad_tagged_accept_cases:
+                _assert_blocked(_run_contained(rules), label)
+
+            # 4. Earlier untagged ACCEPT or RETURN (global, same-subnet, supernet, sub-host, negated, or comment-spoofed) before DROP -> fails closed
+            early_untagged_bypasses = [
+                ("global untagged ACCEPT", "-A DOCKER-USER -j ACCEPT"),
+                ("0.0.0.0/0 untagged ACCEPT", "-A DOCKER-USER -s 0.0.0.0/0 -j ACCEPT"),
+                ("same-subnet untagged ACCEPT", "-A DOCKER-USER -s 172.29.0.0/24 -j ACCEPT"),
+                ("same-subnet dst-scoped untagged ACCEPT", "-A DOCKER-USER -s 172.29.0.0/24 -d 10.99.0.1/32 -j ACCEPT"),
+                ("overlapping /16 supernet untagged ACCEPT", "-A DOCKER-USER -s 172.29.0.0/16 -j ACCEPT"),
+                ("overlapping /32 container IP untagged ACCEPT", "-A DOCKER-USER -s 172.29.0.5/32 -j ACCEPT"),
+                ("negated -s untagged ACCEPT", "-A DOCKER-USER ! -s 10.88.0.0/16 -j ACCEPT"),
+                ("comment-spoofed -s untagged ACCEPT", '-A DOCKER-USER -m comment --comment "-s 10.88.0.0/16" -j ACCEPT'),
+                ("same-subnet untagged RETURN", "-A DOCKER-USER -s 172.29.0.0/24 -j RETURN"),
+                ("overlapping /16 untagged RETURN", "-A DOCKER-USER -s 172.29.0.0/16 -j RETURN"),
+            ]
+            for label, early_rule in early_untagged_bypasses:
+                _assert_blocked(
+                    _run_contained([early_rule, good_accept, good_drop, "-A DOCKER-USER -j RETURN"]),
+                    label,
+                )
+
+            # 5. Valid exact ACCEPT + DROP lockdown (both standalone and with unrelated disjoint operator subnet rules) -> passes
+            res_exact = _run_contained([good_accept, good_drop, "-A DOCKER-USER -j RETURN"])
+            self.assertEqual(res_exact.returncode, 0, res_exact.stderr)
+            self.assertIn("run --rm", docker_log.read_text())
+
+            res_disjoint = _run_contained(
+                [
+                    "-A DOCKER-USER -s 10.88.0.0/16 -d 10.99.0.1/32 -j ACCEPT",
+                    "-A DOCKER-USER -s 172.18.0.0/16 -j RETURN",
+                    good_accept,
+                    good_drop,
+                    "-A DOCKER-USER -j ACCEPT",  # AFTER catch-all subnet DROP -> unreachable by contained subnet
+                    "-A DOCKER-USER -j RETURN",
+                ]
+            )
+            self.assertEqual(res_disjoint.returncode, 0, res_disjoint.stderr)
+            self.assertIn("run --rm", docker_log.read_text())
+
+            # 6. IPv6 enabled on network: enforces exact IPv6 subnet DROP and rejects earlier untagged IPv6 ACCEPT/RETURN
+            good_v6_drop = f'-A DOCKER-USER -s fd00:dead:beef::/64 -m comment --comment "{tag}" -j DROP'
+            _assert_blocked(
+                _run_contained(
+                    [good_accept, good_drop, "-A DOCKER-USER -j RETURN"],
+                    ipv6_enabled="true",
+                    ipv6_subnet="fd00:dead:beef::/64",
+                    v6_rules=[
+                        f'-A DOCKER-USER -s fd00:dead:cafe::/64 -m comment --comment "{tag}" -j DROP',
+                        "-A DOCKER-USER -j RETURN",
+                    ],
+                ),
+                "IPv6 DROP subnet mismatch",
+            )
+            _assert_blocked(
+                _run_contained(
+                    [good_accept, good_drop, "-A DOCKER-USER -j RETURN"],
+                    ipv6_enabled="true",
+                    ipv6_subnet="fd00:dead:beef::/64",
+                    v6_rules=["-A DOCKER-USER -j ACCEPT", good_v6_drop, "-A DOCKER-USER -j RETURN"],
+                ),
+                "IPv6 early untagged ACCEPT",
+            )
+            res_v6_ok = _run_contained(
+                [good_accept, good_drop, "-A DOCKER-USER -j RETURN"],
+                ipv6_enabled="true",
+                ipv6_subnet="fd00:dead:beef::/64",
+                v6_rules=[
+                    "-A DOCKER-USER -s 2001:db8::/32 -j ACCEPT",
+                    good_v6_drop,
+                    "-A DOCKER-USER -j RETURN",
+                ],
+            )
+            self.assertEqual(res_v6_ok.returncode, 0, res_v6_ok.stderr)
+            self.assertIn("run --rm", docker_log.read_text())
+
+            # 7. Raw JSON `docker network inspect` fallback (when `--format` returns empty) also enforces exact subnet
+            res_json_ok = _run_contained(
+                [good_accept, good_drop, "-A DOCKER-USER -j RETURN"],
+                net_subnet="",
+                net_json='[{"EnableIPv6":false,"IPAM":{"Config":[{"Subnet":"172.29.0.0/24"}]}}]',
+            )
+            self.assertEqual(res_json_ok.returncode, 0, res_json_ok.stderr)
+            _assert_blocked(
+                _run_contained(
+                    [good_accept, good_drop, "-A DOCKER-USER -j RETURN"],
+                    net_subnet="",
+                    net_json='[{"EnableIPv6":false,"IPAM":{"Config":[{"Subnet":"172.31.0.0/24"}]}}]',
+                ),
+                "JSON network inspect subnet mismatch",
+            )
+
     def test_jetbrains_codemap_escapes_json_and_sets_nonce_csp(self):
         kt_text = (REPO_ROOT / "editors/jetbrains/src/CodeMapToolWindowFactory.kt").read_text()
 
@@ -334,6 +613,33 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
         assert "script-src 'nonce-$nonce'" in kt_text
         for escaped in ("\\\\u003c", "\\\\u003e", "\\\\u0026", "\\\\u2028", "\\\\u2029"):
             assert escaped in kt_text, f"missing escape {escaped} in CodeMapToolWindowFactory.kt"
+
+        # Path-prefix & symlink containment (`resolveContainedWorkspacePath` using `java.nio.file.Path.startsWith`
+        # + `Files.isSymbolicLink` + `LinkOption.NOFOLLOW_LINKS`, never `canonicalPath` string prefix).
+        assert "canonicalPath" not in kt_text
+        assert "resolveContainedWorkspacePath" in kt_text
+        assert "Files.isSymbolicLink" in kt_text
+        assert "LinkOption.NOFOLLOW_LINKS" in kt_text
+        assert "MAX_CODEGRAPH_BYTES" in kt_text
+        assert "rawCandidate.startsWith(baseReal)" in kt_text
+        assert "candidateReal.startsWith(baseReal)" in kt_text
+
+    def test_vscode_extension_registers_codemap_webview_view_provider_and_bounds_graph_load(self):
+        pkg_json = json.loads((REPO_ROOT / "vscode-selfware/package.json").read_text())
+        ext_text = (REPO_ROOT / "vscode-selfware/src/extension.ts").read_text()
+
+        contributed_views = pkg_json["contributes"]["views"]["selfware"]
+        codemap_view = next(v for v in contributed_views if v["id"] == "selfware.codeMap")
+        self.assertEqual(codemap_view["type"], "webview")
+
+        self.assertIn("implements vscode.WebviewViewProvider", ext_text)
+        self.assertIn("registerWebviewViewProvider", ext_text)
+        self.assertIn("'selfware.codeMap'", ext_text)
+        self.assertIn("resolveWebviewView", ext_text)
+        self.assertIn("isSymbolicLink()", ext_text)
+        self.assertIn("path.relative(", ext_text)
+        self.assertIn("selfware graph . --json &gt; .selfware/codegraph.json", ext_text)
+        self.assertNotIn("selfware graph . --format json", ext_text)
 
     def test_security_and_ci_workflows_pin_trivy_and_share_documented_audit_ignores(self):
         sec_text = (REPO_ROOT / ".github/workflows/security.yml").read_text()
@@ -367,7 +673,16 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
 
         assert "tests/e2e_suite/run_e2e.py" in ci_text
         assert "tests/e2e_suite/run_r1_r4_e2e.py" in ci_text
-        assert 'app.kubernetes.io/version: "0.9.20"' in k8s_text
+        assert 'app.kubernetes.io/version: "0.9.21"' in k8s_text
+        assert 'image: ghcr.io/architehc/selfware:v0.9.21' in k8s_text
+        assert "imagePullPolicy: IfNotPresent" in k8s_text
+        assert "allowPrivilegeEscalation: false" in k8s_text
+        assert "readOnlyRootFilesystem: true" in k8s_text
+        assert 'args: ["--help"]' not in k8s_text
+        assert "mountPath: /home/selfware" in k8s_text
+        assert "readinessProbe:" in k8s_text
+        assert "livenessProbe:" in k8s_text
+        assert 'command: ["selfware", "--version"]' in k8s_text
 
         assert "trust \"$WORK/live.toml\" -q > /dev/null 2>&1 || true" not in live_text
         assert "--mode yolo" not in live_text
@@ -378,13 +693,37 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
         subprocess.run(["bash", "-n", str(REPO_ROOT / "scripts/live_endpoint_check.sh")], check=True)
 
     def test_product_workflows_mark_verification_and_smoke_tests_required_with_non_empty_guard(self):
+        build_text = (REPO_ROOT / "workflows/product_build.yml").read_text()
         delivery_text = (REPO_ROOT / "workflows/product_delivery.yml").read_text()
         release_text = (REPO_ROOT / "workflows/product_release.yml").read_text()
 
-        assert 'if: "non_empty(verification_command)"' in delivery_text
-        assert 'if: "non_empty(smoke_test_command)"' in release_text
+        assert "maybe_verify" not in delivery_text
+        assert "maybe_smoke_test" not in release_text
+        assert 'if: "non_empty(verification_command)"' not in delivery_text
+        assert 'if: "non_empty(smoke_test_command)"' not in release_text
+        assert 'command: "${verification_command}"' in delivery_text
+        assert 'command: "${smoke_test_command}"' in release_text
+        assert 'default: ""' not in build_text
+        assert 'default: ""' not in delivery_text
+        assert 'default: ""' not in release_text
+        assert "git --version" not in build_text
+        assert "git --version" not in delivery_text
+        assert "git --version" not in release_text
         assert "required: false" not in delivery_text.split("id: verify_repo", 1)[1]
         assert "required: false" not in release_text.split("id: smoke_tests", 1)[1]
+
+        # Verify `verification_command` and `smoke_test_command` inputs are `required: true` with NO `default:`
+        for wf_name, wf_text, input_names in (
+            ("product_build.yml", build_text, ("verification_command", "smoke_test_command")),
+            ("product_delivery.yml", delivery_text, ("verification_command",)),
+            ("product_release.yml", release_text, ("smoke_test_command",)),
+        ):
+            inputs_section = wf_text.split("outputs:", 1)[0]
+            for input_name in input_names:
+                tail = inputs_section.split(f"- name: {input_name}", 1)[1]
+                block = tail.split("\n  - name: ", 1)[0]
+                self.assertIn("required: true", block, f"{wf_name} {input_name} must be required: true")
+                self.assertNotIn("default:", block, f"{wf_name} {input_name} must not have a vacuous default")
 
     def test_contained_podman_unlock_and_rootless_lockdown_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1344,6 +1683,579 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
             )
             self.assertNotEqual(res_hl.returncode, 0)
             self.assertEqual(os.lstat(protected_json).st_nlink, 2)
+
+    def test_contained_verify_lockdown_recursively_verifies_or_rejects_custom_chain_jumps(self):
+        with tempfile.TemporaryDirectory(prefix="slice10_custom_chains_") as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            docker_log = root / "docker.log"
+            chains_dir = root / "chains"
+            chains_dir.mkdir()
+
+            _write_exec(
+                bin_dir / "sudo",
+                "#!/bin/bash\n"
+                "if [ \"${1:-}\" = \"-S\" ]; then shift; fi\n"
+                "if [ \"${1:-}\" = \"-p\" ]; then shift 2; fi\n"
+                "tool=\"${1:-}\"\n"
+                "op=\"${2:-}\"\n"
+                "chain=\"${3:-}\"\n"
+                "if [ \"$tool\" = \"iptables\" ] && [ \"$op\" = \"-S\" ] && [ -n \"$chain\" ]; then\n"
+                "  f=\"$STATE_DIR/chains/v4_${chain}.chain\"\n"
+                "  [ -f \"$f\" ] || exit 1\n"
+                "  cat \"$f\"\n"
+                "  exit 0\n"
+                "fi\n"
+                "if [ \"$tool\" = \"ip6tables\" ] && [ \"$op\" = \"-S\" ] && [ -n \"$chain\" ]; then\n"
+                "  f=\"$STATE_DIR/chains/v6_${chain}.chain\"\n"
+                "  [ -f \"$f\" ] || exit 1\n"
+                "  cat \"$f\"\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 1\n",
+            )
+            _write_exec(
+                bin_dir / "docker",
+                "#!/bin/bash\n"
+                "echo \"$*\" >> \"$STATE_DIR/docker.log\"\n"
+                "if [ \"${1:-}\" = \"network\" ] && [ \"${2:-}\" = \"inspect\" ]; then\n"
+                "  if [ \"${3:-}\" = \"--format\" ]; then\n"
+                "    case \"${4:-}\" in\n"
+                "      *EnableIPv6*) printf '%s\\n' \"${MOCK_IPV6_ENABLED:-false}\" ;;\n"
+                "      *Subnet*)\n"
+                "        printf '%s\\n' '172.29.0.0/24'\n"
+                "        [ \"${MOCK_IPV6_ENABLED:-false}\" = \"true\" ] && printf '%s\\n' 'fd00:dead:beef::/64'\n"
+                "        exit 0\n"
+                "        ;;\n"
+                "    esac\n"
+                "  fi\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 0\n",
+            )
+            _write_exec(bin_dir / "dig", "#!/bin/bash\necho '203.0.113.10'\n")
+
+            tag = "selfware-contained:contained-egress"
+            good_accept = (
+                f'-A DOCKER-USER -s 172.29.0.0/24 -d 203.0.113.10/32 -p tcp -m tcp --dport 8443 '
+                f'-m comment --comment "{tag}" -j ACCEPT'
+            )
+            good_drop = f'-A DOCKER-USER -s 172.29.0.0/24 -m comment --comment "{tag}" -j DROP'
+            good_v6_drop = f'-A DOCKER-USER -s fd00:dead:beef::/64 -m comment --comment "{tag}" -j DROP'
+
+            def _run_case(
+                v4_chains: dict[str, list[str]],
+                *,
+                ipv6_enabled: bool = False,
+                v6_chains=None,
+            ) -> subprocess.CompletedProcess:
+                if docker_log.exists():
+                    docker_log.unlink()
+                for old in chains_dir.glob("*.chain"):
+                    old.unlink()
+                for cname, rules in v4_chains.items():
+                    (chains_dir / f"v4_{cname}.chain").write_text(
+                        "\n".join([f"-N {cname}", *rules]) + "\n"
+                    )
+                for cname, rules in (v6_chains or {"DOCKER-USER": ["-A DOCKER-USER -j RETURN"]}).items():
+                    (chains_dir / f"v6_{cname}.chain").write_text(
+                        "\n".join([f"-N {cname}", *rules]) + "\n"
+                    )
+                env = os.environ.copy()
+                env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+                env["STATE_DIR"] = str(root)
+                env["SELFWARE_CONTAINER_RUNTIME"] = "docker"
+                env["SELFWARE_ENDPOINT"] = "https://llm.example.com:8443/v1"
+                env["MOCK_IPV6_ENABLED"] = "true" if ipv6_enabled else "false"
+                env.pop("ALLOWED_HOST", None)
+                env.pop("ALLOWED_PORT", None)
+                return subprocess.run(
+                    ["bash", str(REPO_ROOT / "deploy/contained/run-contained.sh"), "run", "echo probe"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            def _assert_rejected(res: subprocess.CompletedProcess, label: str) -> None:
+                self.assertNotEqual(res.returncode, 0, f"expected fail-closed for {label}: {res.stdout}\n{res.stderr}")
+                logged = docker_log.read_text() if docker_log.exists() else ""
+                self.assertNotIn("run --rm", logged, f"container must NEVER launch on {label}")
+
+            # 1a. IPv4 untagged `-j CUSTOM_ALLOW` before tagged DROP where CUSTOM_ALLOW has `-j ACCEPT` -> rejected
+            _assert_rejected(
+                _run_case(
+                    {
+                        "DOCKER-USER": [
+                            "-A DOCKER-USER -j CUSTOM_ALLOW",
+                            good_accept,
+                            good_drop,
+                            "-A DOCKER-USER -j RETURN",
+                        ],
+                        "CUSTOM_ALLOW": [
+                            "-A CUSTOM_ALLOW -p tcp --dport 53 -j ACCEPT",
+                        ],
+                    }
+                ),
+                "IPv4 custom chain containing ACCEPT",
+            )
+
+            # 1b. IPv4 untagged `-j UNLISTABLE_CHAIN` where `iptables -S UNLISTABLE_CHAIN` fails -> rejected
+            _assert_rejected(
+                _run_case(
+                    {
+                        "DOCKER-USER": [
+                            "-A DOCKER-USER -s 172.29.0.0/24 -j UNLISTABLE_CHAIN",
+                            good_accept,
+                            good_drop,
+                            "-A DOCKER-USER -j RETURN",
+                        ],
+                    }
+                ),
+                "IPv4 custom chain that cannot be listed",
+            )
+
+            # 1c. IPv4 nested custom chains `OUTER -> INNER` where INNER accepts -> rejected
+            _assert_rejected(
+                _run_case(
+                    {
+                        "DOCKER-USER": [
+                            "-A DOCKER-USER -j OUTER",
+                            good_accept,
+                            good_drop,
+                            "-A DOCKER-USER -j RETURN",
+                        ],
+                        "OUTER": ["-A OUTER -j LOG", "-A OUTER -j INNER"],
+                        "INNER": ["-A INNER -d 1.1.1.1/32 -j ACCEPT"],
+                    }
+                ),
+                "IPv4 nested custom chain containing ACCEPT",
+            )
+
+            # 2a. IPv6 untagged `-j CUSTOM6_ALLOW` before tagged DROP where CUSTOM6_ALLOW has `-j ACCEPT` -> rejected
+            _assert_rejected(
+                _run_case(
+                    {"DOCKER-USER": [good_accept, good_drop, "-A DOCKER-USER -j RETURN"]},
+                    ipv6_enabled=True,
+                    v6_chains={
+                        "DOCKER-USER": [
+                            "-A DOCKER-USER -j CUSTOM6_ALLOW",
+                            good_v6_drop,
+                            "-A DOCKER-USER -j RETURN",
+                        ],
+                        "CUSTOM6_ALLOW": ["-A CUSTOM6_ALLOW -j ACCEPT"],
+                    },
+                ),
+                "IPv6 custom chain containing ACCEPT",
+            )
+
+            # 2b. IPv6 untagged `-j CUSTOM6_GOTO` where sub-chain uses `-g` + `RETURN` -> rejected
+            _assert_rejected(
+                _run_case(
+                    {"DOCKER-USER": [good_accept, good_drop, "-A DOCKER-USER -j RETURN"]},
+                    ipv6_enabled=True,
+                    v6_chains={
+                        "DOCKER-USER": [
+                            "-A DOCKER-USER -j CUSTOM6_GOTO",
+                            good_v6_drop,
+                            "-A DOCKER-USER -j RETURN",
+                        ],
+                        "CUSTOM6_GOTO": ["-A CUSTOM6_GOTO -g CUSTOM6_RET"],
+                        "CUSTOM6_RET": ["-A CUSTOM6_RET -j RETURN"],
+                    },
+                ),
+                "IPv6 custom chain with -g + RETURN",
+            )
+
+            # 2c. IPv6 cycle `CHAIN_A -> CHAIN_B -> CHAIN_A` -> rejected without infinite recursion
+            _assert_rejected(
+                _run_case(
+                    {"DOCKER-USER": [good_accept, good_drop, "-A DOCKER-USER -j RETURN"]},
+                    ipv6_enabled=True,
+                    v6_chains={
+                        "DOCKER-USER": [
+                            "-A DOCKER-USER -j CHAIN_A",
+                            good_v6_drop,
+                            "-A DOCKER-USER -j RETURN",
+                        ],
+                        "CHAIN_A": ["-A CHAIN_A -j CHAIN_B"],
+                        "CHAIN_B": ["-A CHAIN_B -j CHAIN_A"],
+                    },
+                ),
+                "IPv6 custom chain cycle CHAIN_A -> CHAIN_B -> CHAIN_A",
+            )
+
+            # 3. Untagged `-j CUSTOM_ALLOW` scoped to a DISJOINT `-s 10.99.0.0/16` subnet -> allowed
+            res_disjoint_jump = _run_case(
+                {
+                    "DOCKER-USER": [
+                        "-A DOCKER-USER -s 10.99.0.0/16 -j CUSTOM_ALLOW",
+                        good_accept,
+                        good_drop,
+                        "-A DOCKER-USER -j RETURN",
+                    ],
+                    "CUSTOM_ALLOW": ["-A CUSTOM_ALLOW -j ACCEPT"],
+                },
+                ipv6_enabled=True,
+                v6_chains={
+                    "DOCKER-USER": [
+                        "-A DOCKER-USER -s 2001:db8::/32 -j CUSTOM6_ALLOW",
+                        good_v6_drop,
+                        "-A DOCKER-USER -j RETURN",
+                    ],
+                    "CUSTOM6_ALLOW": ["-A CUSTOM6_ALLOW -j ACCEPT"],
+                },
+            )
+            self.assertEqual(res_disjoint_jump.returncode, 0, res_disjoint_jump.stderr)
+            self.assertIn("run --rm", docker_log.read_text())
+
+            # 4. Observational `-j LOG` and custom chain containing only `-j LOG` / `-j DROP` / disjoint ACCEPT -> allowed
+            res_obs_ok = _run_case(
+                {
+                    "DOCKER-USER": [
+                        "-A DOCKER-USER -j LOG",
+                        "-A DOCKER-USER -j OBS_ONLY",
+                        good_accept,
+                        good_drop,
+                        "-A DOCKER-USER -j RETURN",
+                    ],
+                    "OBS_ONLY": [
+                        "-A OBS_ONLY -j LOG",
+                        "-A OBS_ONLY -s 10.99.0.0/16 -j ACCEPT",
+                        "-A OBS_ONLY -p udp --dport 1900 -j DROP",
+                        "-A OBS_ONLY -j RETURN",
+                    ],
+                },
+                ipv6_enabled=True,
+                v6_chains={
+                    "DOCKER-USER": [
+                        "-A DOCKER-USER -j LOG",
+                        "-A DOCKER-USER -j OBS6_ONLY",
+                        good_v6_drop,
+                        "-A DOCKER-USER -j RETURN",
+                    ],
+                    "OBS6_ONLY": [
+                        "-A OBS6_ONLY -j NFLOG",
+                        "-A OBS6_ONLY -j DROP",
+                    ],
+                },
+            )
+            self.assertEqual(res_obs_ok.returncode, 0, res_obs_ok.stderr)
+            self.assertIn("run --rm", docker_log.read_text())
+
+    def test_privacy_iteration_defaults_windows_prereqs_build_rs_and_cargo_excludes(self):
+        privacy_text = (REPO_ROOT / "PRIVACY.md").read_text()
+        readme_text = (REPO_ROOT / "README.md").read_text()
+        cfg_doc_text = (REPO_ROOT / "docs/configuration.md").read_text()
+        getting_started_text = (REPO_ROOT / "docs/getting-started.md").read_text()
+        build_rs_text = (REPO_ROOT / "build.rs").read_text()
+        cargo_toml_text = (REPO_ROOT / "Cargo.toml").read_text()
+
+        # PRIVACY.md matches Config::default() (`https://llm.selfware.design/v1`) & offline loopback guarantees
+        self.assertNotIn("Defaults to local loopback", privacy_text)
+        self.assertIn("https://llm.selfware.design/v1", privacy_text)
+        self.assertIn("--offline", privacy_text)
+        self.assertIn("400", privacy_text)
+        self.assertIn("selfware models download", privacy_text)
+        self.assertNotIn("selfware models pull", privacy_text)
+
+        # Docs parity for SELFWARE_ENDPOINT default, `--model <MODEL>`, `selfware config set-key`, and Zed settings keys
+        self.assertIn(
+            "| `SELFWARE_ENDPOINT` | LLM API endpoint | `https://llm.selfware.design/v1` (or configured endpoint) |",
+            readme_text,
+        )
+        self.assertIn("--model <MODEL>", cfg_doc_text)
+        self.assertIn("selfware config set-key", cfg_doc_text)
+        self.assertNotIn("does not expose a dedicated CLI command for writing to the keyring", cfg_doc_text)
+
+        zed_settings = json.loads((REPO_ROOT / "zed-extension/settings.json").read_text())
+        self.assertIn("lsp", zed_settings)
+        self.assertIn("selfware", zed_settings["lsp"])
+        self.assertIn("context_servers", zed_settings)
+        self.assertNotIn("selfware", zed_settings)
+        zed_doc_text = (REPO_ROOT / "docs/zed-extension.md").read_text()
+        self.assertIn("lsp.selfware.settings", zed_doc_text)
+        self.assertIn("context_servers.selfware.settings", zed_doc_text)
+        self.assertNotIn("Make sure the `selfware` section is at the top level", zed_doc_text)
+
+        # 400-iteration default in docs
+        self.assertNotIn("max_iterations = 100", cfg_doc_text)
+        self.assertNotIn("max_iterations = 100", readme_text)
+        self.assertIn("max_iterations = 400", cfg_doc_text)
+        self.assertIn("max_iterations = 400", readme_text)
+
+        # Windows installer prerequisites documented in README.md and docs/getting-started.md
+        for doc_name, doc_text in (("README.md", readme_text), ("docs/getting-started.md", getting_started_text)):
+            for token in ("PowerShell 5.1+", "Get-FileHash", "Expand-Archive", "cosign.exe", "-AllowUnverifiedCosign"):
+                self.assertIn(token, doc_text, f"{doc_name} missing Windows installer prerequisite {token!r}")
+
+        # build.rs tracks worktree source edits via `git ls-files -z` with non-git fallbacks
+        self.assertIn('"ls-files"', build_rs_text)
+        self.assertIn('"-z"', build_rs_text)
+        self.assertIn("emit_non_git_rerun_fallbacks", build_rs_text)
+
+        # Cargo.toml excludes non-crate directories for crates.io 10 MiB tarball headroom
+        for excluded in (
+            '"/scripts/benchmarks/"',
+            '"/scripts/knowledge_base/"',
+            '"/scripts/licenses/"',
+            '"/fuzz/"',
+            '"/bench_results/"',
+            '"/vscode-selfware/"',
+            '"/editors/"',
+            '"/k8s/"',
+            '"/deploy/"',
+        ):
+            self.assertIn(excluded, cargo_toml_text, f"Cargo.toml missing exclude {excluded}")
+
+    def test_audit06_contained_and_sealed_sandbox_hardening(self):
+        # 1. NET_NAME leading '-' (e.g. `--help` or `-evil`) is rejected immediately.
+        for bad_net in ("--help", "-n", "-contained", ".bad", ":bad"):
+            env = os.environ.copy()
+            env["NET_NAME"] = bad_net
+            res = subprocess.run(
+                ["bash", str(REPO_ROOT / "deploy/contained/run-contained.sh"), "unlock"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0, f"expected NET_NAME={bad_net!r} to be rejected")
+            self.assertIn("invalid NET_NAME", res.stderr)
+
+        # 2. Single-line compact JSON multi-subnet extraction, duplicate --comment rejection,
+        #    sibling `contained-egress-2` isolation, and IPv4+IPv6 tokenized `unlock` preserving quoted spaces.
+        with tempfile.TemporaryDirectory(prefix="audit06_contained_") as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            v4_file = root / "v4.rules"
+            v6_file = root / "v6.rules"
+            deleted_log = root / "deleted.log"
+
+            _write_exec(
+                bin_dir / "sudo",
+                "#!/bin/bash\n"
+                'if [ "${1:-}" = "-S" ]; then shift; fi\n'
+                'if [ "${1:-}" = "-p" ]; then shift 2; fi\n'
+                'cmd="${1:-}"\n'
+                'case "$cmd" in\n'
+                '  iptables-save) cat "$STATE_DIR/v4.rules"; exit 0 ;;\n'
+                '  ip6tables-save) cat "$STATE_DIR/v6.rules"; exit 0 ;;\n'
+                '  iptables)\n'
+                '    if [ "${2:-}" = "-S" ]; then cat "$STATE_DIR/v4.rules"; exit 0; fi\n'
+                '    if [ "${2:-}" = "-D" ]; then\n'
+                '      shift 2\n'
+                '      printf "v4:%s\\n" "$*" >> "$STATE_DIR/deleted.log"\n'
+                '      grep -Fv -- \'--comment "selfware-contained:contained-egress"\' "$STATE_DIR/v4.rules" > "$STATE_DIR/v4.tmp" || true\n'
+                '      mv "$STATE_DIR/v4.tmp" "$STATE_DIR/v4.rules"\n'
+                '      exit 0\n'
+                '    fi\n'
+                '    ;;\n'
+                '  ip6tables)\n'
+                '    if [ "${2:-}" = "-S" ]; then cat "$STATE_DIR/v6.rules"; exit 0; fi\n'
+                '    if [ "${2:-}" = "-D" ]; then\n'
+                '      shift 2\n'
+                '      printf "v6:%s\\n" "$*" >> "$STATE_DIR/deleted.log"\n'
+                '      grep -Fv -- \'--comment "selfware-contained:contained-egress"\' "$STATE_DIR/v6.rules" > "$STATE_DIR/v6.tmp" || true\n'
+                '      mv "$STATE_DIR/v6.tmp" "$STATE_DIR/v6.rules"\n'
+                '      exit 0\n'
+                '    fi\n'
+                '    ;;\n'
+                'esac\n'
+                "exit 0\n",
+            )
+            _write_exec(
+                bin_dir / "docker",
+                "#!/bin/bash\n"
+                'if [ "${1:-}" = "network" ] && [ "${2:-}" = "inspect" ]; then\n'
+                '  if [ "${3:-}" = "--format" ]; then\n'
+                '    exit 0\n'
+                "  fi\n"
+                '  printf "%s\\n" "${MOCK_COMPACT_JSON:-}"\n'
+                "  exit 0\n"
+                "fi\n"
+                "exit 0\n",
+            )
+            _write_exec(bin_dir / "dig", "#!/bin/bash\necho '203.0.113.10'\n")
+
+            tag = "selfware-contained:contained-egress"
+            sibling_tag = "selfware-contained:contained-egress-2"
+            good_accept = (
+                f'-A DOCKER-USER -s 172.29.0.0/24 -d 203.0.113.10/32 -p tcp -m tcp --dport 8443 '
+                f'-m comment --comment "{tag}" -j ACCEPT'
+            )
+            good_drop = f'-A DOCKER-USER -s 172.29.0.0/24 -m comment --comment "{tag}" -j DROP'
+
+            base_env = os.environ.copy()
+            base_env["PATH"] = f"{bin_dir}:{base_env.get('PATH', '')}"
+            base_env["STATE_DIR"] = str(root)
+            base_env["SELFWARE_CONTAINER_RUNTIME"] = "docker"
+            base_env["SELFWARE_ENDPOINT"] = "https://llm.example.com:8443/v1"
+
+            # 2a. Single-line compact JSON with 2 IPv4 subnets MUST extract both and fail closed!
+            v4_file.write_text("\n".join(["-N DOCKER-USER", good_accept, good_drop, "-A DOCKER-USER -j RETURN"]) + "\n")
+            v6_file.write_text("-N DOCKER-USER\n-A DOCKER-USER -j RETURN\n")
+            env_multi = dict(
+                base_env,
+                MOCK_COMPACT_JSON='[{"EnableIPv6":false,"IPAM":{"Config":[{"Subnet":"172.29.0.0/24"},{"Subnet":"172.30.0.0/24"}]}}]',
+            )
+            res_multi = subprocess.run(
+                ["bash", str(REPO_ROOT / "deploy/contained/run-contained.sh"), "run", "echo nope"],
+                env=env_multi,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_multi.returncode, 0)
+            self.assertIn("multiple IPv4 subnets", res_multi.stderr)
+
+            # 2b. Single-line compact JSON with IPv4 + IPv6 subnet MUST extract IPv6 subnet and enforce ip6tables DROP!
+            env_v6_compact = dict(
+                base_env,
+                MOCK_COMPACT_JSON='[{"EnableIPv6":true,"IPAM":{"Config":[{"Subnet":"172.29.0.0/24"},{"Subnet":"fd00:dead:beef::/64"}]}}]',
+            )
+            res_v6_missing = subprocess.run(
+                ["bash", str(REPO_ROOT / "deploy/contained/run-contained.sh"), "run", "echo nope"],
+                env=env_v6_compact,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_v6_missing.returncode, 0)
+            self.assertIn("ip6tables", res_v6_missing.stderr)
+
+            # 2c. Sibling `contained-egress-2` and quoted operator note mentioning `$COMMENT_TAG` on disjoint subnets
+            #     are allowed by `verify_lockdown_active`, while duplicate `--comment` on `$COMMENT_TAG` fails closed.
+            env_single = dict(
+                base_env,
+                MOCK_COMPACT_JSON='[{"EnableIPv6":false,"IPAM":{"Config":[{"Subnet":"172.29.0.0/24"}]}}]',
+            )
+            v4_file.write_text(
+                "\n".join(
+                    [
+                        "-N DOCKER-USER",
+                        f'-A DOCKER-USER -s 172.30.0.0/24 -m comment --comment "{sibling_tag}" -j ACCEPT',
+                        f'-A DOCKER-USER -s 10.88.0.0/16 -m comment --comment "operator note mentioning {tag}" -j ACCEPT',
+                        good_accept,
+                        good_drop,
+                        "-A DOCKER-USER -j RETURN",
+                    ]
+                )
+                + "\n"
+            )
+            res_sibling_ok = subprocess.run(
+                ["bash", str(REPO_ROOT / "deploy/contained/run-contained.sh"), "run", "echo ok"],
+                env=env_single,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_sibling_ok.returncode, 0, res_sibling_ok.stderr)
+
+            # Duplicate --comment on a rule matching `$COMMENT_TAG` MUST fail closed in both verify and unlock.
+            v4_file.write_text(
+                "\n".join(
+                    [
+                        "-N DOCKER-USER",
+                        good_accept,
+                        f'-A DOCKER-USER -s 172.29.0.0/24 -m comment --comment "{tag}" -m comment --comment "other" -j DROP',
+                        "-A DOCKER-USER -j RETURN",
+                    ]
+                )
+                + "\n"
+            )
+            res_dup_verify = subprocess.run(
+                ["bash", str(REPO_ROOT / "deploy/contained/run-contained.sh"), "run", "echo nope"],
+                env=env_single,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_dup_verify.returncode, 0)
+            res_dup_unlock = subprocess.run(
+                ["bash", str(REPO_ROOT / "deploy/contained/run-contained.sh"), "unlock"],
+                env=env_single,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_dup_unlock.returncode, 0)
+
+            # 2d. Clean IPv4 + IPv6 unlock deletes ONLY exact `$COMMENT_TAG` rules and preserves sibling `contained-egress-2`
+            #     and multi-word quoted operator comments untouched.
+            if deleted_log.exists():
+                deleted_log.unlink()
+            v4_file.write_text(
+                "\n".join(
+                    [
+                        "*filter",
+                        ":DOCKER-USER - [0:0]",
+                        f'-A DOCKER-USER -s 172.30.0.0/24 -m comment --comment "{sibling_tag}" -j DROP',
+                        f'-A DOCKER-USER -s 10.88.0.0/16 -m comment --comment "keep spaces and {tag} text" -j ACCEPT',
+                        good_accept,
+                        good_drop,
+                        "COMMIT",
+                    ]
+                )
+                + "\n"
+            )
+            v6_file.write_text(
+                "\n".join(
+                    [
+                        "*filter",
+                        ":DOCKER-USER - [0:0]",
+                        f'-A DOCKER-USER -s fd00:2::/64 -m comment --comment "{sibling_tag}" -j DROP',
+                        f'-A DOCKER-USER -s fd00:dead:beef::/64 -m comment --comment "{tag}" -j DROP',
+                        "COMMIT",
+                    ]
+                )
+                + "\n"
+            )
+            res_unlock = subprocess.run(
+                ["bash", str(REPO_ROOT / "deploy/contained/run-contained.sh"), "unlock"],
+                env=env_v6_compact,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_unlock.returncode, 0, res_unlock.stderr)
+            self.assertIn("egress lockdown removed", res_unlock.stdout)
+            del_text = deleted_log.read_text()
+            self.assertNotIn(sibling_tag, del_text)
+            self.assertNotIn("keep spaces", del_text)
+            self.assertIn("v4:DOCKER-USER", del_text)
+            self.assertIn("v6:DOCKER-USER", del_text)
+
+        # 3. `scripts/sealed_dev_sandbox.sh` rejects globs (`*`), `.`, `..`, and leading `-` in `--allow`
+        #    even when `$PWD` contains files whose names look like valid domains!
+        with tempfile.TemporaryDirectory(prefix="audit06_sds_") as tmp_sds:
+            ws = Path(tmp_sds) / "project"
+            ws.mkdir()
+            (ws / "evil.example.com").write_text("glob bait\n")
+            for bad_allow in ("*", "*.com", ".", "..", "foo..bar.com", "-flag.example.com", "example-.com", ""):
+                res_sds = subprocess.run(
+                    [
+                        "bash",
+                        str(REPO_ROOT / "scripts/sealed_dev_sandbox.sh"),
+                        "--egress",
+                        "none",
+                        "--workspace",
+                        str(ws),
+                        "--allow",
+                        bad_allow,
+                        "--",
+                        "echo",
+                        "nope",
+                    ],
+                    cwd=ws,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res_sds.returncode, 0, f"expected --allow {bad_allow!r} to fail closed")
+                self.assertIn("invalid domain in --allow", res_sds.stderr)
 
 
 if __name__ == "__main__":

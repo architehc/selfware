@@ -632,6 +632,13 @@ pub struct ToolRegistry {
     /// subprocess cwd follow it — and entering a worktree moves only this
     /// root, never the process cwd.
     workspace_root: workspace_root::WorkspaceRoot,
+    /// Shared `(supervisor_ptr, session_taint)` handle retained across
+    /// `configure_subagent_tool` rebinds so mode/depth/config updates never
+    /// launder active session taint back to default.
+    subagent_taint: Option<(
+        usize,
+        Arc<std::sync::RwLock<crate::safety::taint_airlock::SessionTaintState>>,
+    )>,
 }
 
 /// List of critical tools that are always available.
@@ -701,6 +708,7 @@ impl ToolRegistry {
             activated_tools: HashSet::new(),
             tool_search_index: Arc::clone(&tool_search_index),
             workspace_root: workspace_root::WorkspaceRoot::follow_process_cwd(),
+            subagent_taint: None,
         };
 
         // Register critical tools first (File operations)
@@ -1189,6 +1197,16 @@ impl ToolRegistry {
         );
     }
 
+    pub(crate) fn subagent_taint_handle_for(
+        &self,
+        supervisor: &Arc<crate::supervision::RunSupervisor>,
+    ) -> Option<Arc<std::sync::RwLock<crate::safety::taint_airlock::SessionTaintState>>> {
+        let sup_key = Arc::as_ptr(supervisor) as usize;
+        self.subagent_taint
+            .as_ref()
+            .and_then(|(k, h)| (*k == sup_key).then(|| Arc::clone(h)))
+    }
+
     /// Rebind the registered `subagent` tool with an optional shared `SessionTaintState`
     /// handle so spawned subagents inherit session taint and propagate child taint back (`ML-04`).
     pub fn configure_subagent_tool_with_taint(
@@ -1202,6 +1220,17 @@ impl ToolRegistry {
             Arc<std::sync::RwLock<crate::safety::taint_airlock::SessionTaintState>>,
         >,
     ) {
+        let sup_key = Arc::as_ptr(&supervisor) as usize;
+        let effective_handle = match session_taint {
+            Some(handle) => {
+                self.subagent_taint = Some((sup_key, Arc::clone(&handle)));
+                Some(handle)
+            }
+            None => self
+                .subagent_taint
+                .as_ref()
+                .and_then(|(k, h)| (*k == sup_key).then(|| Arc::clone(h))),
+        };
         let mut tool = subagent::SubagentTool::with_runtime(
             supervisor,
             config,
@@ -1210,7 +1239,7 @@ impl ToolRegistry {
             self.workspace_root.clone(),
             parent_id,
         );
-        if let Some(taint_handle) = session_taint {
+        if let Some(taint_handle) = effective_handle {
             tool = tool.with_session_taint_handle(taint_handle);
         }
         self.replace_preserving_activation(tool, false);

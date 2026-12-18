@@ -26,8 +26,8 @@ pub use crate::phi::arena::{
     achievement_badge_title, classify_debt_boss_archetype, collect_workspace_landmarks,
     compute_debt_boss_state, generate_formal_drill, generate_formal_drill_json,
     generate_graph_drill, generate_workspace_drill, load_arena_profile, save_arena_profile,
-    verify_phi_formal_invariants, BossBattleDrill, DebtBossState, LandmarkCandidate,
-    PhiArenaProfile,
+    update_arena_profile_locked, verify_phi_formal_invariants, BossBattleDrill, DebtBossState,
+    LandmarkCandidate, PhiArenaProfile,
 };
 pub use crate::phi::viseme::{text_to_viseme_frames, word_to_viseme, Viseme};
 
@@ -154,22 +154,37 @@ impl PhiArenaPane {
         self.boss = compute_debt_boss_state(&self.activity, self.peak_hp, self.drill_damage);
         self.peak_hp = self.peak_hp.max(self.boss.max_hp);
 
+        let mut drained_this_tick = false;
         if self.boss.obs_complete {
             if let Some(prev_raw) = self.prev_raw_hp {
                 if prev_raw > self.boss.raw_hp {
+                    drained_this_tick = true;
                     let drained = prev_raw - self.boss.raw_hp;
-                    self.profile.xp += drained;
-                    if self.boss.raw_hp == 0 {
-                        self.profile.bosses_slain += 1;
-                    }
+                    let boss_raw_hp = self.boss.raw_hp;
                     let cleared_failing =
                         self.prev_failed_runs.unwrap_or(0) > 0 && self.boss.failed_runs == 0;
-                    self.profile.recompute_level_and_achievements(
-                        self.streak,
-                        drained,
-                        cleared_failing,
-                    );
-                    let _ = save_arena_profile(&self.workspace_root, &self.profile);
+                    let streak = self.streak;
+                    match update_arena_profile_locked(&self.workspace_root, |prof| {
+                        prof.xp += drained;
+                        if boss_raw_hp == 0 {
+                            prof.bosses_slain += 1;
+                        }
+                        prof.recompute_level_and_achievements(streak, drained, cleared_failing);
+                    }) {
+                        Ok((updated, ())) => self.profile = updated,
+                        Err(err) => {
+                            self.profile.xp += drained;
+                            if boss_raw_hp == 0 {
+                                self.profile.bosses_slain += 1;
+                            }
+                            self.profile.recompute_level_and_achievements(
+                                streak,
+                                drained,
+                                cleared_failing,
+                            );
+                            self.profile.save_error = Some(err.to_string());
+                        }
+                    }
                 }
             }
             self.prev_raw_hp = Some(self.boss.raw_hp);
@@ -177,6 +192,12 @@ impl PhiArenaPane {
         } else {
             self.prev_raw_hp = None;
             self.prev_failed_runs = None;
+        }
+        if !drained_this_tick && self.profile.save_error.is_none() {
+            let disk_prof = load_arena_profile(&self.workspace_root);
+            if disk_prof.load_error.is_none() {
+                self.profile = disk_prof;
+            }
         }
 
         if self.viseme_queue.is_empty() && !self.god_mode {
@@ -197,10 +218,19 @@ impl PhiArenaPane {
         self.emotion = emotion.to_string();
         if let Some(cite) = citation {
             self.laser_target = Some(cite);
-            self.profile.citations_inspected += 1;
-            self.profile
-                .recompute_level_and_achievements(self.streak, 0, false);
-            let _ = save_arena_profile(&self.workspace_root, &self.profile);
+            let streak = self.streak;
+            match update_arena_profile_locked(&self.workspace_root, |prof| {
+                prof.citations_inspected += 1;
+                prof.recompute_level_and_achievements(streak, 0, false);
+            }) {
+                Ok((updated, ())) => self.profile = updated,
+                Err(err) => {
+                    self.profile.citations_inspected += 1;
+                    self.profile
+                        .recompute_level_and_achievements(streak, 0, false);
+                    self.profile.save_error = Some(err.to_string());
+                }
+            }
         }
         self.viseme_queue = text_to_viseme_frames(text, 20);
         self.bot_log.push(("Phi".to_string(), text.to_string()));
@@ -312,15 +342,28 @@ impl PhiArenaPane {
                 if choice == drill.correct_index {
                     let xp_bonus = if is_formal { 50 } else { 35 };
                     self.drill_damage += 50;
-                    self.profile.xp += xp_bonus;
-                    self.profile.drills_completed += 1;
                     self.streak = ((self.streak + 0.25).min(3.0) * 100.0).round() / 100.0;
-                    self.profile
-                        .recompute_level_and_achievements(self.streak, 0, false);
-                    if is_formal {
-                        self.profile.unlock("formal_sentinel");
+                    let streak = self.streak;
+                    match update_arena_profile_locked(&self.workspace_root, |prof| {
+                        prof.xp += xp_bonus;
+                        prof.drills_completed += 1;
+                        prof.recompute_level_and_achievements(streak, 0, false);
+                        if is_formal {
+                            prof.unlock("formal_sentinel");
+                        }
+                    }) {
+                        Ok((updated, ())) => self.profile = updated,
+                        Err(err) => {
+                            self.profile.xp += xp_bonus;
+                            self.profile.drills_completed += 1;
+                            self.profile
+                                .recompute_level_and_achievements(streak, 0, false);
+                            if is_formal {
+                                self.profile.unlock("formal_sentinel");
+                            }
+                            self.profile.save_error = Some(err.to_string());
+                        }
                     }
-                    let _ = save_arena_profile(&self.workspace_root, &self.profile);
                     self.refresh();
                     let msg = format!(
                         "CRITICAL HIT! `{}` verified at `{}` (+{xp_bonus} XP, -50 Boss HP, {:.2}x φ streak)!",
@@ -828,11 +871,33 @@ mod tests {
         // 60 + 20*2 + 2*25 + 1*50 = 200 HP
         let boss = compute_debt_boss_state(&activity, 100, 0);
         assert_eq!(boss.current_hp, 200);
-        assert_eq!(boss.trust_state, "observed_signals");
+        assert_eq!(boss.trust_state, "warning");
         assert!(boss.boss_name.contains("Regression Hydra"));
 
         let after_strike = compute_debt_boss_state(&activity, boss.max_hp, 50);
         assert_eq!(after_strike.current_hp, 150);
+
+        let clean_activity = json!({
+            "status": "available",
+            "reason": null,
+            "agents": [{
+                "status": "available",
+                "phase": "completed",
+                "evidence": {
+                    "unreviewed_lines": 0,
+                    "untested_lines": 0,
+                    "outstanding": 0,
+                    "removal_obligations": 0,
+                    "failed_runs": 0,
+                    "unknown_runs": 0,
+                    "unknown_size_obligations": 0,
+                    "unattributed_mutations": 0
+                }
+            }]
+        });
+        let clean_boss = compute_debt_boss_state(&clean_activity, 100, 0);
+        assert_eq!(clean_boss.current_hp, 0);
+        assert_eq!(clean_boss.trust_state, "observed_signals");
     }
 
     #[test]
@@ -1129,5 +1194,23 @@ mod tests {
         pane.refresh();
         assert_eq!(pane.profile.xp, 95);
         assert_eq!(pane.profile.bosses_slain, 1);
+
+        // Concurrent Web update via `update_arena_profile_locked` before TUI drill hit must NOT be
+        // clobbered by `PhiArenaPane::on_key` or `PhiArenaPane::speak` (`Audit-16`).
+        update_arena_profile_locked(&ws, |prof| {
+            prof.xp += 100;
+            prof.drills_completed += 2;
+        })
+        .expect("web locked update");
+        pane.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        let drill2 = pane.active_drill.clone().expect("drill2");
+        let ch2 = char::from_digit((drill2.correct_index + 1) as u32, 10).unwrap();
+        pane.on_key(KeyEvent::new(KeyCode::Char(ch2), KeyModifiers::NONE));
+        assert_eq!(
+            pane.profile.xp,
+            95 + 100 + 35,
+            "TUI drill hit must preserve concurrent Web XP via update_arena_profile_locked"
+        );
+        assert_eq!(pane.profile.drills_completed, 1 + 2 + 1);
     }
 }

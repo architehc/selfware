@@ -52,6 +52,10 @@ const MAX_TEXT_BYTES: u64 = MAX_SOURCE_BYTES;
 /// Bytes sniffed for a NUL to call a file binary.
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 
+/// Maximum stdout/stderr bytes captured per `git ls-files` subprocess invocation
+/// before failing closed and marking discovery incomplete/truncated.
+const MAX_GIT_LS_FILES_OUTPUT_BYTES: usize = crate::tools::process_guard::MAX_GROUPED_OUTPUT_BYTES;
+
 /// How a file takes part in a review.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -490,6 +494,13 @@ impl RepoInventory {
     /// Walk `root` and build the inventory. Deterministic: same tree, same
     /// output (paths sorted, ties broken by path).
     pub fn scan(root: &Path) -> Result<Self> {
+        Self::scan_with_git_output_cap(root, MAX_GIT_LS_FILES_OUTPUT_BYTES)
+    }
+
+    pub(crate) fn scan_with_git_output_cap(
+        root: &Path,
+        max_git_output_bytes: usize,
+    ) -> Result<Self> {
         let caller_private =
             crate::safety::source_context::path_contains_private_discovery_state(root);
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
@@ -514,7 +525,11 @@ impl RepoInventory {
             skipped_symlinks = 0;
             GitignoreStatus::NotProbed
         } else {
-            match probe_git_visible_files_detailed(&root) {
+            match probe_git_visible_files_detailed_with_program_capped(
+                &root,
+                "git",
+                max_git_output_bytes,
+            ) {
                 GitVisibleDetailedProbe::Visible {
                     files: visible,
                     invalid_utf8_paths: git_invalid,
@@ -691,7 +706,7 @@ impl RepoInventory {
                         unreadable = Some(format!("over {}", human_bytes(MAX_TEXT_BYTES)));
                         (None, false)
                     } else {
-                        let mut raw = Vec::with_capacity(bytes as usize);
+                        let mut raw = Vec::with_capacity((bytes as usize).min(64 * 1024));
                         match (&mut file)
                             .take(MAX_TEXT_BYTES.saturating_add(1))
                             .read_to_end(&mut raw)
@@ -1621,6 +1636,7 @@ pub(crate) fn probe_git_visible_files(root: &Path) -> GitVisibleProbe {
     probe_git_visible_files_with_program(root, "git")
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn probe_git_visible_files_detailed(root: &Path) -> GitVisibleDetailedProbe {
     probe_git_visible_files_detailed_with_program(root, "git")
 }
@@ -1684,7 +1700,20 @@ fn probe_git_visible_files_detailed_with_program(
     root: &Path,
     git_program: &str,
 ) -> GitVisibleDetailedProbe {
-    let output = match std::process::Command::new(git_program)
+    probe_git_visible_files_detailed_with_program_capped(
+        root,
+        git_program,
+        MAX_GIT_LS_FILES_OUTPUT_BYTES,
+    )
+}
+
+fn probe_git_visible_files_detailed_with_program_capped(
+    root: &Path,
+    git_program: &str,
+    max_output_bytes: usize,
+) -> GitVisibleDetailedProbe {
+    let mut ls_cmd = std::process::Command::new(git_program);
+    ls_cmd
         .sanitized_git(root, GitScope::Internal)
         .env("LC_ALL", "C")
         .env("LANG", "C")
@@ -1697,14 +1726,23 @@ fn probe_git_visible_files_detailed_with_program(
             "--others",
             "--exclude-standard",
         ])
-        .current_dir(root)
-        .output()
-    {
+        .current_dir(root);
+    let output = match crate::tools::process_guard::std_output_retry_etxtbsy_capped(
+        &mut ls_cmd,
+        max_output_bytes,
+    ) {
         Ok(output) => output,
         Err(err) => {
-            return GitVisibleDetailedProbe::GitCommandFailed(format!(
-                "failed to spawn {git_program}: {err}"
-            ));
+            let msg = err.to_string();
+            return if msg.contains("output limit") {
+                GitVisibleDetailedProbe::GitCommandFailed(format!(
+                    "{git_program} ls-files output exceeded {max_output_bytes}-byte cap: {err}"
+                ))
+            } else {
+                GitVisibleDetailedProbe::GitCommandFailed(format!(
+                    "failed to spawn {git_program}: {err}"
+                ))
+            };
         }
     };
 
@@ -1734,14 +1772,17 @@ fn probe_git_visible_files_detailed_with_program(
     let (raw_files, mut invalid_utf8_paths) = decode_git_ls_files_nul_stdout(&output.stdout);
     let mut gitlink_paths = HashSet::new();
     if !raw_files.is_empty() || !invalid_utf8_paths.is_empty() {
-        let stage_out = match std::process::Command::new(git_program)
+        let mut stage_cmd = std::process::Command::new(git_program);
+        stage_cmd
             .sanitized_git(root, GitScope::Internal)
             .env("LC_ALL", "C")
             .env("LANG", "C")
             .args(["-c", "core.quotepath=off", "ls-files", "-z", "-s"])
-            .current_dir(root)
-            .output()
-        {
+            .current_dir(root);
+        let stage_out = match crate::tools::process_guard::std_output_retry_etxtbsy_capped(
+            &mut stage_cmd,
+            max_output_bytes,
+        ) {
             Ok(out) if out.status.success() => out,
             Ok(out) => {
                 return GitVisibleDetailedProbe::GitCommandFailed(format!(
@@ -1750,9 +1791,16 @@ fn probe_git_visible_files_detailed_with_program(
                 ));
             }
             Err(err) => {
-                return GitVisibleDetailedProbe::GitCommandFailed(format!(
-                    "failed to spawn {git_program} ls-files -s: {err}"
-                ));
+                let msg = err.to_string();
+                return if msg.contains("output limit") {
+                    GitVisibleDetailedProbe::GitCommandFailed(format!(
+                        "{git_program} ls-files -s output exceeded {max_output_bytes}-byte cap: {err}"
+                    ))
+                } else {
+                    GitVisibleDetailedProbe::GitCommandFailed(format!(
+                        "failed to spawn {git_program} ls-files -s: {err}"
+                    ))
+                };
             }
         };
         for rec in stage_out
@@ -4124,5 +4172,50 @@ mod tests {
                 plan.discovery_omissions()
             );
         }
+    }
+
+    #[test]
+    fn git_ls_files_output_cap_overflow_fails_closed_and_marks_inventory_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        if !std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        for idx in 0..8 {
+            std::fs::write(
+                root.join("src")
+                    .join(format!("module_exceeding_tiny_git_cap_{idx:02}.rs")),
+                "pub fn f() -> usize { 1 }\n",
+            )
+            .unwrap();
+        }
+
+        // Enforce a tiny 64-byte cap on `git ls-files` stdout capture: bounded subprocess capture
+        // aborts the stream instead of allocating unboundedly, surfaces `GitCommandFailed`, and
+        // marks BOTH `RepoInventory::truncated()` and `ReviewPlan::discovery_incomplete()` true.
+        let inv = RepoInventory::scan_with_git_output_cap(root, 64).unwrap();
+        assert!(
+            matches!(
+                inv.gitignore,
+                GitignoreStatus::GitCommandFailed(ref msg) if msg.contains("exceeded 64-byte cap")
+            ),
+            "expected bounded GitCommandFailed cap error, got {:?}",
+            inv.gitignore
+        );
+        assert!(
+            inv.truncated(),
+            "overflowed git ls-files capture must mark inventory truncated"
+        );
+        let plan = inv.review_plan(ReviewScope::whole_repository());
+        assert!(
+            plan.discovery_incomplete(),
+            "overflowed git ls-files capture must mark review plan discovery incomplete"
+        );
     }
 }

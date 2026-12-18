@@ -161,61 +161,78 @@ pub fn read_simulated_hardware_json_arg(raw: &str) -> Result<HardwareProfile> {
     use std::io::Read;
 
     let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("invalid_simulated_hardware_json: simulated hardware JSON must not be empty");
+    }
     let Some(path_raw) = trimmed.strip_prefix('@') else {
-        return HardwareProfile::from_json_str(trimmed);
+        let profile = HardwareProfile::from_json_str(trimmed)?;
+        validate_simulated_cli_profile(&profile)?;
+        return Ok(profile);
     };
 
     let p_str = path_raw.trim();
     if p_str.is_empty() {
-        anyhow::bail!("Refused empty `@path` in simulated hardware JSON");
+        anyhow::bail!(
+            "invalid_simulated_hardware_json: refused empty `@path` in simulated hardware JSON"
+        );
     }
     if p_str.chars().any(|c| c.is_control() || c == '\0') {
-        anyhow::bail!("Refused `@path` with control or NUL characters");
+        anyhow::bail!(
+            "invalid_simulated_hardware_json: refused `@path` with control or NUL characters"
+        );
     }
     let candidate_path = Path::new(p_str);
     if candidate_path
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        anyhow::bail!("Refused `@path` containing parent-directory traversal (`..`)");
+        anyhow::bail!("invalid_simulated_hardware_json: refused `@path` containing parent-directory traversal (`..`)");
     }
     if let Some(reason) =
         crate::safety::functiongemma_guardrail::is_disallowed_allowlist_target(p_str)
     {
-        anyhow::bail!("Refused protected `@path` `{p_str}`: {reason}");
+        anyhow::bail!(
+            "invalid_simulated_hardware_json: Refused protected `@path` `{p_str}`: {reason}"
+        );
     }
     if crate::safety::functiongemma_guardrail::overlaps_default_denied_path(p_str) {
-        anyhow::bail!("Refused denied `@path` `{p_str}`");
+        anyhow::bail!("invalid_simulated_hardware_json: Refused denied `@path` `{p_str}`");
     }
     if crate::safety::source_context::path_contains_private_discovery_state(candidate_path) {
-        anyhow::bail!("Refused private-discovery `@path` `{p_str}`");
+        anyhow::bail!(
+            "invalid_simulated_hardware_json: Refused private-discovery `@path` `{p_str}`"
+        );
     }
 
     let anchored = if candidate_path.is_absolute() {
         candidate_path.to_path_buf()
     } else {
         std::env::current_dir()
-            .context("resolving working directory for relative `@path`")?
+            .context(
+                "invalid_simulated_hardware_json: resolving working directory for relative `@path`",
+            )?
             .join(candidate_path)
     };
     let (resolved_str, saw_user_symlink) =
         crate::boot::chat::resolve_os_path_with_symlinks(&anchored).map_err(|e| {
-            anyhow::anyhow!("Failed resolving simulated hardware `@path` `{p_str}`: {e:?}")
+            anyhow::anyhow!("invalid_simulated_hardware_json: failed resolving simulated hardware `@path` `{p_str}`: {e:?}")
         })?;
     if saw_user_symlink {
-        anyhow::bail!("Refused symlinked simulated hardware `@path` `{p_str}`");
+        anyhow::bail!("invalid_simulated_hardware_json: Refused symlinked simulated hardware `@path` `{p_str}`");
     }
     let resolved_path = Path::new(&resolved_str);
     if let Some(reason) =
         crate::safety::functiongemma_guardrail::is_disallowed_allowlist_target(&resolved_str)
     {
-        anyhow::bail!("Refused protected resolved `@path` `{resolved_str}`: {reason}");
+        anyhow::bail!("invalid_simulated_hardware_json: Refused protected resolved `@path` `{resolved_str}`: {reason}");
     }
     if crate::safety::functiongemma_guardrail::overlaps_default_denied_path(&resolved_str) {
-        anyhow::bail!("Refused denied resolved `@path` `{resolved_str}`");
+        anyhow::bail!(
+            "invalid_simulated_hardware_json: Refused denied resolved `@path` `{resolved_str}`"
+        );
     }
     if crate::safety::source_context::path_contains_private_discovery_state(resolved_path) {
-        anyhow::bail!("Refused private-discovery resolved `@path` `{resolved_str}`");
+        anyhow::bail!("invalid_simulated_hardware_json: Refused private-discovery resolved `@path` `{resolved_str}`");
     }
 
     let working_dir = if candidate_path.is_absolute() {
@@ -224,14 +241,18 @@ pub fn read_simulated_hardware_json_arg(raw: &str) -> Result<HardwareProfile> {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| std::path::PathBuf::from("/"))
     } else {
-        std::env::current_dir().context("resolving working directory for `@path` validation")?
+        std::env::current_dir().context(
+            "invalid_simulated_hardware_json: resolving working directory for `@path` validation",
+        )?
     };
     let safety_cfg = crate::config::safety::SafetyConfig::default();
     let validator = crate::safety::PathValidator::new(&safety_cfg, working_dir);
-    let validated = validator.open_regular_file(&resolved_str)?;
+    let validated = validator
+        .open_regular_file(&resolved_str)
+        .map_err(|e| anyhow::anyhow!("invalid_simulated_hardware_json: {e:#}"))?;
     if crate::safety::source_context::path_contains_private_discovery_state(&validated.real_path) {
         anyhow::bail!(
-            "Refused private-discovery file `{}`",
+            "invalid_simulated_hardware_json: Refused private-discovery file `{}`",
             validated.real_path.display()
         );
     }
@@ -242,24 +263,72 @@ pub fn read_simulated_hardware_json_arg(raw: &str) -> Result<HardwareProfile> {
         .file
         .take((MAX_SIM_HW_JSON_BYTES + 1) as u64)
         .read_to_end(&mut buf)
-        .with_context(|| format!("reading simulated hardware JSON file `{p_str}`"))?;
+        .with_context(|| {
+            format!(
+                "invalid_simulated_hardware_json: reading simulated hardware JSON file `{p_str}`"
+            )
+        })?;
     if buf.len() > MAX_SIM_HW_JSON_BYTES {
         anyhow::bail!(
-            "Simulated hardware JSON file `{p_str}` exceeds 1 MiB limit ({} bytes)",
+            "invalid_simulated_hardware_json: simulated hardware JSON file `{p_str}` exceeds 1 MiB limit ({} bytes)",
             MAX_SIM_HW_JSON_BYTES
         );
     }
     let content = String::from_utf8(buf)
-        .with_context(|| format!("simulated hardware JSON file `{p_str}` is not valid UTF-8"))?;
-    HardwareProfile::from_json_str(&content)
+        .with_context(|| format!("invalid_simulated_hardware_json: simulated hardware JSON file `{p_str}` is not valid UTF-8"))?;
+    let profile = HardwareProfile::from_json_str(&content)?;
+    validate_simulated_cli_profile(&profile)?;
+    Ok(profile)
+}
+
+fn validate_simulated_cli_profile(profile: &HardwareProfile) -> Result<()> {
+    if profile.ram_total_mb == 0 && profile.ram_available_measured {
+        anyhow::bail!(
+            "invalid_simulated_hardware_json: simulated HardwareProfile `ram_total_mb` must be > 0 when `ram_available_measured` is true (got 0)"
+        );
+    }
+    Ok(())
 }
 
 impl HardwareProfile {
     /// Parse a deterministic simulated [`HardwareProfile`] from JSON, marking
     /// `simulated = true` (`AGENTS.md` Rule 3: honest simulation tagging).
     pub fn from_json_str(raw: &str) -> Result<Self> {
-        let mut profile: Self =
-            serde_json::from_str(raw).context("parsing simulated HardwareProfile JSON")?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!(
+                "invalid_simulated_hardware_json: simulated HardwareProfile JSON must not be empty"
+            );
+        }
+        let mut profile: Self = serde_json::from_str(trimmed)
+            .context("invalid_simulated_hardware_json: parsing simulated HardwareProfile JSON")?;
+        if profile.os.trim().is_empty() || profile.arch.trim().is_empty() {
+            anyhow::bail!(
+                "invalid_simulated_hardware_json: simulated HardwareProfile `os` and `arch` must not be empty"
+            );
+        }
+        if profile.cpu_cores == 0 {
+            anyhow::bail!(
+                "invalid_simulated_hardware_json: simulated HardwareProfile `cpu_cores` must be > 0 (got 0)"
+            );
+        }
+        if profile.ram_available_mb > profile.ram_total_mb {
+            anyhow::bail!(
+                "invalid_simulated_hardware_json: `ram_available_mb` ({}) cannot exceed `ram_total_mb` ({})",
+                profile.ram_available_mb,
+                profile.ram_total_mb
+            );
+        }
+        for gpu in &profile.gpus {
+            if gpu.vram_free_mb > gpu.vram_total_mb {
+                anyhow::bail!(
+                    "invalid_simulated_hardware_json: GPU `{}` `vram_free_mb` ({}) cannot exceed `vram_total_mb` ({})",
+                    gpu.name,
+                    gpu.vram_free_mb,
+                    gpu.vram_total_mb
+                );
+            }
+        }
         profile.simulated = true;
         profile.probed_in_process = false;
         Ok(profile)
@@ -564,18 +633,23 @@ impl HardwareProfile {
         let rec = self.recommended_cohort_model_id();
         let accel_mb = self.effective_accelerator_memory_mb();
         let backend = self.preferred_backend();
-        match rec {
+        let sim_prefix = if self.simulated {
+            "[SIMULATED_HARDWARE] "
+        } else {
+            ""
+        };
+        let detail = match rec {
             INKLING_2_MINI_MODEL_ID => {
                 if self.can_offload_gpu_memory(10_900) {
                     if let Some(gpu) = self.primary_gpu() {
                         if gpu.unified_memory {
                             return format!(
-                                "{} unified memory exposes {} MiB usable working set (>= 10,900 MiB required for Inkling-2-Mini Q2_K_XL with bounded SWA).",
+                                "{sim_prefix}{} unified memory exposes {} MiB usable working set (>= 10,900 MiB required for Inkling-2-Mini Q2_K_XL with bounded SWA).",
                                 gpu.name, accel_mb
                             );
                         }
                         return format!(
-                            "{} provides {} MiB usable discrete VRAM on `{}` (>= 10,900 MiB required for Inkling-2-Mini Q2_K_XL) with {} MiB free host RAM.",
+                            "{sim_prefix}{} provides {} MiB usable discrete VRAM on `{}` (>= 10,900 MiB required for Inkling-2-Mini Q2_K_XL) with {} MiB free host RAM.",
                             gpu.name,
                             self.usable_discrete_vram_mb(),
                             backend.as_str(),
@@ -606,12 +680,12 @@ impl HardwareProfile {
                     if let Some(gpu) = self.primary_gpu() {
                         if gpu.unified_memory {
                             return format!(
-                                "{} unified working set ({} MiB) fits Tier 3 Ternary-Bonsai-2.5-27B PTQ1_0 (>= 7,600 MiB) while staying safely below Tier 4's 10,900 MiB ceiling.",
+                                "{sim_prefix}{} unified working set ({} MiB) fits Tier 3 Ternary-Bonsai-2.5-27B PTQ1_0 (>= 7,600 MiB) while staying safely below Tier 4's 10,900 MiB ceiling.",
                                 gpu.name, accel_mb
                             );
                         }
                         return format!(
-                            "{} provides {} MiB usable discrete VRAM (>= 7,600 MiB for Ternary-Bonsai-2.5-27B PTQ1_0; below 10,900 MiB for Tier 4 Inkling-2-Mini).",
+                            "{sim_prefix}{} provides {} MiB usable discrete VRAM (>= 7,600 MiB for Ternary-Bonsai-2.5-27B PTQ1_0; below 10,900 MiB for Tier 4 Inkling-2-Mini).",
                             gpu.name,
                             self.usable_discrete_vram_mb()
                         );
@@ -675,7 +749,8 @@ impl HardwareProfile {
                     ", free RAM unmeasured"
                 }
             ),
-        }
+        };
+        format!("{sim_prefix}{detail}")
     }
 
     /// Concise human-readable hardware summary line.
@@ -772,17 +847,112 @@ pub fn clamp_memory_to_cgroup(
     (total / (1024 * 1024), avail / (1024 * 1024), measured)
 }
 
+#[cfg(test)]
+static LIVE_HARDWARE_PROBE_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn live_hardware_probe_count() -> usize {
+    LIVE_HARDWARE_PROBE_COUNT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Resolve an optional CLI `--simulate-hardware-json` argument or
+/// `SELFWARE_SIMULATE_HARDWARE_JSON` environment variable FIRST, failing closed
+/// immediately on any malformed/empty/`@path`/zero-RAM/zero-CPU input BEFORE
+/// invoking live OS hardware probing (`P1 #6.1`).
+pub fn resolve_or_probe_hardware(simulate_hardware_json: Option<&str>) -> Result<HardwareProfile> {
+    if let Some(raw) = simulate_hardware_json {
+        return read_simulated_hardware_json_arg(raw);
+    }
+    try_probe_hardware()
+}
+
+/// Fallible host hardware probe that validates `SELFWARE_SIMULATE_HARDWARE_JSON`
+/// (when present in the environment) BEFORE touching live OS telemetry (`sysinfo`,
+/// NVML, KFD, Metal, Vulkan).
+pub fn try_probe_hardware() -> Result<HardwareProfile> {
+    match std::env::var("SELFWARE_SIMULATE_HARDWARE_JSON") {
+        Ok(sim_raw) => HardwareProfile::from_simulated_env_value(&sim_raw),
+        Err(std::env::VarError::NotPresent) => Ok(probe_live_host_hardware()),
+        Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!(
+            "invalid_simulated_hardware_json: SELFWARE_SIMULATE_HARDWARE_JSON contains non-UTF-8 bytes"
+        ),
+    }
+}
+
+/// Classify fit verification provenance (`"verified"` vs `"verified_unfit"` vs `"estimated"` vs `"simulated"`).
+///
+/// Returns `"verified"` ONLY when `fit_verified == true`
+/// (`!simulated && hardware_fits && weights_fit_measured && !kv_projection_heuristic`).
+/// When both host memory and GGUF KV header geometry are measured
+/// (`!simulated && ram_measured && !kv_projection_heuristic`) and `!hardware_fits`,
+/// returns `"verified_unfit"` so `"verified"` never contradicts `fit_verified: false`.
+pub fn classify_fit_verification_status_with_fit(
+    simulated: bool,
+    ram_measured: bool,
+    hardware_fits: bool,
+    weights_fit_measured: bool,
+    kv_projection_heuristic: bool,
+) -> &'static str {
+    if simulated {
+        "simulated"
+    } else if !kv_projection_heuristic && weights_fit_measured && hardware_fits {
+        "verified"
+    } else if !kv_projection_heuristic && ram_measured && !hardware_fits {
+        "verified_unfit"
+    } else {
+        "estimated"
+    }
+}
+
+/// Classify fit verification provenance (`"verified"` vs `"estimated"` vs `"simulated"`).
+pub fn classify_fit_verification_status(
+    simulated: bool,
+    weights_fit_measured: bool,
+    kv_projection_heuristic: bool,
+) -> &'static str {
+    classify_fit_verification_status_with_fit(
+        simulated,
+        weights_fit_measured,
+        weights_fit_measured,
+        weights_fit_measured,
+        kv_projection_heuristic,
+    )
+}
+
 /// Probe the live host machine (or `SELFWARE_SIMULATE_HARDWARE_JSON` when set).
-/// Never panics and never spawns unsanitized subprocesses (`AGENTS.md` Rule 5).
+/// Never panics and never falls through to live probing when a malformed
+/// `SELFWARE_SIMULATE_HARDWARE_JSON` is set (`P1 #6.1`, `AGENTS.md` Rule 3).
 pub fn probe_hardware() -> HardwareProfile {
-    if let Ok(sim_raw) = std::env::var("SELFWARE_SIMULATE_HARDWARE_JSON") {
-        let trimmed = sim_raw.trim();
-        if !trimmed.is_empty() {
-            if let Ok(sim) = HardwareProfile::from_simulated_env_value(trimmed) {
-                return sim;
+    match try_probe_hardware() {
+        Ok(hw) => hw,
+        Err(err) => {
+            tracing::warn!("Invalid SELFWARE_SIMULATE_HARDWARE_JSON ({err:#}); returning unmeasured fail-closed profile without live probing");
+            HardwareProfile {
+                os: std::env::consts::OS.to_string(),
+                arch: std::env::consts::ARCH.to_string(),
+                cpu_brand: "invalid-simulated-hardware".to_string(),
+                cpu_cores: 1,
+                cpu_isa: CpuIsa::Scalar,
+                ram_total_mb: 0,
+                ram_available_mb: 0,
+                ram_available_measured: false,
+                gpus: Vec::new(),
+                cuda_driver_version: None,
+                vulkan_available: false,
+                metal_tensor_disable_quirk: false,
+                metal_working_set_mb: None,
+                disk_available_mb: None,
+                simulated: true,
+                probed_in_process: false,
             }
         }
     }
+}
+
+fn probe_live_host_hardware() -> HardwareProfile {
+    #[cfg(test)]
+    LIVE_HARDWARE_PROBE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
     use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 
@@ -1146,6 +1316,25 @@ pub struct PcCapabilityReport {
     pub compute_backends: Vec<ComputeBackendReport>,
     pub selected_compute_backend: ComputeBackendKind,
     pub recommended_kv_precision: KvPrecision,
+    /// `false` when cohort RAM/KV fit was evaluated via catalog/heuristic KV
+    /// projections (`required_ram_mb_for_spec`) rather than a measured GGUF
+    /// tensor header + live KV allocation (`AGENTS.md` Rules 3–4).
+    #[serde(default)]
+    pub kv_fit_measured: bool,
+    /// `true` when KV cache memory requirements came from heuristic/catalog
+    /// projection rather than verified GGUF header metadata.
+    #[serde(default)]
+    pub kv_projection_heuristic: bool,
+    /// Alias of `kv_projection_heuristic` for JSON/CLI consumers.
+    #[serde(default)]
+    pub kv_fit_estimated: bool,
+    /// `true` ONLY when hardware is measured (`!simulated`) AND both weight
+    /// bytes and KV geometry come from verified GGUF metadata.
+    #[serde(default)]
+    pub fit_verified: bool,
+    /// `"verified"`, `"estimated"`, or `"simulated"`.
+    #[serde(default)]
+    pub fit_verification_status: String,
     pub recommended_model_id: String,
     pub recommended_card_name: String,
     pub rationale: String,
@@ -1168,12 +1357,19 @@ impl PcCapabilityReport {
         let recommended_card_name =
             recommended_card_name_for_model_id(&recommended_model_id).to_string();
         let rationale = hardware.recommendation_rationale();
+        let fit_verification_status =
+            classify_fit_verification_status(hardware.simulated, false, true).to_string();
 
         Self {
             hardware,
             compute_backends,
             selected_compute_backend,
             recommended_kv_precision,
+            kv_fit_measured: false,
+            kv_projection_heuristic: true,
+            kv_fit_estimated: true,
+            fit_verified: false,
+            fit_verification_status,
             recommended_model_id,
             recommended_card_name,
             rationale,
@@ -1698,12 +1894,18 @@ fn probe_windows_cim_fallback(gpus: &mut Vec<GpuDevice>) {
             "[PSCustomObject]@{ Name = $n; AdapterRAM = $_.AdapterRAM; QwMemorySize = $qw } ",
             "} | ConvertTo-Json -Compress"
         );
-        let Ok(out) = Command::new(&ps_exe)
-            .sanitized_env()
-            .current_dir(sys_root)
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
-            .output()
-        else {
+        let mut ps_cmd = Command::new(&ps_exe);
+        ps_cmd.sanitized_env().current_dir(sys_root).args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            ps_script,
+        ]);
+        let Ok(out) = crate::tools::process_guard::std_output_bounded_in_process_group(
+            &mut ps_cmd,
+            std::time::Duration::from_secs(4),
+            256 * 1024,
+        ) else {
             return;
         };
         if !out.status.success() {
@@ -1837,12 +2039,16 @@ fn query_macos_iogpu_wired_limit_mb() -> Option<u64> {
             if !sysctl_path.is_file() {
                 return None;
             }
-            let out = Command::new(sysctl_path)
-                .sanitized_env()
+            let mut cmd = Command::new(sysctl_path);
+            cmd.sanitized_env()
                 .current_dir("/")
-                .args(["-n", "iogpu.wired_limit_mb"])
-                .output()
-                .ok()?;
+                .args(["-n", "iogpu.wired_limit_mb"]);
+            let out = crate::tools::process_guard::std_output_bounded_in_process_group(
+                &mut cmd,
+                std::time::Duration::from_secs(2),
+                64 * 1024,
+            )
+            .ok()?;
             if !out.status.success() {
                 return None;
             }
@@ -2072,12 +2278,13 @@ fn read_macos_product_version() -> Option<String> {
 
         let sw_vers = Path::new("/usr/bin/sw_vers");
         if sw_vers.is_file() {
-            if let Ok(out) = Command::new(sw_vers)
-                .sanitized_env()
-                .current_dir("/")
-                .arg("-productVersion")
-                .output()
-            {
+            let mut cmd = Command::new(sw_vers);
+            cmd.sanitized_env().current_dir("/").arg("-productVersion");
+            if let Ok(out) = crate::tools::process_guard::std_output_bounded_in_process_group(
+                &mut cmd,
+                std::time::Duration::from_secs(2),
+                64 * 1024,
+            ) {
                 if out.status.success() {
                     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
                     if !s.is_empty() {
@@ -2525,6 +2732,7 @@ mod tests {
             supports_cooperative_matrix: false,
             max_storage_buffer_range: 128 * 1024 * 1024,
             max_compute_workgroup_invocations: 1024,
+            max_compute_workgroup_count: [65_535, 65_535, 65_535],
             max_compute_shared_memory_size: 32768,
             compute_queue_family: 0,
         };
@@ -2588,11 +2796,43 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let valid_json = r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"ram_available_measured":true,"gpus":[]}"#;
 
+        // 0. Empty / whitespace / malformed / zero-RAM / zero-CPU strings fail closed with `invalid_simulated_hardware_json`
+        //    BEFORE invoking any live OS hardware probe (`live_hardware_probe_count()` stays unchanged).
+        let probes_before = live_hardware_probe_count();
+        for empty_or_bad in [
+            "",
+            "   ",
+            "\t\n",
+            "{corrupt_json",
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test","cpu_cores":0,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"ram_available_measured":true,"gpus":[]}"#,
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":0,"ram_available_mb":0,"ram_available_measured":true,"gpus":[]}"#,
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":8192,"ram_available_mb":16384,"ram_available_measured":true,"gpus":[]}"#,
+            r#"{"os":"","arch":"x86_64","cpu_brand":"Test","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":8192,"ram_available_mb":4096,"ram_available_measured":true,"gpus":[]}"#,
+        ] {
+            let err = resolve_or_probe_hardware(Some(empty_or_bad)).expect_err(
+                "empty, corrupt, or zero-RAM/CPU simulated hardware JSON must fail closed",
+            );
+            assert!(
+                format!("{err:#}").contains("invalid_simulated_hardware_json"),
+                "expected invalid_simulated_hardware_json tag for `{empty_or_bad:?}`, got: {err:#}"
+            );
+        }
+        assert_eq!(
+            live_hardware_probe_count(),
+            probes_before,
+            "malformed simulate_hardware_json must never invoke live OS hardware probing"
+        );
+
         // 1. Valid regular JSON file succeeds
         let ok_file = tmp.path().join("hw.json");
         std::fs::write(&ok_file, valid_json).unwrap();
         let parsed = read_simulated_hardware_json_arg(&format!("@{}", ok_file.display())).unwrap();
         assert!(parsed.simulated);
+        assert!(parsed
+            .recommendation_rationale()
+            .starts_with("[SIMULATED_HARDWARE] "));
+        let rep = PcCapabilityReport::from_hardware_profile(parsed.clone());
+        assert!(!rep.kv_fit_measured);
         assert_eq!(parsed.ram_available_mb, 12000);
 
         // 2. All 7 private-discovery dirs (and .selfware/tool_results) are refused
@@ -2816,5 +3056,33 @@ mod tests {
         assert_eq!(working_set, Some(3_600));
         assert_eq!(gpus[0].vram_free_mb, 3_600);
         assert!(gpus[0].vram_free_measured);
+    }
+
+    #[test]
+    fn classify_fit_verification_status_never_reports_verified_when_unfit_or_simulated() {
+        assert_eq!(
+            classify_fit_verification_status_with_fit(true, true, true, true, false),
+            "simulated"
+        );
+        assert_eq!(
+            classify_fit_verification_status_with_fit(false, true, true, true, false),
+            "verified"
+        );
+        assert_eq!(
+            classify_fit_verification_status_with_fit(false, true, false, true, false),
+            "verified_unfit"
+        );
+        assert_eq!(
+            classify_fit_verification_status_with_fit(false, true, false, false, false),
+            "verified_unfit"
+        );
+        assert_eq!(
+            classify_fit_verification_status_with_fit(false, false, false, false, false),
+            "estimated"
+        );
+        assert_eq!(
+            classify_fit_verification_status_with_fit(false, true, true, true, true),
+            "estimated"
+        );
     }
 }

@@ -31,6 +31,9 @@ COSIGN_IDENTITY_REGEXP_OVERRIDE="${SELFWARE_COSIGN_IDENTITY_REGEXP:-}"
 DRY_RUN=0
 NO_MODIFY_PATH=0
 ALLOW_UNVERIFIED=0
+if [ "${SELFWARE_ALLOW_UNVERIFIED:-0}" = "1" ]; then
+  ALLOW_UNVERIFIED=1
+fi
 ALLOW_UNVERIFIED_COSIGN=0
 if [ "${SELFWARE_ALLOW_UNVERIFIED_COSIGN:-0}" = "1" ]; then
   ALLOW_UNVERIFIED_COSIGN=1
@@ -54,7 +57,8 @@ Options:
   --sha256 <HEX>             Expected 64-char hex SHA-256 digest (highest precedence)
                              (env: SELFWARE_SHA256)
   --from-archive <FILE>      Install offline from a pre-staged local release archive
-                             (env: SELFWARE_FROM_ARCHIVE)
+                             (requires --sha256, --checksums-url, verified cosign
+                             .sig+.pem, or --allow-unverified; env: SELFWARE_FROM_ARCHIVE)
   --checksums-url <URL>      URL to SHA256SUMS or .sha256 manifest
   --checksum-url <URL>       Alias for --checksums-url
                              (env: SELFWARE_CHECKSUMS_URL)
@@ -65,8 +69,9 @@ Options:
                              (env: SELFWARE_API_URL, default: https://api.github.com)
   --dry-run                  Print resolved target, URLs, and paths without downloading
   --no-modify-path           Do not modify shell profile files (installer never edits profiles)
-  --allow-unverified         Allow install ONLY when no checksum source exists
-                             (a mismatched checksum ALWAYS fails closed)
+  --allow-unverified         Allow install ONLY when no trusted checksum/signature
+                             source exists (env: SELFWARE_ALLOW_UNVERIFIED=1; a
+                             mismatched checksum ALWAYS fails closed)
   --allow-unverified-cosign  Skip cosign signature check ONLY when paired with an
                              explicit caller-pinned --sha256 <64-hex>
   -h, --help                 Show this help message and exit
@@ -511,7 +516,7 @@ else
   CALLER_PINNED_SHA256=0
 fi
 
-if [ "$ALLOW_UNVERIFIED_COSIGN" -eq 1 ] && [ -z "$FROM_ARCHIVE" ] && [ "$CALLER_PINNED_SHA256" -ne 1 ]; then
+if [ "$ALLOW_UNVERIFIED_COSIGN" -eq 1 ] && [ "$CALLER_PINNED_SHA256" -ne 1 ]; then
   err "--allow-unverified-cosign requires an explicit caller-pinned --sha256 <64-hex> digest."
   exit 1
 fi
@@ -572,10 +577,10 @@ fi
 if [ "$DRY_RUN" -eq 1 ]; then
   if [ -n "$EXPECTED_SHA256" ]; then
     CHECKSUM_SOURCE="explicit --sha256 (${EXPECTED_SHA256})"
-  elif [ -n "$FROM_ARCHIVE" ]; then
-    CHECKSUM_SOURCE="local --from-archive (${FROM_ARCHIVE})"
   elif [ -n "$CHECKSUMS_URL" ]; then
     CHECKSUM_SOURCE="explicit --checksums-url (${CHECKSUMS_URL})"
+  elif [ -n "$FROM_ARCHIVE" ]; then
+    CHECKSUM_SOURCE="local --from-archive (${FROM_ARCHIVE}; requires cosign .sig+.pem or --allow-unverified)"
   else
     CHECKSUM_SOURCE="auto (${ASSET_URL}.sha256 -> ${RELEASE_BASE}/SHA256SUMS -> ${API_URL}/repos/${REPO}/releases/...)"
   fi
@@ -1105,7 +1110,9 @@ fetch_release_api() {
   return 1
 }
 
-# If installing from a local offline --from-archive file, skip remote API lookup and cosign download.
+# If installing from a local offline --from-archive file, require an explicit caller trust pin
+# (--sha256 or --checksums-url), a cryptographically verified local cosign bundle (.sig + .pem),
+# or explicit --allow-unverified (SELFWARE_ALLOW_UNVERIFIED=1).
 if [ -n "$FROM_ARCHIVE" ]; then
   if [ -L "$FROM_ARCHIVE" ]; then
     err "--from-archive must not be a symbolic link: $FROM_ARCHIVE"
@@ -1115,9 +1122,12 @@ if [ -n "$FROM_ARCHIVE" ]; then
     err "--from-archive file does not exist or is not a regular file: $FROM_ARCHIVE"
     exit 1
   fi
+  CALLER_TRUST_PIN=0
+  LOCAL_SIDECAR_PRESENT=0
   CHECKSUM_SOURCE=""
   if [ -n "$EXPECTED_SHA256" ]; then
     CHECKSUM_SOURCE="explicit --sha256"
+    CALLER_TRUST_PIN=1
   elif [ -n "$CHECKSUMS_URL" ]; then
     CHECKSUMS_FILE="$TMP_DIR/explicit_checksums.txt"
     if ! curl -fsSL "$CHECKSUMS_URL" -o "$CHECKSUMS_FILE"; then
@@ -1129,10 +1139,17 @@ if [ -n "$FROM_ARCHIVE" ]; then
       exit 1
     fi
     CHECKSUM_SOURCE="explicit --checksums-url (${CHECKSUMS_URL})"
+    CALLER_TRUST_PIN=1
+  elif [ -L "${FROM_ARCHIVE}.sha256" ]; then
+    err "Refusing symbolic link local SHA-256 sidecar: ${FROM_ARCHIVE}.sha256"
+    exit 1
   elif [ -f "${FROM_ARCHIVE}.sha256" ]; then
-    if EXPECTED_SHA256="$(parse_checksum_file "${FROM_ARCHIVE}.sha256" "$ASSET" 1)"; then
-      CHECKSUM_SOURCE="local sidecar (${FROM_ARCHIVE}.sha256)"
+    LOCAL_SIDECAR_PRESENT=1
+    if ! EXPECTED_SHA256="$(parse_checksum_file "${FROM_ARCHIVE}.sha256" "$ASSET" 1)"; then
+      err "Could not parse valid SHA-256 entry for '${ASSET}' from local sidecar: ${FROM_ARCHIVE}.sha256"
+      exit 1
     fi
+    CHECKSUM_SOURCE="local sidecar (${FROM_ARCHIVE}.sha256)"
   fi
 
   ARCHIVE_PATH="$TMP_DIR/${ASSET}"
@@ -1146,6 +1163,56 @@ if [ -n "$FROM_ARCHIVE" ]; then
       exit 1
     fi
     printf 'Verified SHA-256 (%s): %s\n' "$CHECKSUM_SOURCE" "$ACTUAL_SHA256"
+  fi
+
+  COSIGN_VERIFIED=0
+  LOCAL_SIG_SRC="${FROM_ARCHIVE}.sig"
+  LOCAL_PEM_SRC="${FROM_ARCHIVE}.pem"
+  if [ -L "$LOCAL_SIG_SRC" ] || [ -L "$LOCAL_PEM_SRC" ]; then
+    err "Refusing symbolic link cosign sidecar alongside --from-archive: ${FROM_ARCHIVE}.sig/.pem"
+    exit 1
+  fi
+  if [ -f "$LOCAL_SIG_SRC" ] && [ -f "$LOCAL_PEM_SRC" ]; then
+    if [ "$ALLOW_UNVERIFIED_COSIGN" -eq 1 ]; then
+      warn "Skipping local cosign signature verification because --allow-unverified-cosign was paired with explicit --sha256 (${EXPECTED_SHA256})."
+    elif command -v "$COSIGN_BIN" >/dev/null 2>&1; then
+      SIG_PATH="$TMP_DIR/${ASSET}.sig"
+      PEM_PATH="$TMP_DIR/${ASSET}.pem"
+      cp "$LOCAL_SIG_SRC" "$SIG_PATH"
+      cp "$LOCAL_PEM_SRC" "$PEM_PATH"
+      if [ ! -s "$SIG_PATH" ] || [ ! -s "$PEM_PATH" ]; then
+        err "Empty local cosign signature or certificate sidecar (${LOCAL_SIG_SRC} / ${LOCAL_PEM_SRC}); refusing to extract unverified archive."
+        exit 1
+      fi
+      if ! COSIGN_OUT="$("$COSIGN_BIN" verify-blob \
+        --signature "$SIG_PATH" \
+        --certificate "$PEM_PATH" \
+        --certificate-oidc-issuer "$COSIGN_OIDC_ISSUER" \
+        --certificate-identity-regexp "$COSIGN_IDENTITY_REGEXP" \
+        "$ARCHIVE_PATH" 2>&1)"; then
+        err "Cosign cryptographic signature verification failed for ${ASSET} (expected OIDC issuer '${COSIGN_OIDC_ISSUER}', identity '${COSIGN_IDENTITY_REGEXP}'): ${COSIGN_OUT}"
+        exit 1
+      fi
+      COSIGN_VERIFIED=1
+      printf 'Verified cosign keyless signature (%s)\n' "$REPO"
+    fi
+  fi
+
+  if [ "$CALLER_TRUST_PIN" -ne 1 ] && [ "$COSIGN_VERIFIED" -ne 1 ]; then
+    if [ "$ALLOW_UNVERIFIED" -eq 1 ]; then
+      if [ "$LOCAL_SIDECAR_PRESENT" -eq 1 ]; then
+        warn "Local sidecar (${FROM_ARCHIVE}.sha256) matched, but --from-archive '${ASSET}' has no caller-pinned --sha256/--checksums-url or verified cosign signature; proceeding unverified only because --allow-unverified was passed."
+      else
+        warn "Installing local --from-archive '${ASSET}' without SHA-256 trust pin or verified cosign signature; proceeding unverified only because --allow-unverified was passed."
+      fi
+    else
+      if [ "$LOCAL_SIDECAR_PRESENT" -eq 1 ]; then
+        err "Refusing to install local archive '${FROM_ARCHIVE}': unauthenticated local sidecar '${FROM_ARCHIVE}.sha256' is not an independent trust root without verified cosign '${FROM_ARCHIVE}.sig' + '${FROM_ARCHIVE}.pem'. Pass an explicit --sha256 <64-hex>, --checksums-url <URL>, stage valid .sig/.pem with cosign installed, or pass --allow-unverified."
+      else
+        err "Refusing to install unverified local archive '${FROM_ARCHIVE}' (--from-archive): no --sha256, --checksums-url, or verified cosign signature bundle (${FROM_ARCHIVE}.sig + ${FROM_ARCHIVE}.pem) was provided. Pass --sha256 <64-hex>, --checksums-url <URL>, or --allow-unverified."
+      fi
+      exit 1
+    fi
   fi
 else
   # Remote release install: query API if BASE_URL is not set

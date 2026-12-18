@@ -84,6 +84,36 @@ pub(super) async fn read_line_pausing_esc_with_deadline(
         .map(|line| line.unwrap_or_default())
 }
 
+/// RAII guard ensuring `esc_paused` and `esc_pause_ack` are unconditionally
+/// reset to `false` (`Ordering::Release`) even if the awaiting future is
+/// cancelled or dropped mid-handshake or while a blocking reader is in flight.
+struct EscPauseGuard<'a> {
+    esc_paused: &'a std::sync::atomic::AtomicBool,
+    esc_pause_ack: &'a std::sync::atomic::AtomicBool,
+}
+
+impl<'a> EscPauseGuard<'a> {
+    fn enter(
+        esc_paused: &'a std::sync::atomic::AtomicBool,
+        esc_pause_ack: &'a std::sync::atomic::AtomicBool,
+    ) -> Self {
+        esc_paused.store(true, std::sync::atomic::Ordering::Release);
+        Self {
+            esc_paused,
+            esc_pause_ack,
+        }
+    }
+}
+
+impl Drop for EscPauseGuard<'_> {
+    fn drop(&mut self) {
+        self.esc_paused
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.esc_pause_ack
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Run the blocking `f` (e.g. a pager that reads the keyboard) with the
 /// ESC listener paused and the terminal in cooked mode, like
 /// [`read_line_pausing_esc_bounded`] does for a typed answer.
@@ -94,18 +124,15 @@ pub(super) async fn with_esc_listener_paused<T: Send + 'static>(
     f: impl FnOnce() -> std::io::Result<T> + Send + 'static,
 ) -> std::io::Result<T> {
     use std::sync::atomic::Ordering;
-    esc_paused.store(true, Ordering::Release);
+    let _pause_guard = EscPauseGuard::enter(esc_paused, esc_pause_ack);
     let deadline = tokio::time::Instant::now() + esc_deadline;
     while !esc_pause_ack.load(Ordering::Acquire) && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
     }
     let _ = crossterm::terminal::disable_raw_mode();
-    let result = crate::tools::workspace_root::spawn_blocking(f)
+    crate::tools::workspace_root::spawn_blocking(f)
         .await
-        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
-    esc_paused.store(false, Ordering::Release);
-    esc_pause_ack.store(false, Ordering::Release);
-    result
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
 }
 
 /// Discard terminal input typed before a confirmation question is shown, so
@@ -126,27 +153,183 @@ pub(super) fn discard_pending_stdin() {
     }
 }
 
-/// `read_line_pausing_esc` with an optional bound on how long to wait for
-/// the operator. `Ok(None)` means the bound elapsed with no answer. The ESC
-/// listener is always unpaused afterwards (a timeout around the plain reader
-/// would drop it mid-read and leave the listener paused). An abandoned read
-/// may still consume a later line; callers only use the bound where no
-/// further operator input is expected (one-shot runs).
-pub(super) async fn read_line_pausing_esc_bounded(
+/// Weak registry associating an `Agent`'s `esc_paused` atomic with its
+/// per-agent `cancelled` flag so 4-argument callers of
+/// [`read_line_pausing_esc_bounded`] observe per-agent cancellation in addition
+/// to global [`crate::is_shutdown_requested`].
+fn esc_pause_cancel_registry() -> &'static std::sync::Mutex<
+    std::collections::HashMap<usize, std::sync::Weak<std::sync::atomic::AtomicBool>>,
+> {
+    static REGISTRY: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<usize, std::sync::Weak<std::sync::atomic::AtomicBool>>,
+        >,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub(super) fn register_esc_pause_cancel_token(
+    esc_paused: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let key = std::sync::Arc::as_ptr(esc_paused) as usize;
+    let mut map = esc_pause_cancel_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, weak| weak.strong_count() > 0);
+    map.insert(key, std::sync::Arc::downgrade(cancelled));
+}
+
+fn lookup_esc_pause_cancel_token(
+    esc_paused: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    let key = std::sync::Arc::as_ptr(esc_paused) as usize;
+    let mut map = esc_pause_cancel_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match map.get(&key) {
+        Some(weak) => match weak.upgrade() {
+            Some(arc) => Some(arc),
+            None => {
+                map.remove(&key);
+                None
+            }
+        },
+        None => None,
+    }
+}
+
+struct ReaderAbortOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for ReaderAbortOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(unix)]
+struct CancellableStdinReader {
+    fd: libc::c_int,
+    abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(unix)]
+impl CancellableStdinReader {
+    fn stdin(abort: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            fd: libc::STDIN_FILENO,
+            abort,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl std::io::Read for CancellableStdinReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::sync::atomic::Ordering;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.abort.load(Ordering::Acquire) || crate::is_shutdown_requested() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "stdin prompt read aborted",
+                ));
+            }
+            let mut pfd = libc::pollfd {
+                fd: self.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is a valid stack `pollfd` polling `self.fd`.
+            let rc = unsafe { libc::poll(&mut pfd, 1, 25) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if rc == 0 {
+                continue;
+            }
+            // Re-check abort / shutdown immediately after `poll` returns `rc > 0`
+            // so a cancellation that raced `poll` never steals a byte via `libc::read`.
+            if self.abort.load(Ordering::Acquire) || crate::is_shutdown_requested() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "stdin prompt read aborted",
+                ));
+            }
+            if (pfd.revents & libc::POLLNVAL) != 0 {
+                return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+            }
+            if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) == 0 {
+                continue;
+            }
+            // Read 1 byte at a time so sequential prompts never lose buffered bytes past `\n`.
+            let mut byte = 0u8;
+            // SAFETY: `&mut byte` is a valid 1-byte destination buffer.
+            let n =
+                unsafe { libc::read(self.fd, (&mut byte as *mut u8).cast::<libc::c_void>(), 1) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Ok(0);
+            }
+            buf[0] = byte;
+            return Ok(1);
+        }
+    }
+}
+
+async fn read_line_pausing_esc_cancellable_with_abort<R, F>(
+    reader_factory: F,
     esc_paused: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     esc_pause_ack: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     esc_deadline: tokio::time::Duration,
     answer_timeout: Option<tokio::time::Duration>,
-) -> std::io::Result<Option<String>> {
-    use std::sync::atomic::Ordering;
-    use tokio::io::AsyncBufReadExt;
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> std::io::Result<Option<String>>
+where
+    R: std::io::BufRead + Send + 'static,
+    F: FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>) -> R + Send + 'static,
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    // Signal the ESC listener to pause and release raw mode
-    esc_paused.store(true, Ordering::Release);
+    // Signal the ESC listener to pause and release raw mode; `_pause_guard`
+    // guarantees unpause even if this future is cancelled/dropped mid-read.
+    let _pause_guard = EscPauseGuard::enter(esc_paused, esc_pause_ack);
+    let registered_cancel = lookup_esc_pause_cancel_token(esc_paused);
+    let is_cancelled = || {
+        cancel.is_some_and(|c| c.load(Ordering::Acquire))
+            || registered_cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Acquire))
+            || crate::is_shutdown_requested()
+    };
+
+    if is_cancelled() {
+        return Ok(None);
+    }
+
     let deadline = tokio::time::Instant::now() + esc_deadline;
     while !esc_pause_ack.load(Ordering::Acquire) && tokio::time::Instant::now() < deadline {
+        if is_cancelled() {
+            return Ok(None);
+        }
         tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
     }
+    if is_cancelled() {
+        return Ok(None);
+    }
+
     // The ack wait can time out with raw mode still active; reading then means
     // the user's keystrokes are not echoed and Enter never prints a newline, so
     // the next output glues onto the prompt line ("Execute? ...: ✓ ..."). Force
@@ -154,44 +337,129 @@ pub(super) async fn read_line_pausing_esc_bounded(
     // mode itself after unpause.
     let _ = crossterm::terminal::disable_raw_mode();
 
-    let result: std::io::Result<Option<String>> = match answer_timeout {
-        // Bounded: read on a plain OS thread, not tokio's stdin. tokio's
-        // stdin reads on a runtime blocking thread, and the runtime waits for
-        // those at shutdown — an abandoned read would keep the process from
-        // exiting until someone pressed Enter. A detached OS thread blocked
-        // on stdin does not hold up the runtime or process exit.
-        Some(limit) => {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            std::thread::Builder::new()
-                .name("confirm-read".into())
-                .spawn(move || {
-                    let mut line = String::new();
-                    let read = std::io::stdin().read_line(&mut line).map(|_| line);
-                    let _ = tx.send(read);
-                })
-                .map_err(std::io::Error::other)?;
-            match tokio::time::timeout(limit, rx).await {
-                Ok(Ok(read)) => read.map(Some),
-                Ok(Err(_closed)) => Ok(None),
-                Err(_elapsed) => Ok(None),
+    let reader_abort = std::sync::Arc::new(AtomicBool::new(false));
+    let _abort_guard = ReaderAbortOnDrop(std::sync::Arc::clone(&reader_abort));
+    let worker_abort = std::sync::Arc::clone(&reader_abort);
+
+    let mut join_handle = tokio::task::spawn_blocking(move || {
+        let mut reader = reader_factory(worker_abort);
+        let mut line = String::new();
+        reader.read_line(&mut line).map(|_| line)
+    });
+
+    let timeout_deadline = answer_timeout.map(|limit| tokio::time::Instant::now() + limit);
+
+    loop {
+        if is_cancelled() {
+            reader_abort.store(true, Ordering::Release);
+            let _ = tokio::time::timeout(tokio::time::Duration::from_millis(40), &mut join_handle)
+                .await;
+            return Ok(None);
+        }
+        tokio::select! {
+            biased;
+            join_res = &mut join_handle => {
+                if is_cancelled() {
+                    return Ok(None);
+                }
+                return match join_res {
+                    Ok(Ok(line)) => Ok(Some(line)),
+                    Ok(Err(err)) if reader_abort.load(Ordering::Acquire) && err.kind() == std::io::ErrorKind::TimedOut => Ok(None),
+                    Ok(Err(err)) => Err(err),
+                    Err(join_err) => Err(std::io::Error::other(join_err)),
+                };
+            }
+            _ = async {
+                match timeout_deadline {
+                    Some(dl) => tokio::time::sleep_until(dl).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                reader_abort.store(true, Ordering::Release);
+                let _ =
+                    tokio::time::timeout(tokio::time::Duration::from_millis(40), &mut join_handle)
+                        .await;
+                return Ok(None);
+            }
+            _ = tokio::time::sleep(tokio::time::Duration::from_millis(20)) => {
+                if is_cancelled() {
+                    reader_abort.store(true, Ordering::Release);
+                    let _ =
+                        tokio::time::timeout(tokio::time::Duration::from_millis(40), &mut join_handle)
+                            .await;
+                    return Ok(None);
+                }
             }
         }
-        None => {
-            let mut response = String::new();
-            let stdin = tokio::io::stdin();
-            let mut reader = tokio::io::BufReader::new(stdin);
-            reader
-                .read_line(&mut response)
-                .await
-                .map(|_| Some(response))
-        }
-    };
+    }
+}
 
-    // Unpause — the listener will re-enter raw mode on its own
-    esc_paused.store(false, Ordering::Release);
-    esc_pause_ack.store(false, Ordering::Release);
+/// Cancellation-aware production line-reader that pauses the ESC listener,
+/// reads one line from `reader_factory` inside `tokio::task::spawn_blocking`,
+/// polls `cancel` and [`crate::is_shutdown_requested`] alongside any optional
+/// `answer_timeout`, and unconditionally clears `esc_paused` / `esc_pause_ack`
+/// via [`EscPauseGuard`] on completion, timeout, cancellation, or drop.
+#[allow(dead_code)]
+pub(crate) async fn read_line_pausing_esc_cancellable<R, F>(
+    reader_factory: F,
+    esc_paused: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    esc_pause_ack: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    esc_deadline: tokio::time::Duration,
+    answer_timeout: Option<tokio::time::Duration>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> std::io::Result<Option<String>>
+where
+    R: std::io::BufRead + Send + 'static,
+    F: FnOnce() -> R + Send + 'static,
+{
+    read_line_pausing_esc_cancellable_with_abort(
+        move |_abort| reader_factory(),
+        esc_paused,
+        esc_pause_ack,
+        esc_deadline,
+        answer_timeout,
+        cancel,
+    )
+    .await
+}
 
-    result
+/// `read_line_pausing_esc` with an optional bound on how long to wait for
+/// the operator and automatic cancellation awareness (observing both the
+/// owning `Agent`'s `cancelled` flag and global [`crate::is_shutdown_requested`]).
+/// `Ok(None)` means the bound elapsed or cancellation fired with no answer.
+/// The ESC listener is always unpaused afterwards.
+pub(crate) async fn read_line_pausing_esc_bounded(
+    esc_paused: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    esc_pause_ack: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    esc_deadline: tokio::time::Duration,
+    answer_timeout: Option<tokio::time::Duration>,
+) -> std::io::Result<Option<String>> {
+    #[cfg(unix)]
+    {
+        read_line_pausing_esc_cancellable_with_abort(
+            move |abort| {
+                std::io::BufReader::with_capacity(64, CancellableStdinReader::stdin(abort))
+            },
+            esc_paused,
+            esc_pause_ack,
+            esc_deadline,
+            answer_timeout,
+            None,
+        )
+        .await
+    }
+    #[cfg(not(unix))]
+    {
+        read_line_pausing_esc_cancellable(
+            || std::io::BufReader::new(std::io::stdin()),
+            esc_paused,
+            esc_pause_ack,
+            esc_deadline,
+            answer_timeout,
+            None,
+        )
+        .await
+    }
 }
 
 /// Count source files in the current workdir (up to `cap`, then early-return).
@@ -733,7 +1001,7 @@ impl Agent {
         ctx: &TurnArtifactCtx,
         decision: super::turn_artifacts::AgentDecision,
     ) {
-        self.write_turn_artifact(
+        self.write_turn_artifact_boxed(
             ctx.step,
             ctx.meta.as_ref(),
             &ctx.parsed,
@@ -742,6 +1010,26 @@ impl Agent {
             ctx.reasoning.as_deref(),
         )
         .await;
+    }
+
+    #[inline(never)]
+    fn write_turn_artifact_boxed<'a>(
+        &'a mut self,
+        step: usize,
+        chat_metadata: Option<&'a crate::api::types::ChatMetadata>,
+        parsed_tool_calls: &'a [crate::api::types::ToolCall],
+        decision: super::turn_artifacts::AgentDecision,
+        response_text: &'a str,
+        reasoning_content: Option<&'a str>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(self.write_turn_artifact(
+            step,
+            chat_metadata,
+            parsed_tool_calls,
+            decision,
+            response_text,
+            reasoning_content,
+        ))
     }
 
     /// Record that the turn's parsed calls never reached dispatch.
@@ -774,6 +1062,16 @@ impl Agent {
     /// Fails with `TOOL_PROTOCOL_STALL` when this turn ran nothing because of
     /// the tool protocol and too many recent dispatched turns did the same
     /// (see `protocol_stall`).
+    #[inline(never)]
+    fn dispatch_model_batch_boxed<'a>(
+        &'a mut self,
+        ctx: &'a TurnArtifactCtx,
+        tool_calls: Vec<CollectedToolCall>,
+        parse_rejections: &'a [crate::tool_parser::ParseRejection],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(self.dispatch_model_batch(ctx, tool_calls, parse_rejections))
+    }
+
     async fn dispatch_model_batch(
         &mut self,
         ctx: &TurnArtifactCtx,
@@ -1134,6 +1432,50 @@ impl Agent {
         }
     }
 
+    #[inline(never)]
+    fn get_assistant_step_response_boxed(
+        &mut self,
+        use_last_message: bool,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<super::assistant_response::AssistantStepResponse>,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(self.get_assistant_step_response(use_last_message))
+    }
+
+    #[inline(never)]
+    fn attribute_blocking_failures_boxed(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(self.attribute_blocking_failures())
+    }
+
+    #[inline(never)]
+    fn check_completion_gate_boxed(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>> {
+        Box::pin(self.check_completion_gate())
+    }
+
+    #[inline(never)]
+    fn check_stop_hooks_before_completion_boxed(
+        &mut self,
+        push_directive: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>> {
+        Box::pin(self.check_stop_hooks_before_completion(push_directive))
+    }
+
+    #[inline(never)]
+    fn write_post_execution_evidence_boxed(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(self.write_post_execution_evidence())
+    }
+
     async fn execute_step_internal_inner(&mut self, use_last_message: bool) -> Result<bool> {
         // Emit a structured progress event at the top of every loop iteration.
         // Step is 1-based; tool count is the registry's current size.
@@ -1146,7 +1488,9 @@ impl Agent {
             tools_available: self.tools.definitions().len(),
         });
 
-        let response = self.get_assistant_step_response(use_last_message).await?;
+        let response = self
+            .get_assistant_step_response_boxed(use_last_message)
+            .await?;
         let content = response.content;
         let reasoning_chars = response.reasoning_chars;
         // Snapshot the per-call metadata before we move out of `response` —
@@ -1170,7 +1514,7 @@ impl Agent {
             // already there before the task (re-run once per check on the
             // pre-task tree, cached). A pre-existing failure then does not
             // block; a new one is named as new.
-            self.attribute_blocking_failures().await;
+            self.attribute_blocking_failures_boxed().await;
         }
 
         // Detect a FILES: checklist in the assistant response. Small models often
@@ -1354,7 +1698,7 @@ impl Agent {
                 "{} tool call(s) could not be parsed — reporting them as rejected",
                 parse_rejections.len()
             );
-            self.dispatch_model_batch(&artifact_ctx, Vec::new(), &parse_rejections)
+            self.dispatch_model_batch_boxed(&artifact_ctx, Vec::new(), &parse_rejections)
                 .await?;
             self.cognitive_state.episodic_memory.what_failed(
                 "tool_format",
@@ -1379,15 +1723,6 @@ impl Agent {
             return Ok(false);
         }
 
-        // Gate-satisfied completion: if the completion gate is ALREADY satisfied
-        // (for a mutation task: edits made + verification passed) and the model
-        // returns a substantial, non-confused tool-less answer, accept it now.
-        // The completion gate is the authority on "done"; without this, a valid
-        // summary answer that happens to contain an intent phrase ("let me ...",
-        // "I'll ...") gets re-classified by maybe_prompt_for_action as "describing
-        // intent" → ForceFallback, and since edits are done no fake-complete guard
-        // trips, so the loop spins empty steps to MAX_ITERATIONS even though the
-        // code compiles and tests pass (observed on multi-file tasks).
         // A reply cut off by the output-token limit (finish_reason == "length")
         // is not a finished answer. The early acceptance paths below (gate,
         // read-only, read-only force-finalize, repeated response) used to
@@ -1398,6 +1733,115 @@ impl Agent {
             .and_then(|m| m.finish_reason.as_deref())
             == Some("length");
 
+        if tool_calls.is_empty() {
+            return self
+                .handle_toolless_step_turn_boxed(
+                    &artifact_ctx,
+                    content,
+                    use_last_message,
+                    reasoning_chars,
+                    truncated_by_length,
+                )
+                .await;
+        }
+
+        self.handle_nonempty_tool_calls_turn_boxed(
+            &artifact_ctx,
+            &content,
+            tool_calls,
+            &parse_rejections,
+            use_last_message,
+            reasoning_chars,
+        )
+        .await
+    }
+
+    #[inline(never)]
+    fn handle_action_prompt_fallback_boxed<'a>(
+        &'a mut self,
+        content: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send + 'a>> {
+        Box::pin(self.handle_action_prompt_fallback(content))
+    }
+
+    async fn handle_action_prompt_fallback(&mut self, content: &str) -> Result<bool> {
+        let (tool_name, tool_args) = self.pick_smart_fallback(content);
+
+        // Lifetime stall accounting for mutation tasks. The fallback below
+        // "succeeds" and resets the consecutive counter every turn, so a model
+        // that keeps emitting tool-less final answers on a mutation task loops
+        // to MAX_ITERATIONS (observed at $4–$22/run). This counter is immune
+        // to that reset — it clears only on a real mutating call — and aborts
+        // early with the same FAKE_COMPLETE diagnosis, ~10× cheaper.
+        self.note_mutation_zero_edit_stall("no-tool turns auto-recovered by fallback")?;
+
+        // If the only fallback is directory_tree (nothing new to load),
+        // the model is stuck and should just answer with what it has.
+        if tool_name == super::FALLBACK_TOOL_NAME {
+            if self.current_task_requires_mutation() && self.total_mutating_tool_calls() == 0 {
+                bail!(
+                    "NONTERM_PROSE_NO_TOOL: mutation-required task produced repeated prose-only turns with 0 mutating tools"
+                );
+            }
+            info!("No useful fallback available — prompting model to finalize");
+            self.messages.push(crate::api::types::Message::user(
+                "<selfware_system_directive>\n\
+                 You have been unable to call tools. You already have the codebase \
+                 overview and any files you previously read in context.\n\
+                 Provide your answer now based on what you already know. \
+                 Do not describe what you would do — just give the answer.\n\
+                 </selfware_system_directive>"
+                    .to_string(),
+            ));
+            return Ok(false);
+        }
+
+        info!("Smart fallback: {} {}", tool_name, tool_args);
+        output::smart_fallback_action(&tool_name, &tool_args);
+        let fallback: Vec<CollectedToolCall> = vec![(tool_name.clone(), tool_args, None)];
+        self.execute_tool_batch(fallback).await?;
+
+        // Successful fallback = progress. Reset consecutive counter
+        // so it doesn't accumulate toward abort. The total counter
+        // still tracks lifetime attempts for the hard ceiling.
+        self.consecutive_no_action_prompts = 0;
+
+        // If a FILES:-guard edit re-issue is pending, the accepted next
+        // action is the write itself — never leave the model with only
+        // the (read-only) fallback as guidance.
+        let reissue_hint = if self.files_guard_reissue_pending() {
+            "\nYour edit re-issue is still pending: call `file_edit`/`file_write` now \
+             — the write IS the next accepted action."
+        } else {
+            ""
+        };
+        self.messages.push(crate::api::types::Message::user(format!(
+            "<selfware_system_directive>\n\
+             A `{}` was executed automatically because you did not call any tool.\n\
+             Use the result above to choose your next action. Call a tool now.{}\n\
+             </selfware_system_directive>",
+            tool_name, reissue_hint
+        )));
+        Ok(false)
+    }
+
+    #[inline(never)]
+    fn try_early_toolless_completion_boxed<'a>(
+        &'a mut self,
+        artifact_ctx: &'a TurnArtifactCtx,
+        content: &'a str,
+        truncated_by_length: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<bool>>> + Send + 'a>>
+    {
+        Box::pin(self.try_early_toolless_completion(artifact_ctx, content, truncated_by_length))
+    }
+
+    async fn try_early_toolless_completion(
+        &mut self,
+        artifact_ctx: &TurnArtifactCtx,
+        content: &str,
+        truncated_by_length: bool,
+    ) -> Result<Option<bool>> {
         // A would-be final answer to a question about THIS workspace, when no
         // file content was read at all (a directory listing is not a read):
         // ask once to read and cite before answering — the execution-path
@@ -1405,62 +1849,65 @@ impl Agent {
         // task; after it the answer is judged normally. Stands aside once
         // the read-only no-tool streak is at its finalize threshold or a
         // required tool is missing: those bounded paths decide from there.
-        if tool_calls.is_empty()
-            && !truncated_by_length
+        if !truncated_by_length
             && self.readonly_no_tool_streak < 6
             && self.missing_required_task_tools().is_empty()
             && self.content_read_count() == 0
             && self.task_is_workspace_question()
         {
-            let clean = super::recovery::strip_think_blocks(&content);
+            let clean = super::recovery::strip_think_blocks(content);
             if clean.trim().len() >= 40
-                && !super::verification::is_incomplete_action_response(&content)
-                && !super::verification::is_confused_response(&content)
+                && !super::verification::is_incomplete_action_response(content)
+                && !super::verification::is_confused_response(content)
                 && self.push_ungrounded_answer_nudge_once()
             {
                 info!(
                     "Workspace question answered with nothing read — asking to read first (once)"
                 );
                 self.last_assistant_response = clean.trim().to_string();
-                return Ok(false);
+                return Ok(Some(false));
             }
         }
 
-        if tool_calls.is_empty() && !truncated_by_length {
-            let clean = super::recovery::strip_think_blocks(&content)
+        // Gate-satisfied completion: if the completion gate is ALREADY satisfied
+        // (for a mutation task: edits made + verification passed) and the model
+        // returns a substantial, non-confused tool-less answer, accept it now.
+        if !truncated_by_length {
+            let clean = super::recovery::strip_think_blocks(content)
                 .trim()
                 .to_string();
             if clean.len() >= 40
-                && !super::verification::is_confused_response(&content)
-                && !super::verification::is_incomplete_action_response(&content)
+                && !super::verification::is_confused_response(content)
+                && !super::verification::is_incomplete_action_response(content)
             {
-                let gate = self.check_completion_gate().await;
+                let gate = self.check_completion_gate_boxed().await;
                 if self.is_cancelled() {
                     return Err(AgentError::for_current_shutdown().into());
                 }
                 if gate.is_none() {
-                    if let Some(message) = self.check_stop_hooks_before_completion(true).await {
+                    if let Some(message) = self.check_stop_hooks_before_completion_boxed(true).await
+                    {
                         if self.is_cancelled() {
                             return Err(AgentError::for_current_shutdown().into());
                         }
                         self.refine_turn_artifact(
-                            &artifact_ctx,
+                            artifact_ctx,
                             super::turn_artifacts::AgentDecision::Refused {
                                 reason: format!("Stop hook failed: {message}"),
                             },
                         )
                         .await;
                         self.last_assistant_response = clean;
-                        return Ok(false);
+                        return Ok(Some(false));
                     }
                     if self.is_cancelled() {
                         return Err(AgentError::for_current_shutdown().into());
                     }
                     info!("Completion gate satisfied — accepting substantial final answer");
                     output::final_answer(&clean);
-                    self.record_final_answer(&artifact_ctx, &clean).await;
+                    self.record_final_answer(artifact_ctx, &clean).await;
                     self.last_assistant_response = clean;
-                    return Ok(true);
+                    return Ok(Some(true));
                 }
             }
         }
@@ -1469,80 +1916,63 @@ impl Agent {
         // analysis / question) that returns no tool call, accept a substantial
         // final answer immediately; and if the model instead keeps narrating
         // ("let me check ...") without answering, force-finalize after a few such
-        // turns rather than spinning to MAX_ITERATIONS (observed: read-only
-        // reviews looped 100 steps and were mislabeled FAKE_COMPLETE). This ONLY
-        // adds an acceptance/finalize path — when neither condition holds it falls
-        // through to the existing flow, so normal short/empty completions and all
-        // mutation tasks are unaffected (the FAKE_COMPLETE edit gate stays intact).
-        if tool_calls.is_empty() && !self.current_task_requires_mutation() {
-            let clean = super::recovery::strip_think_blocks(&content)
+        // turns rather than spinning to MAX_ITERATIONS.
+        if !self.current_task_requires_mutation() {
+            let clean = super::recovery::strip_think_blocks(content)
                 .trim()
                 .to_string();
             let looks_final = clean.len() >= 40
-                && !super::verification::is_incomplete_action_response(&content)
-                && !super::verification::is_confused_response(&content);
+                && !super::verification::is_incomplete_action_response(content)
+                && !super::verification::is_confused_response(content);
             if looks_final && !truncated_by_length {
-                let gate = self.check_completion_gate().await;
+                let gate = self.check_completion_gate_boxed().await;
                 if self.is_cancelled() {
                     return Err(AgentError::for_current_shutdown().into());
                 }
                 if gate.is_none() {
-                    if let Some(message) = self.check_stop_hooks_before_completion(true).await {
+                    if let Some(message) = self.check_stop_hooks_before_completion_boxed(true).await
+                    {
                         if self.is_cancelled() {
                             return Err(AgentError::for_current_shutdown().into());
                         }
                         self.refine_turn_artifact(
-                            &artifact_ctx,
+                            artifact_ctx,
                             super::turn_artifacts::AgentDecision::Refused {
                                 reason: format!("Stop hook failed: {message}"),
                             },
                         )
                         .await;
                         self.last_assistant_response = clean;
-                        return Ok(false);
+                        return Ok(Some(false));
                     }
                     if self.is_cancelled() {
                         return Err(AgentError::for_current_shutdown().into());
                     }
                     info!("Read-only task: accepting substantial final answer");
                     output::final_answer(&clean);
-                    self.record_final_answer(&artifact_ctx, &clean).await;
+                    self.record_final_answer(artifact_ctx, &clean).await;
                     self.last_assistant_response = clean;
-                    return Ok(true);
+                    return Ok(Some(true));
                 }
             }
-            // Track the LATEST substantial answer, not the longest ever seen — a
-            // later corrected answer must not be discarded in favor of an earlier,
-            // longer, wrong one (GATE-FORCE-FINALIZE).
-            // A length-cut reply is neither tracked as the best answer nor
-            // force-finalized: it falls through to the bounded length retries
-            // below (review C1, 0.9.1 — this path shipped truncated text, exit 0).
             if clean.len() >= 40 && !truncated_by_length {
                 self.last_assistant_response = clean.clone();
-                self.readonly_best_answer = clean.clone();
+                self.readonly_best_answer = clean;
             }
             self.readonly_no_tool_streak += 1;
             if self.readonly_no_tool_streak >= 6
                 && !truncated_by_length
                 && self.readonly_best_answer.len() >= 40
             {
-                // What the gate judges is what gets emitted: the banked,
-                // never-truncated answer, not whatever reply was stored last.
                 self.last_assistant_response = self.readonly_best_answer.clone();
-                // Prefer to force-finalize only when the completion gate is
-                // satisfied — otherwise we would emit a capability-disclaimer or a
-                // response missing a required tool as the "final answer" (found and
-                // fixed by GLM-5.2's own cycle-2 self-improvement pass; folded in).
-                // A hard cap guarantees termination, but cannot turn missing
-                // required evidence into a successful completion.
-                let rejection = self.check_completion_gate().await;
+                let rejection = self.check_completion_gate_boxed().await;
                 if self.is_cancelled() {
                     return Err(AgentError::for_current_shutdown().into());
                 }
                 if rejection.is_none() {
                     let push_directive = self.readonly_no_tool_streak < 12;
                     if let Some(hook_err) = self
-                        .check_stop_hooks_before_completion(push_directive)
+                        .check_stop_hooks_before_completion_boxed(push_directive)
                         .await
                     {
                         if self.is_cancelled() {
@@ -1557,13 +1987,13 @@ impl Agent {
                             .into());
                         }
                         self.refine_turn_artifact(
-                            &artifact_ctx,
+                            artifact_ctx,
                             super::turn_artifacts::AgentDecision::Refused {
                                 reason: format!("Stop hook failed: {hook_err}"),
                             },
                         )
                         .await;
-                        return Ok(false);
+                        return Ok(Some(false));
                     }
                     if self.is_cancelled() {
                         return Err(AgentError::for_current_shutdown().into());
@@ -1574,8 +2004,8 @@ impl Agent {
                     );
                     let best = self.readonly_best_answer.clone();
                     output::final_answer(&best);
-                    self.record_final_answer(&artifact_ctx, &best).await;
-                    return Ok(true);
+                    self.record_final_answer(artifact_ctx, &best).await;
+                    return Ok(Some(true));
                 }
                 if self.readonly_no_tool_streak >= 12 {
                     return Err(AgentError::TaskFailed {
@@ -1583,280 +2013,267 @@ impl Agent {
                             "READ_ONLY_INCOMPLETE: completion requirements remain unsatisfied after 12 no-tool responses: {}",
                             rejection.unwrap_or_default()
                         ),
-                    }.into());
+                    }
+                    .into());
                 }
-                // Gate rejected and under the hard cap — fall through so the gate's
-                // rejection nudge is injected and the model can correct.
             }
-            // else: fall through to the existing completion/fallback handling.
         }
 
-        match self.maybe_prompt_for_action(
-            &content,
-            tool_calls.is_empty(),
+        Ok(None)
+    }
+
+    #[inline(never)]
+    fn try_stale_verification_rescue_boxed(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(self.try_stale_verification_rescue())
+    }
+
+    async fn try_stale_verification_rescue(&mut self) -> Result<()> {
+        if let Some((tool_name, tool_args, display_cmd)) = self.stale_verification_rescue_call() {
+            info!(
+                "Auto-running `{}` to break StaleVerification churn",
+                display_cmd
+            );
+            self.consecutive_stale_verification = 0;
+            self.tools.activate(&tool_name);
+            let batch: Vec<CollectedToolCall> = vec![(tool_name, tool_args, None)];
+            self.execute_tool_batch(batch).await?;
+            let rescue_output = self
+                .messages
+                .last()
+                .map(|m| m.content.text_all())
+                .unwrap_or_default();
+            if rescue_command_could_not_run(&rescue_output)
+                || super::runner_invocation::detect(&display_cmd, &rescue_output).is_some()
+            {
+                info!(
+                    "Rescue `{}` could not run on this host — verification not run",
+                    display_cmd
+                );
+                self.last_not_run_verification_mutation_sequence = self.mutation_sequence;
+                self.messages.push(crate::api::types::Message::user(format!(
+                    "<selfware_system_directive>\n\
+                     `{display_cmd}` could not run in this environment (the tool is \
+                     not installed or not configured), so nothing was verified and no \
+                     verification credit was recorded. Do not install tools to satisfy \
+                     it. Give your final answer now and state that verification could \
+                     not be run.\n\
+                     </selfware_system_directive>"
+                )));
+                return Ok(());
+            }
+            self.messages.push(crate::api::types::Message::user(format!(
+                "<selfware_system_directive>\n\
+                 `{display_cmd}` was run automatically. If it passed, give your final \
+                 answer now; if it reported errors, fix them and re-verify.\n\
+                 </selfware_system_directive>"
+            )));
+            return Ok(());
+        }
+        info!(
+            "StaleVerification churn with no rescuable verification command — directing the model to run verification itself"
+        );
+        self.consecutive_stale_verification = 0;
+        self.messages.push(crate::api::types::Message::user(
+            "<selfware_system_directive>\n\
+             The completion gate requires a PASSING verification after your last edit, \
+             but no default verification command could be detected in this environment. \
+             Run the project's verification YOURSELF now with shell_exec: find the \
+             test/check command from the task description, README, Makefile, or tests/ \
+             directory (e.g. `cd /app && python -m pytest -x` or `make test`). If it \
+             passes, give your final answer; if it fails, fix the errors and re-run it. \
+             Do NOT answer in prose again without running it — that turn will be refused.\n\
+             </selfware_system_directive>"
+                .to_string(),
+        ));
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn handle_toolless_step_turn_boxed<'a>(
+        &'a mut self,
+        artifact_ctx: &'a TurnArtifactCtx,
+        content: String,
+        use_last_message: bool,
+        reasoning_chars: usize,
+        truncated_by_length: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send + 'a>> {
+        Box::pin(self.handle_toolless_step_turn(
+            artifact_ctx,
+            content,
             use_last_message,
             reasoning_chars,
-        ) {
+            truncated_by_length,
+        ))
+    }
+
+    async fn handle_toolless_step_turn(
+        &mut self,
+        artifact_ctx: &TurnArtifactCtx,
+        mut content: String,
+        use_last_message: bool,
+        reasoning_chars: usize,
+        truncated_by_length: bool,
+    ) -> Result<bool> {
+        if let Some(done) = self
+            .try_early_toolless_completion_boxed(artifact_ctx, &content, truncated_by_length)
+            .await?
+        {
+            return Ok(done);
+        }
+
+        match self.maybe_prompt_for_action(&content, true, use_last_message, reasoning_chars) {
             Ok(ActionPrompt::Corrected) => return Ok(false),
             Ok(ActionPrompt::NotNeeded) => {}
             Ok(ActionPrompt::ForceFallback) => {
-                let (tool_name, tool_args) = self.pick_smart_fallback(&content);
-
-                // Lifetime stall accounting for mutation tasks. The fallback below
-                // "succeeds" and resets the consecutive counter every turn, so a model
-                // that keeps emitting tool-less final answers on a mutation task loops
-                // to MAX_ITERATIONS (observed at $4–$22/run). This counter is immune
-                // to that reset — it clears only on a real mutating call — and aborts
-                // early with the same FAKE_COMPLETE diagnosis, ~10× cheaper.
-                self.note_mutation_zero_edit_stall("no-tool turns auto-recovered by fallback")?;
-
-                // If the only fallback is directory_tree (nothing new to load),
-                // the model is stuck and should just answer with what it has.
-                if tool_name == super::FALLBACK_TOOL_NAME {
-                    if self.current_task_requires_mutation()
-                        && self.total_mutating_tool_calls() == 0
-                    {
-                        bail!(
-                            "NONTERM_PROSE_NO_TOOL: mutation-required task produced repeated prose-only turns with 0 mutating tools"
-                        );
-                    }
-                    info!("No useful fallback available — prompting model to finalize");
-                    self.messages.push(crate::api::types::Message::user(
-                        "<selfware_system_directive>\n\
-                         You have been unable to call tools. You already have the codebase \
-                         overview and any files you previously read in context.\n\
-                         Provide your answer now based on what you already know. \
-                         Do not describe what you would do — just give the answer.\n\
-                         </selfware_system_directive>"
-                            .to_string(),
-                    ));
-                    return Ok(false);
-                }
-
-                info!("Smart fallback: {} {}", tool_name, tool_args);
-                output::smart_fallback_action(&tool_name, &tool_args);
-                let fallback: Vec<CollectedToolCall> = vec![(tool_name.clone(), tool_args, None)];
-                self.execute_tool_batch(fallback).await?;
-
-                // Successful fallback = progress. Reset consecutive counter
-                // so it doesn't accumulate toward abort. The total counter
-                // still tracks lifetime attempts for the hard ceiling.
-                self.consecutive_no_action_prompts = 0;
-
-                // If a FILES:-guard edit re-issue is pending, the accepted next
-                // action is the write itself — never leave the model with only
-                // the (read-only) fallback as guidance.
-                let reissue_hint = if self.files_guard_reissue_pending() {
-                    "\nYour edit re-issue is still pending: call `file_edit`/`file_write` now \
-                     — the write IS the next accepted action."
-                } else {
-                    ""
-                };
-                self.messages.push(crate::api::types::Message::user(format!(
-                    "<selfware_system_directive>\n\
-                     A `{}` was executed automatically because you did not call any tool.\n\
-                     Use the result above to choose your next action. Call a tool now.{}\n\
-                     </selfware_system_directive>",
-                    tool_name, reissue_hint
-                )));
-                return Ok(false);
+                return self.handle_action_prompt_fallback_boxed(&content).await;
             }
             Err(error_msg) => {
                 return Err(AgentError::TaskFailed { message: error_msg }.into());
             }
         }
 
-        if tool_calls.is_empty() {
-            if super::verification::is_incomplete_action_response(&content) {
-                info!("Rejected incomplete planning response before completion");
-                self.last_assistant_response = content.clone();
-                self.messages.push(crate::api::types::Message::user(
-                    super::verification::PROGRESS_NOTE_NUDGE.to_string(),
-                ));
-                return Ok(false);
-            }
+        if super::verification::is_incomplete_action_response(&content) {
+            info!("Rejected incomplete planning response before completion");
+            self.last_assistant_response = content;
+            self.messages.push(crate::api::types::Message::user(
+                super::verification::PROGRESS_NOTE_NUDGE.to_string(),
+            ));
+            return Ok(false);
+        }
 
-            // Detect repeated identical responses — the model is stuck producing
-            // the same completion that keeps getting rejected by the gate.
-            // Truncated repeats go to the length retries, not this acceptance.
-            if content == self.last_assistant_response
-                && !content.is_empty()
-                && !truncated_by_length
-            {
-                self.consecutive_no_action_prompts += 1;
-                if self.consecutive_no_action_prompts >= 5 {
-                    // Model is repeating itself many times. Only accept if
-                    // the completion gate passes — otherwise nudge it.
-                    let gate = self.check_completion_gate().await;
-                    if self.is_cancelled() {
-                        return Err(AgentError::for_current_shutdown().into());
-                    }
-                    if gate.is_none() {
-                        if let Some(message) = self.check_stop_hooks_before_completion(true).await {
-                            if self.is_cancelled() {
-                                return Err(AgentError::for_current_shutdown().into());
-                            }
-                            self.consecutive_no_action_prompts = 5;
-                            self.refine_turn_artifact(
-                                &artifact_ctx,
-                                super::turn_artifacts::AgentDecision::Refused {
-                                    reason: format!("Stop hook failed: {message}"),
-                                },
-                            )
-                            .await;
-                            return Ok(false);
-                        }
+        // Detect repeated identical responses — the model is stuck producing
+        // the same completion that keeps getting rejected by the gate.
+        // Truncated repeats go to the length retries, not this acceptance.
+        if content == self.last_assistant_response && !content.is_empty() && !truncated_by_length {
+            self.consecutive_no_action_prompts += 1;
+            if self.consecutive_no_action_prompts >= 5 {
+                let gate = self.check_completion_gate_boxed().await;
+                if self.is_cancelled() {
+                    return Err(AgentError::for_current_shutdown().into());
+                }
+                if gate.is_none() {
+                    if let Some(message) = self.check_stop_hooks_before_completion_boxed(true).await
+                    {
                         if self.is_cancelled() {
                             return Err(AgentError::for_current_shutdown().into());
                         }
-                        info!(
-                            "Accepting repeated completion after {} identical responses (gate passed)",
-                            self.consecutive_no_action_prompts
-                        );
-                        let clean = super::recovery::strip_think_blocks(&content)
-                            .trim()
-                            .to_string();
-                        output::final_answer(&clean);
-                        self.record_final_answer(&artifact_ctx, &clean).await;
-                        self.last_assistant_response = clean;
-                        return Ok(true);
+                        self.consecutive_no_action_prompts = 5;
+                        self.refine_turn_artifact(
+                            artifact_ctx,
+                            super::turn_artifacts::AgentDecision::Refused {
+                                reason: format!("Stop hook failed: {message}"),
+                            },
+                        )
+                        .await;
+                        return Ok(false);
                     }
-                    // Gate rejected — tell the model to keep working.
-                    // Do NOT reset the counter to zero; keep it at the threshold so
-                    // the next identical response immediately re-checks the gate
-                    // instead of looping through five more identical turns.
+                    if self.is_cancelled() {
+                        return Err(AgentError::for_current_shutdown().into());
+                    }
                     info!(
-                        "Completion gate rejected after {} identical responses — nudging",
+                        "Accepting repeated completion after {} identical responses (gate passed)",
                         self.consecutive_no_action_prompts
                     );
-                    self.consecutive_no_action_prompts = 5;
-                    // Lifetime stall accounting: the pin at 5 returns below and
-                    // never reaches the FAKE_COMPLETE_LOOP machinery — measured on
-                    // TB 3.0 cli-2ph-simplex (temp 0): 10 identical 3-minute turns
-                    // to the task timeout. Pinned identical completions on a
-                    // zero-edit mutation task must abort early.
-                    self.note_mutation_zero_edit_stall(
-                        "identical completion pinned past the completion gate",
-                    )?;
-                    self.messages.push(crate::api::types::Message::user(
-                        "<selfware_system_directive>\n\
-                         You keep repeating the same response, but the task is NOT complete. \
-                         You still need to verify your work. Call a tool now.\n\
-                         </selfware_system_directive>"
-                            .to_string(),
-                    ));
-                    return Ok(false);
+                    let clean = super::recovery::strip_think_blocks(&content)
+                        .trim()
+                        .to_string();
+                    output::final_answer(&clean);
+                    self.record_final_answer(artifact_ctx, &clean).await;
+                    self.last_assistant_response = clean;
+                    return Ok(true);
                 }
-            } else {
-                // Different response — store it for comparison.
-                self.last_assistant_response = content.clone();
-            }
-
-            // Reject confused meta-reasoning before treating as completion
-            if super::verification::is_confused_response(&content) {
-                info!("Rejected confused meta-reasoning response");
+                info!(
+                    "Completion gate rejected after {} identical responses — nudging",
+                    self.consecutive_no_action_prompts
+                );
+                self.consecutive_no_action_prompts = 5;
+                self.note_mutation_zero_edit_stall(
+                    "identical completion pinned past the completion gate",
+                )?;
                 self.messages.push(crate::api::types::Message::user(
                     "<selfware_system_directive>\n\
-                     Your response contained framework self-reference instead of a task result. \
-                     Focus on the original task.\n\
+                     You keep repeating the same response, but the task is NOT complete. \
+                     You still need to verify your work. Call a tool now.\n\
                      </selfware_system_directive>"
                         .to_string(),
                 ));
                 return Ok(false);
             }
+        } else {
+            self.last_assistant_response = content.clone();
+        }
 
-            if super::verification::is_capability_disclaimer_response(&content) {
-                let has_successful_tool_calls = self
-                    .current_checkpoint
-                    .as_ref()
-                    .map(|cp| cp.tool_calls.iter().any(|tc| tc.success))
-                    .unwrap_or(false);
-                if has_successful_tool_calls {
-                    info!("Rejected false capability disclaimer after successful tool use");
-                    // Read-only task: do NOT arm phase-2 synthesis — its
-                    // consumer in task_runner auto-writes any extracted code
-                    // to disk (forced mutation on a "do NOT edit" task), and
-                    // the directive must not promise a pass that won't run.
-                    let read_only = self.current_task_is_read_only();
-                    if !read_only && self.pending_synthesis.is_none() {
-                        let synthesis_task = self
-                            .current_checkpoint
-                            .as_ref()
-                            .map(|cp| cp.task_description.clone())
-                            .unwrap_or_else(|| self.learning_context().to_string());
-                        self.pending_synthesis = Some(synthesis_task);
-                    }
-                    let synthesis_note = if read_only {
-                        ""
-                    } else {
-                        " A synthesis pass will answer from the tool results if needed."
-                    };
-                    self.messages.push(crate::api::types::Message::user(format!(
-                        "<selfware_system_directive>\n\
-                         You already executed tools successfully in this session. \
-                         Use the tool results that are already in context and answer the task directly. \
-                         Do NOT claim you cannot access tools, files, or the local filesystem.{}\n\
-                         </selfware_system_directive>",
-                        synthesis_note
-                    )));
-                    return Ok(false);
+        // Reject confused meta-reasoning before treating as completion
+        if super::verification::is_confused_response(&content) {
+            info!("Rejected confused meta-reasoning response");
+            self.messages.push(crate::api::types::Message::user(
+                "<selfware_system_directive>\n\
+                 Your response contained framework self-reference instead of a task result. \
+                 Focus on the original task.\n\
+                 </selfware_system_directive>"
+                    .to_string(),
+            ));
+            return Ok(false);
+        }
+
+        if super::verification::is_capability_disclaimer_response(&content) {
+            let has_successful_tool_calls = self
+                .current_checkpoint
+                .as_ref()
+                .map(|cp| cp.tool_calls.iter().any(|tc| tc.success))
+                .unwrap_or(false);
+            if has_successful_tool_calls {
+                info!("Rejected false capability disclaimer after successful tool use");
+                let read_only = self.current_task_is_read_only();
+                if !read_only && self.pending_synthesis.is_none() {
+                    let synthesis_task = self
+                        .current_checkpoint
+                        .as_ref()
+                        .map(|cp| cp.task_description.clone())
+                        .unwrap_or_else(|| self.learning_context().to_string());
+                    self.pending_synthesis = Some(synthesis_task);
                 }
+                let synthesis_note = if read_only {
+                    ""
+                } else {
+                    " A synthesis pass will answer from the tool results if needed."
+                };
+                self.messages.push(crate::api::types::Message::user(format!(
+                    "<selfware_system_directive>\n\
+                     You already executed tools successfully in this session. \
+                     Use the tool results that are already in context and answer the task directly. \
+                     Do NOT claim you cannot access tools, files, or the local filesystem.{}\n\
+                     </selfware_system_directive>",
+                    synthesis_note
+                )));
+                return Ok(false);
             }
+        }
 
-            // Detect text responses that contain code — the model should
-            // use file_write/file_edit tools, not output code as text.
-            // Auto-writing assistant text was removed so that the completion
-            // gate runs before any state mutation and cannot be bypassed by a
-            // synthetic file_write that masks unverified code.
-            // Not on a read-only analysis task: its answers legitimately
-            // quote code (the completion gate exempts them from the same
-            // check), and the nudge fired BEFORE the gate, so a review draft
-            // quoting code got "use file_write" instead of the gate's
-            // refusal naming what is still unread. The gate below decides.
-            if self.current_task_requires_mutation() && contains_unwritten_code(&content) {
-                info!("Rejected text response containing code — nudging to use tools");
-                self.note_mutation_no_tool_stall("code-like text without extractable path")?;
-                let target = self
-                    .last_read_file
-                    .as_deref()
-                    .unwrap_or("PATH_YOU_ALREADY_READ");
-                let target_whole = self
-                    .last_read_file
-                    .as_deref()
-                    .is_some_and(|p| self.compressor.is_file_whole_in_context(p, &self.messages));
-                let target_json = serde_json::to_string(target)
-                    .unwrap_or_else(|_| "\"PATH_YOU_ALREADY_READ\"".into());
-                let directive = if self.config.agent.native_function_calling {
-                    if target_whole {
-                        format!(
-                            "<selfware_system_directive>\n\
-                             You wrote code in your text response instead of using tools. \
-                             DO NOT output code as text. Use file_edit on the existing target file you already read. \
-                             Do NOT create src/lib.rs unless the repository already is a Rust crate.\n\n\
-                             Invoke `file_edit` with `{{\"path\": {target_json}, \"old_str\": \"EXACT ORIGINAL TEXT\", \"new_str\": \"REPLACEMENT TEXT\"}}` \
-                             (or `file_write` with `{{\"path\": {target_json}, \"content\": \"FULL UPDATED FILE CONTENT\"}}` since the full file is in context) via native function calling.\n\
-                             </selfware_system_directive>"
-                        )
-                    } else {
-                        format!(
-                            "<selfware_system_directive>\n\
-                             You wrote code in your text response instead of using tools. \
-                             DO NOT output code as text, and do NOT overwrite the whole file with `file_write` unless you have read all of its lines in full. \
-                             Do NOT create src/lib.rs unless the repository already is a Rust crate.\n\n\
-                             Invoke `file_edit` with `{{\"path\": {target_json}, \"old_str\": \"EXACT ORIGINAL TEXT FROM LINES IN CONTEXT\", \"new_str\": \"REPLACEMENT TEXT\"}}` via native function calling \
-                             (if the target lines were not in your earlier ranged/chunked read, call `file_read` with `line_range` on those lines first).\n\
-                             </selfware_system_directive>"
-                        )
-                    }
-                } else if target_whole {
+        if self.current_task_requires_mutation() && contains_unwritten_code(&content) {
+            info!("Rejected text response containing code — nudging to use tools");
+            self.note_mutation_no_tool_stall("code-like text without extractable path")?;
+            let target = self
+                .last_read_file
+                .as_deref()
+                .unwrap_or("PATH_YOU_ALREADY_READ");
+            let target_whole = self
+                .last_read_file
+                .as_deref()
+                .is_some_and(|p| self.compressor.is_file_whole_in_context(p, &self.messages));
+            let target_json = serde_json::to_string(target)
+                .unwrap_or_else(|_| "\"PATH_YOU_ALREADY_READ\"".into());
+            let directive = if self.config.agent.native_function_calling {
+                if target_whole {
                     format!(
                         "<selfware_system_directive>\n\
                          You wrote code in your text response instead of using tools. \
                          DO NOT output code as text. Use file_edit on the existing target file you already read. \
                          Do NOT create src/lib.rs unless the repository already is a Rust crate.\n\n\
-                         <tool>\n<name>file_edit</name>\n\
-                         <arguments>{{\"path\": {target_json}, \"old_str\": \"EXACT ORIGINAL TEXT\", \"new_str\": \"REPLACEMENT TEXT\"}}</arguments>\n\
-                         </tool>\n\
+                         Invoke `file_edit` with `{{\"path\": {target_json}, \"old_str\": \"EXACT ORIGINAL TEXT\", \"new_str\": \"REPLACEMENT TEXT\"}}` \
+                         (or `file_write` with `{{\"path\": {target_json}, \"content\": \"FULL UPDATED FILE CONTENT\"}}` since the full file is in context) via native function calling.\n\
                          </selfware_system_directive>"
                     )
                 } else {
@@ -1865,580 +2282,226 @@ impl Agent {
                          You wrote code in your text response instead of using tools. \
                          DO NOT output code as text, and do NOT overwrite the whole file with `file_write` unless you have read all of its lines in full. \
                          Do NOT create src/lib.rs unless the repository already is a Rust crate.\n\n\
-                         <tool>\n<name>file_edit</name>\n\
-                         <arguments>{{\"path\": {target_json}, \"old_str\": \"EXACT ORIGINAL TEXT FROM LINES IN CONTEXT\", \"new_str\": \"REPLACEMENT TEXT\"}}</arguments>\n\
-                         </tool>\n\
+                         Invoke `file_edit` with `{{\"path\": {target_json}, \"old_str\": \"EXACT ORIGINAL TEXT FROM LINES IN CONTEXT\", \"new_str\": \"REPLACEMENT TEXT\"}}` via native function calling \
+                         (if the target lines were not in your earlier ranged/chunked read, call `file_read` with `line_range` on those lines first).\n\
                          </selfware_system_directive>"
                     )
-                };
-                self.messages
-                    .push(crate::api::types::Message::user(directive));
-                return Ok(false);
-            }
-
-            // Check completion gate before accepting task as done
-            let gate_verdict = self.check_completion_gate().await;
-            if self.is_cancelled() {
-                return Err(AgentError::for_current_shutdown().into());
-            }
-            if let Some(gate_msg) = gate_verdict {
-                info!("Completion gate rejected: {}", gate_msg);
-                // Visible one-line marker: the rejection is pushed as a user
-                // message and the info! log is suppressed in run mode, so
-                // without this a benchmark log cannot show the gate fired.
-                output::gate_blocked(&gate_msg);
-                // The same unchanged failure, not attributable to the task's
-                // change, may refuse only a bounded number of times; then the
-                // run ends as VERIFICATION_FAILED instead of MAX_ITERATIONS.
-                self.note_unattributed_failure_block()?;
-                // Early hard-stop for the fake-complete loop: on a mutation-required
-                // task with zero mutating calls, the model alternating {final answer →
-                // gate rejection → read-only tool} resets every consecutive counter and
-                // previously burned all 100 iterations (observed: $4–$22 per run before
-                // MAX_ITERATIONS). This lifetime counter is immune to those resets.
-                self.note_mutation_zero_edit_stall("completion gate rejected the final answer")?;
-                // Churn breaker: the edit is done but verification hasn't passed and
-                // the model keeps answering instead of running the test
-                // (StaleVerification). After a couple of these, run the verification
-                // ourselves so the run converges instead of wasting turns/tokens.
-                let is_stale_verification = tool_calls.is_empty()
-                    && self.mutating_tool_call_count() > 0
-                    && (gate_msg.contains("StaleVerification")
-                        || gate_msg.contains("verification has not passed")
-                        || gate_msg.contains("FailingTestsAccepted"));
-                if is_stale_verification {
-                    self.consecutive_stale_verification += 1;
-                    // verify-after-every-edit cadence: profiles opting in get
-                    // the rescue after ONE unverified edit — the build runs
-                    // and errors come back immediately (measured as the
-                    // gemini-3.8-flash winning cadence on vero).
-                    let stale_threshold = if self.config.agent.verify_after_edit.unwrap_or(false) {
-                        1
-                    } else {
-                        2
-                    };
-                    if self.consecutive_stale_verification >= stale_threshold {
-                        if let Some((tool_name, tool_args, display_cmd)) =
-                            self.stale_verification_rescue_call()
-                        {
-                            info!(
-                                "Auto-running `{}` to break StaleVerification churn",
-                                display_cmd
-                            );
-                            self.consecutive_stale_verification = 0;
-                            self.tools.activate(&tool_name);
-                            let batch: Vec<CollectedToolCall> = vec![(tool_name, tool_args, None)];
-                            self.execute_tool_batch(batch).await?;
-                            // The rescue command may not exist on this host
-                            // (val090 ts_notsc: no node/npm, `npm test` exit 127
-                            // re-run ~20 times until the 1500 s kill). A verifier
-                            // that cannot run verifies nothing: record it as
-                            // not-run (no credit, the D9 waiver) and let the run
-                            // finish honestly instead of looping.
-                            let rescue_output = self
-                                .messages
-                                .last()
-                                .map(|m| m.content.text_all())
-                                .unwrap_or_default();
-                            // Same class: the interpreter could not start the
-                            // runner (`python -m pytest` without pytest).
-                            if rescue_command_could_not_run(&rescue_output)
-                                || super::runner_invocation::detect(&display_cmd, &rescue_output)
-                                    .is_some()
-                            {
-                                info!(
-                                    "Rescue `{}` could not run on this host — verification not run",
-                                    display_cmd
-                                );
-                                self.last_not_run_verification_mutation_sequence =
-                                    self.mutation_sequence;
-                                self.messages.push(crate::api::types::Message::user(format!(
-                                    "<selfware_system_directive>\n\
-                                     `{display_cmd}` could not run in this environment (the tool is \
-                                     not installed or not configured), so nothing was verified and no \
-                                     verification credit was recorded. Do not install tools to satisfy \
-                                     it. Give your final answer now and state that verification could \
-                                     not be run.\n\
-                                     </selfware_system_directive>"
-                                )));
-                                return Ok(false);
-                            }
-                            self.messages.push(crate::api::types::Message::user(format!(
-                                "<selfware_system_directive>\n\
-                                 `{display_cmd}` was run automatically. If it passed, give your final \
-                                 answer now; if it reported errors, fix them and re-verify.\n\
-                                 </selfware_system_directive>"
-                            )));
-                            return Ok(false);
-                        }
-                        // No rescuable verification command was detected (non-Rust
-                        // task containers: no cargo project, no recognizable test
-                        // runner): the gate keeps refusing but the model cannot
-                        // guess HOW to verify, so it narrates and gets refused
-                        // again — TB4 production-planning spun 253 refused turns
-                        // in exactly this deadlock. Name the path out explicitly.
-                        info!(
-                            "StaleVerification churn with no rescuable verification command — directing the model to run verification itself"
-                        );
-                        self.consecutive_stale_verification = 0;
-                        self.messages.push(crate::api::types::Message::user(
-                            "<selfware_system_directive>\n\
-                             The completion gate requires a PASSING verification after your last edit, \
-                             but no default verification command could be detected in this environment. \
-                             Run the project's verification YOURSELF now with shell_exec: find the \
-                             test/check command from the task description, README, Makefile, or tests/ \
-                             directory (e.g. `cd /app && python -m pytest -x` or `make test`). If it \
-                             passes, give your final answer; if it fails, fix the errors and re-run it. \
-                             Do NOT answer in prose again without running it — that turn will be refused.\n\
-                             </selfware_system_directive>"
-                                .to_string(),
-                        ));
-                        return Ok(false);
-                    }
-                } else {
-                    self.consecutive_stale_verification = 0;
                 }
-                // Refine the previously-written turn artifact: this turn ended
-                // with a gate refusal, not a plain "no tool call".
-                self.refine_turn_artifact(
-                    &artifact_ctx,
-                    super::turn_artifacts::AgentDecision::Refused {
-                        reason: gate_msg.clone(),
-                    },
+            } else if target_whole {
+                format!(
+                    "<selfware_system_directive>\n\
+                     You wrote code in your text response instead of using tools. \
+                     DO NOT output code as text. Use file_edit on the existing target file you already read. \
+                     Do NOT create src/lib.rs unless the repository already is a Rust crate.\n\n\
+                     <tool>\n<name>file_edit</name>\n\
+                     <arguments>{{\"path\": {target_json}, \"old_str\": \"EXACT ORIGINAL TEXT\", \"new_str\": \"REPLACEMENT TEXT\"}}</arguments>\n\
+                     </tool>\n\
+                     </selfware_system_directive>"
                 )
-                .await;
-                self.messages
-                    .push(crate::api::types::Message::user(gate_msg));
-                return Ok(false);
-            }
+            } else {
+                format!(
+                    "<selfware_system_directive>\n\
+                     You wrote code in your text response instead of using tools. \
+                     DO NOT output code as text, and do NOT overwrite the whole file with `file_write` unless you have read all of its lines in full. \
+                     Do NOT create src/lib.rs unless the repository already is a Rust crate.\n\n\
+                     <tool>\n<name>file_edit</name>\n\
+                     <arguments>{{\"path\": {target_json}, \"old_str\": \"EXACT ORIGINAL TEXT FROM LINES IN CONTEXT\", \"new_str\": \"REPLACEMENT TEXT\"}}</arguments>\n\
+                     </tool>\n\
+                     </selfware_system_directive>"
+                )
+            };
+            self.messages
+                .push(crate::api::types::Message::user(directive));
+            return Ok(false);
+        }
 
-            // NOTE: the empty-response classification now lives at the top of
-            // this function (before the no-action handler and the completion
-            // gate), so coding tasks recover the same way. `consecutive_empty_responses`
-            // is bumped/reset there on every turn; nothing below this point
-            // runs for a response that was empty and tool-less.
-
-            // A response cut off by the token limit (finish_reason == "length") is
-            // incomplete — don't accept the truncated text as the final answer; ask
-            // the model to finish.
-            // Ask for the COMPLETE answer again, more concisely: a "continue"
-            // reply is only the tail and would then be accepted as the whole
-            // answer. Bounded: after the retries the answer is accepted with an
-            // explicit truncation note (Rule 3), never silently and never in a
-            // loop.
-            let mut content = content;
-            let mut truncated_inside_reasoning = false;
-            if truncated_by_length {
-                if self.length_truncation_retries < MAX_LENGTH_TRUNCATION_RETRIES {
-                    self.length_truncation_retries += 1;
-                    info!("Rejected length-truncated response as final answer — asking for a complete, shorter answer");
-                    self.messages.push(crate::api::types::Message::user(
-                        "<selfware_system_directive>\n\
-                         Your previous response was cut off by the output length limit before \
-                         it finished. Reply again with your COMPLETE final answer, more \
-                         concisely so it fits: keep every section, shorten the prose.\n\
-                         </selfware_system_directive>"
-                            .to_string(),
-                    ));
+        // Check completion gate before accepting task as done
+        let gate_verdict = self.check_completion_gate_boxed().await;
+        if self.is_cancelled() {
+            return Err(AgentError::for_current_shutdown().into());
+        }
+        if let Some(gate_msg) = gate_verdict {
+            info!("Completion gate rejected: {}", gate_msg);
+            output::gate_blocked(&gate_msg);
+            self.note_unattributed_failure_block()?;
+            self.note_mutation_zero_edit_stall("completion gate rejected the final answer")?;
+            let is_stale_verification = self.mutating_tool_call_count() > 0
+                && (gate_msg.contains("StaleVerification")
+                    || gate_msg.contains("verification has not passed")
+                    || gate_msg.contains("FailingTestsAccepted"));
+            if is_stale_verification {
+                self.consecutive_stale_verification += 1;
+                let stale_threshold = if self.config.agent.verify_after_edit.unwrap_or(false) {
+                    1
+                } else {
+                    2
+                };
+                if self.consecutive_stale_verification >= stale_threshold {
+                    self.try_stale_verification_rescue_boxed().await?;
                     return Ok(false);
                 }
-                tracing::warn!("Final answer still length-truncated after retries — accepting with a truncation note");
-                if super::recovery::leading_reasoning_unclosed(&content) {
-                    // Cut off inside an unclosed reasoning block: the visible
-                    // text may be the model's reasoning, not an answer. Say so
-                    // FIRST (review finding, 0.9.1); the text itself is kept
-                    // because Qwen3.5 writes real answers after an unclosed
-                    // `<think>`.
-                    truncated_inside_reasoning = true;
-                } else {
-                    content.push_str(
-                        "\n\n[NOTE: this answer was cut off at the model's output length limit and \
-                         may be incomplete.]",
-                    );
-                }
+            } else {
+                self.consecutive_stale_verification = 0;
             }
+            self.refine_turn_artifact(
+                artifact_ctx,
+                super::turn_artifacts::AgentDecision::Refused {
+                    reason: gate_msg.clone(),
+                },
+            )
+            .await;
+            self.messages
+                .push(crate::api::types::Message::user(gate_msg));
+            return Ok(false);
+        }
 
-            // Fire Stop hooks before completing; a failing Stop hook (e.g.
-            // `test_on_stop_rust` running `cargo test`) blocks completion.
-            if let Some(message) = self.check_stop_hooks_before_completion(true).await {
-                if self.is_cancelled() {
-                    return Err(AgentError::for_current_shutdown().into());
-                }
-                self.refine_turn_artifact(
-                    &artifact_ctx,
-                    super::turn_artifacts::AgentDecision::Refused {
-                        reason: format!("Stop hook failed: {message}"),
-                    },
-                )
-                .await;
+        let mut truncated_inside_reasoning = false;
+        if truncated_by_length {
+            if self.length_truncation_retries < MAX_LENGTH_TRUNCATION_RETRIES {
+                self.length_truncation_retries += 1;
+                info!("Rejected length-truncated response as final answer — asking for a complete, shorter answer");
+                self.messages.push(crate::api::types::Message::user(
+                    "<selfware_system_directive>\n\
+                     Your previous response was cut off by the output length limit before \
+                     it finished. Reply again with your COMPLETE final answer, more \
+                     concisely so it fits: keep every section, shorten the prose.\n\
+                     </selfware_system_directive>"
+                        .to_string(),
+                ));
                 return Ok(false);
             }
+            tracing::warn!("Final answer still length-truncated after retries — accepting with a truncation note");
+            if super::recovery::leading_reasoning_unclosed(&content) {
+                truncated_inside_reasoning = true;
+            } else {
+                content.push_str(
+                    "\n\n[NOTE: this answer was cut off at the model's output length limit and \
+                     may be incomplete.]",
+                );
+            }
+        }
+
+        if let Some(message) = self.check_stop_hooks_before_completion_boxed(true).await {
             if self.is_cancelled() {
                 return Err(AgentError::for_current_shutdown().into());
             }
-
-            // Strip think blocks from the final answer — the content accumulator
-            // includes raw <think>...</think> tags from models like Qwen3.5 that
-            // emit inline thinking. Without stripping, "Final answer:" shows the
-            // think block content instead of the actual response.
-            let mut clean_content = super::recovery::strip_think_blocks(&content)
-                .trim()
-                .to_string();
-            if truncated_inside_reasoning {
-                clean_content = format!(
-                    "[NOTE: the model's output was cut off at its length limit before its \
-                     reasoning block closed — the text below may be reasoning, not a finished \
-                     answer.]\n\n{clean_content}"
-                );
-            }
-            output::final_answer(&clean_content);
-            // Refine the artifact decision: this turn ended in a final answer.
-            self.record_final_answer(&artifact_ctx, &clean_content)
-                .await;
-            self.last_assistant_response = clean_content;
-            return Ok(true);
-        }
-
-        let context_target =
-            (!self.current_task_context.is_empty()).then_some(self.current_task_context.as_str());
-        let literal_target = self
-            .current_checkpoint
-            .as_ref()
-            .map(|cp| cp.task_description.as_str())
-            .or(context_target)
-            .and_then(super::verification::exact_response_target);
-
-        if let Some(target) = literal_target {
-            info!("Rejected tool calls for exact-response task");
-            self.record_stopped_before_dispatch(
-                &artifact_ctx,
-                "exact-response task: tool calls are not executed",
-            )
-            .await;
-            self.messages.push(crate::api::types::Message::user(format!(
-                "<selfware_system_directive>\n\
-                 Do NOT use any tools for this task.\n\
-                 Reply with exactly this text and nothing else:\n\
-                 {}\n\
-                 </selfware_system_directive>",
-                target
-            )));
-            return Ok(false);
-        }
-
-        // Plan mode: show proposed tool calls without executing
-        if self.plan_mode {
-            let mut plan_summary =
-                String::from("Plan mode — proposed tool calls (not executed):\n");
-            for (i, (name, args_str, _)) in tool_calls.iter().enumerate() {
-                let args_preview: String = args_str.chars().take(200).collect();
-                plan_summary.push_str(&format!(
-                    "\n{}. {} — {}{}\n",
-                    i + 1,
-                    name,
-                    args_preview,
-                    if args_str.len() > 200 { "..." } else { "" }
-                ));
-            }
-            output::final_answer(&plan_summary);
-            self.record_stopped_before_dispatch(
-                &artifact_ctx,
-                "plan mode: tool calls proposed, not executed",
-            )
-            .await;
-            self.messages.push(crate::api::types::Message::user(
-                "The above tool calls were proposed but NOT executed (plan mode is active). \
-                 Review the plan and confirm, or adjust.",
-            ));
-            self.last_assistant_response = plan_summary;
-            return Ok(false);
-        }
-
-        // Detect repetition loops before executing
-        if let Some(loop_msg) = self.detect_repetition(&tool_calls) {
-            self.record_stopped_before_dispatch(
-                &artifact_ctx,
-                "repetition guard: repeated tool calls were not executed",
-            )
-            .await;
-            if self.current_task_requires_mutation()
-                && self.mutating_tool_call_count() > 0
-                && is_observational_shell_batch(&tool_calls)
-            {
-                self.post_edit_observational_shell_count += 1;
-                if self.post_edit_observational_shell_count > 2 {
-                    bail!(
-                        "VERIFICATION_LOOP_AFTER_EDIT: repeated observational shell commands after a successful mutation; stopping so the captured patch can be evaluated"
-                    );
-                }
-                info!(
-                    "Post-edit observational shell loop detected ({}); injecting correction",
-                    self.post_edit_observational_shell_count
-                );
-            } else {
-                info!("Repetition loop detected, injecting correction");
-            }
-            self.messages
-                .push(crate::api::types::Message::user(loop_msg));
-            return Ok(false);
-        }
-
-        self.reset_no_action_prompt_state();
-
-        // Track whether this step contains any write/modify tools
-        let has_write_tool = tool_calls.iter().any(|(name, args_str, _)| {
-            super::tool_dispatch::tool_call_counts_as_state_change(name, args_str)
-        });
-        self.update_read_only_step_tracking(&tool_calls, has_write_tool);
-        // The turn that reads these results runs under this batch's workload
-        // quota (reads only → mechanical; anything else → edit). Ignore
-        // unregistered tool names when registered calls are present so a
-        // hallucinated read helper alongside a valid read does not misclassify
-        // the next turn as Edit.
-        let any_registered = tool_calls
-            .iter()
-            .any(|(name, _, _)| self.tools.get(name).is_some() || name == "tool_search");
-        self.pending_turn_workload = Some(super::turn_workload::workload_after_tool_batch(
-            tool_calls
-                .iter()
-                .filter(|(name, _, _)| {
-                    !any_registered || self.tools.get(name).is_some() || name == "tool_search"
-                })
-                .map(|(name, args, _)| (name.as_str(), args.as_str())),
-        ));
-
-        // The FILES: checklist guard exists to stop blind FILE EDITS. A shell
-        // command can mutate plenty (mkdir, npm/pip installs, git ops, builds)
-        // without writing file content — classifying those as "writes" made
-        // the guard silently discard legitimate setup commands and burn turns
-        // re-issuing them. Track file-write intent separately for the guard.
-        let has_file_write_intent = tool_calls
-            .iter()
-            .any(|(name, args_str, _)| tool_call_is_file_write_intent(name, args_str));
-
-        // A write to a file the agent has ALREADY READ is not a blind edit — the
-        // read already established which file changes, so the FILES: checklist
-        // ceremony is redundant. Treat such a write as satisfying the checklist.
-        // Without this, the guard silently discarded a capable model's first
-        // (correct) edit; the model then believed it had already edited and
-        // stalled to FAKE_COMPLETE with 0 files changed (the "doable task" bug).
-        if has_file_write_intent
-            && !self.files_checklist_seen
-            && self.writes_target_only_read_files(&tool_calls)
-        {
-            info!(
-                "Allowing edit to already-read file(s) — FILES: checklist satisfied by prior read"
-            );
-            self.files_checklist_seen = true;
-        }
-
-        // Greenfield creation bypass: a batch whose writes are ALL new files
-        // (nothing on disk at those paths) cannot contradict or overwrite an
-        // existing file — the only thing the FILES: checklist guard protects
-        // against. Discarding a greenfield first write throws away the model's
-        // (possibly minutes-long) reasoning for zero progress, and the
-        // follow-up no-action nudge then pointed at read-only tools.
-        if has_file_write_intent
-            && !self.files_checklist_seen
-            && self.writes_target_only_new_files(&tool_calls)
-        {
-            info!(
-                "Allowing first write to new file(s) — nothing on disk to contradict; FILES: checklist satisfied by creation"
-            );
-            self.files_checklist_seen = true;
-        }
-
-        // P2.1: require a FILES: checklist before the first mutating edit.
-        // Force-mutation recovery bypasses this once: after the progress guard
-        // has explicitly demanded an immediate edit, do not block the edit for
-        // lacking a FILES: line.
-        if self.check_files_guard(has_file_write_intent) {
-            info!("Blocked premature edit: no FILES: checklist yet");
-            // Correct the turn artifact: the whole batch was discarded before
-            // dispatch, so nothing may be recorded as executed (ART-EXEC-MISLABEL).
-            let rejected_tools = artifact_ctx
-                .tool_names
-                .iter()
-                .map(|name| super::turn_artifacts::RejectedTool {
-                    name: name.clone(),
-                    reason: "discarded: no FILES: checklist before the first edit".to_string(),
-                })
-                .collect();
             self.refine_turn_artifact(
-                &artifact_ctx,
-                super::turn_artifacts::AgentDecision::RejectedTools { rejected_tools },
+                artifact_ctx,
+                super::turn_artifacts::AgentDecision::Refused {
+                    reason: format!("Stop hook failed: {message}"),
+                },
             )
             .await;
-            // The directive MUST name exactly what will be accepted next: a
-            // FILES: line and the re-issued write TOGETHER in the same
-            // response. Telling the model to declare FILES: without saying the
-            // write rides along sends it into a prose-only turn, where the
-            // no-action nudge then contradicted this message with a
-            // read-only-only tool list. The marker lets the recovery layer
-            // recognize the pending re-issue without new Agent state.
-            self.messages.push(crate::api::types::Message::user(format!(
-                "Your edit was NOT applied and has been discarded — no FILES: checklist was \
-                 provided yet. In your NEXT response do BOTH of these TOGETHER, in the SAME \
-                 response: (1) output a line `FILES: <path>` naming the file(s) you will \
-                 change, and (2) RE-ISSUE the exact same `file_edit`/`file_write` tool call \
-                 (the previous one did not run). A write accompanied by its FILES: line IS \
-                 accepted and executed — no read-only tool call is needed first. Do not \
-                 claim the edit is done until a tool result confirms it.\n\
-                 {FILES_GUARD_DISCARD_MARKER}"
-            )));
             return Ok(false);
         }
+        if self.is_cancelled() {
+            return Err(AgentError::for_current_shutdown().into());
+        }
 
-        // The diagnostic artifact above is written BEFORE these tools run, so
-        // its evidence necessarily omits this turn's changes. Record a second,
-        // clearly-labelled snapshot afterwards -- and on the error path too,
-        // since a batch that failed part-way still moved the tree.
-        let batch_result = self
-            .dispatch_model_batch(&artifact_ctx, tool_calls, &parse_rejections)
-            .await;
-        self.write_post_execution_evidence().await;
-        batch_result?;
-        self.apply_phi_turn_mediation(&content);
+        let mut clean_content = super::recovery::strip_think_blocks(&content)
+            .trim()
+            .to_string();
+        if truncated_inside_reasoning {
+            clean_content = format!(
+                "[NOTE: the model's output was cut off at its length limit before its \
+                 reasoning block closed — the text below may be reasoning, not a finished \
+                 answer.]\n\n{clean_content}"
+            );
+        }
+        output::final_answer(&clean_content);
+        self.record_final_answer(artifact_ctx, &clean_content).await;
+        self.last_assistant_response = clean_content;
+        Ok(true)
+    }
 
-        // Check if the response contains code alongside tool calls.
-        // Models often output file_read tool calls AND code text in the same
-        // response. The tool calls get executed, but the code gets ignored.
-        // If we detect code in the residual text, auto-write it.
-        //
-        // Deferred until AFTER `dispatch_model_batch` has pushed all `role="tool"`
-        // result messages for the assistant's `tool_calls`: inserting a user
-        // message between `assistant(tool_calls)` and `role="tool"` causes
-        // `sanitize_api_messages` to strip `tool_calls` and drop all tool results.
-        //
-        // SAFETY GATE: when verification is required before completion, defer
-        // the auto-write until the completion gate has passed. Writing
-        // unverified code to disk before the gate runs means edits can persist
-        // even when the task should be rejected. If the gate has not yet
-        // passed, we nudge the model to use file_write/file_edit explicitly
-        // instead, so the normal tool path (with verification) applies.
-        // Never on a read-only task: quoted code in a review's narration is
-        // not a file to write (same rule as the code-in-text nudge above).
-        if self.current_task_requires_mutation() && contains_unwritten_code(&content) {
-            if let Some((path, code)) = extract_code_and_path(&content).await {
-                let gate_ok = if self.config.agent.require_verification_before_completion {
-                    let gate = self.check_completion_gate().await;
-                    if self.is_cancelled() {
-                        return Err(AgentError::for_current_shutdown().into());
-                    }
-                    gate.is_none()
-                } else {
-                    true
-                };
-                if gate_ok {
-                    info!(
-                        "Response contains tool calls AND code text — auto-writing {} lines to {}",
-                        code.lines().count(),
-                        path
-                    );
-                    match self.execute_fence_auto_write_batch(&path, &code).await? {
-                        Ok(()) => {
-                            self.write_post_execution_evidence().await;
-                            self.consecutive_read_only_steps = 0;
-                            self.seen_read_targets.clear();
-                            self.has_written_any_file = true;
-                            self.terminal_guard_hits = 0;
-                            self.messages.push(crate::api::types::Message::user(
-                                "<selfware_system_directive>\n\
-                                 Code from your response was automatically written to a file. \
-                                 Now verify with cargo check or cargo test.\n\
-                                 </selfware_system_directive>"
-                                    .to_string(),
-                            ));
-                        }
-                        Err(reason) => {
-                            if !self.is_cancelled() {
-                                warn!(
-                                    "Auto-write from mixed response did not write file: {reason}"
-                                );
-                                self.messages.push(crate::api::types::Message::user(format!(
-                                    "<selfware_system_directive>\n\
-                                     Auto-writing the code from your response FAILED: {reason}. \
-                                     Nothing was written to disk. Apply the change yourself with \
-                                     file_edit (or file_read any missing line range first; use \
-                                     file_write only for new files or files already read in full), \
-                                     then verify with cargo check or cargo test.\n\
-                                     </selfware_system_directive>"
-                                )));
-                            }
-                        }
-                    }
-                } else {
-                    info!(
-                        "Response contains code text for {} but completion gate not yet passed — deferring auto-write, nudging to use tools",
-                        path
-                    );
+    #[inline(never)]
+    fn maybe_auto_write_mixed_response_code_boxed<'a>(
+        &'a mut self,
+        content: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(self.maybe_auto_write_mixed_response_code(content))
+    }
+
+    async fn maybe_auto_write_mixed_response_code(&mut self, content: &str) -> Result<()> {
+        if !(self.current_task_requires_mutation() && contains_unwritten_code(content)) {
+            return Ok(());
+        }
+        let Some((path, code)) = extract_code_and_path(content).await else {
+            return Ok(());
+        };
+        let gate_ok = if self.config.agent.require_verification_before_completion {
+            let gate = self.check_completion_gate_boxed().await;
+            if self.is_cancelled() {
+                return Err(AgentError::for_current_shutdown().into());
+            }
+            gate.is_none()
+        } else {
+            true
+        };
+        if gate_ok {
+            info!(
+                "Response contains tool calls AND code text — auto-writing {} lines to {}",
+                code.lines().count(),
+                path
+            );
+            match self.execute_fence_auto_write_batch(&path, &code).await? {
+                Ok(()) => {
+                    self.write_post_execution_evidence_boxed().await;
+                    self.consecutive_read_only_steps = 0;
+                    self.seen_read_targets.clear();
+                    self.has_written_any_file = true;
+                    self.terminal_guard_hits = 0;
                     self.messages.push(crate::api::types::Message::user(
                         "<selfware_system_directive>\n\
-                         Your response contains code that should be written to a file. \\\n\
-                         Use the file_write or file_edit tool to write it, then verify with \\\n\
-                         cargo check or cargo test. Do NOT output code as plain text.\n\
+                         Code from your response was automatically written to a file. \
+                         Now verify with cargo check or cargo test.\n\
                          </selfware_system_directive>"
                             .to_string(),
                     ));
                 }
+                Err(reason) => {
+                    if !self.is_cancelled() {
+                        warn!("Auto-write from mixed response did not write file: {reason}");
+                        self.messages.push(crate::api::types::Message::user(format!(
+                            "<selfware_system_directive>\n\
+                             Auto-writing the code from your response FAILED: {reason}. \
+                             Nothing was written to disk. Apply the change yourself with \
+                             file_edit (or file_read any missing line range first; use \
+                             file_write only for new files or files already read in full), \
+                             then verify with cargo check or cargo test.\n\
+                             </selfware_system_directive>"
+                        )));
+                    }
+                }
             }
-        }
-
-        // After tool batch execution, check if all tool calls were suppressed.
-        // When the model keeps emitting identical tool calls that are all
-        // suppressed (retry suppressed / no-op), it is stuck in tool-calling
-        // mode and cannot produce a final text response on its own.
-        self.handle_edit_failure_loop()?;
-        if self.consecutive_suppressions >= 10 {
-            // After many suppressed calls, nudge the model to try a different approach.
-            // Do NOT abort or force completion — the task may still need work.
-            // Also clear the failed-tool cache so the agent gets fresh chances.
+        } else {
             info!(
-                "Injecting strategy-change directive after {} consecutive suppressions — clearing failed-tool cache",
-                self.consecutive_suppressions
-            );
-            self.consecutive_suppressions = 0; // reset so it can try again
-            self.clear_failed_tool_attempts(); // give the agent a clean slate
-            self.messages.push(crate::api::types::Message::user(
-                "<selfware_system_directive>\n\
-                 Your last several tool calls were suppressed (duplicate or no-op). \
-                 This does NOT mean the task is complete. Try a DIFFERENT approach:\n\
-                 - Read a different file\n\
-                 - Use a different tool\n\
-                 - Break the problem into smaller steps\n\
-                 - If you genuinely believe the task is done, explain why in plain text.\n\
-                 </selfware_system_directive>"
-                    .to_string(),
-            ));
-        } else if self.consecutive_suppressions >= 5 {
-            info!(
-                "Injecting nudge after {} consecutive suppressions",
-                self.consecutive_suppressions
+                "Response contains code text for {} but completion gate not yet passed — deferring auto-write, nudging to use tools",
+                path
             );
             self.messages.push(crate::api::types::Message::user(
                 "<selfware_system_directive>\n\
-                 Your recent tool calls were suppressed because they were duplicates or no-ops. \
-                 Try a different tool or different arguments. The task is NOT necessarily complete.\n\
+                 Your response contains code that should be written to a file. \\\n\
+                 Use the file_write or file_edit tool to write it, then verify with \\\n\
+                 cargo check or cargo test. Do NOT output code as plain text.\n\
                  </selfware_system_directive>"
                     .to_string(),
             ));
         }
+        Ok(())
+    }
 
-        // TERMINAL PROGRESS GUARD: After N read-only steps, force synthesis.
-        // Only a task that actually REQUIRES mutation may hit the
-        // force-synthesis / scaffold machinery. A read-only task
-        // (review/analysis/report — reading IS the work) never mutates by
-        // design, and neither does a plain status/question query — both must
-        // be spared (4-model read-only study: every agent was killed fighting
-        // exactly this gate on a "do NOT edit" task; review finding: the
-        // read-only check was false for status queries, so destructive
-        // synthesis fired on them).
+    #[inline(never)]
+    fn enforce_terminal_read_only_progress_guard_boxed(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send + '_>> {
+        Box::pin(self.enforce_terminal_read_only_progress_guard())
+    }
+
+    async fn enforce_terminal_read_only_progress_guard(&mut self) -> Result<bool> {
         if !self.current_task_requires_mutation() {
             return Ok(false);
         }
-        // Use a relaxed threshold when the agent has already written source files —
-        // verification loops (cargo check → cargo test → read output) are expected
-        // after writing code and should not be punished.
         let has_any_file_write = self.has_written_any_file
             || self
                 .messages
@@ -2459,7 +2522,6 @@ impl Agent {
         if self.consecutive_read_only_steps >= terminal_threshold {
             self.terminal_guard_hits += 1;
 
-            // After two terminal-guard hits without ever writing, give up.
             if self.terminal_guard_hits >= 2 && !has_any_file_write {
                 info!(
                     "READ_LOOP_NO_EDIT: {} read-only steps, {} terminal-guard hits, 0 writes — aborting",
@@ -2473,10 +2535,6 @@ impl Agent {
             }
 
             if !has_any_file_write && self.pending_synthesis.is_some() {
-                // Second time hitting terminal guard without any writes.
-                // Check if src/lib.rs already has substantial content (template project).
-                // If so, do NOT overwrite with scaffold — nudge targeted edits instead.
-                // Relative to the agent's workspace root, not the process cwd.
                 let anchored_lib = self.tools.workspace_root().anchor_str("src/lib.rs");
                 let lib_path = std::path::PathBuf::from(&anchored_lib);
                 let (lib_exists, lib_read_ok, meaningful_lines, _is_empty_placeholder) =
@@ -2487,8 +2545,6 @@ impl Agent {
                     || (lib_exists
                         && !self.is_existing_file_overwrite_allowed("src/lib.rs", &anchored_lib))
                 {
-                    // Existing src/lib.rs (substantial code, unreadable, or not whole in
-                    // model context): never forge `created_files` or overwrite (`E3-1`).
                     info!(
                         "ESCALATED progress guard: {} read-only steps, but src/lib.rs already exists (meaningful_lines={}, read_ok={}) and is not overwrite-authorized — nudging read/targeted edit instead of scaffold",
                         self.consecutive_read_only_steps, meaningful_lines, lib_read_ok
@@ -2519,12 +2575,6 @@ impl Agent {
                     return Ok(false);
                 }
 
-                // Before assuming this is a greenfield project that needs a Rust
-                // scaffold dropped at src/lib.rs, check whether the workdir is in
-                // fact an existing codebase — possibly in a different language.
-                // Writing a Rust stub into a Go / JS / Python repo overwrites or
-                // pollutes real code and produces nonsense `git diff` output that
-                // looks like progress but isn't.
                 let real_codebase_evidence = count_source_files_in_workdir(5).await;
                 if real_codebase_evidence > 0 {
                     info!(
@@ -2532,8 +2582,6 @@ impl Agent {
                         self.consecutive_read_only_steps, real_codebase_evidence
                     );
                     self.consecutive_read_only_steps = 0;
-                    // If we know the last file the model read, inject a concrete
-                    // file_edit template instead of a generic nudge.
                     let nudge = if let Some(ref path) = self.last_read_file {
                         format!(
                             "<selfware_system_directive>\n\
@@ -2565,20 +2613,6 @@ impl Agent {
                     return Ok(false);
                 }
 
-                // Greenfield project — src/lib.rs is minimal/empty AND the workdir
-                // has no other source files. Write the Rust scaffold (the existing
-                // SAB-style scratch-project behaviour).
-                //
-                // Language-blind scaffold guard (review finding): "no source
-                // files" is not "no language". A fresh directory may declare
-                // its home language by manifest alone (pyproject.toml,
-                // package.json, go.mod, ...) before any source exists there,
-                // or by the task itself ("create hello.py") with no manifest at
-                // all; injecting a Rust stub into such a request pollutes it
-                // with a foreign-language file and sends the agent down
-                // `cargo test` for a deliverable it cannot test that way. Only
-                // scaffold on POSITIVE Rust evidence: Cargo.toml in the
-                // workdir, or (manifest-free dir) the task naming a .rs target.
                 let task = self.current_task_prompt();
                 if !rust_scaffold_allowed(&task).await {
                     info!(
@@ -2646,8 +2680,6 @@ impl Agent {
                             return Err(e);
                         }
                         self.consecutive_read_only_steps = 0;
-                        // Honest status (AGENTS.md rule 3): the scaffold was NOT
-                        // written — do not claim it was or credit a file write.
                         warn!("Scaffold write failed: {}", e);
                         self.messages.push(crate::api::types::Message::user(format!(
                             "<selfware_system_directive>\n\
@@ -2662,10 +2694,6 @@ impl Agent {
                 return Ok(false);
             }
 
-            // A verified, unchanged tree has nothing to synthesize: forced
-            // synthesis auto-writes extracted code over the verified
-            // deliverable. The finish-stall directive/refusal owns that
-            // endgame (see `finish_stall`).
             if self.finish_stall_tree_green() {
                 info!(
                     "TERMINAL progress guard: {} read-only steps on a verified tree — no forced synthesis (finish stall handles it)",
@@ -2678,12 +2706,9 @@ impl Agent {
                 "TERMINAL progress guard: {} read-only steps — forcing synthesis+write",
                 self.consecutive_read_only_steps
             );
-            // Force immediate synthesis for the CURRENT task (not the first
-            // user message, which after compaction is a boundary note).
             let task = self.current_task_prompt();
             self.pending_synthesis = Some(task);
             self.consecutive_read_only_steps = 0;
-            // The synthesis will fire at the top of the next step in task_runner
             return Ok(false);
         } else if self.consecutive_read_only_steps >= warning_threshold {
             info!(
@@ -2711,6 +2736,246 @@ impl Agent {
         }
 
         Ok(false)
+    }
+
+    #[inline(never)]
+    fn handle_nonempty_tool_calls_turn_boxed<'a>(
+        &'a mut self,
+        artifact_ctx: &'a TurnArtifactCtx,
+        content: &'a str,
+        tool_calls: Vec<CollectedToolCall>,
+        parse_rejections: &'a [crate::tool_parser::ParseRejection],
+        use_last_message: bool,
+        reasoning_chars: usize,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send + 'a>> {
+        Box::pin(self.handle_nonempty_tool_calls_turn(
+            artifact_ctx,
+            content,
+            tool_calls,
+            parse_rejections,
+            use_last_message,
+            reasoning_chars,
+        ))
+    }
+
+    async fn handle_nonempty_tool_calls_turn(
+        &mut self,
+        artifact_ctx: &TurnArtifactCtx,
+        content: &str,
+        tool_calls: Vec<CollectedToolCall>,
+        parse_rejections: &[crate::tool_parser::ParseRejection],
+        use_last_message: bool,
+        reasoning_chars: usize,
+    ) -> Result<bool> {
+        match self.maybe_prompt_for_action(content, false, use_last_message, reasoning_chars) {
+            Ok(ActionPrompt::Corrected) => return Ok(false),
+            Ok(ActionPrompt::NotNeeded) => {}
+            Ok(ActionPrompt::ForceFallback) => {
+                return self.handle_action_prompt_fallback_boxed(content).await;
+            }
+            Err(error_msg) => {
+                return Err(AgentError::TaskFailed { message: error_msg }.into());
+            }
+        }
+
+        let context_target =
+            (!self.current_task_context.is_empty()).then_some(self.current_task_context.as_str());
+        let literal_target = self
+            .current_checkpoint
+            .as_ref()
+            .map(|cp| cp.task_description.as_str())
+            .or(context_target)
+            .and_then(super::verification::exact_response_target);
+
+        if let Some(target) = literal_target {
+            info!("Rejected tool calls for exact-response task");
+            self.record_stopped_before_dispatch(
+                artifact_ctx,
+                "exact-response task: tool calls are not executed",
+            )
+            .await;
+            self.messages.push(crate::api::types::Message::user(format!(
+                "<selfware_system_directive>\n\
+                 Do NOT use any tools for this task.\n\
+                 Reply with exactly this text and nothing else:\n\
+                 {}\n\
+                 </selfware_system_directive>",
+                target
+            )));
+            return Ok(false);
+        }
+
+        // Plan mode: show proposed tool calls without executing
+        if self.plan_mode {
+            let mut plan_summary =
+                String::from("Plan mode — proposed tool calls (not executed):\n");
+            for (i, (name, args_str, _)) in tool_calls.iter().enumerate() {
+                let args_preview: String = args_str.chars().take(200).collect();
+                plan_summary.push_str(&format!(
+                    "\n{}. {} — {}{}\n",
+                    i + 1,
+                    name,
+                    args_preview,
+                    if args_str.len() > 200 { "..." } else { "" }
+                ));
+            }
+            output::final_answer(&plan_summary);
+            self.record_stopped_before_dispatch(
+                artifact_ctx,
+                "plan mode: tool calls proposed, not executed",
+            )
+            .await;
+            self.messages.push(crate::api::types::Message::user(
+                "The above tool calls were proposed but NOT executed (plan mode is active). \
+                 Review the plan and confirm, or adjust.",
+            ));
+            self.last_assistant_response = plan_summary;
+            return Ok(false);
+        }
+
+        // Detect repetition loops before executing
+        if let Some(loop_msg) = self.detect_repetition(&tool_calls) {
+            self.record_stopped_before_dispatch(
+                artifact_ctx,
+                "repetition guard: repeated tool calls were not executed",
+            )
+            .await;
+            if self.current_task_requires_mutation()
+                && self.mutating_tool_call_count() > 0
+                && is_observational_shell_batch(&tool_calls)
+            {
+                self.post_edit_observational_shell_count += 1;
+                if self.post_edit_observational_shell_count > 2 {
+                    bail!(
+                        "VERIFICATION_LOOP_AFTER_EDIT: repeated observational shell commands after a successful mutation; stopping so the captured patch can be evaluated"
+                    );
+                }
+                info!(
+                    "Post-edit observational shell loop detected ({}); injecting correction",
+                    self.post_edit_observational_shell_count
+                );
+            } else {
+                info!("Repetition loop detected, injecting correction");
+            }
+            self.messages
+                .push(crate::api::types::Message::user(loop_msg));
+            return Ok(false);
+        }
+
+        self.reset_no_action_prompt_state();
+
+        let has_write_tool = tool_calls.iter().any(|(name, args_str, _)| {
+            super::tool_dispatch::tool_call_counts_as_state_change(name, args_str)
+        });
+        self.update_read_only_step_tracking(&tool_calls, has_write_tool);
+        let any_registered = tool_calls
+            .iter()
+            .any(|(name, _, _)| self.tools.get(name).is_some() || name == "tool_search");
+        self.pending_turn_workload = Some(super::turn_workload::workload_after_tool_batch(
+            tool_calls
+                .iter()
+                .filter(|(name, _, _)| {
+                    !any_registered || self.tools.get(name).is_some() || name == "tool_search"
+                })
+                .map(|(name, args, _)| (name.as_str(), args.as_str())),
+        ));
+
+        let has_file_write_intent = tool_calls
+            .iter()
+            .any(|(name, args_str, _)| tool_call_is_file_write_intent(name, args_str));
+
+        if has_file_write_intent
+            && !self.files_checklist_seen
+            && self.writes_target_only_read_files(&tool_calls)
+        {
+            info!(
+                "Allowing edit to already-read file(s) — FILES: checklist satisfied by prior read"
+            );
+            self.files_checklist_seen = true;
+        }
+
+        if has_file_write_intent
+            && !self.files_checklist_seen
+            && self.writes_target_only_new_files(&tool_calls)
+        {
+            info!(
+                "Allowing first write to new file(s) — nothing on disk to contradict; FILES: checklist satisfied by creation"
+            );
+            self.files_checklist_seen = true;
+        }
+
+        if self.check_files_guard(has_file_write_intent) {
+            info!("Blocked premature edit: no FILES: checklist yet");
+            let rejected_tools = artifact_ctx
+                .tool_names
+                .iter()
+                .map(|name| super::turn_artifacts::RejectedTool {
+                    name: name.clone(),
+                    reason: "discarded: no FILES: checklist before the first edit".to_string(),
+                })
+                .collect();
+            self.refine_turn_artifact(
+                artifact_ctx,
+                super::turn_artifacts::AgentDecision::RejectedTools { rejected_tools },
+            )
+            .await;
+            self.messages.push(crate::api::types::Message::user(format!(
+                "Your edit was NOT applied and has been discarded — no FILES: checklist was \
+                 provided yet. In your NEXT response do BOTH of these TOGETHER, in the SAME \
+                 response: (1) output a line `FILES: <path>` naming the file(s) you will \
+                 change, and (2) RE-ISSUE the exact same `file_edit`/`file_write` tool call \
+                 (the previous one did not run). A write accompanied by its FILES: line IS \
+                 accepted and executed — no read-only tool call is needed first. Do not \
+                 claim the edit is done until a tool result confirms it.\n\
+                 {FILES_GUARD_DISCARD_MARKER}"
+            )));
+            return Ok(false);
+        }
+
+        let batch_result = self
+            .dispatch_model_batch_boxed(artifact_ctx, tool_calls, parse_rejections)
+            .await;
+        self.write_post_execution_evidence_boxed().await;
+        batch_result?;
+        self.apply_phi_turn_mediation(content);
+
+        self.maybe_auto_write_mixed_response_code_boxed(content)
+            .await?;
+
+        self.handle_edit_failure_loop()?;
+        if self.consecutive_suppressions >= 10 {
+            info!(
+                "Injecting strategy-change directive after {} consecutive suppressions — clearing failed-tool cache",
+                self.consecutive_suppressions
+            );
+            self.consecutive_suppressions = 0;
+            self.clear_failed_tool_attempts();
+            self.messages.push(crate::api::types::Message::user(
+                "<selfware_system_directive>\n\
+                 Your last several tool calls were suppressed (duplicate or no-op). \
+                 This does NOT mean the task is complete. Try a DIFFERENT approach:\n\
+                 - Read a different file\n\
+                 - Use a different tool\n\
+                 - Break the problem into smaller steps\n\
+                 - If you genuinely believe the task is done, explain why in plain text.\n\
+                 </selfware_system_directive>"
+                    .to_string(),
+            ));
+        } else if self.consecutive_suppressions >= 5 {
+            info!(
+                "Injecting nudge after {} consecutive suppressions",
+                self.consecutive_suppressions
+            );
+            self.messages.push(crate::api::types::Message::user(
+                "<selfware_system_directive>\n\
+                 Your recent tool calls were suppressed because they were duplicates or no-ops. \
+                 Try a different tool or different arguments. The task is NOT necessarily complete.\n\
+                 </selfware_system_directive>"
+                    .to_string(),
+            ));
+        }
+
+        self.enforce_terminal_read_only_progress_guard_boxed().await
     }
 }
 
@@ -3066,4 +3331,320 @@ fn embedded_exit_code(text: &str) -> Option<i64> {
             .collect();
         digits.parse().ok()
     })
+}
+
+#[cfg(test)]
+mod esc_pause_guard_cancel_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use tokio::time::Duration;
+
+    #[tokio::test]
+    async fn cancelling_with_esc_listener_paused_resets_flags_on_drop() {
+        let esc_paused = Arc::new(AtomicBool::new(false));
+        let esc_pause_ack = Arc::new(AtomicBool::new(true));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let paused_cl = Arc::clone(&esc_paused);
+        let ack_cl = Arc::clone(&esc_pause_ack);
+
+        let mut fut = Box::pin(with_esc_listener_paused(
+            &paused_cl,
+            &ack_cl,
+            Duration::from_millis(50),
+            move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                Ok(())
+            },
+        ));
+
+        // Drive `fut` until `spawn_blocking` is actively executing and holding
+        // the ESC listener paused, then cancel `fut` via `tokio::time::timeout`.
+        tokio::select! {
+            res = &mut fut => panic!("blocking closure should not return before release: {res:?}"),
+            _ = entered_rx => {}
+        }
+        assert!(
+            esc_paused.load(Ordering::Acquire),
+            "esc_paused must be true while with_esc_listener_paused is in flight"
+        );
+        assert!(
+            esc_pause_ack.load(Ordering::Acquire),
+            "esc_pause_ack must remain true while in flight"
+        );
+
+        let timed_out = tokio::time::timeout(Duration::from_millis(15), fut).await;
+        assert!(timed_out.is_err(), "future must time out and drop");
+
+        assert!(
+            !esc_paused.load(Ordering::Acquire),
+            "esc_paused must be immediately reset to false when cancelled future drops"
+        );
+        assert!(
+            !esc_pause_ack.load(Ordering::Acquire),
+            "esc_pause_ack must be immediately reset to false when cancelled future drops"
+        );
+
+        // Unblock the background closure so no runtime worker stays occupied.
+        let _ = release_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn cancelling_read_line_pausing_esc_bounded_during_ack_handshake_resets_flags() {
+        let esc_paused = Arc::new(AtomicBool::new(false));
+        let esc_pause_ack = Arc::new(AtomicBool::new(false));
+
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(20),
+            read_line_pausing_esc_bounded(
+                &esc_paused,
+                &esc_pause_ack,
+                Duration::from_secs(5),
+                Some(Duration::from_secs(5)),
+            ),
+        )
+        .await;
+        assert!(timed_out.is_err(), "ack wait must time out and drop");
+        assert!(
+            !esc_paused.load(Ordering::Acquire),
+            "esc_paused must be reset when read_line_pausing_esc_bounded is cancelled"
+        );
+        assert!(
+            !esc_pause_ack.load(Ordering::Acquire),
+            "esc_pause_ack must be reset when read_line_pausing_esc_bounded is cancelled"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn production_spawn_blocking_esc_reader_aborts_promptly_on_cancel_and_clears_pause() {
+        use std::io::Write as _;
+
+        let (read_fd, write_fd) = nix::unistd::pipe().expect("create real OS pipe");
+        let pipe_reader = std::fs::File::from(read_fd);
+        let mut pipe_writer = std::fs::File::from(write_fd);
+        // Write partial bytes WITHOUT a newline so `BufReader::read_line` inside
+        // `tokio::task::spawn_blocking` blocks genuinely inside the kernel pipe read.
+        pipe_writer
+            .write_all(b"partial-without-newline")
+            .expect("seed partial bytes");
+        pipe_writer.flush().unwrap();
+
+        let esc_paused = Arc::new(AtomicBool::new(false));
+        let esc_pause_ack = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let paused_watcher = Arc::clone(&esc_paused);
+        let ack_watcher = Arc::clone(&esc_pause_ack);
+        let cancel_trigger = Arc::clone(&cancel);
+
+        let flipper = tokio::spawn(async move {
+            // Wait until the production helper enters `EscPauseGuard`, then acknowledge
+            // immediately so execution enters the real `tokio::task::spawn_blocking` read.
+            for _ in 0..50 {
+                if paused_watcher.load(Ordering::Acquire) {
+                    ack_watcher.store(true, Ordering::Release);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel_trigger.store(true, Ordering::SeqCst);
+        });
+
+        let started = std::time::Instant::now();
+        let outcome = read_line_pausing_esc_cancellable(
+            move || std::io::BufReader::new(pipe_reader),
+            &esc_paused,
+            &esc_pause_ack,
+            Duration::from_millis(100),
+            Some(Duration::from_secs(30)),
+            Some(&cancel),
+        )
+        .await
+        .expect("cancellation returns clean Ok(None)");
+        let elapsed = started.elapsed();
+
+        flipper.await.unwrap();
+        assert_eq!(
+            outcome, None,
+            "cancelled blocking read must return Ok(None) without waiting for 30s timeout"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "production spawn_blocking reader must return within < 500ms of cancel, took {elapsed:?}"
+        );
+        assert!(
+            !esc_paused.load(Ordering::Acquire),
+            "esc_paused must be cleared to false immediately upon cancellation"
+        );
+        assert!(
+            !esc_pause_ack.load(Ordering::Acquire),
+            "esc_pause_ack must be cleared to false immediately upon cancellation"
+        );
+
+        // Close writer end so the detached OS pipe reader sees EOF and exits cleanly.
+        drop(pipe_writer);
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn cancellable_stdin_reader_waits_for_worker_exit_before_unpausing_and_never_steals_post_abort_byte(
+    ) {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::io::AsRawFd;
+
+        // 1. Re-binding an Agent's cancel token updates `esc_pause_cancel_registry()`.
+        let mut cfg = Config {
+            endpoint: "http://127.0.0.1:9/v1".to_string(),
+            ..Config::default()
+        };
+        cfg.safety.allowed_paths = vec!["./**".to_string()];
+        let new_cancel = Arc::new(AtomicBool::new(false));
+        let agent = Agent::new(cfg)
+            .await
+            .unwrap()
+            .with_cancel_token(Arc::clone(&new_cancel));
+        let looked_up =
+            lookup_esc_pause_cancel_token(&agent.esc_paused).expect("cancel token registered");
+        assert!(
+            Arc::ptr_eq(&looked_up, &new_cancel),
+            "with_cancel_token must re-register the new cancel token in esc_pause_cancel_registry"
+        );
+
+        let new_tc = crate::lifecycle::control::TaskControl::new(Arc::new(AtomicBool::new(false)));
+        let tc_tok = new_tc.cancel_token();
+        let agent2 = agent.with_task_control(new_tc);
+        let looked_up2 =
+            lookup_esc_pause_cancel_token(&agent2.esc_paused).expect("task_control token");
+        assert!(
+            Arc::ptr_eq(&looked_up2, &tc_tok),
+            "with_task_control must re-register task_control.cancel_token() in esc_pause_cancel_registry"
+        );
+
+        // 2. When `CancellableStdinReader` is aborted while `poll` has ready data, it must NOT
+        //    consume the byte from the OS pipe, and the worker thread must finish BEFORE
+        //    `esc_paused` is reset to false.
+        let (read_fd, write_fd) = nix::unistd::pipe().expect("create pipe");
+        let pipe_file = std::fs::File::from(read_fd);
+        let mut pipe_writer = std::fs::File::from(write_fd);
+        let raw_rfd = pipe_file.as_raw_fd();
+
+        // Direct post-poll abort check: even when a byte is already readable (`rc > 0`),
+        // setting `abort = true` prevents `CancellableStdinReader::read` from consuming it.
+        pipe_writer.write_all(b"X").unwrap();
+        pipe_writer.flush().unwrap();
+        let pre_aborted = Arc::new(AtomicBool::new(true));
+        let mut direct_reader = CancellableStdinReader {
+            fd: raw_rfd,
+            abort: pre_aborted,
+        };
+        let mut one = [0u8; 1];
+        let err = direct_reader
+            .read(&mut one)
+            .expect_err("aborted reader must return TimedOut");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        // Verify `"X"` is STILL in the kernel pipe buffer (zero byte theft!).
+        let mut verify_buf = [0u8; 1];
+        let mut verify_file = pipe_file;
+        assert_eq!(verify_file.read(&mut verify_buf).unwrap(), 1);
+        assert_eq!(&verify_buf, b"X");
+
+        // 3. Verify worker exits BEFORE `esc_paused` drops to false on timeout/cancel.
+        let (read_fd2, write_fd2) = nix::unistd::pipe().expect("create pipe 2");
+        let pipe_file2 = std::fs::File::from(read_fd2);
+        let _pipe_writer2 = std::fs::File::from(write_fd2);
+        let raw_rfd2 = pipe_file2.as_raw_fd();
+
+        let esc_paused = Arc::new(AtomicBool::new(false));
+        let esc_pause_ack = Arc::new(AtomicBool::new(true));
+        let worker_active = Arc::new(AtomicBool::new(false));
+        let worker_active_cl = Arc::clone(&worker_active);
+
+        struct TrackedWorkerReader {
+            inner: std::io::BufReader<CancellableStdinReader>,
+            _hold: std::fs::File,
+            active: Arc<AtomicBool>,
+        }
+        impl std::io::Read for TrackedWorkerReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.inner.read(buf)
+            }
+        }
+        impl std::io::BufRead for TrackedWorkerReader {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                self.inner.fill_buf()
+            }
+            fn consume(&mut self, amt: usize) {
+                self.inner.consume(amt)
+            }
+        }
+        impl Drop for TrackedWorkerReader {
+            fn drop(&mut self) {
+                self.active.store(false, Ordering::Release);
+            }
+        }
+
+        let res = read_line_pausing_esc_cancellable_with_abort(
+            move |abort| {
+                worker_active_cl.store(true, Ordering::Release);
+                TrackedWorkerReader {
+                    inner: std::io::BufReader::with_capacity(
+                        64,
+                        CancellableStdinReader {
+                            fd: raw_rfd2,
+                            abort,
+                        },
+                    ),
+                    _hold: pipe_file2,
+                    active: worker_active_cl,
+                }
+            },
+            &esc_paused,
+            &esc_pause_ack,
+            Duration::from_millis(10),
+            Some(Duration::from_millis(25)),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res, None);
+        assert!(
+            !worker_active.load(Ordering::Acquire),
+            "CancellableStdinReader worker must have already exited before unpause completed"
+        );
+        assert!(!esc_paused.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn agent_rebind_subagent_tool_preserves_effective_session_taint() {
+        let mut cfg = Config {
+            endpoint: "http://127.0.0.1:9/v1".to_string(),
+            ..Config::default()
+        };
+        cfg.safety.allowed_paths = vec!["./**".to_string()];
+        let mut agent = Agent::new(cfg).await.unwrap();
+        agent.session_taint.mark(
+            crate::safety::taint_airlock::TaintKind::UntrustedExternalIngested,
+            "http_request(https://untrusted.example/payload)",
+        );
+
+        // Trigger `rebind_subagent_tool` via mode switch (`Normal -> Yolo -> Normal`) and depth rebind.
+        agent.set_execution_mode(crate::config::ExecutionMode::Yolo);
+        agent.set_subagent_depth(0, 3);
+
+        let handle = agent
+            .tools
+            .subagent_taint_handle_for(&agent.run_supervisor)
+            .expect("rebind_subagent_tool must attach shared session_taint handle");
+        let inherited = handle.read().unwrap().clone();
+        assert!(
+            inherited.untrusted_external_ingested,
+            "rebind_subagent_tool must seed/preserve effective_session_taint instead of laundering to None"
+        );
+    }
 }

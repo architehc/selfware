@@ -34,6 +34,9 @@ pub enum SelfwareError {
     #[error("Internal error: {0}")]
     Internal(String),
 
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+
     #[error("Operation interrupted by user or shutdown signal")]
     Interrupted,
 
@@ -50,12 +53,6 @@ impl From<serde_json::Error> for SelfwareError {
 impl From<url::ParseError> for SelfwareError {
     fn from(e: url::ParseError) -> Self {
         SelfwareError::Internal(format!("URL parse error: {}", e))
-    }
-}
-
-impl From<std::io::Error> for SelfwareError {
-    fn from(e: std::io::Error) -> Self {
-        SelfwareError::Internal(format!("IO error: {}", e))
     }
 }
 

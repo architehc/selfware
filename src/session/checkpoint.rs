@@ -843,7 +843,20 @@ pub fn endpoint_identity(endpoint: &str) -> String {
 impl TaskCheckpoint {
     fn touch(&mut self) {
         self.version = self.version.saturating_add(1);
-        self.updated_at = Utc::now();
+        let now = Utc::now();
+        self.updated_at = if now > self.updated_at {
+            now
+        } else {
+            self.updated_at + chrono::Duration::nanoseconds(1)
+        };
+    }
+
+    /// Clear `session_taint` upon a genuine interactive foreground user command
+    /// and advance checkpoint generation (`version`) + monotonic `updated_at` so
+    /// no older/equal delta can ever replay or resurrect pre-clear taint (`P0 #2a`).
+    pub fn declassify_session_taint_by_interactive_user(&mut self) {
+        self.session_taint.declassify_by_interactive_user();
+        self.touch();
     }
 
     /// Computes a differential payload to reduce disk IO during saves
@@ -1338,6 +1351,7 @@ pub struct CheckpointManager {
 struct DiskStamp {
     base: (u64, Option<std::time::SystemTime>),
     delta: Option<(u64, Option<std::time::SystemTime>)>,
+    delta_bak: Option<(u64, Option<std::time::SystemTime>)>,
 }
 
 /// See [`CheckpointManager::last_persisted`].
@@ -1568,7 +1582,7 @@ impl Drop for FileLock {
 /// in a preserve/install crash window.
 ///
 /// This is the shared form of the fallback convention established in
-/// [`CheckpointManager::save_full_checkpoint`]; chat saves and undo
+/// [`CheckpointManager::save_final`]; chat saves and undo
 /// restores use it so they survive Windows' rename restriction.
 pub(crate) fn replace_atomically(
     src: &std::path::Path,
@@ -1580,6 +1594,66 @@ pub(crate) fn replace_atomically(
     }
     #[cfg(not(windows))]
     replace_atomically_direct_with(src, dst, |s, d| std::fs::rename(s, d))
+}
+
+/// Atomically rotate `src` -> `dst` (both regular files in the same directory)
+/// WITHOUT deleting `src` on failure. Unlike [`replace_atomically`], which treats
+/// `src` as a disposable `.tmp` file and unlinks it on error, delta-log rotation
+/// in transactional `save_final` MUST preserve `src` untouched if rotation fails.
+fn rotate_regular_file_preserving_source(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        return replace_atomically_windows(src, dst);
+    }
+    #[cfg(not(windows))]
+    {
+        regular_file_source(src)?;
+        let _ = regular_file_destination(dst)?;
+        std::fs::rename(src, dst)
+    }
+}
+
+/// Roll back a rotated `.delta.jsonl.bak` -> `.delta.jsonl` without ever
+/// deleting `delta_bak_path` or clobbering an unexpected existing `delta_path`.
+fn rollback_rotated_delta(
+    delta_bak_path: &std::path::Path,
+    delta_path: &std::path::Path,
+) -> std::io::Result<()> {
+    regular_file_source(delta_bak_path)?;
+    match fs::symlink_metadata(delta_path) {
+        Ok(metadata) if metadata.file_type().is_file() => Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "refusing to clobber existing delta log {:?} while rolling back {:?}",
+                delta_path, delta_bak_path
+            ),
+        )),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to replace non-regular delta rollback target {:?}",
+                delta_path
+            ),
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::rename(delta_bak_path, delta_path)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn sync_parent_dir_best_effort(path: &std::path::Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = fs::OpenOptions::new().read(true).open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Validate both paths and attempt exactly one atomic rename. Unix production
@@ -1841,9 +1915,17 @@ fn regular_file_destination(dst: &std::path::Path) -> std::io::Result<bool> {
     }
 }
 
-/// Parse one line of a delta log (new envelope format, falling back to a
-/// legacy bare delta), verifying envelope integrity.
-fn parse_delta_line(line: &str, path: &std::path::Path, line_no: usize) -> Result<CheckpointDelta> {
+#[derive(Debug, Clone)]
+struct ParsedDeltaRecord {
+    delta: CheckpointDelta,
+    session_taint: Option<crate::safety::taint_airlock::SessionTaintState>,
+}
+
+fn parse_delta_record(
+    line: &str,
+    path: &std::path::Path,
+    line_no: usize,
+) -> Result<ParsedDeltaRecord> {
     if let Ok(envelope) = serde_json::from_str::<CheckpointEnvelope>(line) {
         envelope.verify().with_context(|| {
             format!(
@@ -1851,39 +1933,89 @@ fn parse_delta_line(line: &str, path: &std::path::Path, line_no: usize) -> Resul
                 path, line_no
             )
         })?;
-        serde_json::from_value::<CheckpointDelta>(envelope.payload).with_context(|| {
-            format!(
-                "Failed to deserialize checkpoint delta from {:?} line {}",
-                path, line_no
-            )
+        let session_taint = envelope
+            .payload
+            .get("session_taint")
+            .filter(|v| !v.is_null())
+            .map(|v| serde_json::from_value(v.clone()))
+            .transpose()
+            .with_context(|| {
+                format!(
+                    "Failed to deserialize checkpoint delta session_taint from {:?} line {}",
+                    path, line_no
+                )
+            })?;
+        let delta =
+            serde_json::from_value::<CheckpointDelta>(envelope.payload).with_context(|| {
+                format!(
+                    "Failed to deserialize checkpoint delta from {:?} line {}",
+                    path, line_no
+                )
+            })?;
+        Ok(ParsedDeltaRecord {
+            delta,
+            session_taint,
         })
     } else {
-        serde_json::from_str::<CheckpointDelta>(line).with_context(|| {
+        let raw_value: serde_json::Value = serde_json::from_str(line).with_context(|| {
             format!(
                 "Failed to deserialize legacy checkpoint delta from {:?} line {}",
                 path, line_no
             )
+        })?;
+        let session_taint = raw_value
+            .get("session_taint")
+            .filter(|v| !v.is_null())
+            .map(|v| serde_json::from_value(v.clone()))
+            .transpose()
+            .with_context(|| {
+                format!(
+                    "Failed to deserialize legacy checkpoint delta session_taint from {:?} line {}",
+                    path, line_no
+                )
+            })?;
+        let delta = serde_json::from_value::<CheckpointDelta>(raw_value).with_context(|| {
+            format!(
+                "Failed to deserialize legacy checkpoint delta from {:?} line {}",
+                path, line_no
+            )
+        })?;
+        Ok(ParsedDeltaRecord {
+            delta,
+            session_taint,
         })
     }
 }
 
-fn ensure_delta_log_identity(path: &std::path::Path, requested_task_id: &str) -> Result<()> {
-    let content = read_regular_checkpoint_file(path, "checkpoint delta log")?;
-    for (index, line) in content.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let delta = parse_delta_line(line, path, index + 1)?;
-        if delta.task_id != requested_task_id {
-            bail!(
-                "checkpoint delta path {:?} holds task '{}', not requested task '{}'",
-                path,
-                delta.task_id,
-                requested_task_id
-            );
-        }
+/// Parse one line of a delta log (new envelope format, falling back to a
+/// legacy bare delta), verifying envelope integrity.
+fn parse_delta_line(line: &str, path: &std::path::Path, line_no: usize) -> Result<CheckpointDelta> {
+    parse_delta_record(line, path, line_no).map(|r| r.delta)
+}
+
+#[derive(Debug)]
+struct InspectedDeltaBackup {
+    valid_records: Vec<(usize, String, ParsedDeltaRecord)>,
+    parse_errors: Vec<(usize, anyhow::Error)>,
+}
+
+impl InspectedDeltaBackup {
+    /// True iff `.delta.jsonl.bak` is proven superseded by `primary_version`
+    /// (empty/whitespace-only, or every non-empty line parses cleanly for this
+    /// task and has `target_version <= primary_version`).
+    fn is_proven_superseded_by(&self, primary_version: u32) -> bool {
+        self.parse_errors.is_empty()
+            && self
+                .valid_records
+                .iter()
+                .all(|(_, _, rec)| rec.delta.target_version <= primary_version)
     }
-    Ok(())
+
+    fn has_newer_records_than(&self, primary_version: u32) -> bool {
+        self.valid_records
+            .iter()
+            .any(|(_, _, rec)| rec.delta.target_version > primary_version)
+    }
 }
 
 fn ensure_regular_checkpoint_file(path: &std::path::Path, label: &str) -> Result<()> {
@@ -2132,18 +2264,28 @@ impl CheckpointManager {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(_) => return None,
         };
+        let delta_bak = match fs::symlink_metadata(self.checkpoint_delta_backup_path(task_id).ok()?)
+        {
+            Ok(meta) if meta.file_type().is_file() => Some((meta.len(), meta.modified().ok())),
+            Ok(_) => return None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return None,
+        };
         Some(DiskStamp {
             base: (base.len(), base.modified().ok()),
             delta,
+            delta_bak,
         })
     }
 
     /// Remember `checkpoint` as the state now on disk (called right after a
-    /// successful write, under the task lock). A stat failure forgets the
-    /// cache instead, so the next save takes the full load path.
+    /// successful write, under the task lock). A stat failure or any lingering
+    /// `.delta.jsonl.bak` forgets the cache instead, so the next save takes the
+    /// full load + `apply_deltas` path.
     fn remember_persisted(&self, checkpoint: &TaskCheckpoint) {
         let entry = self
             .disk_stamp(&checkpoint.task_id)
+            .filter(|stamp| stamp.delta_bak.is_none())
             .map(|stamp| PersistedBase {
                 checkpoint: checkpoint.clone(),
                 stamp,
@@ -2202,6 +2344,15 @@ impl CheckpointManager {
         let path = self
             .checkpoints_dir
             .join(format!("{}.delta.jsonl", safe_id));
+        self.verify_path_in_dir(&path)?;
+        Ok(path)
+    }
+
+    fn checkpoint_delta_backup_path(&self, task_id: &str) -> Result<PathBuf> {
+        let safe_id = sanitize_task_id(task_id)?;
+        let path = self
+            .checkpoints_dir
+            .join(format!("{}.delta.jsonl.bak", safe_id));
         self.verify_path_in_dir(&path)?;
         Ok(path)
     }
@@ -2297,8 +2448,7 @@ impl CheckpointManager {
                         "Failed to hydrate checkpoint with deltas before save ({}). Falling back to full save.",
                         e
                     );
-                    self.save_full_checkpoint(checkpoint)?;
-                    self.clear_delta_log(&checkpoint.task_id)?;
+                    self.save_full_and_clear_deltas_transactional(checkpoint, false)?;
                     self.remember_persisted(checkpoint);
                     self.prune_old_checkpoints();
                     return Ok(());
@@ -2309,8 +2459,9 @@ impl CheckpointManager {
                         match self.append_delta(&checkpoint.task_id, &delta) {
                             Ok(()) => {
                                 if self.should_compact_deltas(&checkpoint.task_id)? {
-                                    self.save_full_checkpoint(checkpoint)?;
-                                    self.clear_delta_log(&checkpoint.task_id)?;
+                                    self.save_full_and_clear_deltas_transactional(
+                                        checkpoint, false,
+                                    )?;
                                 }
                                 self.remember_persisted(checkpoint);
                                 self.prune_old_checkpoints();
@@ -2329,8 +2480,7 @@ impl CheckpointManager {
         }
 
         // Fallback to full checkpoint write when no efficient delta exists.
-        self.save_full_checkpoint(checkpoint)?;
-        self.clear_delta_log(&checkpoint.task_id)?;
+        self.save_full_and_clear_deltas_transactional(checkpoint, false)?;
         self.remember_persisted(checkpoint);
         self.prune_old_checkpoints();
         Ok(())
@@ -2356,8 +2506,13 @@ impl CheckpointManager {
         let Some(cached) = guard.as_mut() else {
             return Ok(false);
         };
+        let current_stamp = self.disk_stamp(&checkpoint.task_id);
         if cached.checkpoint.task_id != checkpoint.task_id
-            || self.disk_stamp(&checkpoint.task_id).as_ref() != Some(&cached.stamp)
+            || cached.stamp.delta_bak.is_some()
+            || current_stamp
+                .as_ref()
+                .is_none_or(|stamp| stamp.delta_bak.is_some())
+            || current_stamp.as_ref() != Some(&cached.stamp)
         {
             *guard = None;
             return Ok(false);
@@ -2379,48 +2534,611 @@ impl CheckpointManager {
         self.append_delta(&checkpoint.task_id, &delta)?;
         if self.should_compact_deltas(&checkpoint.task_id)? {
             drop(guard);
-            self.save_full_checkpoint(checkpoint)?;
-            self.clear_delta_log(&checkpoint.task_id)?;
+            self.save_full_and_clear_deltas_transactional(checkpoint, false)?;
             self.remember_persisted(checkpoint);
             self.prune_old_checkpoints();
             return Ok(true);
         }
         cached.checkpoint.apply_delta(&delta)?;
         match self.disk_stamp(&checkpoint.task_id) {
-            Some(stamp) => cached.stamp = stamp,
-            None => *guard = None,
+            Some(stamp) if stamp.delta_bak.is_none() => cached.stamp = stamp,
+            _ => *guard = None,
         }
         Ok(true)
     }
 
     /// Persist a terminal checkpoint as a FULL write (not a delta) and clear the
-    /// delta log, so the base checkpoint file itself reflects the final
-    /// status/step. Used at task finalization — a delta save would leave the
-    /// base frozen at in_progress/step 1 for anything that reads the base file.
+    /// delta log transactionally under `FileLock` (`P0 #2a`), so the base
+    /// checkpoint file and delta log never diverge on disk.
     pub fn save_final(&self, checkpoint: &TaskCheckpoint) -> Result<()> {
         let path = self.checkpoint_path(&checkpoint.task_id)?;
         let _lock = FileLock::acquire(&path)?;
-        match fs::symlink_metadata(&path) {
+        self.save_full_and_clear_deltas_transactional(checkpoint, true)?;
+        self.remember_persisted(checkpoint);
+        self.prune_old_checkpoints();
+        Ok(())
+    }
+
+    fn save_full_and_clear_deltas_transactional(
+        &self,
+        checkpoint: &TaskCheckpoint,
+        validate_existing_primary: bool,
+    ) -> Result<()> {
+        self.save_full_and_clear_deltas_transactional_with(
+            checkpoint,
+            validate_existing_primary,
+            rotate_regular_file_preserving_source,
+            replace_atomically,
+        )
+    }
+
+    fn save_full_and_clear_deltas_transactional_with<FRotate, FPublish>(
+        &self,
+        checkpoint: &TaskCheckpoint,
+        validate_existing_primary: bool,
+        mut rotate_delta: FRotate,
+        mut publish_primary: FPublish,
+    ) -> Result<()>
+    where
+        FRotate: FnMut(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+        FPublish: FnMut(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+    {
+        let path = self.checkpoint_path(&checkpoint.task_id)?;
+        let _lock = FileLock::acquire(&path)?;
+        let primary_bak_path = path.with_extension("json.bak");
+        let delta_path = self.checkpoint_delta_path(&checkpoint.task_id)?;
+        let delta_bak_path = self.checkpoint_delta_backup_path(&checkpoint.task_id)?;
+
+        // Step 1: Validate existing primary checkpoint, `.json.bak`, `.delta.jsonl`, and
+        // `.delta.jsonl.bak` BEFORE mutating anything on disk.
+        let (primary_existed, existing_primary_is_valid) = match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.file_type().is_file() => {
-                let existing = self.try_load_from_path(&path).with_context(|| {
-                    format!(
-                        "refusing to overwrite unreadable existing checkpoint {:?}",
-                        path
-                    )
-                })?;
-                ensure_checkpoint_identity(&existing, &checkpoint.task_id, &path)?;
+                match self.try_load_from_path(&path) {
+                    Ok(existing) => {
+                        ensure_checkpoint_identity(&existing, &checkpoint.task_id, &path)?;
+                        (true, true)
+                    }
+                    Err(err) => {
+                        if validate_existing_primary {
+                            return Err(err).with_context(|| {
+                                format!(
+                                    "refusing to overwrite unreadable existing checkpoint {:?}",
+                                    path
+                                )
+                            });
+                        }
+                        tracing::warn!(
+                        "Existing primary checkpoint {:?} is unreadable ({}); skipping backup staging so any healthy {:?} is preserved",
+                        path,
+                        err,
+                        primary_bak_path
+                    );
+                        (true, false)
+                    }
+                }
             }
             Ok(_) => bail!(
                 "refusing checkpoint that is a symlink or non-regular file: {:?}",
                 path
             ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (false, false),
             Err(error) => return Err(error).context("Failed to inspect existing checkpoint"),
+        };
+
+        regular_file_destination(&primary_bak_path).with_context(|| {
+            format!(
+                "Refusing to replace non-regular checkpoint backup {:?}",
+                primary_bak_path
+            )
+        })?;
+
+        let inspected_delta =
+            self.inspect_delta_file(&delta_path, &checkpoint.task_id, "checkpoint delta log")?;
+        let delta_existed = inspected_delta.is_some();
+        if inspected_delta
+            .as_ref()
+            .is_some_and(|d| d.has_newer_records_than(checkpoint.version))
+        {
+            bail!(
+                "refusing to publish checkpoint '{}' at regressed version {} below committed on-disk delta log {:?}",
+                checkpoint.task_id,
+                checkpoint.version,
+                delta_path
+            );
         }
-        self.save_full_checkpoint(checkpoint)?;
-        self.clear_delta_log(&checkpoint.task_id)?;
-        self.remember_persisted(checkpoint);
-        self.prune_old_checkpoints();
+
+        let inspected_delta_bak = self.inspect_delta_backup(&checkpoint.task_id)?;
+        let stale_delta_bak_existed = inspected_delta_bak.is_some();
+        if inspected_delta_bak
+            .as_ref()
+            .is_some_and(|b| b.has_newer_records_than(checkpoint.version))
+        {
+            bail!(
+                "refusing to publish checkpoint '{}' at regressed version {} below committed on-disk delta backup {:?}",
+                checkpoint.task_id,
+                checkpoint.version,
+                delta_bak_path
+            );
+        }
+        let prev_delta_bak_unprovable = inspected_delta_bak
+            .as_ref()
+            .is_some_and(|b| !b.is_proven_superseded_by(checkpoint.version));
+
+        // Step 2: Serialize, write, and fsync the full checkpoint to a sibling staging file
+        // (and stage `.json.bak` temp copy ONLY if `primary_existed && existing_primary_is_valid`),
+        // without touching `path`.
+        let mut json_value =
+            serde_json::to_value(checkpoint).context("Failed to serialize checkpoint")?;
+        redact::redact_json_for_model(&mut json_value);
+        let envelope =
+            CheckpointEnvelope::wrap(json_value).context("Failed to create checkpoint envelope")?;
+        let json =
+            serde_json::to_string_pretty(&envelope).context("Failed to format checkpoint JSON")?;
+
+        let (tmp_path, mut tmp_file) = create_atomic_temp_file(&path, 0o600)
+            .with_context(|| format!("Failed to create checkpoint temp file beside {:?}", path))?;
+        let stage_primary_res = (|| -> Result<()> {
+            tmp_file
+                .write_all(json.as_bytes())
+                .with_context(|| format!("Failed to write checkpoint temp file {:?}", tmp_path))?;
+            tmp_file
+                .sync_all()
+                .with_context(|| format!("Failed to fsync checkpoint temp file {:?}", tmp_path))?;
+            drop(tmp_file);
+            Ok(())
+        })();
+        if let Err(err) = stage_primary_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        let staged_backup_tmp = if primary_existed && existing_primary_is_valid {
+            let (backup_tmp, mut backup_file) =
+                match create_atomic_temp_file(&primary_bak_path, 0o600) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(err).with_context(|| {
+                            format!(
+                                "Failed to create checkpoint backup temp beside {:?}",
+                                primary_bak_path
+                            )
+                        });
+                    }
+                };
+            let copy_res = (|| -> Result<()> {
+                let primary = open_regular_checkpoint_file(&path, "checkpoint")?;
+                std::io::copy(
+                    &mut primary.take(MAX_CHECKPOINT_FILE_BYTES),
+                    &mut backup_file,
+                )?;
+                backup_file.sync_all()?;
+                drop(backup_file);
+                Ok(())
+            })();
+            if let Err(err) = copy_res {
+                let _ = fs::remove_file(&backup_tmp);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err).with_context(|| {
+                    format!("Failed to stage checkpoint backup {:?}", primary_bak_path)
+                });
+            }
+            Some(backup_tmp)
+        } else {
+            None
+        };
+
+        let cleanup_early_temps = |tmp: &std::path::Path,
+                                   bak: &Option<PathBuf>,
+                                   prev_dbak: &Option<PathBuf>,
+                                   merged_dbak: &Option<PathBuf>,
+                                   rot_slot: &Option<PathBuf>| {
+            let _ = fs::remove_file(tmp);
+            if let Some(ref bt) = bak {
+                let _ = fs::remove_file(bt);
+            }
+            if let Some(ref pbt) = prev_dbak {
+                let _ = fs::remove_file(pbt);
+            }
+            if let Some(ref mbt) = merged_dbak {
+                let _ = fs::remove_file(mbt);
+            }
+            if let Some(ref rslot) = rot_slot {
+                let _ = fs::remove_file(rslot);
+            }
+        };
+
+        // If both `.delta.jsonl` and an existing `.delta.jsonl.bak` exist before Step 3,
+        // stage a preserved copy of `.delta.jsonl.bak` for rollback. Moreover, if the
+        // existing `.delta.jsonl.bak` is NOT proven superseded (e.g. contains forensic
+        // unparseable records), stage a combined `old_bak + cur_delta` backup and a
+        // separate rotation target so `.delta.jsonl.bak` is NEVER overwritten with
+        // only `.delta.jsonl` at any point!
+        let preserved_prev_delta_bak = if delta_existed && stale_delta_bak_existed {
+            let (bak_preserve_tmp, mut bak_preserve_file) =
+                match create_atomic_temp_file(&delta_bak_path, 0o600) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        cleanup_early_temps(&tmp_path, &staged_backup_tmp, &None, &None, &None);
+                        return Err(err).with_context(|| {
+                            format!(
+                                "Failed to stage preserved delta backup beside {:?}",
+                                delta_bak_path
+                            )
+                        });
+                    }
+                };
+            let copy_bak_res = (|| -> Result<()> {
+                let prev_bak =
+                    open_regular_checkpoint_file(&delta_bak_path, "checkpoint delta backup")?;
+                std::io::copy(
+                    &mut prev_bak.take(MAX_CHECKPOINT_FILE_BYTES),
+                    &mut bak_preserve_file,
+                )?;
+                bak_preserve_file.sync_all()?;
+                drop(bak_preserve_file);
+                Ok(())
+            })();
+            if let Err(err) = copy_bak_res {
+                let _ = fs::remove_file(&bak_preserve_tmp);
+                cleanup_early_temps(&tmp_path, &staged_backup_tmp, &None, &None, &None);
+                return Err(err).with_context(|| {
+                    format!(
+                        "Failed to preserve existing delta backup {:?}",
+                        delta_bak_path
+                    )
+                });
+            }
+            Some(bak_preserve_tmp)
+        } else {
+            None
+        };
+
+        let (merged_unprovable_bak_tmp, rotated_delta_hold_tmp) =
+            if delta_existed && prev_delta_bak_unprovable {
+                let (merged_tmp, mut merged_file) =
+                    match create_atomic_temp_file(&delta_bak_path, 0o600) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            cleanup_early_temps(
+                                &tmp_path,
+                                &staged_backup_tmp,
+                                &preserved_prev_delta_bak,
+                                &None,
+                                &None,
+                            );
+                            return Err(err).with_context(|| {
+                                format!(
+                                    "Failed to stage merged delta backup beside {:?}",
+                                    delta_bak_path
+                                )
+                            });
+                        }
+                    };
+                let merge_stage_res = (|| -> Result<()> {
+                    let prev_bak_str =
+                        read_regular_checkpoint_file(&delta_bak_path, "checkpoint delta backup")?;
+                    let cur_delta_str =
+                        read_regular_checkpoint_file(&delta_path, "checkpoint delta log")?;
+                    merged_file.write_all(prev_bak_str.as_bytes())?;
+                    if !prev_bak_str.is_empty() && !prev_bak_str.ends_with('\n') {
+                        merged_file.write_all(b"\n")?;
+                    }
+                    merged_file.write_all(cur_delta_str.as_bytes())?;
+                    if !cur_delta_str.is_empty() && !cur_delta_str.ends_with('\n') {
+                        merged_file.write_all(b"\n")?;
+                    }
+                    merged_file.sync_all()?;
+                    drop(merged_file);
+                    Ok(())
+                })();
+                if let Err(err) = merge_stage_res {
+                    let _ = fs::remove_file(&merged_tmp);
+                    cleanup_early_temps(
+                        &tmp_path,
+                        &staged_backup_tmp,
+                        &preserved_prev_delta_bak,
+                        &None,
+                        &None,
+                    );
+                    return Err(err).with_context(|| {
+                        format!(
+                            "Failed to combine unprovable delta backup {:?} with {:?}",
+                            delta_bak_path, delta_path
+                        )
+                    });
+                }
+
+                let (hold_tmp, hold_file) = match create_atomic_temp_file(&delta_path, 0o600) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let m_opt = Some(merged_tmp);
+                        cleanup_early_temps(
+                            &tmp_path,
+                            &staged_backup_tmp,
+                            &preserved_prev_delta_bak,
+                            &m_opt,
+                            &None,
+                        );
+                        return Err(err).with_context(|| {
+                            format!(
+                                "Failed to stage delta rotation slot beside {:?}",
+                                delta_path
+                            )
+                        });
+                    }
+                };
+                drop(hold_file);
+                (Some(merged_tmp), Some(hold_tmp))
+            } else {
+                (None, None)
+            };
+
+        // Step 3: If `.delta.jsonl` exists, atomically rotate `.delta.jsonl` -> `.delta.jsonl.bak`
+        // (or into `rotated_delta_hold_tmp` after atomically publishing `merged_unprovable_bak_tmp`
+        // over `.delta.jsonl.bak` so unprovable `.delta.jsonl.bak` records are never overwritten!)
+        // under the same `FileLock`.
+        let rotated_delta_source_for_rollback = if delta_existed {
+            if let (Some(merged_tmp), Some(hold_tmp)) =
+                (&merged_unprovable_bak_tmp, &rotated_delta_hold_tmp)
+            {
+                if let Err(err) = replace_atomically(merged_tmp, &delta_bak_path) {
+                    cleanup_early_temps(
+                        &tmp_path,
+                        &staged_backup_tmp,
+                        &preserved_prev_delta_bak,
+                        &merged_unprovable_bak_tmp,
+                        &rotated_delta_hold_tmp,
+                    );
+                    return Err(err).with_context(|| {
+                        format!(
+                            "Failed to atomically publish merged delta backup {:?}",
+                            delta_bak_path
+                        )
+                    });
+                }
+                if let Err(err) = rotate_delta(&delta_path, hold_tmp) {
+                    if let Some(ref pbt) = preserved_prev_delta_bak {
+                        let _ = replace_atomically(pbt, &delta_bak_path);
+                    }
+                    cleanup_early_temps(
+                        &tmp_path,
+                        &staged_backup_tmp,
+                        &preserved_prev_delta_bak,
+                        &None,
+                        &rotated_delta_hold_tmp,
+                    );
+                    return Err(err).with_context(|| {
+                        format!(
+                            "Failed to rotate checkpoint delta log {:?} -> {:?}",
+                            delta_path, hold_tmp
+                        )
+                    });
+                }
+                hold_tmp.clone()
+            } else {
+                if let Err(err) = rotate_delta(&delta_path, &delta_bak_path) {
+                    cleanup_early_temps(
+                        &tmp_path,
+                        &staged_backup_tmp,
+                        &preserved_prev_delta_bak,
+                        &merged_unprovable_bak_tmp,
+                        &rotated_delta_hold_tmp,
+                    );
+                    return Err(err).with_context(|| {
+                        format!(
+                            "Failed to rotate checkpoint delta log {:?} -> {:?}",
+                            delta_path, delta_bak_path
+                        )
+                    });
+                }
+                delta_bak_path.clone()
+            }
+        } else {
+            delta_bak_path.clone()
+        };
+
+        // Step 4: Atomically publish the staged primary checkpoint over `path` and fsync the
+        // parent directory. If Step 4 fails, restore rotated delta -> `.delta.jsonl` (and any
+        // prior `.delta.jsonl.bak`) and clean up staged temp files so disk is 100% unchanged!
+        if let Err(err) = publish_primary(&tmp_path, &path) {
+            self.forget_persisted();
+            let _ = fs::remove_file(&tmp_path);
+            if let Some(ref bt) = staged_backup_tmp {
+                let _ = fs::remove_file(bt);
+            }
+            if delta_existed {
+                match rollback_rotated_delta(&rotated_delta_source_for_rollback, &delta_path) {
+                    Ok(()) => {
+                        if let Some(ref pbt) = preserved_prev_delta_bak {
+                            if let Err(restore_prev_err) = replace_atomically(pbt, &delta_bak_path)
+                            {
+                                let _ = fs::remove_file(pbt);
+                                return Err(anyhow::anyhow!(
+                                    "Failed to atomically replace checkpoint {:?} from {:?}: {err}; \
+                                     additionally failed to restore prior delta backup {:?}: {restore_prev_err}",
+                                    path,
+                                    tmp_path,
+                                    delta_bak_path
+                                ));
+                            }
+                        }
+                    }
+                    Err(rollback_err) => {
+                        if let Some(ref pbt) = preserved_prev_delta_bak {
+                            let _ = fs::remove_file(pbt);
+                        }
+                        if rotated_delta_source_for_rollback != delta_bak_path {
+                            let _ = fs::remove_file(&rotated_delta_source_for_rollback);
+                        }
+                        tracing::error!(
+                            "Primary checkpoint publish {:?} failed ({}) AND delta rollback {:?} -> {:?} failed ({}); preserving {:?} for generation-aware recovery",
+                            path,
+                            err,
+                            rotated_delta_source_for_rollback,
+                            delta_path,
+                            rollback_err,
+                            delta_bak_path
+                        );
+                        return Err(anyhow::anyhow!(
+                            "Failed to atomically replace checkpoint {:?} from {:?}: {err}; \
+                             additionally failed to roll back rotated delta backup {:?} -> {:?}: {rollback_err} \
+                             (delta backup preserved at {:?} for recovery)",
+                            path,
+                            tmp_path,
+                            rotated_delta_source_for_rollback,
+                            delta_path,
+                            delta_bak_path
+                        ));
+                    }
+                }
+            } else if let Some(ref pbt) = preserved_prev_delta_bak {
+                let _ = fs::remove_file(pbt);
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "Failed to atomically replace checkpoint {:?} from {:?}",
+                    path, tmp_path
+                )
+            });
+        }
+
+        #[cfg(unix)]
+        let parent_sync_res: Result<()> = (|| {
+            if let Some(parent) = path.parent() {
+                let dir = fs::OpenOptions::new()
+                    .read(true)
+                    .open(parent)
+                    .with_context(|| {
+                        format!("Failed to open checkpoint directory for fsync {:?}", parent)
+                    })?;
+                dir.sync_all().with_context(|| {
+                    format!("Failed to fsync checkpoint directory {:?}", parent)
+                })?;
+            }
+            Ok(())
+        })();
+        #[cfg(not(unix))]
+        let parent_sync_res: Result<()> = Ok(());
+
+        if let Err(err) = parent_sync_res {
+            self.forget_persisted();
+            let mut rollback_failures: Vec<String> = Vec::new();
+            if let Some(ref bt) = staged_backup_tmp {
+                if let Err(restore_err) = replace_atomically(bt, &path) {
+                    rollback_failures.push(format!(
+                        "restoring primary checkpoint {:?} failed: {restore_err}",
+                        path
+                    ));
+                }
+            } else if !primary_existed {
+                if let Err(rm_err) = fs::remove_file(&path) {
+                    if rm_err.kind() != std::io::ErrorKind::NotFound {
+                        rollback_failures.push(format!(
+                            "unlinking newly published primary checkpoint {:?} failed: {rm_err}",
+                            path
+                        ));
+                    }
+                }
+            }
+            if delta_existed {
+                match rollback_rotated_delta(&rotated_delta_source_for_rollback, &delta_path) {
+                    Ok(()) => {
+                        if let Some(ref pbt) = preserved_prev_delta_bak {
+                            if let Err(restore_prev_err) = replace_atomically(pbt, &delta_bak_path)
+                            {
+                                let _ = fs::remove_file(pbt);
+                                rollback_failures.push(format!(
+                                    "restoring prior delta backup {:?} failed: {restore_prev_err}",
+                                    delta_bak_path
+                                ));
+                            }
+                        }
+                    }
+                    Err(rollback_err) => {
+                        if let Some(ref pbt) = preserved_prev_delta_bak {
+                            let _ = fs::remove_file(pbt);
+                        }
+                        if rotated_delta_source_for_rollback != delta_bak_path {
+                            let _ = fs::remove_file(&rotated_delta_source_for_rollback);
+                        }
+                        rollback_failures.push(format!(
+                            "rolling back rotated delta backup {:?} -> {:?} failed: {rollback_err} (backup preserved at {:?})",
+                            rotated_delta_source_for_rollback, delta_path, delta_bak_path
+                        ));
+                    }
+                }
+            } else if let Some(ref pbt) = preserved_prev_delta_bak {
+                let _ = fs::remove_file(pbt);
+            }
+            if let Some(ref bt) = staged_backup_tmp {
+                let _ = fs::remove_file(bt);
+            }
+            if rollback_failures.is_empty() {
+                return Err(err);
+            }
+            return Err(anyhow::anyhow!(
+                "{err:#}; additionally rollback encountered failure(s): {}",
+                rollback_failures.join("; ")
+            ));
+        }
+
+        if let Some(pbt) = preserved_prev_delta_bak {
+            let _ = fs::remove_file(&pbt);
+        }
+        if let Some(hold_tmp) = rotated_delta_hold_tmp {
+            let _ = fs::remove_file(&hold_tmp);
+        }
+
+        if let Some(bt) = staged_backup_tmp {
+            if let Err(err) = replace_atomically(&bt, &primary_bak_path) {
+                let _ = fs::remove_file(&bt);
+                tracing::warn!(
+                    "Failed to publish staged checkpoint backup {:?}: {}",
+                    primary_bak_path,
+                    err
+                );
+            }
+        }
+
+        // Step 5: Remove `.delta.jsonl.bak` once proven superseded by the newly published
+        // primary checkpoint (and fsync parent directory best-effort).
+        if delta_existed || stale_delta_bak_existed {
+            match self.inspect_delta_backup(&checkpoint.task_id) {
+                Ok(Some(bak)) if bak.is_proven_superseded_by(checkpoint.version) => {
+                    if let Err(err) = fs::remove_file(&delta_bak_path) {
+                        if err.kind() != std::io::ErrorKind::NotFound {
+                            tracing::warn!(
+                                "Primary checkpoint {:?} published at v{}, but failed to unlink superseded delta backup {:?}: {} (will be cleaned up on next load)",
+                                path,
+                                checkpoint.version,
+                                delta_bak_path,
+                                err
+                            );
+                        }
+                    }
+                    sync_parent_dir_best_effort(&path);
+                }
+                Ok(Some(_)) => {
+                    tracing::warn!(
+                        "Preserving checkpoint delta backup {:?} after publishing {:?} at v{}: backup contains unparseable or newer records so supersession cannot be proven",
+                        delta_bak_path,
+                        path,
+                        checkpoint.version
+                    );
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        "Preserving checkpoint delta backup {:?} after publishing {:?}: failed to inspect backup ({})",
+                        delta_bak_path,
+                        path,
+                        err
+                    );
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -2441,9 +3159,27 @@ impl CheckpointManager {
     }
 
     fn append_delta(&self, task_id: &str, delta: &CheckpointDelta) -> Result<()> {
+        self.append_delta_with_taint(task_id, delta, None)
+    }
+
+    fn append_delta_with_taint(
+        &self,
+        task_id: &str,
+        delta: &CheckpointDelta,
+        session_taint: Option<&crate::safety::taint_airlock::SessionTaintState>,
+    ) -> Result<()> {
         let path = self.checkpoint_delta_path(task_id)?;
         let mut json_value =
             serde_json::to_value(delta).context("Failed to serialize checkpoint delta")?;
+        if let Some(taint) = session_taint {
+            if let Some(obj) = json_value.as_object_mut() {
+                obj.insert(
+                    "session_taint".to_string(),
+                    serde_json::to_value(taint)
+                        .context("Failed to serialize checkpoint delta session_taint")?,
+                );
+            }
+        }
         redact::redact_json_for_model(&mut json_value);
         let envelope = CheckpointEnvelope::wrap(json_value)
             .context("Failed to create checkpoint delta envelope")?;
@@ -2636,7 +3372,7 @@ impl CheckpointManager {
                 .and_then(|s| s.to_str())
                 .unwrap_or_default();
 
-            // Delete the checkpoint file (absent for an orphan backup).
+            // Delete the checkpoint file (absent for an orphan backup) and any compressed `.chk.zst`.
             match fs::remove_file(path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -2644,8 +3380,12 @@ impl CheckpointManager {
                     tracing::warn!("prune_old_checkpoints: failed to delete {:?}: {}", path, e)
                 }
             }
+            let zst_path = path.with_extension("chk.zst");
+            if fs::symlink_metadata(&zst_path).is_ok_and(|m| m.file_type().is_file()) {
+                let _ = fs::remove_file(&zst_path);
+            }
 
-            // Delete matching delta log.
+            // Delete matching delta log and any rotated delta backup.
             let delta_path = self.checkpoints_dir.join(format!("{}.delta.jsonl", stem));
             if fs::symlink_metadata(&delta_path).is_ok() {
                 if let Err(e) = fs::remove_file(&delta_path) {
@@ -2655,6 +3395,12 @@ impl CheckpointManager {
                         e
                     );
                 }
+            }
+            let delta_bak_path = self
+                .checkpoints_dir
+                .join(format!("{}.delta.jsonl.bak", stem));
+            if fs::symlink_metadata(&delta_bak_path).is_ok_and(|m| m.file_type().is_file()) {
+                let _ = fs::remove_file(&delta_bak_path);
             }
 
             // Delete matching backup.
@@ -2717,6 +3463,7 @@ impl CheckpointManager {
         }
     }
 
+    #[cfg(test)]
     fn save_full_checkpoint(&self, checkpoint: &TaskCheckpoint) -> Result<()> {
         let path = self.checkpoint_path(&checkpoint.task_id)?;
 
@@ -2752,40 +3499,42 @@ impl CheckpointManager {
         match regular_file_destination(&path) {
             Ok(false) => {}
             Ok(true) => {
-                let backup_path = path.with_extension("json.bak");
-                if let Err(error) = regular_file_destination(&backup_path) {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(error).with_context(|| {
-                        format!(
-                            "Refusing to replace non-regular checkpoint backup {:?}",
-                            backup_path
-                        )
-                    });
-                }
-                let (backup_tmp, mut backup_file) = create_atomic_temp_file(&backup_path, 0o600)
-                    .with_context(|| {
-                        format!(
-                            "Failed to create checkpoint backup temp beside {:?}",
-                            backup_path
-                        )
-                    })?;
-                let backup_result = (|| -> Result<()> {
-                    let primary = open_regular_checkpoint_file(&path, "checkpoint")?;
-                    std::io::copy(
-                        &mut primary.take(MAX_CHECKPOINT_FILE_BYTES),
-                        &mut backup_file,
-                    )?;
-                    backup_file.sync_all()?;
-                    drop(backup_file);
-                    replace_atomically(&backup_tmp, &backup_path)?;
-                    Ok(())
-                })();
-                if let Err(error) = backup_result {
-                    let _ = fs::remove_file(&backup_tmp);
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(error).with_context(|| {
-                        format!("Failed to refresh checkpoint backup {:?}", backup_path)
-                    });
+                if self.try_load_from_path(&path).is_ok() {
+                    let backup_path = path.with_extension("json.bak");
+                    if let Err(error) = regular_file_destination(&backup_path) {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(error).with_context(|| {
+                            format!(
+                                "Refusing to replace non-regular checkpoint backup {:?}",
+                                backup_path
+                            )
+                        });
+                    }
+                    let (backup_tmp, mut backup_file) =
+                        create_atomic_temp_file(&backup_path, 0o600).with_context(|| {
+                            format!(
+                                "Failed to create checkpoint backup temp beside {:?}",
+                                backup_path
+                            )
+                        })?;
+                    let backup_result = (|| -> Result<()> {
+                        let primary = open_regular_checkpoint_file(&path, "checkpoint")?;
+                        std::io::copy(
+                            &mut primary.take(MAX_CHECKPOINT_FILE_BYTES),
+                            &mut backup_file,
+                        )?;
+                        backup_file.sync_all()?;
+                        drop(backup_file);
+                        replace_atomically(&backup_tmp, &backup_path)?;
+                        Ok(())
+                    })();
+                    if let Err(error) = backup_result {
+                        let _ = fs::remove_file(&backup_tmp);
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(error).with_context(|| {
+                            format!("Failed to refresh checkpoint backup {:?}", backup_path)
+                        });
+                    }
                 }
             }
             Err(error) => {
@@ -2910,13 +3659,265 @@ impl CheckpointManager {
     /// Genuine failures on a COMPLETE or non-final line still fail the
     /// replay — and `load_with_status` never lets a delta failure masquerade
     /// as primary corruption.
+    fn inspect_delta_file(
+        &self,
+        delta_file_path: &std::path::Path,
+        task_id: &str,
+        label: &str,
+    ) -> Result<Option<InspectedDeltaBackup>> {
+        match fs::symlink_metadata(delta_file_path) {
+            Ok(metadata) if metadata.file_type().is_file() => {}
+            Ok(_) => bail!(
+                "refusing {label} that is a symlink or non-regular file: {:?}",
+                delta_file_path
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).with_context(|| format!("Failed to inspect {label}")),
+        }
+
+        let content = read_regular_checkpoint_file(delta_file_path, label)?;
+        let mut valid_records = Vec::new();
+        let mut parse_errors = Vec::new();
+        for (idx, line) in content.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let line_no = idx + 1;
+            match parse_delta_record(line, delta_file_path, line_no) {
+                Ok(record) => {
+                    if record.delta.task_id != task_id {
+                        bail!(
+                            "{label} {:?} line {} holds task '{}', not requested task '{}'",
+                            delta_file_path,
+                            line_no,
+                            record.delta.task_id,
+                            task_id
+                        );
+                    }
+                    valid_records.push((line_no, line.to_string(), record));
+                }
+                Err(err) => parse_errors.push((line_no, err)),
+            }
+        }
+        Ok(Some(InspectedDeltaBackup {
+            valid_records,
+            parse_errors,
+        }))
+    }
+
+    fn inspect_delta_backup(&self, task_id: &str) -> Result<Option<InspectedDeltaBackup>> {
+        let delta_bak_path = self.checkpoint_delta_backup_path(task_id)?;
+        self.inspect_delta_file(&delta_bak_path, task_id, "checkpoint delta backup")
+    }
+
+    fn apply_parsed_delta_record(
+        checkpoint: &mut TaskCheckpoint,
+        record: &ParsedDeltaRecord,
+        primary_updated_at: DateTime<Utc>,
+        path: &std::path::Path,
+        line_no: usize,
+    ) -> Result<bool> {
+        if record.delta.target_version <= checkpoint.version
+            || record.delta.updated_at < primary_updated_at
+        {
+            tracing::info!(
+                "Skipping obsolete checkpoint delta from {:?} line {} (delta target_version {} / updated_at {} <= base checkpoint version {} / primary updated_at {})",
+                path,
+                line_no,
+                record.delta.target_version,
+                record.delta.updated_at,
+                checkpoint.version,
+                primary_updated_at
+            );
+            return Ok(false);
+        }
+        checkpoint.apply_delta(&record.delta).with_context(|| {
+            format!(
+                "Failed to apply checkpoint delta from {:?} line {}",
+                path, line_no
+            )
+        })?;
+        if let Some(ref taint) = record.session_taint {
+            checkpoint.session_taint.merge(taint);
+        }
+        Ok(true)
+    }
+
+    fn merge_recovered_backup_into_delta_log(
+        delta_bak_path: &std::path::Path,
+        delta_path: &std::path::Path,
+        applied_raw_lines: &[String],
+    ) -> Result<()> {
+        if applied_raw_lines.is_empty() {
+            if delta_path.exists() {
+                ensure_regular_checkpoint_file(delta_path, "checkpoint delta log")?;
+                let _ = fs::remove_file(delta_path);
+            }
+        } else {
+            let (tmp_path, mut tmp_file) = create_atomic_temp_file(delta_path, 0o600)
+                .with_context(|| {
+                    format!(
+                        "Failed to create merged delta temp file beside {:?}",
+                        delta_path
+                    )
+                })?;
+            let write_res = (|| -> Result<()> {
+                for line in applied_raw_lines {
+                    tmp_file.write_all(line.as_bytes())?;
+                    tmp_file.write_all(b"\n")?;
+                }
+                tmp_file.sync_all()?;
+                drop(tmp_file);
+                replace_atomically(&tmp_path, delta_path).with_context(|| {
+                    format!(
+                        "Failed to atomically publish merged checkpoint delta log {:?}",
+                        delta_path
+                    )
+                })?;
+                sync_parent_dir_best_effort(delta_path);
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        }
+
+        if let Err(err) = fs::remove_file(delta_bak_path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    "Merged checkpoint delta backup {:?} into {:?}, but failed to unlink {:?}: {}",
+                    delta_bak_path,
+                    delta_path,
+                    delta_bak_path,
+                    err
+                );
+            }
+        }
+        sync_parent_dir_best_effort(delta_bak_path);
+        Ok(())
+    }
+
     fn apply_deltas(&self, task_id: &str, checkpoint: &mut TaskCheckpoint) -> Result<()> {
-        // Reading may HEAL the log (truncate a torn tail), so hold the task
-        // lock across the whole replay. Nested acquires from save() etc. are
-        // no-ops via the reentrancy registry.
+        // Reading may HEAL the log (truncate a torn tail) or restore/merge a
+        // newer `.delta.jsonl.bak` from an interrupted transactional full save,
+        // so hold the task lock across the whole replay. Nested acquires from
+        // save() etc. are no-ops via the reentrancy registry.
         let _lock = FileLock::acquire(&self.checkpoint_path(task_id)?)?;
+        let primary_version = checkpoint.version;
+        let primary_updated_at = checkpoint.updated_at;
+        let delta_bak_path = self.checkpoint_delta_backup_path(task_id)?;
         let path = self.checkpoint_delta_path(task_id)?;
-        if !path.exists() {
+
+        let mut delta_exists = match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_file() => true,
+            Ok(_) => bail!(
+                "refusing checkpoint delta log that is a symlink or non-regular file: {:?}",
+                path
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error).context("Failed to inspect checkpoint delta log"),
+        };
+
+        let mut pending_clean_bak_merge = false;
+        let mut applied_raw_lines: Vec<String> = Vec::new();
+
+        if let Some(bak_state) = self.inspect_delta_backup(task_id)? {
+            if bak_state.is_proven_superseded_by(primary_version) {
+                // Every non-empty line in `.delta.jsonl.bak` parsed cleanly and has
+                // `target_version <= checkpoint.version` (or the backup is empty):
+                // post-publication crash before Step 5 unlink. Unlink without replaying.
+                if let Err(err) = fs::remove_file(&delta_bak_path) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!(
+                            "Failed to unlink superseded checkpoint delta backup {:?}: {}",
+                            delta_bak_path,
+                            err
+                        );
+                    }
+                }
+                sync_parent_dir_best_effort(&delta_bak_path);
+            } else if bak_state.has_newer_records_than(primary_version) {
+                let mut sorted_bak: Vec<&(usize, String, ParsedDeltaRecord)> =
+                    bak_state.valid_records.iter().collect();
+                sorted_bak
+                    .sort_by_key(|(_, _, rec)| (rec.delta.base_version, rec.delta.target_version));
+
+                if !bak_state.parse_errors.is_empty() {
+                    tracing::warn!(
+                        "Checkpoint delta backup {:?} contains {} unparseable line(s) alongside newer valid records (> v{}); replaying valid newer records and preserving backup on disk",
+                        delta_bak_path,
+                        bak_state.parse_errors.len(),
+                        primary_version
+                    );
+                    for (line_no, _, rec) in sorted_bak {
+                        Self::apply_parsed_delta_record(
+                            checkpoint,
+                            rec,
+                            primary_updated_at,
+                            &delta_bak_path,
+                            *line_no,
+                        )?;
+                    }
+                } else if !delta_exists {
+                    // Pre-publication crash after Step 3 rotated `.delta.jsonl` -> `.delta.jsonl.bak`
+                    // (or post-rollback failure whose blocker cleared): restore `.delta.jsonl.bak`
+                    // -> `.delta.jsonl` atomically, or keep `.delta.jsonl.bak` on disk if rename fails.
+                    match rotate_regular_file_preserving_source(&delta_bak_path, &path) {
+                        Ok(()) => {
+                            sync_parent_dir_best_effort(&path);
+                            delta_exists = true;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "Failed to restore checkpoint delta backup {:?} -> {:?}: {}; replaying newer backup deltas in memory and preserving backup on disk",
+                                delta_bak_path,
+                                path,
+                                err
+                            );
+                            for (line_no, _, rec) in sorted_bak {
+                                Self::apply_parsed_delta_record(
+                                    checkpoint,
+                                    rec,
+                                    primary_updated_at,
+                                    &delta_bak_path,
+                                    *line_no,
+                                )?;
+                            }
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    // Both `.delta.jsonl.bak` (with newer records) and `.delta.jsonl` exist:
+                    // replay newer records from `.delta.jsonl.bak` FIRST, then replay `.delta.jsonl`,
+                    // and only unlink `.delta.jsonl.bak` after durably merging the exact contiguous
+                    // applied chain into `.delta.jsonl`.
+                    for (line_no, raw_line, rec) in sorted_bak {
+                        if Self::apply_parsed_delta_record(
+                            checkpoint,
+                            rec,
+                            primary_updated_at,
+                            &delta_bak_path,
+                            *line_no,
+                        )? {
+                            applied_raw_lines.push(raw_line.clone());
+                        }
+                    }
+                    pending_clean_bak_merge = true;
+                }
+            } else {
+                // No valid record > primary_version, AND parse_errors is non-empty so
+                // supersession CANNOT be proven: never silently delete `.delta.jsonl.bak`.
+                tracing::warn!(
+                    "Preserving checkpoint delta backup {:?}: contains {} unparseable line(s) so supersession by primary checkpoint v{} cannot be proven",
+                    delta_bak_path,
+                    bak_state.parse_errors.len(),
+                    primary_version
+                );
+            }
+        }
+
+        if !delta_exists {
             return Ok(());
         }
 
@@ -2931,37 +3932,24 @@ impl CheckpointManager {
         let total = lines.len();
 
         let mut torn_tail_len: Option<usize> = None;
-        let mut obsolete_count = 0;
-        let mut valid_records_count = 0;
+        let mut parsed_delta_records: Vec<(usize, String, ParsedDeltaRecord)> = Vec::new();
         for (idx, line) in lines.iter().enumerate() {
             if line.trim().is_empty() {
                 continue;
             }
             let is_final = idx + 1 == total;
-            match parse_delta_line(line, &path, idx + 1) {
-                Ok(delta) => {
-                    valid_records_count += 1;
-                    // If delta is already fully incorporated in the base checkpoint:
-                    // This happens when compaction wrote a new base at a higher version
-                    // but the process crashed before clear_delta_log could delete the old delta log.
-                    if delta.target_version <= checkpoint.version {
-                        tracing::info!(
-                            "Skipping obsolete checkpoint delta from {:?} line {} (delta target_version {} <= base checkpoint version {})",
+            match parse_delta_record(line, &path, idx + 1) {
+                Ok(record) => {
+                    if record.delta.task_id != task_id {
+                        bail!(
+                            "checkpoint delta path {:?} line {} holds task '{}', not requested task '{}'",
                             path,
                             idx + 1,
-                            delta.target_version,
-                            checkpoint.version
+                            record.delta.task_id,
+                            task_id
                         );
-                        obsolete_count += 1;
-                        continue;
                     }
-                    checkpoint.apply_delta(&delta).with_context(|| {
-                        format!(
-                            "Failed to apply checkpoint delta from {:?} line {}",
-                            path,
-                            idx + 1
-                        )
-                    })?;
+                    parsed_delta_records.push((idx + 1, line.to_string(), record));
                 }
                 Err(e) if is_final && !ends_with_newline => {
                     // The final record never completed on disk; nothing
@@ -2978,6 +3966,27 @@ impl CheckpointManager {
                     break;
                 }
                 Err(e) => return Err(e),
+            }
+        }
+
+        parsed_delta_records
+            .sort_by_key(|(_, _, rec)| (rec.delta.base_version, rec.delta.target_version));
+
+        let valid_records_count = parsed_delta_records.len();
+        let mut obsolete_count = 0;
+        for (line_no, raw_line, record) in &parsed_delta_records {
+            if Self::apply_parsed_delta_record(
+                checkpoint,
+                record,
+                primary_updated_at,
+                &path,
+                *line_no,
+            )? {
+                if pending_clean_bak_merge {
+                    applied_raw_lines.push(raw_line.clone());
+                }
+            } else {
+                obsolete_count += 1;
             }
         }
 
@@ -3016,7 +4025,21 @@ impl CheckpointManager {
             })?;
         }
 
-        if valid_records_count > 0 && obsolete_count == valid_records_count {
+        if pending_clean_bak_merge {
+            if let Err(err) = Self::merge_recovered_backup_into_delta_log(
+                &delta_bak_path,
+                &path,
+                &applied_raw_lines,
+            ) {
+                tracing::warn!(
+                    "Failed to merge recovered checkpoint delta backup {:?} into {:?}: {}; preserving {:?} on disk",
+                    delta_bak_path,
+                    path,
+                    err,
+                    delta_bak_path
+                );
+            }
+        } else if valid_records_count > 0 && obsolete_count == valid_records_count {
             tracing::info!(
                 "Checkpoint delta log {:?} contains only obsolete deltas from a prior compacted base; clearing obsolete delta log",
                 path
@@ -3096,12 +4119,19 @@ impl CheckpointManager {
         let primary_path = self.checkpoint_path(task_id)?;
 
         // Step 0: never prefer an older backup over a healthier primary.
-        if let Ok(checkpoint) = self.try_load_from_path(&primary_path) {
+        if let Ok(mut checkpoint) = self.try_load_from_path(&primary_path) {
             ensure_checkpoint_identity(&checkpoint, task_id, &primary_path)?;
             tracing::warn!(
                 "Primary checkpoint {:?} is readable despite the earlier failure; keeping it over any backup.",
                 primary_path
             );
+            if let Err(e) = self.apply_deltas(task_id, &mut checkpoint) {
+                tracing::warn!(
+                    "Failed to replay deltas onto readable primary {:?} during recovery: {}",
+                    primary_path,
+                    e
+                );
+            }
             return Ok(Some(checkpoint));
         }
 
@@ -3110,21 +4140,34 @@ impl CheckpointManager {
         // Attempt 1: try the backup file
         if backup_path.exists() {
             match self.try_load_from_path(&backup_path) {
-                Ok(checkpoint) => {
+                Ok(mut checkpoint) => {
                     ensure_checkpoint_identity(&checkpoint, task_id, &backup_path)?;
                     tracing::info!(
                         "Recovered checkpoint for task '{}' from backup {:?}",
                         task_id,
                         backup_path
                     );
-                    // Re-save the recovered checkpoint as the primary file so
-                    // subsequent loads succeed without hitting recovery again.
-                    if let Err(e) = self.save(&checkpoint) {
-                        tracing::warn!(
-                            "Failed to re-save recovered checkpoint for '{}': {}",
-                            task_id,
-                            e
-                        );
+                    // Replay any valid newer deltas (including `.delta.jsonl.bak`) BEFORE
+                    // re-saving primary, so recovering primary from `.json.bak` never
+                    // discards newer delta progress or taint.
+                    match self.apply_deltas(task_id, &mut checkpoint) {
+                        Ok(()) => {
+                            if let Err(e) = self.save(&checkpoint) {
+                                tracing::warn!(
+                                    "Failed to re-save recovered checkpoint for '{}': {}",
+                                    task_id,
+                                    e
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "Recovered primary from backup {:?} for '{}', but delta replay failed ({}); skipping full overwrite to preserve delta evidence",
+                                backup_path,
+                                task_id,
+                                e
+                            );
+                        }
                     }
                     return Ok(Some(checkpoint));
                 }
@@ -3208,15 +4251,28 @@ impl CheckpointManager {
             let entry = entry?;
             let path = entry.path();
             let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            let task_id_opt = file_name.strip_suffix(".json").or_else(|| {
+            if file_name.starts_with('.') {
+                continue;
+            }
+            let stem_opt = file_name.strip_suffix(".json").or_else(|| {
                 file_name
                     .strip_suffix(".chk.zst")
                     .filter(|&id| !self.checkpoints_dir.join(format!("{id}.json")).exists())
             });
 
-            if let Some(task_id) = task_id_opt {
+            if let Some(stem) = stem_opt {
+                let lock_target = self.checkpoints_dir.join(format!("{stem}.json"));
+                let Ok(_lock) = FileLock::acquire(&lock_target) else {
+                    tracing::warn!(
+                        "Skipping checkpoint {:?}: failed to acquire advisory lock {:?}",
+                        path,
+                        lock_target
+                    );
+                    continue;
+                };
                 if let Ok(mut checkpoint) = self.try_load_from_path(&path) {
-                    if let Err(e) = self.apply_deltas(task_id, &mut checkpoint) {
+                    let real_task_id = checkpoint.task_id.clone();
+                    if let Err(e) = self.apply_deltas(&real_task_id, &mut checkpoint) {
                         tracing::warn!(
                             "Skipping checkpoint {:?} due to invalid deltas: {}",
                             path,
@@ -3279,8 +4335,12 @@ impl CheckpointManager {
             }
             match summary.status {
                 TaskStatus::InProgress => match self.load(&summary.task_id) {
-                    Ok(checkpoint) if checkpoint.implicit_resume_blocker().is_none() => {
-                        return Ok(Some(summary));
+                    Ok(checkpoint)
+                        if checkpoint.status == TaskStatus::InProgress
+                            && checkpoint.project_root.as_deref() == Some(workspace)
+                            && checkpoint.implicit_resume_blocker().is_none() =>
+                    {
+                        return Ok(Some(checkpoint.to_summary()));
                     }
                     Ok(_) => {}
                     Err(e) => {
@@ -3293,10 +4353,12 @@ impl CheckpointManager {
                 },
                 TaskStatus::Failed => match self.load(&summary.task_id) {
                     Ok(checkpoint)
-                        if terminal_stop_allows_autochain(&checkpoint)
+                        if checkpoint.status == TaskStatus::Failed
+                            && checkpoint.project_root.as_deref() == Some(workspace)
+                            && terminal_stop_allows_autochain(&checkpoint)
                             && checkpoint.implicit_resume_blocker().is_none() =>
                     {
-                        return Ok(Some(summary));
+                        return Ok(Some(checkpoint.to_summary()));
                     }
                     Ok(_) => {}
                     Err(e) => {
@@ -3313,56 +4375,181 @@ impl CheckpointManager {
         Ok(None)
     }
 
-    /// Delete a checkpoint
-    pub fn delete(&self, task_id: &str) -> Result<()> {
-        let path = self.checkpoint_path(task_id)?;
-        // Primary + backup + delta log are removed as one unit under the
-        // task's advisory lock so a concurrent writer observes either all
-        // or nothing.
-        let _lock = FileLock::acquire(&path)?;
-        let backup_path = path.with_extension("json.bak");
-        let delta_path = self.checkpoint_delta_path(task_id)?;
-        let primary_exists = fs::symlink_metadata(&path).is_ok();
-        let backup_exists = fs::symlink_metadata(&backup_path).is_ok();
-        let delta_exists = fs::symlink_metadata(&delta_path).is_ok();
+    fn verify_deletable_checkpoint_file(
+        &self,
+        path: &std::path::Path,
+        requested_task_id: &str,
+        label: &str,
+    ) -> Result<()> {
+        ensure_regular_checkpoint_file(path, label)?;
+        match self.try_load_from_path(path) {
+            Ok(checkpoint) => ensure_checkpoint_identity(&checkpoint, requested_task_id, path),
+            Err(_) => {
+                // Corrupt/torn primary or backup: allow deletion unless a readable JSON
+                // `task_id` proves this file belongs to a colliding unsanitized `task_id`.
+                let file = open_regular_checkpoint_file(path, label)?;
+                let mut raw_bytes = Vec::new();
+                file.take(MAX_CHECKPOINT_FILE_BYTES + 1)
+                    .read_to_end(&mut raw_bytes)?;
+                if raw_bytes.len() as u64 > MAX_CHECKPOINT_FILE_BYTES {
+                    return Ok(());
+                }
+                let decoded = if path.extension().and_then(|s| s.to_str()) == Some("zst") {
+                    zstd::decode_all(&raw_bytes[..]).unwrap_or(raw_bytes)
+                } else {
+                    raw_bytes
+                };
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&decoded) {
+                    let found_id = val.get("task_id").and_then(|v| v.as_str()).or_else(|| {
+                        val.get("payload")
+                            .and_then(|p| p.get("task_id"))
+                            .and_then(|v| v.as_str())
+                    });
+                    if let Some(other_id) = found_id.filter(|&id| id != requested_task_id) {
+                        bail!(
+                            "checkpoint path {:?} holds task '{}', not requested task '{}'",
+                            path,
+                            other_id,
+                            requested_task_id
+                        );
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
 
-        // Validate the whole set before removing any member. A colliding
-        // sanitized task ID or a corrupt/symlinked sibling must not make a
-        // delete partially remove another task's recoverable state.
-        if primary_exists {
-            let checkpoint = self.try_load_from_path(&path)?;
-            ensure_checkpoint_identity(&checkpoint, task_id, &path)?;
-        }
-        if backup_exists {
-            let checkpoint = self.try_load_from_path(&backup_path)?;
-            ensure_checkpoint_identity(&checkpoint, task_id, &backup_path)?;
-        }
-        if delta_exists {
-            ensure_delta_log_identity(&delta_path, task_id)?;
-        }
-
-        if primary_exists {
-            fs::remove_file(&path)
-                .with_context(|| format!("Failed to delete checkpoint: {:?}", path))?;
-        }
-        if backup_exists {
-            fs::remove_file(&backup_path).with_context(|| {
-                format!("Failed to delete checkpoint backup: {:?}", backup_path)
-            })?;
-        }
-        if delta_exists {
-            fs::remove_file(&delta_path).with_context(|| {
-                format!("Failed to delete checkpoint delta log: {:?}", delta_path)
-            })?;
+    fn verify_deletable_delta_file(
+        path: &std::path::Path,
+        requested_task_id: &str,
+        label: &str,
+    ) -> Result<()> {
+        ensure_regular_checkpoint_file(path, label)?;
+        let file = open_regular_checkpoint_file(path, label)?;
+        let mut raw_bytes = Vec::new();
+        file.take(MAX_CHECKPOINT_FILE_BYTES + 1)
+            .read_to_end(&mut raw_bytes)?;
+        let text = String::from_utf8_lossy(&raw_bytes);
+        for (idx, line) in text.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Ok(delta) = parse_delta_line(line, path, idx + 1) {
+                if delta.task_id != requested_task_id {
+                    bail!(
+                        "checkpoint delta path {:?} holds task '{}', not requested task '{}'",
+                        path,
+                        delta.task_id,
+                        requested_task_id
+                    );
+                }
+            } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
+                let found_id = val.get("task_id").and_then(|v| v.as_str()).or_else(|| {
+                    val.get("payload")
+                        .and_then(|p| p.get("task_id"))
+                        .and_then(|v| v.as_str())
+                });
+                if let Some(other_id) = found_id.filter(|&id| id != requested_task_id) {
+                    bail!(
+                        "checkpoint delta path {:?} holds task '{}', not requested task '{}'",
+                        path,
+                        other_id,
+                        requested_task_id
+                    );
+                }
+            }
         }
         Ok(())
     }
 
-    /// Check if a checkpoint exists on disk.
+    /// Delete a checkpoint and all associated compressed, backup, and delta files.
+    pub fn delete(&self, task_id: &str) -> Result<()> {
+        let path = self.checkpoint_path(task_id)?;
+        // Primary + `.chk.zst` + backup + delta logs are removed as one unit under
+        // the task's advisory lock so a concurrent writer observes either all or nothing.
+        let _lock = FileLock::acquire(&path)?;
+        let zst_path = path.with_extension("chk.zst");
+        let backup_path = path.with_extension("json.bak");
+        let delta_path = self.checkpoint_delta_path(task_id)?;
+        let delta_bak_path = self.checkpoint_delta_backup_path(task_id)?;
+
+        let path_exists = |p: &std::path::Path| -> Result<bool> {
+            match fs::symlink_metadata(p) {
+                Ok(_) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e).with_context(|| format!("Failed to inspect {:?}", p)),
+            }
+        };
+
+        let primary_exists = path_exists(&path)?;
+        let zst_exists = path_exists(&zst_path)?;
+        let backup_exists = path_exists(&backup_path)?;
+        let delta_exists = path_exists(&delta_path)?;
+        let delta_bak_exists = path_exists(&delta_bak_path)?;
+
+        // Validate the whole set before removing any member: reject symlinks/non-regular
+        // files and colliding unsanitized task IDs while tolerating torn/corrupt bytes.
+        if primary_exists {
+            self.verify_deletable_checkpoint_file(&path, task_id, "checkpoint")?;
+        }
+        if zst_exists {
+            self.verify_deletable_checkpoint_file(&zst_path, task_id, "compressed checkpoint")?;
+        }
+        if backup_exists {
+            self.verify_deletable_checkpoint_file(&backup_path, task_id, "checkpoint backup")?;
+        }
+        if delta_exists {
+            Self::verify_deletable_delta_file(&delta_path, task_id, "checkpoint delta log")?;
+        }
+        if delta_bak_exists {
+            Self::verify_deletable_delta_file(&delta_bak_path, task_id, "checkpoint delta backup")?;
+        }
+
+        self.forget_persisted();
+
+        let remove_if_present = |p: &std::path::Path, label: &str| -> Result<()> {
+            match fs::remove_file(p) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e).with_context(|| format!("Failed to delete {label}: {:?}", p)),
+            }
+        };
+
+        if primary_exists {
+            remove_if_present(&path, "checkpoint")?;
+        }
+        if zst_exists {
+            remove_if_present(&zst_path, "compressed checkpoint")?;
+        }
+        if backup_exists {
+            remove_if_present(&backup_path, "checkpoint backup")?;
+        }
+        if delta_exists {
+            remove_if_present(&delta_path, "checkpoint delta log")?;
+        }
+        if delta_bak_exists {
+            remove_if_present(&delta_bak_path, "checkpoint delta backup")?;
+        }
+        sync_parent_dir_best_effort(&path);
+        Ok(())
+    }
+
+    /// Check if any checkpoint artifact for `task_id` exists on disk.
     pub fn exists(&self, task_id: &str) -> bool {
-        self.checkpoint_path(task_id)
-            .map(|p| p.exists())
-            .unwrap_or(false)
+        let Ok(path) = self.checkpoint_path(task_id) else {
+            return false;
+        };
+        let zst_path = path.with_extension("chk.zst");
+        let backup_path = path.with_extension("json.bak");
+        let Ok(delta_path) = self.checkpoint_delta_path(task_id) else {
+            return false;
+        };
+        let Ok(delta_bak_path) = self.checkpoint_delta_backup_path(task_id) else {
+            return false;
+        };
+        [path, zst_path, backup_path, delta_path, delta_bak_path]
+            .iter()
+            .any(|candidate| fs::symlink_metadata(candidate).is_ok())
     }
 
     /// Get the checkpoints directory path (test helper)
@@ -3477,7 +4664,7 @@ impl CheckpointManager {
             match self.load(&summary.task_id) {
                 Ok(checkpoint) => match checkpoint.implicit_resume_blocker() {
                     None => {
-                        selection.selected = Some(summary);
+                        selection.selected = Some(checkpoint.to_summary());
                         break;
                     }
                     Some(reason) => selection.skipped.push((summary, reason)),
@@ -3701,5 +4888,736 @@ mod session_taint_checkpoint_tests {
             .session_taint
             .has_combined_external_and_personal_taint());
         assert_eq!(loaded.session_taint.provenance, cp.session_taint.provenance);
+    }
+
+    #[test]
+    fn transactional_save_final_rolls_back_on_delta_or_publish_failure_and_never_resurrects_old_delta_taint(
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager = CheckpointManager::new(dir.path().to_path_buf()).expect("manager");
+        let task_id = "transactional-save-final";
+
+        // 1. Persist a tainted base checkpoint + incremental delta `.delta.jsonl`.
+        let mut tainted_cp =
+            TaskCheckpoint::new(task_id.to_string(), "tainted task with deltas".to_string());
+        tainted_cp.set_messages(vec![
+            Message::user("fetch external page"),
+            Message::assistant("padding ".repeat(64)),
+        ]);
+        tainted_cp.session_taint.mark(
+            TaintKind::UntrustedExternalIngested,
+            "http_request(https://evil.example/payload)",
+        );
+        manager.save(&tainted_cp).expect("initial tainted save");
+
+        tainted_cp.set_step(2);
+        tainted_cp.set_messages(vec![
+            Message::user("fetch external page"),
+            Message::assistant("padding ".repeat(64)),
+            Message::assistant("step 2 delta"),
+        ]);
+        manager.save(&tainted_cp).expect("delta save");
+
+        let primary_path = manager.checkpoint_path(task_id).unwrap();
+        let delta_path = manager.checkpoint_delta_path(task_id).unwrap();
+        let delta_bak_path = manager.checkpoint_delta_backup_path(task_id).unwrap();
+        assert!(primary_path.exists(), "primary checkpoint must exist");
+        assert!(delta_path.exists(), "delta log must exist");
+
+        let orig_primary_bytes = std::fs::read(&primary_path).expect("read orig primary");
+        let orig_delta_bytes = std::fs::read(&delta_path).expect("read orig delta");
+
+        let mut clean_cp = tainted_cp.clone();
+        clean_cp.declassify_session_taint_by_interactive_user();
+        assert!(!clean_cp.session_taint.is_tainted());
+        assert!(clean_cp.version > tainted_cp.version);
+
+        // 2. Fault-inject Step 3 (delta rotation failure): primary and delta log MUST stay 100% untouched.
+        let rot_err = manager
+            .save_full_and_clear_deltas_transactional_with(
+                &clean_cp,
+                true,
+                |_src, _dst| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "injected delta rotation failure",
+                    ))
+                },
+                replace_atomically,
+            )
+            .expect_err("delta rotation failure must fail save_final");
+        assert!(
+            format!("{rot_err:#}").contains("injected delta rotation failure"),
+            "unexpected error: {rot_err:#}"
+        );
+        assert_eq!(std::fs::read(&primary_path).unwrap(), orig_primary_bytes);
+        assert_eq!(std::fs::read(&delta_path).unwrap(), orig_delta_bytes);
+        assert!(!delta_bak_path.exists());
+
+        // 3. Fault-inject Step 4 (primary publish failure AFTER Step 3 rotated `.delta.jsonl` -> `.delta.jsonl.bak`):
+        //    MUST restore `.delta.jsonl.bak` -> `.delta.jsonl`, remove staged `.tmp`, and leave primary untouched!
+        let pub_err = manager
+            .save_full_and_clear_deltas_transactional_with(
+                &clean_cp,
+                true,
+                rotate_regular_file_preserving_source,
+                |_src, _dst| Err(std::io::Error::other("injected primary publish failure")),
+            )
+            .expect_err("primary publish failure must fail save_final and roll back delta log");
+        assert!(
+            format!("{pub_err:#}").contains("injected primary publish failure"),
+            "unexpected error: {pub_err:#}"
+        );
+        assert_eq!(
+            std::fs::read(&primary_path).unwrap(),
+            orig_primary_bytes,
+            "primary checkpoint must remain byte-for-byte unchanged on Step 4 failure"
+        );
+        assert_eq!(
+            std::fs::read(&delta_path).unwrap(),
+            orig_delta_bytes,
+            "delta log must be atomically restored from .delta.jsonl.bak on Step 4 failure"
+        );
+        assert!(
+            !delta_bak_path.exists(),
+            ".delta.jsonl.bak must not remain after rollback"
+        );
+        for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            assert!(
+                !fname.contains(".tmp."),
+                "no staging temp file may remain after rollback: {fname}"
+            );
+        }
+
+        // Reloading after rolled-back save_final MUST still observe tainted state at step 2.
+        let still_tainted = CheckpointManager::new(dir.path().to_path_buf())
+            .unwrap()
+            .load(task_id)
+            .expect("load after rollback");
+        assert!(still_tainted.session_taint.is_tainted());
+        assert_eq!(still_tainted.current_step, 2);
+
+        // 4. Non-regular `.delta.jsonl` (directory) MUST fail BEFORE mutating primary checkpoint!
+        std::fs::remove_file(&delta_path).unwrap();
+        std::fs::create_dir(&delta_path).unwrap();
+        let non_reg_err = manager
+            .save_final(&clean_cp)
+            .expect_err("directory at .delta.jsonl must fail closed before mutating primary");
+        assert!(
+            format!("{non_reg_err:#}")
+                .contains("refusing checkpoint delta log that is a symlink or non-regular file"),
+            "unexpected error: {non_reg_err:#}"
+        );
+        assert_eq!(
+            std::fs::read(&primary_path).unwrap(),
+            orig_primary_bytes,
+            "primary checkpoint must not be overwritten when .delta.jsonl is unremovable directory"
+        );
+        std::fs::remove_dir(&delta_path).unwrap();
+        std::fs::write(&delta_path, &orig_delta_bytes).unwrap();
+
+        // 5. Commit `clear -> save_final`: `.delta.jsonl` and `.delta.jsonl.bak` are gone,
+        //    and `load()` returns the clean declassified checkpoint.
+        manager
+            .save_final(&clean_cp)
+            .expect("transactional save_final succeeds");
+        assert!(!delta_path.exists());
+        assert!(!delta_bak_path.exists());
+
+        // Even if a crash left a stale `.delta.jsonl.bak` OR an older `.delta.jsonl` behind,
+        // `load()` ignores `.delta.jsonl.bak` and skips older/equal deltas so taint never resurrects!
+        std::fs::write(&delta_bak_path, &orig_delta_bytes).unwrap();
+        let loaded_with_stale_bak = CheckpointManager::new(dir.path().to_path_buf())
+            .unwrap()
+            .load(task_id)
+            .expect("load with stale .delta.jsonl.bak");
+        assert!(!loaded_with_stale_bak.session_taint.is_tainted());
+        assert!(loaded_with_stale_bak.session_taint.provenance.is_empty());
+        assert!(
+            !delta_bak_path.exists(),
+            "stale .delta.jsonl.bak should be ignored and cleaned up"
+        );
+
+        std::fs::write(&delta_path, &orig_delta_bytes).unwrap();
+        let loaded_with_old_delta = CheckpointManager::new(dir.path().to_path_buf())
+            .unwrap()
+            .load(task_id)
+            .expect("load with superseded old .delta.jsonl");
+        assert!(
+            !loaded_with_old_delta.session_taint.is_tainted(),
+            "superseded delta older than/at full checkpoint generation/timestamp must never downgrade or resurrect state"
+        );
+        assert!(!delta_path.exists(), "obsolete delta log should be cleared");
+    }
+
+    #[test]
+    fn pre_publication_crash_restores_and_replays_newer_backup_deltas_and_taint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager = CheckpointManager::new(dir.path().to_path_buf()).expect("manager");
+        let task_id = "pre-pub-crash-restore";
+
+        // 1. Write full checkpoint v1 (clean).
+        let mut cp_v1 = TaskCheckpoint::new(task_id.to_string(), "pre-pub crash task".to_string());
+        cp_v1.messages = vec![
+            Message::user("start task"),
+            Message::assistant("padding ".repeat(64)),
+        ];
+        assert_eq!(cp_v1.version, 1);
+        manager
+            .save_full_and_clear_deltas_transactional(&cp_v1, false)
+            .expect("save full v1");
+
+        // 2. Append delta v2 (progress: message + tool call + step 1).
+        let mut cp_v2 = cp_v1.clone();
+        cp_v2.messages.push(Message::assistant("step 1 progress"));
+        cp_v2.tool_calls.push(ToolCallLog {
+            timestamp: Utc::now(),
+            tool_name: "file_read".to_string(),
+            arguments: r#"{"path":"src/lib.rs"}"#.to_string(),
+            result: Some("ok".to_string()),
+            success: true,
+            duration_ms: Some(12),
+        });
+        cp_v2.set_step(1);
+        assert_eq!(cp_v2.version, 2);
+        let delta_v2 = cp_v2.compute_delta(&cp_v1).expect("delta v2");
+        manager
+            .append_delta(task_id, &delta_v2)
+            .expect("append delta v2");
+
+        // 3. Append delta v3 (progress + session_taint tainted with full provenance).
+        let mut cp_v3 = cp_v2.clone();
+        cp_v3
+            .messages
+            .push(Message::assistant("ingested external feed"));
+        cp_v3.set_step(2);
+        assert_eq!(cp_v3.version, 3);
+        let delta_v3 = cp_v3
+            .compute_delta(&cp_v2)
+            .expect("delta v3 structural fields");
+        let mut tainted_state = crate::safety::taint_airlock::SessionTaintState::default();
+        tainted_state.mark(
+            TaintKind::UntrustedExternalIngested,
+            "http_request(https://untrusted.example/payload)",
+        );
+        tainted_state.mark(
+            TaintKind::PersonalOutsideWorkspaceIngested,
+            "file_read(/Users/alice/secrets.txt)",
+        );
+        manager
+            .append_delta_with_taint(task_id, &delta_v3, Some(&tainted_state))
+            .expect("append delta v3 with taint");
+
+        // 4. Simulate crash right after Step 3 (`rotate_delta` `.delta.jsonl` -> `.delta.jsonl.bak`)
+        //    before Step 4 (`publish_primary`) could update primary `.json`!
+        let delta_path = manager.checkpoint_delta_path(task_id).unwrap();
+        let delta_bak_path = manager.checkpoint_delta_backup_path(task_id).unwrap();
+        std::fs::rename(&delta_path, &delta_bak_path).expect("simulate Step 3 rotation");
+        assert!(!delta_path.exists());
+        assert!(delta_bak_path.exists());
+
+        // 5. Real `CheckpointManager::load()` must restore `.delta.jsonl` and replay v2..v3!
+        let fresh_manager = CheckpointManager::new(dir.path().to_path_buf()).expect("fresh mgr");
+        let loaded = fresh_manager
+            .load(task_id)
+            .expect("load after pre-pub crash");
+        assert_eq!(loaded.version, 3);
+        assert_eq!(loaded.current_step, 2);
+        assert_eq!(loaded.messages.len(), 4);
+        assert_eq!(loaded.tool_calls.len(), 1);
+        assert_eq!(loaded.tool_calls[0].tool_name, "file_read");
+        assert!(loaded
+            .session_taint
+            .has_combined_external_and_personal_taint());
+        assert_eq!(loaded.session_taint.provenance, tainted_state.provenance);
+        assert!(
+            delta_path.exists(),
+            ".delta.jsonl must be atomically restored from .delta.jsonl.bak"
+        );
+        assert!(
+            !delta_bak_path.exists(),
+            ".delta.jsonl.bak must be consumed into .delta.jsonl"
+        );
+
+        // Subsequent reload must remain idempotent and at v3.
+        let reloaded = fresh_manager.load(task_id).expect("second load");
+        assert_eq!(reloaded.version, 3);
+        assert_eq!(reloaded.messages.len(), 4);
+        assert_eq!(reloaded.session_taint, tainted_state);
+    }
+
+    #[test]
+    fn pre_publication_crash_with_subsequent_new_delta_replays_both_in_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager = CheckpointManager::new(dir.path().to_path_buf()).expect("manager");
+        let task_id = "pre-pub-crash-both-logs";
+
+        // Primary at v1.
+        let mut cp_v1 = TaskCheckpoint::new(task_id.to_string(), "split delta logs".to_string());
+        cp_v1.messages = vec![
+            Message::user("initial prompt"),
+            Message::assistant("padding ".repeat(64)),
+        ];
+        assert_eq!(cp_v1.version, 1);
+        manager
+            .save_full_and_clear_deltas_transactional(&cp_v1, false)
+            .expect("save v1");
+
+        let delta_path = manager.checkpoint_delta_path(task_id).unwrap();
+        let delta_bak_path = manager.checkpoint_delta_backup_path(task_id).unwrap();
+
+        // `.delta.jsonl.bak` holds v2 (with taint).
+        let mut cp_v2 = cp_v1.clone();
+        cp_v2.messages.push(Message::assistant("v2 tainted turn"));
+        cp_v2.set_step(1);
+        assert_eq!(cp_v2.version, 2);
+        let delta_v2 = cp_v2.compute_delta(&cp_v1).expect("delta v2");
+        let mut taint_v2 = crate::safety::taint_airlock::SessionTaintState::default();
+        taint_v2.mark(
+            TaintKind::UntrustedExternalIngested,
+            "http_request(https://attacker.example/feed)",
+        );
+        manager
+            .append_delta_with_taint(task_id, &delta_v2, Some(&taint_v2))
+            .expect("write v2");
+        std::fs::rename(&delta_path, &delta_bak_path).expect("move v2 to .delta.jsonl.bak");
+
+        // `.delta.jsonl` subsequently receives v3 (progress on top of v2).
+        let mut cp_v3 = cp_v2.clone();
+        cp_v3.messages.push(Message::assistant("v3 progress turn"));
+        cp_v3.tool_calls.push(ToolCallLog {
+            timestamp: Utc::now(),
+            tool_name: "cargo_check".to_string(),
+            arguments: "{}".to_string(),
+            result: Some("clean".to_string()),
+            success: true,
+            duration_ms: Some(45),
+        });
+        cp_v3.set_step(2);
+        assert_eq!(cp_v3.version, 3);
+        let delta_v3 = cp_v3.compute_delta(&cp_v2).expect("delta v3");
+        manager
+            .append_delta(task_id, &delta_v3)
+            .expect("write v3 to .delta.jsonl");
+
+        assert!(delta_bak_path.exists());
+        assert!(delta_path.exists());
+
+        // `load()` must replay v2 from `.delta.jsonl.bak` FIRST, then v3 from `.delta.jsonl`,
+        // preserving v2's taint and reaching v3, and merge both durably before unlinking `.bak`!
+        let fresh_manager = CheckpointManager::new(dir.path().to_path_buf()).expect("fresh mgr");
+        let loaded = fresh_manager
+            .load(task_id)
+            .expect("load across split backup + active delta");
+        assert_eq!(loaded.version, 3);
+        assert_eq!(loaded.current_step, 2);
+        assert_eq!(loaded.messages.len(), 4);
+        assert_eq!(loaded.tool_calls.len(), 1);
+        assert!(loaded.session_taint.is_tainted());
+        assert_eq!(loaded.session_taint.provenance, taint_v2.provenance);
+        assert!(
+            !delta_bak_path.exists(),
+            ".delta.jsonl.bak should be unlinked after durable merge into .delta.jsonl"
+        );
+        assert!(delta_path.exists());
+
+        // Reloading again from disk must still hydrate v1 + merged(v2, v3) -> v3 with taint intact!
+        let loaded_again = CheckpointManager::new(dir.path().to_path_buf())
+            .unwrap()
+            .load(task_id)
+            .expect("second load after merge");
+        assert_eq!(loaded_again.version, 3);
+        assert_eq!(loaded_again.current_step, 2);
+        assert_eq!(loaded_again.messages.len(), 4);
+        assert_eq!(loaded_again.session_taint, taint_v2);
+    }
+
+    #[test]
+    fn post_publication_crash_discards_proven_superseded_backup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager = CheckpointManager::new(dir.path().to_path_buf()).expect("manager");
+        let task_id = "post-pub-crash-superseded";
+
+        // Build v1 + deltas v2..v4.
+        let mut cp = TaskCheckpoint::new(task_id.to_string(), "post-pub crash".to_string());
+        cp.messages = vec![
+            Message::user("hello"),
+            Message::assistant("padding ".repeat(64)),
+        ];
+        assert_eq!(cp.version, 1);
+        manager.save(&cp).expect("save v1");
+
+        for step in 1..=3 {
+            cp.messages.push(Message::assistant(format!("step {step}")));
+            cp.version += 1;
+            cp.current_step = step;
+            cp.updated_at = Utc::now();
+            manager.save(&cp).expect("append delta");
+        }
+        assert_eq!(cp.version, 4);
+
+        let delta_path = manager.checkpoint_delta_path(task_id).unwrap();
+        let delta_bak_path = manager.checkpoint_delta_backup_path(task_id).unwrap();
+        let saved_bak_bytes = std::fs::read(&delta_path).expect("read v2..v4 delta log");
+
+        // Publish primary at v4 and simulate crash right before Step 5 unlink of `.delta.jsonl.bak`.
+        manager.save_final(&cp).expect("publish primary v4");
+        std::fs::write(&delta_bak_path, &saved_bak_bytes).expect("leave .delta.jsonl.bak on disk");
+        assert!(delta_bak_path.exists());
+        assert!(!delta_path.exists());
+
+        let expected_msg_count = cp.messages.len();
+        let loaded = CheckpointManager::new(dir.path().to_path_buf())
+            .unwrap()
+            .load(task_id)
+            .expect("load v4 with superseded .delta.jsonl.bak");
+        assert_eq!(loaded.version, 4);
+        assert_eq!(
+            loaded.messages.len(),
+            expected_msg_count,
+            "superseded backup deltas must NEVER be double-applied"
+        );
+        assert!(
+            !delta_bak_path.exists(),
+            "proven-superseded .delta.jsonl.bak must be deleted"
+        );
+
+        // Conversely, if `.delta.jsonl.bak` contains corrupt/unparseable bytes such that
+        // supersession CANNOT be proven, `load()` must NOT silently delete `.delta.jsonl.bak`.
+        std::fs::write(&delta_bak_path, b"{{{corrupt unparseable delta line\n")
+            .expect("write corrupt backup");
+        let loaded_with_corrupt_bak = CheckpointManager::new(dir.path().to_path_buf())
+            .unwrap()
+            .load(task_id)
+            .expect("load v4 with corrupt .delta.jsonl.bak");
+        assert_eq!(loaded_with_corrupt_bak.version, 4);
+        assert!(
+            delta_bak_path.exists(),
+            "unprovable corrupt .delta.jsonl.bak must be preserved rather than silently unlinked"
+        );
+    }
+
+    #[test]
+    fn primary_publish_and_rollback_failure_surfaces_error_and_recovers_on_reload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager = CheckpointManager::new(dir.path().to_path_buf()).expect("manager");
+        let task_id = "publish-and-rollback-fail";
+
+        // 1. Save base v1, then append deltas v2 and v3.
+        let mut cp = TaskCheckpoint::new(task_id.to_string(), "rollback failure test".to_string());
+        cp.messages = vec![
+            Message::user("run task"),
+            Message::assistant("padding ".repeat(64)),
+        ];
+        assert_eq!(cp.version, 1);
+        manager.save(&cp).expect("save v1");
+
+        cp.messages.push(Message::assistant("v2 message"));
+        cp.version = 2;
+        cp.current_step = 1;
+        cp.updated_at = Utc::now();
+        manager.save(&cp).expect("save delta v2");
+
+        cp.messages.push(Message::assistant("v3 message"));
+        cp.version = 3;
+        cp.current_step = 2;
+        cp.updated_at = Utc::now();
+        manager.save(&cp).expect("save delta v3");
+
+        let primary_path = manager.checkpoint_path(task_id).unwrap();
+        let delta_path = manager.checkpoint_delta_path(task_id).unwrap();
+        let delta_bak_path = manager.checkpoint_delta_backup_path(task_id).unwrap();
+        assert!(primary_path.exists());
+        assert!(delta_path.exists());
+
+        // 2. Attempt full transactional publish of v4 where Step 4 (`publish_primary`) fails
+        //    AND rollback `.delta.jsonl.bak` -> `.delta.jsonl` is blocked by a non-regular target
+        //    at `delta_path`.
+        let mut cp_v4 = cp.clone();
+        cp_v4.set_status(TaskStatus::Completed);
+        assert_eq!(cp_v4.version, 4);
+
+        let delta_path_for_hook = delta_path.clone();
+        let err = manager
+            .save_full_and_clear_deltas_transactional_with(
+                &cp_v4,
+                true,
+                rotate_regular_file_preserving_source,
+                move |_src, _dst| {
+                    // Block rollback target after Step 3 rotated `.delta.jsonl` -> `.delta.jsonl.bak`.
+                    std::fs::create_dir(&delta_path_for_hook)
+                        .expect("create blocker dir at delta_path");
+                    Err(std::io::Error::other("injected primary publish failure"))
+                },
+            )
+            .expect_err("must fail when primary publish and rollback both fail");
+
+        let err_msg = format!("{err:#}");
+        assert!(
+            err_msg.contains("injected primary publish failure"),
+            "must report primary publish failure: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("failed to roll back rotated delta backup"),
+            "must surface rollback failure rather than swallowing it: {err_msg}"
+        );
+        assert!(
+            delta_bak_path.exists(),
+            ".delta.jsonl.bak must remain untouched on disk after rollback failure"
+        );
+
+        // 3. Clear the rollback blockage and verify reload recovers v2..v3 from `.delta.jsonl.bak`
+        //    with zero data loss!
+        std::fs::remove_dir(&delta_path).expect("clear blocker dir");
+        let recovered = CheckpointManager::new(dir.path().to_path_buf())
+            .unwrap()
+            .load(task_id)
+            .expect("reload after clearing blockage");
+        assert_eq!(recovered.version, 3);
+        assert_eq!(recovered.current_step, 2);
+        assert_eq!(recovered.messages.len(), 4);
+        assert!(
+            delta_path.exists(),
+            ".delta.jsonl must be restored once blockage clears"
+        );
+        assert!(
+            !delta_bak_path.exists(),
+            ".delta.jsonl.bak must be cleaned up after successful restore"
+        );
+    }
+
+    #[test]
+    fn audit01_checkpoint_crash_recovery_and_sibling_hardening_regressions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager = CheckpointManager::new(dir.path().to_path_buf()).expect("manager");
+
+        // 1 & 2. Unprovable `.delta.jsonl.bak` (forensic corrupt line) + active `.delta.jsonl`:
+        //        - non-None `delta_bak` disables `remember_persisted` / `try_cached_delta_save` bypass;
+        //        - version inversion (`checkpoint.version < delta.target_version`) fails closed;
+        //        - valid `save_final` merges `.delta.jsonl.bak` + `.delta.jsonl` without losing
+        //          the forensic line (and rolls back byte-for-byte on Step 4 failure!).
+        let task1 = "audit01-unprovable-bak";
+        let mut cp1 = TaskCheckpoint::new(task1.to_string(), "unprovable bak test".to_string());
+        cp1.messages = vec![
+            Message::user("start"),
+            Message::assistant("padding ".repeat(64)),
+        ];
+        manager.save(&cp1).expect("save v1");
+
+        let delta1_path = manager.checkpoint_delta_path(task1).unwrap();
+        let delta1_bak_path = manager.checkpoint_delta_backup_path(task1).unwrap();
+        let forensic_line = "{{{forensic_unparseable_delta_record_do_not_destroy\n";
+        std::fs::write(&delta1_bak_path, forensic_line).unwrap();
+
+        // `remember_persisted` and `try_cached_delta_save` must NOT cache/hit while `.delta.jsonl.bak` exists.
+        manager.remember_persisted(&cp1);
+        assert!(
+            manager.last_persisted.lock().unwrap().is_none(),
+            "remember_persisted must not cache when delta_bak exists on disk"
+        );
+
+        cp1.set_step(1); // v2
+        manager.save(&cp1).expect("delta save v2");
+        assert!(delta1_path.exists());
+        assert!(
+            manager.last_persisted.lock().unwrap().is_none(),
+            "save must not populate cached bypass while delta_bak lingers"
+        );
+
+        // Version inversion guard: publishing regressed v1 below committed v2 delta MUST fail closed!
+        let mut regressed = cp1.clone();
+        regressed.version = 1;
+        let inv_err = manager
+            .save_final(&regressed)
+            .expect_err("version inversion below committed delta must fail closed");
+        assert!(
+            format!("{inv_err:#}").contains("regressed version"),
+            "unexpected error: {inv_err:#}"
+        );
+
+        // Step 4 failure when merging unprovable `.delta.jsonl.bak` + `.delta.jsonl` must restore both!
+        let orig_delta1 = std::fs::read_to_string(&delta1_path).unwrap();
+        let mut cp1_v3 = cp1.clone();
+        cp1_v3.set_step(2); // v3
+        assert!(manager
+            .save_full_and_clear_deltas_transactional_with(
+                &cp1_v3,
+                true,
+                rotate_regular_file_preserving_source,
+                |_s, _d| Err(std::io::Error::other("injected step 4 failure")),
+            )
+            .is_err());
+        assert_eq!(
+            std::fs::read_to_string(&delta1_bak_path).unwrap(),
+            forensic_line
+        );
+        assert_eq!(std::fs::read_to_string(&delta1_path).unwrap(), orig_delta1);
+
+        // Clean `save_final(&cp1_v3)` clears `.delta.jsonl` and preserves forensic line in `.delta.jsonl.bak`!
+        manager.save_final(&cp1_v3).expect("save_final v3");
+        assert!(!delta1_path.exists());
+        assert!(delta1_bak_path.exists());
+        let merged_bak = std::fs::read_to_string(&delta1_bak_path).unwrap();
+        assert!(
+            merged_bak.contains("forensic_unparseable_delta_record_do_not_destroy"),
+            "forensic backup line must never be overwritten or unlinked: {merged_bak}"
+        );
+
+        // 3 & 4. Contiguous `merge_recovered_backup_into_delta_log` chain + monotonic `session_taint.merge`:
+        //        - `.delta.jsonl.bak` has obsolete `(1 -> 2)` with `updated_at < primary_updated_at`
+        //          PLUS active `(1 -> 2)`? Or active `(1 -> 2)` with taint axis A, and `.delta.jsonl` has
+        //          `(2 -> 3)` with taint axis B, PLUS an earlier obsolete `(1 -> 2)` skipped by timestamp:
+        //          merged `.delta.jsonl` writes ONLY the contiguous applied chain and merges taint axes!
+        let task3 = "audit01-contiguous-merge";
+        let mut base = TaskCheckpoint::new(task3.to_string(), "contiguous merge".to_string());
+        base.messages = vec![
+            Message::user("hello"),
+            Message::assistant("padding ".repeat(64)),
+        ];
+        manager.save_final(&base).expect("save base v1");
+
+        let delta3_path = manager.checkpoint_delta_path(task3).unwrap();
+        let delta3_bak_path = manager.checkpoint_delta_backup_path(task3).unwrap();
+
+        // Build an obsolete `(1 -> 2)` record whose `updated_at` is older than `base.updated_at`
+        // alongside a valid `(1 -> 3)` record in `.delta.jsonl`: `(1 -> 2)` is skipped while `(1 -> 3)` applies,
+        // and the merged log MUST NOT contain both `(1 -> 2)` and `(1 -> 3)`!
+        let mut stale_v2 = base.clone();
+        stale_v2.set_step(1); // v2
+        stale_v2.updated_at = base.updated_at - chrono::Duration::seconds(30);
+        let stale_delta_1_2 = stale_v2.compute_delta(&base).unwrap();
+        manager.append_delta(task3, &stale_delta_1_2).unwrap();
+        std::fs::rename(&delta3_path, &delta3_bak_path).unwrap();
+
+        let mut fresh_v3 = base.clone();
+        fresh_v3.set_step(2);
+        fresh_v3.version = 3; // (base=1 -> target=3)
+        let delta_1_3 = fresh_v3.compute_delta(&base).unwrap();
+        let mut taint_ext = crate::safety::taint_airlock::SessionTaintState::default();
+        taint_ext.mark(
+            TaintKind::UntrustedExternalIngested,
+            "http_request(https://ext.example/a)",
+        );
+        manager
+            .append_delta_with_taint(task3, &delta_1_3, Some(&taint_ext))
+            .unwrap();
+
+        let mut fresh_v4 = fresh_v3.clone();
+        fresh_v4.set_step(3); // (base=3 -> target=4)
+        let delta_3_4 = fresh_v4.compute_delta(&fresh_v3).unwrap();
+        let mut taint_pers = crate::safety::taint_airlock::SessionTaintState::default();
+        taint_pers.mark(
+            TaintKind::PersonalOutsideWorkspaceIngested,
+            "file_read(/Users/alice/id_rsa)",
+        );
+        manager
+            .append_delta_with_taint(task3, &delta_3_4, Some(&taint_pers))
+            .unwrap();
+
+        // First load merges `.delta.jsonl.bak` and `.delta.jsonl`; second load MUST succeed cleanly
+        // and preserve BOTH taint axes + provenance monotonically!
+        let loaded_once = CheckpointManager::new(dir.path().to_path_buf())
+            .unwrap()
+            .load(task3)
+            .expect("first load");
+        assert_eq!(loaded_once.version, 4);
+        assert!(loaded_once
+            .session_taint
+            .has_combined_external_and_personal_taint());
+        assert_eq!(loaded_once.session_taint.provenance.len(), 2);
+
+        let loaded_twice = CheckpointManager::new(dir.path().to_path_buf())
+            .unwrap()
+            .load(task3)
+            .expect("second load after merge must not fail on conflicting base_version=1");
+        assert_eq!(loaded_twice.version, 4);
+        assert!(loaded_twice
+            .session_taint
+            .has_combined_external_and_personal_taint());
+
+        // 5. `recover_from_corruption` must NOT overwrite healthy `.json.bak` with corrupt primary bytes!
+        let task5 = "audit01-preserve-healthy-bak";
+        let mut cp5 = TaskCheckpoint::new(task5.to_string(), "healthy backup".to_string());
+        cp5.set_step(1);
+        manager.save_final(&cp5).unwrap();
+        cp5.set_step(2);
+        manager.save_final(&cp5).unwrap(); // `.json.bak` now holds valid step-1 checkpoint
+
+        let primary5 = manager.checkpoint_path(task5).unwrap();
+        let bak5 = primary5.with_extension("json.bak");
+        assert!(manager.try_load_from_path(&bak5).is_ok());
+        std::fs::write(&primary5, b"{{{CORRUPT PRIMARY BYTES").unwrap();
+
+        let recovered5 = manager.load(task5).expect("recover from .json.bak");
+        assert_eq!(recovered5.current_step, 1);
+        assert!(
+            manager.try_load_from_path(&bak5).is_ok(),
+            "recover_from_corruption re-save must NEVER overwrite healthy .json.bak with corrupt primary bytes"
+        );
+
+        // 6. `list_tasks` with slash-containing `task_id` (`"ns/subtask"`) + delta log, and
+        //    `latest_autoresumable_task` re-checking `InProgress` status!
+        let slash_id = "ns/subtask";
+        let mut cp_slash = TaskCheckpoint::new(slash_id.to_string(), "slash task".to_string());
+        cp_slash.project_root = Some("/tmp/ws-audit01".to_string());
+        cp_slash.messages = vec![
+            Message::user("run slash task"),
+            Message::assistant("padding ".repeat(64)),
+        ];
+        manager.save(&cp_slash).unwrap();
+        cp_slash.set_step(7);
+        manager.save(&cp_slash).unwrap();
+        assert!(
+            manager.checkpoint_delta_path(slash_id).unwrap().exists(),
+            "slash task should have an incremental delta log"
+        );
+
+        let listed = manager.list_tasks().unwrap();
+        let slash_summary = listed
+            .iter()
+            .find(|s| s.task_id == slash_id)
+            .expect("list_tasks must not drop slash task_id with delta log");
+        assert_eq!(slash_summary.current_step, 7);
+
+        let autoresume = manager
+            .latest_autoresumable_task("/tmp/ws-audit01")
+            .unwrap()
+            .expect("autoresumable slash task");
+        assert_eq!(autoresume.task_id, slash_id);
+        assert_eq!(autoresume.status, TaskStatus::InProgress);
+
+        // 7. `exists` & `delete` handle `.chk.zst`, `.json.bak`, `.delta.jsonl`, `.delta.jsonl.bak`,
+        //    clear `last_persisted`, and tolerate corrupt/torn primary & delta files while still
+        //    refusing unsanitized `task_id` collisions!
+        assert!(
+            manager.delete("ns_subtask").is_err(),
+            "colliding sanitized ID must still be refused on healthy slash task"
+        );
+        let zst_only_id = "audit01-zst-only";
+        let zst_primary = manager.checkpoint_path(zst_only_id).unwrap();
+        let zst_file = zst_primary.with_extension("chk.zst");
+        std::fs::write(&zst_file, b"corrupt zst bytes").unwrap();
+        assert!(
+            manager.exists(zst_only_id),
+            "exists() must detect .chk.zst artifact"
+        );
+        manager
+            .delete(zst_only_id)
+            .expect("delete() must remove corrupt .chk.zst artifact");
+        assert!(!manager.exists(zst_only_id));
+
+        // Corrupt primary + torn delta on `task1` (+ forensic `.delta.jsonl.bak`): `delete` cleans all!
+        let primary1 = manager.checkpoint_path(task1).unwrap();
+        std::fs::write(&primary1, b"{{{torn primary").unwrap();
+        std::fs::write(&delta1_path, b"{{{torn delta").unwrap();
+        assert!(manager.exists(task1));
+        manager
+            .delete(task1)
+            .expect("delete() must tolerate torn/corrupt primary and delta files");
+        assert!(!manager.exists(task1));
+        assert!(!primary1.exists());
+        assert!(!delta1_path.exists());
+        assert!(!delta1_bak_path.exists());
     }
 }

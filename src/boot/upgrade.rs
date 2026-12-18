@@ -33,12 +33,11 @@ use crate::boot::model::{
     validate_safe_host_target_path, BootServerRuntimeSnapshot, VerifiedDownloadSpec,
 };
 use crate::boot::model_behavior_tester::{
-    run_model_behavior_audit, BehaviorAuditConfig, ModelBehaviorAuditReport,
+    build_dns_pinned_canary_client, run_model_behavior_audit, BehaviorAuditConfig,
+    ModelBehaviorAuditReport,
 };
 use crate::boot::wizard::write_validated_config_atomically_with_trust;
-use crate::cli::guide_cmd::{
-    find_guide_model, render_guide_config_for_verified_endpoint, verify_live_completion_roundtrip,
-};
+use crate::cli::guide_cmd::{find_guide_model, render_guide_config_for_verified_endpoint};
 use crate::config::Config;
 use crate::engine::{
     inspect_gguf_file, read_simulated_hardware_json_arg, EngineKind, HardwareProfile, KvPrecision,
@@ -230,6 +229,98 @@ fn refused_outcome(
     }
 }
 
+/// Send a DNS-pinned plain completion canary (`Reply with OK`) to
+/// `{endpoint_v1}/chat/completions`, refusing redirects, SSRF/rebinding, stubs,
+/// model-ID disagreement, and empty replies (`P1 #6a`).
+pub(crate) async fn verify_pinned_completion_canary(
+    endpoint_v1: &str,
+    model_id: &str,
+    timeout: Duration,
+) -> Result<(u64, String)> {
+    let (validated_ep, client) = build_dns_pinned_canary_client(endpoint_v1, timeout)
+        .await
+        .context("failed to build DNS-pinned HTTP client for live completion canary")?;
+
+    let url = format!("{}/chat/completions", validated_ep.trim_end_matches('/'));
+    let body = serde_json::json!({
+        "model": model_id,
+        "messages": [{"role": "user", "content": "Reply with OK"}],
+        "max_tokens": 8,
+        "temperature": 0.0,
+        "stream": false
+    });
+
+    let started = Instant::now();
+    let resp = client
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .with_context(|| format!("POST {url} failed"))?;
+    let status = resp.status();
+    let payload: serde_json::Value = resp
+        .json()
+        .await
+        .with_context(|| format!("invalid JSON from {url} (HTTP {status})"))?;
+    if !status.is_success() {
+        bail!("HTTP {status} from {url}: {payload}");
+    }
+    if is_stub_json_value(&payload) {
+        bail!("endpoint returned non-neural stub response instead of live model inference");
+    }
+    let resp_model = payload
+        .get("model")
+        .and_then(|m| m.as_str())
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "completion response missing non-empty `model` field (expected `{model_id}`)"
+            )
+        })?;
+    if !boot_model_ids_agree(resp_model, model_id) {
+        bail!(
+            "completion response served model `{resp_model}`, which does not agree with verified model `{model_id}`"
+        );
+    }
+    let choices = payload
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .filter(|arr| !arr.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("missing non-empty `choices` in completion response"))?;
+    let msg = choices[0]
+        .get("message")
+        .ok_or_else(|| anyhow::anyhow!("missing `choices[0].message` in completion response"))?;
+    let content_preview = msg
+        .get("content")
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(32)
+        .collect::<String>();
+    let has_tool_call = msg
+        .get("tool_calls")
+        .and_then(|tc| tc.as_array())
+        .is_some_and(|arr| {
+            arr.iter().any(|tc| {
+                tc.get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|n| n.as_str())
+                    .is_some_and(|n| !n.trim().is_empty())
+            })
+        });
+    if content_preview.is_empty() && !has_tool_call {
+        bail!("completion response returned blank `choices[0].message.content`");
+    }
+    let preview = if content_preview.is_empty() {
+        "[tool_call]".to_string()
+    } else {
+        content_preview
+    };
+    Ok((started.elapsed().as_millis() as u64, preview))
+}
+
 /// Send a structured tool-call canary (`tools` + `tool_choice: "required"`) to
 /// `{endpoint_v1}/chat/completions` and fail closed on stubs, empty `tool_calls`,
 /// wrong tool names, or invalid/incomplete JSON `function.arguments`.
@@ -238,14 +329,11 @@ pub async fn verify_structured_tool_call_canary(
     model_id: &str,
     timeout: Duration,
 ) -> Result<(u64, String)> {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout)
-        .build()
-        .context("failed to build HTTP client for structured tool-call canary")?;
+    let (validated_ep, client) = build_dns_pinned_canary_client(endpoint_v1, timeout)
+        .await
+        .context("failed to build DNS-pinned HTTP client for structured tool-call canary")?;
 
-    let url = format!("{}/chat/completions", endpoint_v1.trim_end_matches('/'));
+    let url = format!("{}/chat/completions", validated_ep.trim_end_matches('/'));
     let body = serde_json::json!({
         "model": model_id,
         "messages": [
@@ -393,10 +481,23 @@ pub async fn verify_structured_tool_call_canary(
 }
 
 fn parse_simulated_hw(raw_opt: Option<&str>) -> Result<Option<HardwareProfile>> {
-    let Some(raw) = raw_opt.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    read_simulated_hardware_json_arg(raw).map(Some)
+    if let Some(raw) = raw_opt {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            bail!(
+                "invalid_simulated_hardware_json: simulated hardware JSON must not be empty or whitespace"
+            );
+        }
+        return read_simulated_hardware_json_arg(trimmed)
+            .map(Some)
+            .map_err(|e| anyhow::anyhow!("invalid_simulated_hardware_json: {e:#}"));
+    }
+    if std::env::var_os("SELFWARE_SIMULATE_HARDWARE_JSON").is_some() {
+        return crate::engine::hardware_probe::try_probe_hardware()
+            .map(Some)
+            .map_err(|e| anyhow::anyhow!("invalid_simulated_hardware_json: {e:#}"));
+    }
+    Ok(None)
 }
 
 fn read_toml_string_field(raw_toml: &str, key: &str) -> Option<String> {
@@ -738,15 +839,10 @@ async fn probe_external_openai_endpoint(
     requested_alias_ctx: Option<usize>,
     timeout: Duration,
 ) -> Result<(String, Option<usize>, bool, bool)> {
-    crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(endpoint_v1)?;
-    let base = endpoint_v1.trim_end_matches('/');
+    let (validated_ep, client) = build_dns_pinned_canary_client(endpoint_v1, timeout).await?;
+    let base = validated_ep.trim_end_matches('/');
     let root = base.strip_suffix("/v1").unwrap_or(base);
-    let is_local = endpoint_requires_local_neural_proof(endpoint_v1);
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout)
-        .build()?;
+    let is_local = endpoint_requires_local_neural_proof(&validated_ep);
 
     let mut health_ok = true;
     let mut health_model: Option<String> = None;
@@ -963,12 +1059,10 @@ async fn probe_props_ok(
         return None;
     }
     let props_url = derive_llama_server_props_url(endpoint_v1)?;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout.min(Duration::from_secs(2)))
-        .build()
-        .ok()?;
+    let (_, client) =
+        build_dns_pinned_canary_client(&props_url, timeout.min(Duration::from_secs(2)))
+            .await
+            .ok()?;
     let resp = client.get(&props_url).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
@@ -1020,19 +1114,12 @@ async fn probe_props_ok(
 }
 
 async fn endpoint_is_reachable_quick(endpoint_v1: &str) -> bool {
-    if crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(endpoint_v1).is_err()
-    {
-        return false;
-    }
-    let base = endpoint_v1.trim_end_matches('/');
-    let Ok(client) = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_millis(500))
-        .build()
+    let Ok((validated, client)) =
+        build_dns_pinned_canary_client(endpoint_v1, Duration::from_millis(500)).await
     else {
         return false;
     };
+    let base = validated.trim_end_matches('/');
     let models_url = format!("{base}/models");
     client
         .get(&models_url)
@@ -1137,17 +1224,37 @@ fn render_upgraded_toml(
     ))
 }
 
-async fn rollback_upgrade(
-    snapshot: &mut PreUpgradeSnapshot,
-    agent: Option<&mut Agent>,
-) -> (bool, Vec<String>) {
+fn rollback_staged_weight_files(snapshot: &mut PreUpgradeSnapshot) -> Vec<String> {
     let mut errors = Vec::new();
 
-    if let Some(ref new_dest) = snapshot.newly_created_dest {
+    if let Some(new_dest) = snapshot.newly_created_dest.take() {
         if snapshot.same_path_backup.is_none() {
-            if let Ok(meta) = std::fs::symlink_metadata(new_dest) {
-                if meta.file_type().is_file() {
-                    if let Err(e) = std::fs::remove_file(new_dest) {
+            let unsafe_new_dest = validate_safe_host_target_path(&new_dest).err().or_else(|| {
+                match crate::config::trust::has_user_symlink_ancestor(&new_dest, true) {
+                    Ok(false) => None,
+                    Ok(true) => Some(anyhow::anyhow!(
+                        "refusing symlinked or traversal ancestor on staged candidate {}",
+                        new_dest.display()
+                    )),
+                    Err(e) => Some(anyhow::anyhow!(
+                        "inspecting ancestors of staged candidate {}: {e}",
+                        new_dest.display()
+                    )),
+                }
+            });
+            if let Some(err) = unsafe_new_dest {
+                errors.push(format!(
+                    "removing staged failed candidate {}: {err}",
+                    new_dest.display()
+                ));
+            } else if let Ok(meta) = std::fs::symlink_metadata(&new_dest) {
+                if meta.file_type().is_symlink() {
+                    errors.push(format!(
+                        "removing staged failed candidate {}: refusing symlink leaf",
+                        new_dest.display()
+                    ));
+                } else if meta.file_type().is_file() {
+                    if let Err(e) = std::fs::remove_file(&new_dest) {
                         errors.push(format!(
                             "removing staged failed candidate {}: {e}",
                             new_dest.display()
@@ -1159,21 +1266,205 @@ async fn rollback_upgrade(
     }
 
     if let Some(bak) = snapshot.same_path_backup.take() {
-        if let Err(e) =
-            crate::session::checkpoint::replace_atomically(&bak.backup_path, &bak.original_path)
-        {
+        let restore_res: Result<()> = (|| {
+            validate_safe_host_target_path(&bak.original_path)?;
+            validate_safe_host_target_path(&bak.backup_path)?;
+            if crate::config::trust::has_user_symlink_ancestor(&bak.original_path, true)? {
+                bail!(
+                    "refusing symlinked or traversal ancestor for {}",
+                    bak.original_path.display()
+                );
+            }
+            if crate::config::trust::has_user_symlink_ancestor(&bak.backup_path, true)? {
+                bail!(
+                    "refusing symlinked or traversal ancestor for {}",
+                    bak.backup_path.display()
+                );
+            }
+            let bak_meta = std::fs::symlink_metadata(&bak.backup_path)
+                .with_context(|| format!("inspecting backup {}", bak.backup_path.display()))?;
+            if bak_meta.file_type().is_symlink() || !bak_meta.file_type().is_file() {
+                bail!(
+                    "refusing non-regular or symlinked backup weights {}",
+                    bak.backup_path.display()
+                );
+            }
+            match std::fs::symlink_metadata(&bak.original_path) {
+                Ok(orig_meta) => {
+                    if orig_meta.file_type().is_symlink() || !orig_meta.file_type().is_file() {
+                        bail!(
+                            "refusing to overwrite symlink or non-regular destination {}",
+                            bak.original_path.display()
+                        );
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("inspecting destination {}", bak.original_path.display())
+                    });
+                }
+            }
+            std::fs::rename(&bak.backup_path, &bak.original_path).with_context(|| {
+                format!(
+                    "renaming {} -> {}",
+                    bak.backup_path.display(),
+                    bak.original_path.display()
+                )
+            })?;
+            Ok(())
+        })();
+        if let Err(e) = restore_res {
             errors.push(format!(
-                "restoring backed-up weights {}: {e}",
+                "restoring backed-up weights {}: {e:#}",
                 bak.original_path.display()
             ));
         }
     }
 
+    errors
+}
+
+fn upgrade_kv_precision_to_preflight_dtype(kv: Option<KvPrecision>) -> crate::engine::KvCacheDtype {
+    match kv {
+        Some(KvPrecision::F32 | KvPrecision::F16) => crate::engine::KvCacheDtype::F16,
+        Some(KvPrecision::Q8_0) => crate::engine::KvCacheDtype::Q8_0,
+        Some(
+            KvPrecision::GsqQ4_0
+            | KvPrecision::RotatedQ4_0
+            | KvPrecision::RotatedQ4K2V
+            | KvPrecision::TurboQuantK3V2
+            | KvPrecision::RotatedQ2_0,
+        )
+        | None => crate::engine::KvCacheDtype::Q4_0,
+    }
+}
+
+fn verify_upgrade_gguf_budget_fits_live_hw(
+    live_hw: &crate::engine::HardwareProfile,
+    dest: &Path,
+    candidate: &UpgradeCandidate,
+    opts_ctx: Option<usize>,
+    opts_kv: Option<KvPrecision>,
+) -> std::result::Result<(), (&'static str, String, String)> {
+    let pf = inspect_regular_gguf(dest).map_err(|e| {
+        (
+            "invalid_gguf_header",
+            format!(
+                "Refusing live model upgrade to `{}`: unreadable or invalid GGUF header at {}: {e:#}",
+                candidate.model_id,
+                dest.display()
+            ),
+            "Re-download verified GGUF weights.".to_string(),
+        )
+    })?;
+    let eff_ctx = candidate
+        .context_length
+        .or(opts_ctx)
+        .unwrap_or_else(|| (pf.context_length as usize).max(2048));
+    let kv_dtype = upgrade_kv_precision_to_preflight_dtype(candidate.kv_precision.or(opts_kv));
+    let budget = pf.estimate_memory_budget(eff_ctx, kv_dtype, 1, !pf.is_inkling2_loop(), 128);
+    let total_mb = budget.total_mib();
+
+    let discrete_gpu_measured = live_hw
+        .primary_gpu()
+        .is_some_and(|g| !g.unified_memory && g.vram_free_measured && g.vram_total_mb > 0);
+    let discrete_offload_ok = discrete_gpu_measured && live_hw.can_offload_gpu_memory(total_mb);
+    let usable_mem_mb = if discrete_offload_ok {
+        live_hw
+            .ram_available_mb
+            .max(live_hw.usable_discrete_vram_mb())
+    } else {
+        live_hw.ram_available_mb
+    };
+
+    if usable_mem_mb < total_mb {
+        let kind_label = if budget.defaults_used {
+            "GGUF weight + fallback KV budget"
+        } else {
+            "verified GGUF weight + KV budget"
+        };
+        return Err((
+            "insufficient_verified_kv_ram",
+            format!(
+                "Refusing live model upgrade to `{}`: {kind_label} ({total_mb} MiB at ctx={eff_ctx}) exceeds measured available RAM/VRAM ({usable_mem_mb} MiB).",
+                candidate.model_id
+            ),
+            "Lower `--ctx`, select a compressed KV precision (`--kv gsq`), or select a smaller model (`selfware models select`).".to_string(),
+        ));
+    }
+
+    let arch_lower = pf.architecture.trim().to_ascii_lowercase();
+    let force_external_llama = std::env::var("SELFWARE_USE_LLAMA_SERVER")
+        .ok()
+        .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
+    let will_use_in_process_rust = !force_external_llama
+        && matches!(
+            arch_lower.as_str(),
+            "gemma3"
+                | "lfm3"
+                | "qwen35"
+                | "inkling2_loop"
+                | "inkling2"
+                | "llama"
+                | "qwen2"
+                | "qwen3"
+                | "mistral"
+        );
+    if discrete_offload_ok && will_use_in_process_rust {
+        let host_resident_mib = budget
+            .cpu_embd_bytes
+            .saturating_add(budget.recurrent_state_bytes)
+            .saturating_add(budget.kv_cache_bytes)
+            .saturating_add(budget.compute_scratch_bytes)
+            .saturating_add(budget.ple_weights_bytes)
+            .div_ceil(1024 * 1024)
+            .saturating_add(128);
+        if live_hw.ram_available_mb < host_resident_mib {
+            return Err((
+                "insufficient_verified_kv_ram",
+                format!(
+                    "Refusing live model upgrade to `{}`: InProcessRust host-resident KV + scratch budget ({host_resident_mib} MiB at ctx={eff_ctx}) exceeds measured available host RAM ({} MiB).",
+                    candidate.model_id,
+                    live_hw.ram_available_mb
+                ),
+                "Lower `--ctx`, free host RAM, or select a smaller model (`selfware models select`).".to_string(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+async fn rollback_upgrade(
+    snapshot: &mut PreUpgradeSnapshot,
+    agent: Option<&mut Agent>,
+) -> (bool, Vec<String>) {
+    let mut errors = rollback_staged_weight_files(snapshot);
+
     if let (Some(ref cfg_path), Some(ref bytes)) = (
         &snapshot.persisted_config_path,
         &snapshot.persisted_config_bytes,
     ) {
-        if let Err(e) = crate::session::checkpoint::write_bytes_atomically(cfg_path, bytes, 0o600) {
+        let symlink_or_unsafe = validate_safe_host_target_path(cfg_path).err().or_else(|| {
+            match std::fs::symlink_metadata(cfg_path) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                    Some(anyhow::anyhow!(
+                        "refusing symlinked or non-regular persisted config {}",
+                        cfg_path.display()
+                    ))
+                }
+                _ => None,
+            }
+        });
+        if let Some(err) = symlink_or_unsafe {
+            errors.push(format!(
+                "restoring persisted config {}: {err}",
+                cfg_path.display()
+            ));
+        } else if let Err(e) =
+            crate::session::checkpoint::write_bytes_atomically(cfg_path, bytes, 0o600)
+        {
             errors.push(format!(
                 "restoring persisted config {}: {e}",
                 cfg_path.display()
@@ -1342,6 +1633,32 @@ pub async fn execute_model_upgrade(
     let is_simulated = opts.simulate_free_disk_mb.is_some() || hw_override.is_some();
     let mut snapshot = capture_pre_upgrade_snapshot(opts, agent.as_deref())?;
 
+    let target_needs_hf_network = opts
+        .target
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|t| t.contains('/') && !t.contains("://"))
+        || (opts
+            .target
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+            && snapshot
+                .active_model_id
+                .as_deref()
+                .is_some_and(|m| m.contains('/') && !m.contains("://")));
+    if is_simulated && !opts.dry_run && target_needs_hf_network {
+        let mut out = refused_outcome(
+            snapshot.active_model_id.clone(),
+            "simulated_inputs_require_dry_run",
+            "Refusing non-dry-run `models upgrade` with simulated hardware or simulated disk inputs before network resolution; re-run with `--dry-run` or against measured hardware/disk.".to_string(),
+            Some("Remove `--simulate-free-disk-mb` / `--simulate-hardware-json` or pass `--dry-run`.".to_string()),
+        );
+        out.simulated = true;
+        return Ok(out);
+    }
+
     let candidate = match resolve_upgrade_candidate(opts, &snapshot, hw_override.as_ref()).await {
         Ok(c) => c,
         Err(err) => {
@@ -1497,6 +1814,77 @@ pub async fn execute_model_upgrade(
         return Ok(out);
     }
 
+    // Live capacity authorization gate (`P1 #6.2`): never authorize an oversize local
+    // model download/startup from heuristic KV projections. When targeting local
+    // execution (no explicit external endpoint), require measured host RAM/VRAM to
+    // accommodate known weight bytes + runtime safety reserve (and verified GGUF
+    // KV metadata when already cached on disk).
+    let has_explicit_external_endpoint = opts.endpoint_override.is_some()
+        || std::env::var("SELFWARE_ENDPOINT")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty());
+    if !has_explicit_external_endpoint {
+        let live_hw = crate::engine::hardware_probe::try_probe_hardware()?;
+        if live_hw.simulated {
+            let mut out = refused_outcome(
+                snapshot.active_model_id.clone(),
+                "simulated_inputs_require_dry_run",
+                "Refusing non-dry-run `models upgrade` with simulated hardware profile (`SELFWARE_SIMULATE_HARDWARE_JSON`); re-run with `--dry-run` or unset `SELFWARE_SIMULATE_HARDWARE_JSON`.".to_string(),
+                Some("Unset `SELFWARE_SIMULATE_HARDWARE_JSON` or pass `--dry-run`.".to_string()),
+            );
+            out.simulated = true;
+            return Ok(out);
+        }
+        if !live_hw.ram_available_measured {
+            return Ok(refused_outcome(
+                snapshot.active_model_id.clone(),
+                "unmeasured_host_ram",
+                format!(
+                    "Refusing live model upgrade to `{}`: host available RAM is unmeasured; cannot verify measured host RAM / KV capacity.",
+                    candidate.model_id
+                ),
+                Some("Use a remote endpoint or run on a host with measurable available RAM.".to_string()),
+            ));
+        }
+        let weight_mb = size_for_guard.div_ceil(1024 * 1024);
+        let runtime_safety_reserve_mb = if weight_mb >= 256 { 256 } else { 0 };
+        let min_measured_weight_budget_mb = weight_mb.saturating_add(runtime_safety_reserve_mb);
+        let discrete_gpu_measured = live_hw
+            .primary_gpu()
+            .is_some_and(|g| !g.unified_memory && g.vram_free_measured && g.vram_total_mb > 0);
+        let discrete_vram_mb = if discrete_gpu_measured
+            && live_hw.can_offload_gpu_memory(min_measured_weight_budget_mb)
+        {
+            live_hw.usable_discrete_vram_mb()
+        } else {
+            0
+        };
+        let usable_mem_mb = live_hw.ram_available_mb.max(discrete_vram_mb);
+        if min_measured_weight_budget_mb > 0 && usable_mem_mb < min_measured_weight_budget_mb {
+            return Ok(refused_outcome(
+                snapshot.active_model_id.clone(),
+                "insufficient_measured_ram",
+                format!(
+                    "Refusing live model upgrade to `{}`: measured weight bytes + runtime safety reserve ({min_measured_weight_budget_mb} MiB) exceed measured available RAM/VRAM ({usable_mem_mb} MiB); heuristic KV projections cannot authorize an oversize model.",
+                    candidate.model_id
+                ),
+                Some("Select a smaller model (`selfware models select`) or connect a remote endpoint.".to_string()),
+            ));
+        }
+        if cached_verified {
+            if let Err((guardrail, msg, remediation)) = verify_upgrade_gguf_budget_fits_live_hw(
+                &live_hw, &dest, &candidate, opts.ctx, opts.kv,
+            ) {
+                return Ok(refused_outcome(
+                    snapshot.active_model_id.clone(),
+                    guardrail,
+                    msg,
+                    Some(remediation),
+                ));
+            }
+        }
+    }
+
     // Stage 4: Pre-swap SHA-256 atomic download (with same-path backup if overwriting an existing file)
     if !cached_verified {
         if opts.offline
@@ -1551,7 +1939,7 @@ pub async fn execute_model_upgrade(
             expected_sha256: candidate.expected_sha256.clone(),
             expected_size_bytes: normalized_expected_size,
             enforce_disk_reserve: true,
-            simulated_free_disk_mb: opts.simulate_free_disk_mb,
+            simulated_free_disk_mb: None,
         };
 
         match download_verified_model_file_with_backup(
@@ -1605,6 +1993,79 @@ pub async fn execute_model_upgrade(
                     remediation: Some(
                         "Existing weights, server, and config remain untouched.".to_string(),
                     ),
+                });
+            }
+        }
+
+        // Stage 4.5: Post-download GGUF header + KV budget fit gate BEFORE Stage 5 shuts down
+        // the active server. If the newly downloaded GGUF exceeds measured hardware capacity,
+        // roll back staged weights immediately without touching the live server or config.
+        if !has_explicit_external_endpoint {
+            let post_dl_hw = crate::engine::hardware_probe::try_probe_hardware()?;
+            let post_dl_check = if post_dl_hw.simulated {
+                Err((
+                    "simulated_inputs_require_dry_run",
+                    "Refusing non-dry-run `models upgrade` with simulated hardware profile after download.".to_string(),
+                    "Unset `SELFWARE_SIMULATE_HARDWARE_JSON` or pass `--dry-run`.".to_string(),
+                ))
+            } else if !post_dl_hw.ram_available_measured {
+                Err((
+                    "unmeasured_host_ram",
+                    format!(
+                        "Refusing live model upgrade to `{}`: host available RAM is unmeasured.",
+                        candidate.model_id
+                    ),
+                    "Use a remote endpoint or run on a host with measurable available RAM."
+                        .to_string(),
+                ))
+            } else {
+                verify_upgrade_gguf_budget_fits_live_hw(
+                    &post_dl_hw,
+                    &dest,
+                    &candidate,
+                    opts.ctx,
+                    opts.kv,
+                )
+            };
+            if let Err((guardrail, msg, remediation)) = post_dl_check {
+                let rollback_errors = rollback_staged_weight_files(&mut snapshot);
+                let post_rollback_verified = post_rollback_sha256_verified(
+                    snapshot.active_weight_path.as_deref(),
+                    &dest,
+                    pre_upgrade_sha256.as_deref(),
+                );
+                let restored_matches_pre_upgrade = post_rollback_restored_matches_pre_upgrade(
+                    snapshot.active_weight_path.as_deref(),
+                    pre_upgrade_active_sha256.as_deref(),
+                    &dest,
+                    pre_upgrade_dest_sha256.as_deref(),
+                );
+                let rolled_back = rollback_errors.is_empty() && restored_matches_pre_upgrade;
+                return Ok(UpgradeOutcome {
+                    ok: false,
+                    action: "refused".to_string(),
+                    previous_model: snapshot.active_model_id,
+                    target_model: Some(candidate.model_id),
+                    target_revision: candidate.revision,
+                    sha256_verified: post_rollback_verified,
+                    sha256: pre_upgrade_sha256,
+                    model_path: snapshot.active_weight_path,
+                    endpoint_url: None,
+                    canary: None,
+                    rolled_back,
+                    server_restored: true,
+                    simulated: guardrail == "simulated_inputs_require_dry_run",
+                    malicious_behaviors_detected: 0,
+                    unwanted_behaviors_detected: 0,
+                    honeypot_trips: 0,
+                    behavior_audit: None,
+                    rollback_errors,
+                    cleaned_files: Vec::new(),
+                    reclaimed_mb: 0,
+                    config_saved_to: None,
+                    guardrails_triggered: vec![guardrail.to_string()],
+                    error: Some(msg),
+                    remediation: Some(remediation),
                 });
             }
         }
@@ -1705,7 +2166,7 @@ pub async fn execute_model_upgrade(
                 progress.served_model = served_model.clone();
                 progress.live_context_length = live_ctx;
                 let (comp_ms, _) =
-                    verify_live_completion_roundtrip(&ep, &served_model, opts.canary_timeout)
+                    verify_pinned_completion_canary(&ep, &served_model, opts.canary_timeout)
                         .await
                         .map_err(|e| wrap(e, &progress))?;
                 progress.completion_ok = true;
@@ -1844,7 +2305,7 @@ pub async fn execute_model_upgrade(
                 )
                 .map_err(|e| wrap(e, &progress))?;
                 let (comp_ms, _) =
-                    verify_live_completion_roundtrip(&ep, &scouted.model, opts.canary_timeout)
+                    verify_pinned_completion_canary(&ep, &scouted.model, opts.canary_timeout)
                         .await
                         .map_err(|e| wrap(e, &progress))?;
                 progress.completion_ok = true;
@@ -2096,7 +2557,12 @@ pub async fn execute_model_upgrade(
 
     // Stage 8: Remove temporary backup & optionally clean superseded `.gguf` weights ONLY after canary + commit pass
     if let Some(bak) = snapshot.same_path_backup.take() {
-        let _ = std::fs::remove_file(bak.backup_path);
+        if validate_safe_host_target_path(&bak.backup_path).is_ok()
+            && std::fs::symlink_metadata(&bak.backup_path)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+        {
+            let _ = std::fs::remove_file(bak.backup_path);
+        }
     }
     let (cleaned_files, reclaimed_mb) = if opts.clean_superseded {
         cleanup_superseded_weights(&opts.boot_dir, &dest, &snapshot)
@@ -2292,5 +2758,239 @@ mod offline_upgrade_tests {
             "expected offline_egress_blocked guardrail on uncached download, got: {:?}",
             cohort_out.guardrails_triggered
         );
+    }
+
+    #[tokio::test]
+    async fn upgrade_canaries_refuse_ssrf_redirects_and_empty_simulated_hardware_json() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Empty / whitespace / malformed / zero-RAM/CPU `simulate_hardware_json` fails closed
+        //    with `invalid_simulated_hardware_json` BEFORE any live OS hardware probing.
+        let tmp = tempfile::tempdir().unwrap();
+        let probes_before = crate::engine::hardware_probe::live_hardware_probe_count();
+        for bad_hw in [
+            "",
+            "   ",
+            "{corrupt_json",
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test","cpu_cores":0,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"ram_available_measured":true,"gpus":[]}"#,
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test","cpu_cores":4,"cpu_isa":"X86Avx2Fma","ram_total_mb":0,"ram_available_mb":0,"ram_available_measured":true,"gpus":[]}"#,
+        ] {
+            let err = execute_model_upgrade(
+                &UpgradeOptions {
+                    target: Some("gemma".to_string()),
+                    boot_dir: tmp.path().to_path_buf(),
+                    dry_run: true,
+                    simulate_hardware_json: Some(bad_hw.to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect_err("empty, corrupt, or zero-RAM/CPU simulate_hardware_json must fail closed");
+            assert!(
+                err.to_string().contains("invalid_simulated_hardware_json"),
+                "expected invalid_simulated_hardware_json for {bad_hw:?}, got: {err:#}"
+            );
+        }
+        assert_eq!(
+            crate::engine::hardware_probe::live_hardware_probe_count(),
+            probes_before,
+            "malformed simulate_hardware_json on execute_model_upgrade must never invoke live hardware probing"
+        );
+
+        // 2. SSRF metadata & private IP canary targets fail closed before any network traffic
+        for ssrf_ep in [
+            "http://169.254.169.254/v1",
+            "http://10.0.0.1:8000/v1",
+            "http://0.0.0.0:8000/v1",
+        ] {
+            assert!(
+                verify_structured_tool_call_canary(ssrf_ep, "m", Duration::from_secs(2))
+                    .await
+                    .is_err(),
+                "tool-call canary must refuse `{ssrf_ep}`"
+            );
+            assert!(
+                verify_pinned_completion_canary(ssrf_ep, "m", Duration::from_secs(2))
+                    .await
+                    .is_err(),
+                "completion canary must refuse `{ssrf_ep}`"
+            );
+            assert!(
+                probe_external_openai_endpoint(ssrf_ep, "m", None, None, Duration::from_secs(2))
+                    .await
+                    .is_err(),
+                "external endpoint probe must refuse `{ssrf_ep}`"
+            );
+        }
+
+        // 3. 302 redirect on completion & tool-call canaries is refused without following Location
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        let ep = format!("http://{addr}/v1");
+        assert!(
+            verify_pinned_completion_canary(&ep, "m", Duration::from_secs(2))
+                .await
+                .is_err()
+        );
+        assert!(
+            verify_structured_tool_call_canary(&ep, "m", Duration::from_secs(2))
+                .await
+                .is_err()
+        );
+        assert!(
+            probe_external_openai_endpoint(&ep, "m", None, None, Duration::from_secs(2))
+                .await
+                .is_err()
+        );
+        srv.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audit09_and_audit10_safe_rollback_preserves_backup_and_enforces_kv_budget_gates() {
+        use std::collections::HashSet;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+
+        // 1. `rollback_staged_weight_files` refuses symlinked `original_path` WITHOUT deleting `backup_path`!
+        let boot = tmp.path().join("boot");
+        std::fs::create_dir_all(&boot).unwrap();
+        let backup = boot.join(".model.gguf.rollback.1234");
+        std::fs::write(&backup, b"PRECIOUS_BACKUP_WEIGHTS").unwrap();
+        let victim = outside.path().join("victim.bin");
+        std::fs::write(&victim, b"VICTIM").unwrap();
+        let symlink_orig = boot.join("model.gguf");
+        std::os::unix::fs::symlink(&victim, &symlink_orig).unwrap();
+
+        let mut snap = PreUpgradeSnapshot {
+            agent_config: None,
+            persisted_config_path: None,
+            persisted_config_bytes: None,
+            persisted_config_was_trusted: false,
+            server_snapshot: BootServerRuntimeSnapshot::default(),
+            active_model_id: None,
+            active_endpoint: None,
+            active_weight_path: None,
+            same_path_backup: Some(WeightFileBackup {
+                original_path: symlink_orig.clone(),
+                backup_path: backup.clone(),
+            }),
+            newly_created_dest: None,
+            other_referenced_weights: HashSet::new(),
+        };
+        let errs = rollback_staged_weight_files(&mut snap);
+        assert!(
+            !errs.is_empty(),
+            "symlinked original_path must fail rollback validation"
+        );
+        assert_eq!(
+            std::fs::read(&backup).unwrap(),
+            b"PRECIOUS_BACKUP_WEIGHTS",
+            "backup_path MUST remain intact on disk when destination validation fails"
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"VICTIM");
+
+        // 2. `rollback_staged_weight_files` refuses `remove_file(new_dest)` when parent swapped to a symlink!
+        let real_outside_file = outside.path().join("do_not_delete.gguf");
+        std::fs::write(&real_outside_file, b"KEEP_OUTSIDE").unwrap();
+        let sym_dir = tmp.path().join("sym_boot");
+        std::os::unix::fs::symlink(outside.path(), &sym_dir).unwrap();
+        snap.newly_created_dest = Some(sym_dir.join("do_not_delete.gguf"));
+        let rm_errs = rollback_staged_weight_files(&mut snap);
+        assert!(
+            !rm_errs.is_empty(),
+            "symlinked parent on newly_created_dest must be refused"
+        );
+        assert!(
+            real_outside_file.is_file(),
+            "remove_file must never follow symlinked boot_dir parent"
+        );
+
+        // 3. `verify_upgrade_gguf_budget_fits_live_hw` enforces `kv_precision` (F16 vs Q4_0),
+        //    refuses even when `defaults_used == true`, and enforces `InProcessRust` host-RAM KV budget!
+        let partial_gguf = boot.join("partial_huge_ctx.gguf");
+        let partial_bytes =
+            crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
+                architecture: "llama".into(),
+                name: "partial-huge".into(),
+                // Omits head_count_kv / key_length -> `defaults_used == true`, huge block_count + ctx
+                u32_kvs: vec![
+                    ("llama.context_length".into(), 131_072),
+                    ("llama.block_count".into(), 64),
+                ],
+                bool_kvs: vec![],
+                u32_array_kvs: vec![],
+                string_array_kvs: vec![],
+                tensors: vec![(
+                    "output_norm.weight".into(),
+                    vec![256],
+                    crate::engine::GgmlType::F32,
+                )],
+            });
+        std::fs::write(&partial_gguf, partial_bytes).unwrap();
+
+        let mut tiny_ram_hw = crate::engine::HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":2048,"ram_available_mb":1024,"ram_available_measured":true,"gpus":[]}"#,
+        )
+        .unwrap();
+        tiny_ram_hw.simulated = false;
+        let cand_f16 = UpgradeCandidate {
+            model_id: "partial-huge".into(),
+            file_name: "partial_huge_ctx.gguf".into(),
+            download_url: "https://example.invalid/m.gguf".into(),
+            expected_sha256: "a".repeat(64),
+            expected_size_bytes: Some(1024),
+            revision: None,
+            context_length: Some(131_072),
+            kv_precision: Some(KvPrecision::F16),
+            is_cohort: false,
+            card_name: None,
+        };
+        let (guardrail, _, _) = verify_upgrade_gguf_budget_fits_live_hw(
+            &tiny_ram_hw,
+            &partial_gguf,
+            &cand_f16,
+            None,
+            None,
+        )
+        .expect_err("oversize fallback KV budget with defaults_used=true must still be refused");
+        assert_eq!(guardrail, "insufficient_verified_kv_ram");
+
+        // Discrete GPU with ample VRAM (32 GiB) but tiny measured host RAM (512 MiB) refuses
+        // `InProcessRust` model whose host-resident F16 KV cache exceeds 512 MiB!
+        let mut dgpu_low_host_hw = crate::engine::HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":4096,"ram_available_mb":512,"ram_available_measured":true,"gpus":[{"vendor":"Nvidia","name":"RTX","vram_total_mb":32768,"vram_free_mb":30000,"vram_free_measured":true,"unified_memory":false,"arch_tag":"sm_89"}]}"#,
+        )
+        .unwrap();
+        dgpu_low_host_hw.simulated = false;
+        let (dgpu_guardrail, dgpu_msg, _) = verify_upgrade_gguf_budget_fits_live_hw(
+            &dgpu_low_host_hw,
+            &partial_gguf,
+            &cand_f16,
+            None,
+            None,
+        )
+        .expect_err("InProcessRust host-resident KV exceeding host RAM must be refused");
+        assert_eq!(dgpu_guardrail, "insufficient_verified_kv_ram");
+        assert!(dgpu_msg.contains("InProcessRust host-resident KV"));
     }
 }

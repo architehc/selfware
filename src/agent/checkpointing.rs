@@ -2316,6 +2316,13 @@ impl Agent {
             );
         }
 
+        let active_children = self.run_supervisor.active_running_count();
+        if active_children > 0 {
+            anyhow::bail!(
+                "Refused `/taint clear`: {active_children} background subagent(s) are still active; wait for settlement or cancel them (`/agents cancel`) before declassifying taint."
+            );
+        }
+
         let effective = self.effective_session_taint();
         if !effective.is_tainted() {
             return Ok(0);
@@ -2324,27 +2331,48 @@ impl Agent {
 
         // Persist the cleared checkpoint to disk BEFORE clearing in-memory taint so a
         // disk write failure fails closed and never leaves memory clean while disk stays tainted.
-        if let Some(ref cp) = self.current_checkpoint {
+        let persisted_clean_cp = if let Some(ref cp) = self.current_checkpoint {
             let mut clean_cp = cp.clone();
-            clean_cp.session_taint.declassify_by_interactive_user();
+
+            let sync_version_and_persist =
+                |mgr: &CheckpointManager, target: &mut TaskCheckpoint| -> Result<()> {
+                    if mgr.exists(&target.task_id) {
+                        let on_disk = mgr.load(&target.task_id).context(
+                        "Failed to hydrate on-disk checkpoint before persisting declassification",
+                    )?;
+                        if on_disk.version > target.version {
+                            target.version = on_disk.version;
+                        }
+                        if on_disk.updated_at > target.updated_at {
+                            target.updated_at = on_disk.updated_at;
+                        }
+                    }
+                    target.declassify_session_taint_by_interactive_user();
+                    mgr.save_final(target)
+                        .context("Failed to persist declassified checkpoint to disk")
+                };
 
             if let Some(ref manager) = self.checkpoint_manager {
-                manager
-                    .save_final(&clean_cp)
-                    .context("Failed to persist declassified checkpoint to disk")?;
-            } else if let Ok(default_mgr) = CheckpointManager::default_path() {
+                sync_version_and_persist(manager, &mut clean_cp)?;
+            } else {
+                let default_mgr = CheckpointManager::default_path().context(
+                    "Failed to open default checkpoint directory to declassify session taint",
+                )?;
                 if default_mgr.exists(&clean_cp.task_id) {
-                    default_mgr
-                        .save_final(&clean_cp)
-                        .context("Failed to persist declassified checkpoint to disk")?;
+                    sync_version_and_persist(&default_mgr, &mut clean_cp)?;
                     self.checkpoint_manager = Some(default_mgr);
+                } else {
+                    clean_cp.declassify_session_taint_by_interactive_user();
                 }
             }
-        }
+            Some(clean_cp)
+        } else {
+            None
+        };
 
         self.session_taint.declassify_by_interactive_user();
-        if let Some(ref mut cp) = self.current_checkpoint {
-            cp.session_taint.declassify_by_interactive_user();
+        if let Some(clean_cp) = persisted_clean_cp {
+            self.current_checkpoint = Some(clean_cp);
         }
         self.run_supervisor
             .declassify_session_taint_by_interactive_user();
@@ -3445,11 +3473,16 @@ mod session_taint_resume_tests {
             "http_request(https://untrusted.example/spec.md)",
         );
 
-        // Also record taint on a supervised subagent run tracked by `clear_agent.run_supervisor`!
+        // Also record taint on a settled supervised subagent run tracked by `clear_agent.run_supervisor`!
         let sub_id = clear_agent
             .run_supervisor
             .spawn("subagent-taint-task".to_string(), async { Ok(()) })
             .await;
+        clear_agent
+            .run_supervisor
+            .wait_result(&sub_id, Some(std::time::Duration::from_secs(2)))
+            .await
+            .expect("settled subagent");
         let mut sub_taint = crate::safety::taint_airlock::SessionTaintState::default();
         sub_taint.mark(
             TaintKind::PersonalOutsideWorkspaceIngested,
@@ -3531,13 +3564,51 @@ mod session_taint_resume_tests {
             "failed persistence must leave in-memory taint active so disk and memory never diverge"
         );
 
-        // Restore valid `CheckpointManager` and execute foreground interactive `/taint clear`.
+        // Restore valid `CheckpointManager`: while an active background subagent is running,
+        // `/taint clear` MUST refuse fail-closed naming the active count and `/agents cancel`!
         clear_agent.checkpoint_manager =
             Some(CheckpointManager::new(checkpoints_dir.clone()).expect("valid mgr"));
+        let hold_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        let hold_wait = std::sync::Arc::clone(&hold_notify);
+        let active_child_id = clear_agent
+            .run_supervisor
+            .spawn("midflight-tainted-child".to_string(), async move {
+                hold_wait.notified().await;
+                Ok(())
+            })
+            .await;
+        assert_eq!(clear_agent.run_supervisor.active_running_count(), 1);
+        let active_refused = clear_agent.handle_taint_slash("clear", true);
+        assert!(
+            active_refused.contains("1 background subagent(s) are still active")
+                && active_refused.contains("/agents cancel"),
+            "active child must block /taint clear fail-closed: {active_refused}"
+        );
+        assert!(
+            clear_agent.effective_session_taint().is_tainted(),
+            "refused /taint clear with active child must keep session tainted"
+        );
+        assert_eq!(
+            clear_agent.run_supervisor.declassification_generation(),
+            0,
+            "refused /taint clear must not advance declassification_generation"
+        );
+
+        // Cancel active child (`/agents cancel` -> `abort`), verify `active_running_count() == 0`,
+        // and execute foreground interactive `/taint clear`.
+        assert!(clear_agent.run_supervisor.abort(&active_child_id).await);
+        assert_eq!(clear_agent.run_supervisor.active_running_count(), 0);
+        hold_notify.notify_waiters();
+
         let ok_clear = clear_agent.handle_taint_slash("clear", true);
         assert!(
             ok_clear.contains("Declassified session taint"),
-            "interactive foreground /taint clear should succeed: {ok_clear}"
+            "interactive foreground /taint clear should succeed once children settled/cancelled: {ok_clear}"
+        );
+        assert_eq!(
+            clear_agent.run_supervisor.declassification_generation(),
+            1,
+            "successful /taint clear must advance declassification_generation"
         );
         assert!(!clear_agent.session_taint.is_tainted());
         assert!(!clear_agent.effective_session_taint().is_tainted());
@@ -3602,6 +3673,74 @@ mod session_taint_resume_tests {
         assert!(
             selfware_toml.exists(),
             "selfware.toml write must succeed once taint was cleared and resumed"
+        );
+
+        // 7. Audit-01 #2 & #7 regressions:
+        //    (a) When on-disk checkpoint + deltas have a HIGHER `version` than `self.current_checkpoint`
+        //        (e.g. after a failed compaction or out-of-band delta progress), `/taint clear` must
+        //        hydrate/bump `clean_cp.version` above the on-disk version before `save_final`!
+        clear_agent.current_checkpoint = None;
+        let mut stale_ver_cp =
+            clear_agent.to_checkpoint("taint-clear-version-sync", "version sync clear");
+        stale_ver_cp.session_taint.mark(
+            TaintKind::UntrustedExternalIngested,
+            "http_request(https://untrusted.example/v1)",
+        );
+        stale_ver_cp
+            .messages
+            .push(Message::assistant("pad ".repeat(64)));
+        let mgr = CheckpointManager::new(checkpoints_dir.clone()).expect("mgr");
+        mgr.save(&stale_ver_cp).expect("save base v2");
+        let mut newer_disk_cp = stale_ver_cp.clone();
+        newer_disk_cp.set_step(1);
+        newer_disk_cp.set_step(2);
+        newer_disk_cp.set_step(3); // version advanced by +3 on disk via delta log
+        mgr.save(&newer_disk_cp).expect("save newer delta on disk");
+        assert!(newer_disk_cp.version > stale_ver_cp.version + 1);
+
+        clear_agent.session_taint = stale_ver_cp.session_taint.clone();
+        clear_agent.current_checkpoint = Some(stale_ver_cp); // stale lower version in memory!
+        clear_agent.checkpoint_manager = Some(mgr);
+        let synced_clear_count = clear_agent
+            .declassify_session_taint_by_interactive_user()
+            .expect("/taint clear must bump above higher on-disk delta version");
+        assert_eq!(synced_clear_count, 1);
+        assert!(!clear_agent.effective_session_taint().is_tainted());
+        assert!(
+            clear_agent.current_checkpoint.as_ref().unwrap().version > newer_disk_cp.version,
+            "persisted declassified checkpoint version must exceed prior on-disk version"
+        );
+
+        //    (b) When `self.checkpoint_manager` is `None` and `CheckpointManager::default_path()`
+        //        fails (e.g. `HOME` has a non-directory blocker at `.selfware`), `/taint clear`
+        //        MUST fail closed without clearing in-memory taint!
+        let bad_home = tempfile::tempdir().expect("bad_home");
+        std::fs::write(bad_home.path().join(".selfware"), b"blocker file").unwrap();
+        clear_agent.checkpoint_manager = None;
+        clear_agent.current_checkpoint = None;
+        clear_agent.session_taint.mark(
+            TaintKind::UntrustedExternalIngested,
+            "http_request(https://untrusted.example/default-mgr-fail)",
+        );
+        let cp_no_mgr =
+            clear_agent.to_checkpoint("taint-clear-default-mgr-fail", "default mgr fail");
+        clear_agent.current_checkpoint = Some(cp_no_mgr);
+
+        let prev_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", bad_home.path());
+        let default_mgr_res = clear_agent.declassify_session_taint_by_interactive_user();
+        if let Some(h) = prev_home {
+            std::env::set_var("HOME", h);
+        } else {
+            std::env::remove_var("HOME");
+        }
+        assert!(
+            default_mgr_res.is_err(),
+            "CheckpointManager::default_path() error must fail /taint clear closed"
+        );
+        assert!(
+            clear_agent.effective_session_taint().is_tainted(),
+            "failed default_path() must preserve in-memory taint"
         );
     }
 }

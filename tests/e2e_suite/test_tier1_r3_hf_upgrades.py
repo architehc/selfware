@@ -262,12 +262,18 @@ class TestTier1R3HfUpgrades(unittest.TestCase):
         """models download <slug> --yes --dir ... --json performs atomic download with SHA-256 verification."""
         with IsolatedEnv("t1_r3_f6_01") as env, MockHuggingFaceServer() as hf:
             dl_dir = env.workdir / "downloads"
-            dl_dir.mkdir(parents=True, exist_ok=True)
             repo_id = "unsloth/functiongemma-270m-it-GGUF"
             fname = "functiongemma-270m-it-UD-Q6_K_XL.gguf"
             expected_sha = hf.get_expected_sha256(repo_id, fname)
+            hf_env = {
+                "HF_HUB_OFFLINE": None,
+                "TRANSFORMERS_OFFLINE": None,
+                "HF_ENDPOINT": hf.base_url,
+                "SELFWARE_HF_ENDPOINT": hf.base_url,
+            }
 
-            res = run_cli(
+            # Simulated disk capacity without --dry-run must be rejected before any network or disk mutation.
+            rejected_sim = run_cli(
                 [
                     "models",
                     "download",
@@ -280,20 +286,37 @@ class TestTier1R3HfUpgrades(unittest.TestCase):
                     "--json",
                 ],
                 env=env,
-                extra_env={
-                    "HF_HUB_OFFLINE": None,
-                    "TRANSFORMERS_OFFLINE": None,
-                    "HF_ENDPOINT": hf.base_url,
-                    "SELFWARE_HF_ENDPOINT": hf.base_url,
-                },
+                extra_env=hf_env,
+                timeout_s=30.0,
+            )
+            self.assertNotEqual(rejected_sim.returncode, 0, rejected_sim.stdout + rejected_sim.stderr)
+            rejected_json = rejected_sim.json()
+            self.assertIs(rejected_json.get("ok"), False, rejected_json)
+            self.assertEqual(rejected_json.get("error_code"), "simulated_inputs_require_dry_run", rejected_json)
+            self.assertEqual(len(hf.requests), 0, f"Rejected simulated live download must make 0 network requests: {hf.requests!r}")
+            self.assertFalse(dl_dir.exists(), "Rejected simulated live download must not create target directory")
+
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            res = run_cli(
+                [
+                    "models",
+                    "download",
+                    repo_id,
+                    "--yes",
+                    "--dir",
+                    str(dl_dir),
+                    "--json",
+                ],
+                env=env,
+                extra_env=hf_env,
                 timeout_s=30.0,
             ).assert_ok("models download against MockHuggingFaceServer must succeed")
 
             data = res.json()
             self.assertTrue(data.get("ok"), f"Expected ok=True from models download: {data!r}")
-            self.assertIs(data.get("disk_measured"), False, data)
-            self.assertIs(data.get("disk_simulated"), True, data)
-            self.assertIs(data.get("simulated"), True, data)
+            self.assertIs(data.get("disk_measured"), True, data)
+            self.assertIs(data.get("disk_simulated"), False, data)
+            self.assertIs(data.get("simulated"), False, data)
             target = dl_dir / fname
             self.assertTrue(target.is_file(), f"Downloaded file missing at {target}")
             self.assertFalse(target.is_symlink(), f"Downloaded file must not be a symlink: {target}")

@@ -220,6 +220,35 @@ enum LoopSegmentExit {
     AutoContinue,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingSynthesisOutcome {
+    ContinueLoop,
+    FallthroughToExecuteStep,
+    Finished,
+}
+
+#[derive(Default)]
+struct ExecutionLoopCounters {
+    #[cfg(feature = "resilience")]
+    recovery_attempts: u32,
+    error_recoveries: ErrorRecoveryBudget,
+    consecutive_context_overflow_recoveries: u32,
+    consecutive_gateway_timeout_recoveries: u32,
+    consecutive_planning_no_progress: u32,
+}
+
+impl ExecutionLoopCounters {
+    fn note_step_progress(&mut self) {
+        #[cfg(feature = "resilience")]
+        {
+            self.recovery_attempts = 0;
+        }
+        self.error_recoveries.note_progress();
+        self.consecutive_context_overflow_recoveries = 0;
+        self.consecutive_gateway_timeout_recoveries = 0;
+    }
+}
+
 pub(super) fn is_fatal_loop_error(error: &anyhow::Error) -> bool {
     if super::assistant_response::is_terminal_api_client_error(error) {
         return true;
@@ -665,8 +694,9 @@ pub struct RunSummary {
 }
 
 /// The hard run budgets in force, as configured (`None` = not set; a
-/// configured `0` is treated as unset, exactly as `enforce_hard_budgets`
-/// treats it).
+/// configured `0` / `0.0` is treated as unset / uncapped, while negative or
+/// non-finite `max_cost_usd` values are rejected by [`RunBudgets::try_from_config`]
+/// and fail closed in `RunBudgets::from_config`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RunBudgets {
     pub max_budget_tokens: Option<usize>,
@@ -675,11 +705,30 @@ pub struct RunBudgets {
 }
 
 impl RunBudgets {
+    /// Validate and extract normalized hard budgets (`None` / `0` / `0.0` -> `None`,
+    /// rejecting negative or non-finite `max_cost_usd` with [`crate::config::BudgetValidationError`]).
+    pub fn try_from_config(agent: &crate::config::AgentConfig) -> Result<Self> {
+        let max_cost_usd =
+            crate::config::validate_cost_cap_usd(agent.max_cost_usd).map_err(anyhow::Error::new)?;
+        Ok(Self {
+            max_budget_tokens: agent.max_budget_tokens.filter(|&b| b > 0),
+            max_wall_secs: agent.max_wall_secs.filter(|&s| s > 0),
+            max_cost_usd,
+        })
+    }
+
+    /// Infallible budget projection for summary/display helpers: `0` / `0.0`
+    /// maps to `None` (uncapped), while an unvalidated negative or non-finite
+    /// `max_cost_usd` clamps fail-closed to `Some(0.0)` rather than `None`.
     pub(crate) fn from_config(agent: &crate::config::AgentConfig) -> Self {
+        let max_cost_usd = match crate::config::validate_cost_cap_usd(agent.max_cost_usd) {
+            Ok(normalized) => normalized,
+            Err(_) => Some(0.0),
+        };
         Self {
             max_budget_tokens: agent.max_budget_tokens.filter(|&b| b > 0),
             max_wall_secs: agent.max_wall_secs.filter(|&s| s > 0),
-            max_cost_usd: agent.max_cost_usd.filter(|&c| c > 0.0),
+            max_cost_usd,
         }
     }
 }
@@ -836,20 +885,34 @@ impl Agent {
 
     /// Session-wide usage: every finished task plus the current one.
     pub(crate) fn session_usage(&self) -> super::session_usage::SessionUsage {
-        self.session_usage_prior.with_task_estimated(
+        self.session_usage_prior.with_task_and_endpoint(
             &self.current_task_usage(),
             self.current_task_has_estimated_fallback(),
+            &self.config.endpoint,
         )
     }
 
     /// OpenRouter-equivalent dollar value saved and token speed (`tok/s`) for
-    /// the current task, or `None` unless the model is in the explicit reference
-    /// pricing table AND completed provider usage receipts reported `cached_tokens > 0`.
+    /// the current task, or `None` unless:
+    /// - actual cost provenance is explicitly provider-reported (`ProviderReported`,
+    ///   never inferred from a loopback URL),
+    /// - no tokenizer fallback estimates were substituted for missing usage,
+    /// - the model is in the explicit reference pricing table, AND
+    /// - completed provider usage receipts reported `cached_tokens > 0`.
     pub(crate) fn current_openrouter_savings(
         &self,
         task_usage: &super::session_usage::TaskUsage,
     ) -> Option<super::session_usage::OpenRouterSavings> {
-        if task_usage.prompt_tokens == 0 && task_usage.completion_tokens == 0 {
+        if (task_usage.prompt_tokens == 0 && task_usage.completion_tokens == 0)
+            || self.current_task_has_estimated_fallback()
+        {
+            return None;
+        }
+        let provenance = super::session_usage::CostProvenance::from_usage(
+            task_usage.cost_usd,
+            task_usage.cost_complete,
+        );
+        if provenance == super::session_usage::CostProvenance::Unreported {
             return None;
         }
         let shapes = self.client.call_shapes();
@@ -864,19 +927,27 @@ impl Agent {
             task_usage.prompt_tokens,
             cached,
             task_usage.completion_tokens,
-            task_usage.cost_usd,
+            provenance,
             tok_per_sec,
         )
     }
 
     /// OpenRouter-equivalent dollar value saved and token speed (`tok/s`) across
-    /// the interactive session, or `None` unless the model is in the explicit
-    /// reference pricing table AND completed provider usage receipts reported `cached_tokens > 0`.
+    /// the interactive session, or `None` unless session cost provenance is
+    /// explicitly provider-reported across every folded task, the model is in
+    /// the explicit reference pricing table, and completed provider usage
+    /// receipts reported `cached_tokens > 0`.
     pub(crate) fn session_openrouter_savings(
         &self,
     ) -> Option<super::session_usage::OpenRouterSavings> {
         let usage = self.session_usage();
-        if usage.prompt_tokens == 0 && usage.completion_tokens == 0 {
+        if (usage.prompt_tokens == 0 && usage.completion_tokens == 0)
+            || usage.has_estimated_fallback
+        {
+            return None;
+        }
+        let provenance = usage.cost_provenance();
+        if provenance == super::session_usage::CostProvenance::Unreported {
             return None;
         }
         let shapes = self.client.call_shapes();
@@ -891,7 +962,7 @@ impl Agent {
             usage.prompt_tokens,
             cached,
             usage.completion_tokens,
-            usage.cost_usd,
+            provenance,
             tok_per_sec,
         )
     }
@@ -1221,7 +1292,7 @@ impl Agent {
 
     fn set_loop_state(&mut self, state: AgentState) -> Result<()> {
         self.loop_control.transition_to(state)?;
-        self.lifecycle_note_loop_state();
+        self.try_lifecycle_note_loop_state()?;
         Ok(())
     }
 
@@ -1276,9 +1347,19 @@ impl Agent {
             self.run_task_in_root_boxed(root, task),
         )
         .await;
-        let effects = self.lifecycle_finish(&result);
+        let (effects, finish_err) = self.try_lifecycle_finish(&result);
         self.teardown_after_run(&owner, &effects).await;
-        result
+        match (result, finish_err) {
+            (Ok(()), Some(log_err)) => Err(log_err),
+            (Err(run_err), Some(log_err)) => {
+                warn!(
+                    error = %log_err,
+                    "Terminal task lifecycle persistence also failed after run error"
+                );
+                Err(run_err)
+            }
+            (res, None) => res,
+        }
     }
 
     /// Drain everything this session owns (REPL / TUI exit), printing the
@@ -1303,14 +1384,23 @@ impl Agent {
     /// had to drop `run_task` while it was blocked in an unresponsive call.
     /// The ordinary `run_task` epilogue cannot execute once its future is
     /// dropped, so this is the explicit hard-cancellation continuation.
-    pub(crate) async fn finish_forced_cancel(&mut self, result: &Result<()>) {
-        let effects = self.lifecycle_finish(result);
+    /// Returns any terminal [`EventLog`](crate::lifecycle::EventLog) persistence
+    /// error after draining owned resources so callers never claim `Ok(())` on a
+    /// degraded durability write.
+    pub(crate) async fn finish_forced_cancel(
+        &mut self,
+        result: &Result<()>,
+    ) -> Option<anyhow::Error> {
+        let (effects, persistence_err) = self.try_lifecycle_finish(result);
+        if let Some(ref err) = persistence_err {
+            warn!(error = %err, "terminal task lifecycle persistence failed");
+        }
         let Some(task_id) = self
             .current_checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.task_id.clone())
         else {
-            return;
+            return persistence_err;
         };
         let owner = crate::resources::Owner::for_task(task_id).with_agent(self.agent_id.clone());
         let fallback = super::lifecycle_wiring::teardown_fallback_reason(
@@ -1330,11 +1420,11 @@ impl Agent {
 
         self.resource_teardown = None;
         let Some(task) = owner.task() else {
-            return;
+            return persistence_err;
         };
         let registry = crate::resources::ResourceRegistry::global();
         if registry.owned_by(&task).is_empty() {
-            return;
+            return persistence_err;
         }
         let policy = crate::resources::TeardownPolicy::with_deadline(
             std::time::Duration::from_secs(self.config.resources.teardown_deadline_secs),
@@ -1360,6 +1450,7 @@ impl Agent {
             }
             self.resource_teardown = Some(outcome);
         }
+        persistence_err
     }
 
     /// The run ended: drain what the task owns. Normally triggered by the
@@ -1481,6 +1572,20 @@ impl Agent {
     }
 
     async fn run_task_in_root(&mut self, task: &str) -> Result<()> {
+        let task_description = self.prepare_new_task_in_root_boxed(task).await?;
+        self.run_execution_loop_boxed(&task_description, LoopMode::NewTask)
+            .await
+    }
+
+    #[inline(never)]
+    fn prepare_new_task_in_root_boxed<'a>(
+        &'a mut self,
+        task: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
+        Box::pin(self.prepare_new_task_in_root(task))
+    }
+
+    async fn prepare_new_task_in_root(&mut self, task: &str) -> Result<String> {
         // Reset loop state so queued tasks don't inherit the previous
         // task's iteration counter and hit the max-iterations limit.
         self.loop_control.reset_for_task();
@@ -1649,7 +1754,7 @@ impl Agent {
             self.current_checkpoint = Some(checkpoint);
         }
         if let Some(task_id) = self.current_checkpoint.as_ref().map(|c| c.task_id.clone()) {
-            self.lifecycle_begin_task(&task_id, task);
+            self.try_lifecycle_begin_task(&task_id, task)?;
         }
         self.log_task_start_event(task);
         let learning_session_id = self
@@ -1903,8 +2008,7 @@ impl Agent {
         // main loop (see `review_shards`); no-op for any other task.
         self.review_shard_phase_boxed().await;
 
-        self.run_execution_loop_boxed(&task_description, LoopMode::NewTask)
-            .await
+        Ok(task_description)
     }
 
     pub(super) async fn run_swarm_task(&mut self, task: &str) -> Result<()> {
@@ -2153,9 +2257,19 @@ impl Agent {
             self.continue_execution_segment_boxed(),
         )
         .await;
-        let effects = self.lifecycle_finish(&result);
+        let (effects, finish_err) = self.try_lifecycle_finish(&result);
         self.teardown_after_run(&owner, &effects).await;
-        result
+        match (result, finish_err) {
+            (Ok(()), Some(log_err)) => Err(log_err),
+            (Err(run_err), Some(log_err)) => {
+                warn!(
+                    error = %log_err,
+                    "Terminal task lifecycle persistence also failed after resumed run error"
+                );
+                Err(run_err)
+            }
+            (res, None) => res,
+        }
     }
 
     /// Build [`Self::continue_execution_segment`] on the heap inside a separate
@@ -2163,15 +2277,28 @@ impl Agent {
     /// 3-deep auto-continue chain never reserve the recursive child future on
     /// the caller's stack before moving it into `Box`.
     #[inline(never)]
+    fn alloc_run_task_in_root_boxed<'a>(
+        &'a mut self,
+        task: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(self.run_task_in_root(task))
+    }
+
+    #[inline(never)]
     fn run_task_in_root_boxed<'a>(
         &'a mut self,
         root: crate::tools::workspace_root::WorkspaceRoot,
         task: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(crate::tools::workspace_root::scope(
-            root,
-            self.run_task_in_root(task),
-        ))
+        let inner = self.alloc_run_task_in_root_boxed(task);
+        Box::pin(crate::tools::workspace_root::scope(root, inner))
+    }
+
+    #[inline(never)]
+    fn alloc_continue_execution_in_root_boxed(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(self.continue_execution_in_root())
     }
 
     #[inline(never)]
@@ -2179,10 +2306,18 @@ impl Agent {
         &mut self,
         root: crate::tools::workspace_root::WorkspaceRoot,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
-        Box::pin(crate::tools::workspace_root::scope(
-            root,
-            self.continue_execution_in_root(),
-        ))
+        let inner = self.alloc_continue_execution_in_root_boxed();
+        Box::pin(crate::tools::workspace_root::scope(root, inner))
+    }
+
+    #[inline(never)]
+    fn alloc_execution_loop_inner_boxed<'a>(
+        &'a mut self,
+        task_description: &'a str,
+        mode: LoopMode,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<LoopSegmentExit>> + Send + 'a>>
+    {
+        Box::pin(self.run_execution_loop_inner(task_description, mode))
     }
 
     #[inline(never)]
@@ -2193,10 +2328,15 @@ impl Agent {
         mode: LoopMode,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<LoopSegmentExit>> + Send + 'a>>
     {
-        Box::pin(crate::tools::workspace_root::scope(
-            root,
-            self.run_execution_loop_inner(task_description, mode),
-        ))
+        let inner = self.alloc_execution_loop_inner_boxed(task_description, mode);
+        Box::pin(crate::tools::workspace_root::scope(root, inner))
+    }
+
+    #[inline(never)]
+    fn prepare_continue_execution_in_root_boxed(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + '_>> {
+        Box::pin(self.prepare_continue_execution_in_root())
     }
 
     #[inline(never)]
@@ -2257,7 +2397,7 @@ impl Agent {
         self.continue_execution_in_root_boxed(root).await
     }
 
-    async fn prepare_continue_execution_in_root(&mut self) -> String {
+    async fn prepare_continue_execution_in_root(&mut self) -> Result<String> {
         // Reset the wall-clock budget baseline to the resume point. Without this,
         // the loop's max-seconds timeout is measured from the ORIGINAL run_task
         // start (or agent creation if resumed in a fresh process), so a task
@@ -2271,7 +2411,11 @@ impl Agent {
         self.failure_mode_finalized = false;
         self.confirmation_stop_tool = None;
         self.terminal_telemetry_recorded = false;
-        self.lifecycle_begin_resume();
+        if let Err(err) = self.try_lifecycle_begin_resume() {
+            anyhow::bail!(
+                "Refusing to open resumed task lifecycle segment over unreadable, corrupt, or unwritable event log: {err}"
+            );
+        }
         let task_description = self
             .current_checkpoint
             .as_ref()
@@ -2309,11 +2453,11 @@ impl Agent {
                     steps
                 });
         }
-        task_description
+        Ok(task_description)
     }
 
     async fn continue_execution_in_root(&mut self) -> Result<()> {
-        let task_description = self.prepare_continue_execution_in_root().await;
+        let task_description = self.prepare_continue_execution_in_root().await?;
         self.run_execution_loop_boxed(&task_description, LoopMode::Resume)
             .await
     }
@@ -2334,7 +2478,7 @@ impl Agent {
     /// FINAL STRETCH once — the run must ship something before the hard stop.
     /// No-op when no wall budget is configured. Latches reset in run_task.
     pub(super) fn maybe_inject_commit_mode_directive(&mut self) {
-        let Some(max_wall) = self.config.agent.max_wall_secs.filter(|&s| s > 0) else {
+        let Some(max_wall) = RunBudgets::from_config(&self.config.agent).max_wall_secs else {
             return;
         };
         let elapsed = self.budget_elapsed_secs();
@@ -2446,33 +2590,33 @@ impl Agent {
         &'a mut self,
         task_description: &'a str,
         progress: Option<&'a mut output::TaskProgress>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send + 'a>> {
         Box::pin(async move {
             if self.is_cancelled() {
-                return false;
+                return Ok(false);
             }
             let done_check = Box::pin(self.done_check_at_cap()).await;
             if self.is_cancelled() {
-                return false;
+                return Ok(false);
             }
             if !done_check {
                 if !(self.cap_hit_with_fresh_green_verification()
                     && self.check_completion_gate().await.is_none())
                 {
-                    return false;
+                    return Ok(false);
                 }
                 if self.is_cancelled() {
-                    return false;
+                    return Ok(false);
                 }
                 if self
                     .check_stop_hooks_before_completion(false)
                     .await
                     .is_some()
                 {
-                    return false;
+                    return Ok(false);
                 }
                 if self.is_cancelled() {
-                    return false;
+                    return Ok(false);
                 }
                 self.emit_progress(super::progress::ProgressEvent::TurnDecision {
                     decision: "cap_completion_gate".to_string(),
@@ -2485,10 +2629,10 @@ impl Agent {
             record_state_transition("Failed", "Completed");
             let fm = self.finalize_natural_completion(task_description).await;
             if self.is_cancelled() {
-                return false;
+                return Ok(false);
             }
-            self.settle_natural_completion(&fm, progress, NaturalProgressAction::FinishAll);
-            true
+            self.try_settle_natural_completion(&fm, progress, NaturalProgressAction::FinishAll)?;
+            Ok(true)
         })
     }
 
@@ -2591,7 +2735,9 @@ impl Agent {
             // previous segment must not decide this one's exit status.
             self.last_run_failure_mode = None;
             // A resumed loop may start directly in Executing.
-            self.lifecycle_note_loop_state();
+            if let Err(e) = self.try_lifecycle_note_loop_state() {
+                break Err(e);
+            }
             let root = self.tools.workspace_root().clone();
             match self
                 .run_execution_loop_inner_boxed(root, &current_task, current_mode)
@@ -2599,12 +2745,18 @@ impl Agent {
             {
                 Ok(LoopSegmentExit::AutoContinue) => {
                     let next_root = self.tools.workspace_root().clone();
-                    current_task = crate::tools::workspace_root::scope(
+                    match crate::tools::workspace_root::scope(
                         next_root,
-                        self.prepare_continue_execution_in_root(),
+                        self.prepare_continue_execution_in_root_boxed(),
                     )
-                    .await;
-                    current_mode = LoopMode::Resume;
+                    .await
+                    {
+                        Ok(next_task) => {
+                            current_task = next_task;
+                            current_mode = LoopMode::Resume;
+                        }
+                        Err(e) => break Err(e),
+                    }
                 }
                 Ok(LoopSegmentExit::Finished) => break Ok(()),
                 Err(e) => break Err(e),
@@ -2637,12 +2789,12 @@ impl Agent {
                     Outcome::Partial,
                     OutcomeDetail::Failure(&reason),
                 );
-                self.finalize_failure_mode(RunOutcome::Failed { reason })
+                self.finalize_failure_mode_boxed(RunOutcome::Failed { reason })
                     .await;
             }
         }
-        let result = failure_verdict_as_error(result, self.last_run_failure_mode.as_ref());
-        match &result {
+        let mut result = failure_verdict_as_error(result, self.last_run_failure_mode.as_ref());
+        match result {
             Ok(()) => {
                 // Carry the final answer (may be empty if it already streamed
                 // live and was committed turn-by-turn — the TUI treats an empty
@@ -2677,7 +2829,7 @@ impl Agent {
                     }
                 }
             }
-            Err(e) => {
+            Err(mut e) => {
                 // A cancellation can be raised from deep in the loop (e.g. a
                 // provider call aborted by shutdown), not only at the top-of-loop
                 // check. Persist resumable state here so EVERY cancellation exit
@@ -2685,17 +2837,21 @@ impl Agent {
                 if self.is_cancelled() {
                     if let Err(ce) = self.save_checkpoint(task_description) {
                         warn!("Failed to save cancelled checkpoint: {}", ce);
+                        e = e.context(format!(
+                            "failed to persist cancelled task checkpoint: {ce:#}"
+                        ));
                     }
                 } else if self.best_snapshot.has_snapshot() {
                     // Submit the best state, not the last state (six-model
                     // consult, Opus 5: a task 80% green at minute 30 submits
                     // a broken edit at minute 60 without this).
-                    self.restore_best_snapshot_after_failure().await;
+                    self.restore_best_snapshot_after_failure_boxed().await;
                 }
                 self.publish_phi_failure_if_unfinished();
                 self.emit_terminal_event_once(AgentEvent::Error {
                     message: e.to_string(),
                 });
+                result = Err(e);
             }
         }
         // Every exit of the loop — completion, failure, budget stop, timeout,
@@ -2719,7 +2875,8 @@ impl Agent {
     /// over-budget response report success.
     pub(super) async fn enforce_hard_budgets(&mut self, task_description: &str) -> Result<()> {
         self.sync_api_usage();
-        if let Some(max_budget) = self.config.agent.max_budget_tokens.filter(|&b| b > 0) {
+        let budgets = RunBudgets::try_from_config(&self.config.agent)?;
+        if let Some(max_budget) = budgets.max_budget_tokens {
             let total = self.cumulative_token_usage.total;
             if total >= max_budget {
                 let reason = format!("Token budget exhausted: {} >= {} tokens", total, max_budget);
@@ -2736,7 +2893,7 @@ impl Agent {
                 anyhow::bail!("{}", reason);
             }
         }
-        if let Some(max_cost) = self.config.agent.max_cost_usd.filter(|&c| c > 0.0) {
+        if let Some(max_cost) = budgets.max_cost_usd {
             if self.cumulative_cost_usd >= max_cost {
                 let reason = format!(
                     "Cost budget exhausted: ${:.4} >= ${:.4}",
@@ -2755,7 +2912,7 @@ impl Agent {
                 anyhow::bail!("{}", reason);
             }
         }
-        if let Some(max_secs) = self.config.agent.max_wall_secs.filter(|&s| s > 0) {
+        if let Some(max_secs) = budgets.max_wall_secs {
             let elapsed = self.budget_elapsed_secs();
             if elapsed >= max_secs {
                 let reason = format!("Wall-clock timeout: {}s >= {}s", elapsed, max_secs);
@@ -2803,51 +2960,1073 @@ impl Agent {
         err.into()
     }
 
+    #[inline(never)]
+    fn enforce_hard_budgets_boxed<'a>(
+        &'a mut self,
+        task_description: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(self.enforce_hard_budgets(task_description))
+    }
+
+    #[inline(never)]
+    fn finalize_natural_completion_boxed<'a>(
+        &'a mut self,
+        task_description: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = FailureMode> + Send + 'a>> {
+        Box::pin(self.finalize_natural_completion(task_description))
+    }
+
+    #[inline(never)]
+    fn finalize_failure_mode_boxed(
+        &mut self,
+        outcome: RunOutcome,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = FailureMode> + Send + '_>> {
+        Box::pin(self.finalize_failure_mode(outcome))
+    }
+
+    #[inline(never)]
+    fn restore_best_snapshot_after_failure_boxed(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(self.restore_best_snapshot_after_failure())
+    }
+
+    #[inline(never)]
+    fn try_task_control_safe_point_boxed(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(self.try_task_control_safe_point())
+    }
+
+    #[inline(never)]
+    fn reflect_on_step_boxed(
+        &mut self,
+        step: usize,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(self.reflect_on_step(step))
+    }
+
+    #[inline(never)]
+    fn accept_rejected_draft_at_limit_boxed<'a>(
+        &'a mut self,
+        task_description: &'a str,
+        draft: String,
+        mode: LoopMode,
+        progress: &'a mut output::TaskProgress,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send + 'a>> {
+        Box::pin(async move {
+            let read_only = self.current_task_is_read_only();
+            if Box::pin(self.requirements_audit_at_limit(read_only))
+                .await
+                .is_none()
+                && self
+                    .check_stop_hooks_before_completion(true)
+                    .await
+                    .is_none()
+            {
+                if self.is_cancelled() {
+                    return Err(self.cancellation_loop_exit(task_description));
+                }
+                output::final_answer(&draft);
+                record_state_transition("Executing", "Completed");
+                let fm = self
+                    .finalize_natural_completion_boxed(task_description)
+                    .await;
+                if self.is_cancelled() {
+                    return Err(self.cancellation_loop_exit(task_description));
+                }
+                self.try_settle_natural_completion(
+                    &fm,
+                    (mode == LoopMode::NewTask).then_some(progress),
+                    NaturalProgressAction::FinishAll,
+                )?;
+                return Ok(true);
+            }
+            if self.is_cancelled() {
+                return Err(self.cancellation_loop_exit(task_description));
+            }
+            Ok(false)
+        })
+    }
+
+    #[inline(never)]
+    fn run_planning_state_boxed<'a>(
+        &'a mut self,
+        task_description: &'a str,
+        mode: LoopMode,
+        planning_label: &'static str,
+        progress: &'a mut output::TaskProgress,
+        counters: &'a mut ExecutionLoopCounters,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<LoopSegmentExit>>> + Send + 'a>,
+    > {
+        Box::pin(self.run_planning_state(
+            task_description,
+            mode,
+            planning_label,
+            progress,
+            counters,
+        ))
+    }
+
+    async fn run_planning_state(
+        &mut self,
+        task_description: &str,
+        mode: LoopMode,
+        planning_label: &'static str,
+        progress: &mut output::TaskProgress,
+        counters: &mut ExecutionLoopCounters,
+    ) -> Result<Option<LoopSegmentExit>> {
+        const MAX_CONSECUTIVE_PLANNING_NO_PROGRESS: u32 = 4;
+        const MAX_PLANNING_RETRIES: u32 = 3;
+
+        let _span = enter_agent_step("Planning", 0);
+        record_state_transition(planning_label, "Planning");
+        if mode == LoopMode::NewTask {
+            output::phase_transition(planning_label, "Planning");
+            self.emit_event(AgentEvent::Status {
+                message: "Planning...".to_string(),
+            });
+        } else {
+            cli_println!("{}", "📋 Planning...".bright_yellow());
+        }
+
+        self.cognitive_state.set_phase(CyclePhase::Plan);
+
+        let has_tool_calls = {
+            let mut planning_attempt = 0u32;
+            let mut planning_step_down: Option<crate::api::client::ReasoningStepDown> = None;
+            let mut planning_gateway_step_down = false;
+            let mut planning_endpoint_scout_used = false;
+            loop {
+                let thinking = if planning_step_down.is_some() || planning_gateway_step_down {
+                    crate::api::ThinkingMode::StepDown(Some(crate::config::TurnWorkload::Planning))
+                } else {
+                    crate::api::ThinkingMode::Workload(crate::config::TurnWorkload::Planning)
+                };
+                match self.plan_with_thinking_boxed(thinking).await {
+                    Ok(has_tool_calls) => break has_tool_calls,
+                    Err(e) => {
+                        if !planning_endpoint_scout_used
+                            && !self.is_cancelled()
+                            && !self.offline_fallback.is_active()
+                            && !crate::boot::offline_fallback::is_offline_forced(&self.config)
+                            && crate::boot::endpoint_scout::is_endpoint_down_error(&format!(
+                                "{e:#}"
+                            ))
+                            && endpoint_scout_opted_in()
+                        {
+                            planning_endpoint_scout_used = true;
+                            if let Ok(Some(report)) = self
+                                .recover_unreachable_endpoint_with_functiongemma(true)
+                                .await
+                            {
+                                let summary = report.summary_line();
+                                warn!("{summary}");
+                                cli_println!("{} {}", "🦊".cyan(), summary);
+                                self.emit_event(AgentEvent::Status { message: summary });
+                                continue;
+                            }
+                        }
+                        if !self.offline_fallback.is_active()
+                            && !self.is_cancelled()
+                            && crate::boot::offline_fallback::should_auto_offline_fallback(
+                                &self.config,
+                            )
+                            && crate::boot::offline_fallback::is_offline_connectivity_error(
+                                &format!("{e:#}"),
+                            )
+                        {
+                            let air_gap =
+                                crate::boot::offline_fallback::is_offline_forced(&self.config);
+                            match self.activate_offline_fallback_live(None, air_gap).await {
+                                Ok(banner) => {
+                                    self.offline_fallback
+                                        .queue_deep_synthesis_task(task_description);
+                                    warn!("{banner}");
+                                    cli_println!("  {}", banner);
+                                    self.emit_event(AgentEvent::Status { message: banner });
+                                    continue;
+                                }
+                                Err(fallback_err) => {
+                                    warn!("Offline neural fallback unavailable: {fallback_err:#}");
+                                }
+                            }
+                        }
+                        if (crate::errors::is_gateway_timeout_error(&e)
+                            || crate::errors::is_stream_truncated_error(&e)
+                            || (crate::errors::is_call_time_budget_error(&e)
+                                && self.has_explicit_reasoning_to_step_down()))
+                            && !self.is_cancelled()
+                            && !planning_gateway_step_down
+                        {
+                            planning_gateway_step_down = true;
+                            self.force_non_streaming = false;
+                            let detail = format!(
+                                "{e} — retrying planning turn once over streaming with stepped-down reasoning"
+                            );
+                            warn!("{detail}");
+                            cli_println!("{} {}", "⚠".yellow(), detail);
+                            self.emit_progress(super::progress::ProgressEvent::TurnDecision {
+                                decision: "gateway_timeout_retry".to_string(),
+                                detail,
+                            });
+                            continue;
+                        }
+                        let e = match crate::errors::reasoning_budget_exhaustion(&e) {
+                            Some((reasoning_chars, None)) if !self.is_cancelled() => {
+                                match &planning_step_down {
+                                    None => match self
+                                        .begin_reasoning_step_down(reasoning_chars, "planning turn")
+                                    {
+                                        Ok(step) => {
+                                            planning_step_down = Some(step);
+                                            continue;
+                                        }
+                                        Err(no_retry) => no_retry,
+                                    },
+                                    Some(step) => {
+                                        self.reasoning_step_down_failed(reasoning_chars, step)
+                                    }
+                                }
+                            }
+                            _ => e,
+                        };
+                        let reasoning_exhausted =
+                            crate::errors::reasoning_budget_exhaustion(&e).is_some();
+                        if let Err(ce) = self.save_checkpoint(task_description) {
+                            warn!("Failed to checkpoint after planning error: {}", ce);
+                        }
+                        planning_attempt += 1;
+                        let terminal_client_error =
+                            super::assistant_response::is_terminal_api_client_error(&e);
+                        let gateway_exhausted = planning_gateway_step_down
+                            && (crate::errors::is_gateway_timeout_error(&e)
+                                || crate::errors::is_stream_truncated_error(&e));
+                        if self.is_cancelled()
+                            || planning_attempt >= MAX_PLANNING_RETRIES
+                            || terminal_client_error
+                            || reasoning_exhausted
+                            || gateway_exhausted
+                            || is_fatal_loop_error(&e)
+                        {
+                            if mode == LoopMode::NewTask {
+                                self.emit_event(AgentEvent::Error {
+                                    message: format!("Planning failed: {}", e),
+                                });
+                            }
+                            self.record_typed_task_outcome(
+                                task_description,
+                                Outcome::Failure,
+                                OutcomeDetail::Failure(&e.to_string()),
+                            );
+                            return Err(e);
+                        }
+                        if crate::errors::is_context_overflow_error(&e) {
+                            warn!(
+                                "Planning hit a context-window overflow (attempt {}/{}) — hard-compressing before retry",
+                                planning_attempt, MAX_PLANNING_RETRIES
+                            );
+                            self.hard_compress_logged(
+                                "hard_overflow",
+                                "planning request hit a context-window overflow",
+                            );
+                            self.trim_message_history();
+                            continue;
+                        }
+                        let backoff = std::time::Duration::from_secs(
+                            2u64.saturating_pow(planning_attempt).min(30),
+                        );
+                        warn!(
+                            "Planning failed (attempt {}/{}): {} — retrying in {:?}",
+                            planning_attempt, MAX_PLANNING_RETRIES, e, backoff
+                        );
+                        tokio::time::sleep(backoff).await;
+                    }
+                }
+            }
+        };
+
+        if self.is_cancelled() {
+            return Err(self.cancellation_loop_exit(task_description));
+        }
+
+        if !has_tool_calls {
+            if let Some(answer) = self.planning_answer_ready_to_finalize().await {
+                self.enforce_hard_budgets_boxed(task_description).await?;
+                if self.is_cancelled() {
+                    return Err(self.cancellation_loop_exit(task_description));
+                }
+                if self
+                    .check_stop_hooks_before_completion(true)
+                    .await
+                    .is_none()
+                {
+                    if self.is_cancelled() {
+                        return Err(self.cancellation_loop_exit(task_description));
+                    }
+                    output::final_answer(&answer);
+                    self.last_assistant_response = answer;
+                    record_state_transition("Planning", "Completed");
+                    let fm = self
+                        .finalize_natural_completion_boxed(task_description)
+                        .await;
+                    if self.is_cancelled() {
+                        return Err(self.cancellation_loop_exit(task_description));
+                    }
+                    self.try_settle_natural_completion(
+                        &fm,
+                        (mode == LoopMode::NewTask).then_some(progress),
+                        NaturalProgressAction::CompleteCurrentPhase,
+                    )?;
+                    return Ok(Some(LoopSegmentExit::Finished));
+                }
+                if self.is_cancelled() {
+                    return Err(self.cancellation_loop_exit(task_description));
+                }
+            }
+            if self.is_cancelled() {
+                return Err(self.cancellation_loop_exit(task_description));
+            }
+            counters.consecutive_planning_no_progress += 1;
+            if counters.consecutive_planning_no_progress >= MAX_CONSECUTIVE_PLANNING_NO_PROGRESS {
+                warn!(
+                    "Planning made no progress {} consecutive turns — forcing transition to Executing",
+                    counters.consecutive_planning_no_progress
+                );
+                counters.consecutive_planning_no_progress = 0;
+                self.messages.push(Message::user(
+                    "<selfware_system_directive>\n\
+                     Planning has not produced any tool calls after multiple attempts. \
+                     Stop planning and start executing now: read a file, run a search, \
+                     or take any concrete action.\n\
+                     </selfware_system_directive>"
+                        .to_string(),
+                ));
+            }
+        } else {
+            counters.consecutive_planning_no_progress = 0;
+        }
+
+        record_state_transition("Planning", "Executing");
+        if mode == LoopMode::NewTask {
+            output::phase_transition("Planning", "Executing");
+            self.emit_event(AgentEvent::Status {
+                message: "Executing...".to_string(),
+            });
+            progress.complete_phase();
+        }
+        self.transition_from_planning_to_executing()?;
+        self.enforce_hard_budgets_boxed(task_description).await?;
+
+        match self
+            .execute_planned_tool_calls_if_any_boxed(task_description, has_tool_calls, 1)
+            .await
+        {
+            Ok(PlannedToolExecution::Interrupted) => {
+                return Err(self.cancellation_loop_exit(task_description));
+            }
+            Ok(PlannedToolExecution::Completed) => {
+                if self.is_cancelled() {
+                    return Err(self.cancellation_loop_exit(task_description));
+                }
+                #[cfg(feature = "resilience")]
+                {
+                    let _ = &counters.recovery_attempts;
+                    self.reset_self_healing_retry();
+                }
+                record_state_transition("Executing", "Completed");
+                let fm = self
+                    .finalize_natural_completion_boxed(task_description)
+                    .await;
+                if self.is_cancelled() {
+                    return Err(self.cancellation_loop_exit(task_description));
+                }
+                self.try_settle_natural_completion(&fm, None, NaturalProgressAction::None)?;
+                if fm.kind.is_nonfailure() {
+                    let message = self.last_assistant_response.trim().to_string();
+                    if fm.is_clean_success() {
+                        self.emit_terminal_event_once(AgentEvent::Completed { message });
+                    } else {
+                        let caveat = fm
+                            .clean_success_caveat()
+                            .unwrap_or_else(|| "outcome not verified clean".to_string());
+                        self.emit_micro_tip_once(
+                            crate::cli::tour_cmd::MicroTipKind::CompletedWithCaveat,
+                        );
+                        self.emit_terminal_event_once(AgentEvent::CompletedWithCaveat {
+                            message,
+                            caveat,
+                        });
+                    }
+                }
+                return Ok(Some(LoopSegmentExit::Finished));
+            }
+            Ok(PlannedToolExecution::Continued) => {
+                #[cfg(feature = "resilience")]
+                self.reset_self_healing_retry();
+                counters.note_step_progress();
+                self.rigor_mode = false;
+                self.rigor_directive_injected = false;
+            }
+            Ok(PlannedToolExecution::NoToolCalls) => {}
+            Err(e) => {
+                if self.is_cancelled() {
+                    return Err(self.cancellation_loop_exit(task_description));
+                }
+                warn!("Initial execution failed: {}", e);
+
+                if is_confirmation_error(&e) {
+                    self.confirmation_stop_tool = crate::errors::confirmation_required_tool(&e);
+                    record_state_transition("Planning", "Failed");
+                    if let Some(ref mut checkpoint) = self.current_checkpoint {
+                        checkpoint.log_error(0, e.to_string(), false);
+                    }
+                    self.set_loop_state(AgentState::Failed {
+                        reason: e.to_string(),
+                    })?;
+                    return Ok(None);
+                }
+
+                if is_fatal_loop_error(&e) {
+                    record_state_transition("Planning", "Failed");
+                    if let Some(ref mut checkpoint) = self.current_checkpoint {
+                        checkpoint.log_error(0, e.to_string(), false);
+                    }
+                    self.set_loop_state(AgentState::Failed {
+                        reason: e.to_string(),
+                    })?;
+                    return Ok(None);
+                }
+
+                if is_no_action_error(&e) {
+                    warn!("No-action during planning — resetting and retrying");
+                    self.reset_no_action_prompt_state();
+                    self.messages.push(Message::user(
+                        "<selfware_system_directive>\n\
+                         Planning failed because you described intent without calling tools. \
+                         Start by reading a relevant file or searching the codebase.\n\
+                         </selfware_system_directive>"
+                            .to_string(),
+                    ));
+                }
+
+                self.cognitive_state
+                    .working_memory
+                    .fail_step(1, &e.to_string());
+                self.cognitive_state
+                    .fail_operational_step(1, &e.to_string());
+                if let Some(ref mut checkpoint) = self.current_checkpoint {
+                    checkpoint.log_error(0, e.to_string(), true);
+                }
+                self.set_loop_state(AgentState::ErrorRecovery {
+                    error: recovery_error_text(&e),
+                })?;
+            }
+        }
+
+        if let Err(e) = self.save_checkpoint(task_description) {
+            warn!("Failed to save checkpoint: {}", e);
+        }
+        Ok(None)
+    }
+
+    #[inline(never)]
+    fn run_pending_synthesis_boxed<'a>(
+        &'a mut self,
+        synthesis_task: &'a str,
+        task_description: &'a str,
+        mode: LoopMode,
+        progress: &'a mut output::TaskProgress,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<PendingSynthesisOutcome>> + Send + 'a>,
+    > {
+        Box::pin(self.run_pending_synthesis(synthesis_task, task_description, mode, progress))
+    }
+
+    async fn run_pending_synthesis(
+        &mut self,
+        synthesis_task: &str,
+        task_description: &str,
+        mode: LoopMode,
+        progress: &mut output::TaskProgress,
+    ) -> Result<PendingSynthesisOutcome> {
+        info!("Running phase-2 synthesis for stuck model");
+        match self.synthesize_answer(synthesis_task).await {
+            Ok(Some(answer)) => {
+                self.enforce_hard_budgets_boxed(task_description).await?;
+                if super::execution::contains_unwritten_code(&answer) {
+                    if let Some((path, code)) =
+                        super::execution::extract_code_and_path(&answer).await
+                    {
+                        info!("Synthesis produced code — auto-writing to {}", path);
+                        match self.execute_fence_auto_write_batch(&path, &code).await {
+                            Ok(Ok(())) => {
+                                self.consecutive_read_only_steps = 0;
+                                self.seen_read_targets.clear();
+                                self.has_written_any_file = true;
+                                self.terminal_guard_hits = 0;
+                                let verify_directive = auto_write_verification_directive(
+                                    super::verification_scope::cargo_applies_to_task(
+                                        &self.verification_task_root(),
+                                    ),
+                                );
+                                self.messages.push(Message::user(format!(
+                                    "<selfware_system_directive>\n\
+                                     Code from your response was auto-written to file. \
+                                     {verify_directive}\n\
+                                     </selfware_system_directive>"
+                                )));
+                            }
+                            Ok(Err(reason)) => {
+                                if self.is_cancelled() {
+                                    return Err(self.cancellation_loop_exit(task_description));
+                                }
+                                warn!("Auto-write from synthesis did not write file: {}", reason);
+                                let verify_directive = auto_write_verification_directive(
+                                    super::verification_scope::cargo_applies_to_task(
+                                        &self.verification_task_root(),
+                                    ),
+                                );
+                                self.messages.push(Message::user(format!(
+                                    "<selfware_system_directive>\n\
+                                     Auto-writing the code from your response FAILED: {reason}. \
+                                     Nothing was written to disk. Apply the change yourself \
+                                     with file_edit (or file_read any missing line range first; \
+                                     use file_write only for new files or files already read in full), \
+                                     then {verify_directive}\n\
+                                     </selfware_system_directive>"
+                                )));
+                            }
+                            Err(e) => {
+                                if self.is_cancelled() {
+                                    return Err(self.cancellation_loop_exit(task_description));
+                                }
+                                if super::is_cancellation_or_hard_budget_error(&e) {
+                                    return Err(e);
+                                }
+                                warn!("Auto-write from synthesis failed: {}", e);
+                                let verify_directive = auto_write_verification_directive(
+                                    super::verification_scope::cargo_applies_to_task(
+                                        &self.verification_task_root(),
+                                    ),
+                                );
+                                self.messages.push(Message::user(format!(
+                                    "<selfware_system_directive>\n\
+                                     Auto-writing the code from your response FAILED: {e}. \
+                                     Nothing was written to disk. Write the code yourself \
+                                     with file_write, then {verify_directive}\n\
+                                     </selfware_system_directive>"
+                                )));
+                            }
+                        }
+                        return Ok(PendingSynthesisOutcome::ContinueLoop);
+                    }
+                    info!("Synthesis produced unwritable code — continuing loop");
+                    return Ok(PendingSynthesisOutcome::ContinueLoop);
+                }
+                if super::recovery::strip_think_blocks(&answer)
+                    .trim()
+                    .is_empty()
+                {
+                    info!("Synthesis produced an empty answer after stripping think blocks — continuing normal loop");
+                    return Ok(PendingSynthesisOutcome::ContinueLoop);
+                }
+                if super::verification::is_incomplete_action_response(&answer) {
+                    info!("Synthesis produced a progress note — continuing normal loop");
+                    self.messages.push(Message::user(
+                        super::verification::PROGRESS_NOTE_NUDGE.to_string(),
+                    ));
+                    return Ok(PendingSynthesisOutcome::ContinueLoop);
+                }
+                Box::pin(self.attribute_blocking_failures()).await;
+                if self.is_cancelled() {
+                    return Err(self.cancellation_loop_exit(task_description));
+                }
+                let gate_verdict = self.check_completion_gate().await;
+                if self.is_cancelled() {
+                    return Err(self.cancellation_loop_exit(task_description));
+                }
+                if let Some(gate_msg) = gate_verdict {
+                    info!("Synthesis answer rejected by completion gate: {}", gate_msg);
+                    output::gate_blocked(&gate_msg);
+                    self.messages.push(Message::user(format!(
+                        "<selfware_system_directive>\n{}\n</selfware_system_directive>",
+                        gate_msg
+                    )));
+                    return Ok(PendingSynthesisOutcome::ContinueLoop);
+                }
+                self.enforce_hard_budgets_boxed(task_description).await?;
+                if self.is_cancelled() {
+                    return Err(self.cancellation_loop_exit(task_description));
+                }
+                if let Some(hook_err) = self.check_stop_hooks_before_completion(true).await {
+                    if self.is_cancelled() {
+                        return Err(self.cancellation_loop_exit(task_description));
+                    }
+                    output::gate_blocked(&format!("Stop hook failed: {hook_err}"));
+                    return Ok(PendingSynthesisOutcome::ContinueLoop);
+                }
+                if self.is_cancelled() {
+                    return Err(self.cancellation_loop_exit(task_description));
+                }
+                output::final_answer(&answer);
+                self.last_assistant_response = answer;
+                record_state_transition("Executing", "Completed");
+                let fm = self
+                    .finalize_natural_completion_boxed(task_description)
+                    .await;
+                if self.is_cancelled() {
+                    return Err(self.cancellation_loop_exit(task_description));
+                }
+                self.try_settle_natural_completion(
+                    &fm,
+                    (mode == LoopMode::NewTask).then_some(progress),
+                    NaturalProgressAction::CompleteCurrentPhase,
+                )?;
+                Ok(PendingSynthesisOutcome::Finished)
+            }
+            Ok(None) => {
+                info!("Synthesis returned empty — continuing normal loop");
+                Ok(PendingSynthesisOutcome::FallthroughToExecuteStep)
+            }
+            Err(e) => {
+                if self.is_cancelled() {
+                    return Err(self.cancellation_loop_exit(task_description));
+                }
+                if super::is_cancellation_or_hard_budget_error(&e) {
+                    return Err(e);
+                }
+                warn!("Synthesis failed: {} — continuing normal loop", e);
+                Ok(PendingSynthesisOutcome::FallthroughToExecuteStep)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn run_error_recovery_state_boxed<'a>(
+        &'a mut self,
+        task_description: &'a str,
+        error: String,
+        mode: LoopMode,
+        progress: &'a mut output::TaskProgress,
+        counters: &'a mut ExecutionLoopCounters,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(self.run_error_recovery_state(task_description, error, mode, progress, counters))
+    }
+
+    async fn run_error_recovery_state(
+        &mut self,
+        task_description: &str,
+        error: String,
+        mode: LoopMode,
+        progress: &mut output::TaskProgress,
+        counters: &mut ExecutionLoopCounters,
+    ) -> Result<()> {
+        let _span = enter_agent_step("ErrorRecovery", self.loop_control.current_step());
+
+        self.emit_event(AgentEvent::Status {
+            message: "Recovering from error...".to_string(),
+        });
+        cli_println!("{} {}", "⚠️ Recovering from error:".bright_red(), error);
+
+        if mode == LoopMode::NewTask {
+            progress.begin_phase("Recovery");
+        }
+
+        #[cfg(feature = "resilience")]
+        self.fail_pending_self_healing_recovery();
+
+        if let Some(reason) = counters.error_recoveries.enter(&error) {
+            warn!(
+                "Error recovery exhausted ({} consecutive, {} this run) — failing task",
+                counters.error_recoveries.consecutive(),
+                counters.error_recoveries.lifetime()
+            );
+            record_state_transition("ErrorRecovery", "Failed");
+            if let Some(ref mut checkpoint) = self.current_checkpoint {
+                checkpoint.log_error(0, error.to_string(), false);
+            }
+            self.set_loop_state(AgentState::Failed { reason })?;
+            return Ok(());
+        }
+
+        if is_context_overflow_text(&error) {
+            counters.consecutive_context_overflow_recoveries += 1;
+            if counters.consecutive_context_overflow_recoveries
+                > MAX_CONSECUTIVE_CONTEXT_OVERFLOW_RECOVERIES
+            {
+                warn!(
+                    "Context overflow persisted after {} compress-and-retry passes — failing task",
+                    MAX_CONSECUTIVE_CONTEXT_OVERFLOW_RECOVERIES
+                );
+                record_state_transition("ErrorRecovery", "Failed");
+                if let Some(ref mut checkpoint) = self.current_checkpoint {
+                    checkpoint.log_error(0, error.to_string(), false);
+                }
+                self.set_loop_state(AgentState::Failed {
+                    reason: format!(
+                        "Context overflow recovery exhausted after {} compress-and-retry passes: {}",
+                        MAX_CONSECUTIVE_CONTEXT_OVERFLOW_RECOVERIES, error
+                    ),
+                })?;
+                return Ok(());
+            }
+        }
+
+        if crate::api::client::parse_retry_after_secs_unclamped(&error)
+            .is_some_and(|secs| secs > 180)
+        {
+            warn!(
+                "Provider reported long cooldown ({}) — failing fast so checkpoint can be resumed after cooldown",
+                error
+            );
+            record_state_transition("ErrorRecovery", "Failed");
+            if let Some(ref mut checkpoint) = self.current_checkpoint {
+                checkpoint.log_error(0, error.to_string(), false);
+            }
+            self.set_loop_state(AgentState::Failed {
+                reason: format!("Provider cooldown active: {}", error),
+            })?;
+            return Ok(());
+        }
+        if error.to_lowercase().contains("gateway timeout:")
+            || error.contains("stream ended before an accepted terminal indication")
+        {
+            self.force_non_streaming = false;
+            counters.consecutive_gateway_timeout_recoveries += 1;
+            if counters.consecutive_gateway_timeout_recoveries > 1 {
+                warn!(
+                    "Gateway timeout or stream truncation persisted after stepped-down retry and recovery — failing task"
+                );
+                record_state_transition("ErrorRecovery", "Failed");
+                if let Some(ref mut checkpoint) = self.current_checkpoint {
+                    checkpoint.log_error(0, error.to_string(), false);
+                }
+                self.set_loop_state(AgentState::Failed {
+                    reason: format!("Auto-recovery exhausted: {}", error),
+                })?;
+                return Ok(());
+            }
+        }
+
+        #[cfg(feature = "resilience")]
+        if self.config.continuous_work.auto_recovery {
+            let kind = crate::self_healing::recovery_tree::classify(&error);
+            let signal = crate::self_healing::FailureSignal {
+                kind,
+                message: error.clone(),
+            };
+            let ctx = crate::self_healing::RecoveryContext {
+                config: &self.config,
+                message: &error,
+            };
+            let outcome = crate::self_healing::RecoveryTree::with_defaults().resolve(&signal, &ctx);
+            if let crate::self_healing::ResolutionOutcome::Resolved(ref directive) = outcome {
+                match self.apply_recovery_action(directive).await {
+                    Ok(true) => {
+                        tracing::info!(
+                            "Recovery tree resolved failure (kind={:?}) — retrying execution",
+                            kind
+                        );
+                        record_state_transition("ErrorRecovery", "Executing");
+                        self.set_loop_state(AgentState::Executing {
+                            step: self.loop_control.current_step(),
+                        })?;
+                        return Ok(());
+                    }
+                    Ok(false) => {
+                        if !self.rigor_mode {
+                            tracing::warn!(
+                                "Auto-recovery action was not applicable (kind={:?}) — entering rigor mode",
+                                kind
+                            );
+                            self.rigor_mode = true;
+                            self.rigor_directive_injected = false;
+                        }
+                    }
+                    Err(e) => {
+                        let scout_opted_in = endpoint_scout_opted_in();
+                        if scout_opted_in
+                            && !self.offline_fallback.is_active()
+                            && !crate::boot::offline_fallback::is_offline_forced(&self.config)
+                            && crate::boot::endpoint_scout::is_endpoint_down_error(&error)
+                        {
+                            if let Ok(Some(report)) = self
+                                .recover_unreachable_endpoint_with_functiongemma(true)
+                                .await
+                            {
+                                let summary = report.summary_line();
+                                tracing::info!("{summary}");
+                                self.emit_event(AgentEvent::Status { message: summary });
+                                record_state_transition("ErrorRecovery", "Executing");
+                                self.set_loop_state(AgentState::Executing {
+                                    step: self.loop_control.current_step(),
+                                })?;
+                                return Ok(());
+                            }
+                        }
+                        tracing::warn!(
+                            "Auto-recovery action failed to apply (kind={:?}): {} — entering rigor mode",
+                            kind,
+                            e
+                        );
+                        if !self.rigor_mode {
+                            self.rigor_mode = true;
+                            self.rigor_directive_injected = false;
+                        }
+                    }
+                }
+            } else if Self::should_enter_rigor(&outcome) && !self.rigor_mode {
+                tracing::warn!(
+                    "Auto-recovery failed (outcome={:?}, kind={:?}) — entering rigor mode",
+                    outcome,
+                    kind
+                );
+                self.rigor_mode = true;
+                self.rigor_directive_injected = false;
+            }
+        }
+
+        #[cfg(feature = "resilience")]
+        let mut recovered = false;
+        #[cfg(not(feature = "resilience"))]
+        let recovered = false;
+        #[cfg(feature = "resilience")]
+        {
+            if counters.recovery_attempts < self.config.continuous_work.max_recovery_attempts {
+                counters.recovery_attempts += 1;
+                recovered = self
+                    .try_self_healing_recovery(&error, "run_execution_loop")
+                    .await;
+            } else {
+                warn!(
+                    "Auto-recovery attempts exhausted ({})",
+                    self.config.continuous_work.max_recovery_attempts
+                );
+            }
+        }
+
+        if recovered {
+            record_state_transition("ErrorRecovery", "Executing");
+            self.set_loop_state(AgentState::Executing {
+                step: self.loop_control.current_step(),
+            })?;
+            return Ok(());
+        }
+
+        if !self.offline_fallback.is_active()
+            && !self.is_cancelled()
+            && crate::boot::offline_fallback::should_auto_offline_fallback(&self.config)
+            && crate::boot::offline_fallback::is_offline_connectivity_error(&error)
+        {
+            let air_gap = crate::boot::offline_fallback::is_offline_forced(&self.config);
+            match self.activate_offline_fallback_live(None, air_gap).await {
+                Ok(banner) => {
+                    self.offline_fallback
+                        .queue_deep_synthesis_task(task_description);
+                    warn!("{banner}");
+                    cli_println!("  {}", banner);
+                    self.emit_event(AgentEvent::Status { message: banner });
+                    record_state_transition("ErrorRecovery", "Executing");
+                    self.set_loop_state(AgentState::Executing {
+                        step: self.loop_control.current_step(),
+                    })?;
+                    return Ok(());
+                }
+                Err(fallback_err) => {
+                    warn!("Offline neural fallback unavailable: {fallback_err:#}");
+                }
+            }
+        }
+
+        if is_context_overflow_text(&error) {
+            warn!("Context overflow detected — hard-compressing before retry");
+            self.hard_compress_logged("hard_overflow", "request hit a context-window overflow");
+            self.trim_message_history();
+        } else if error.contains("Visual assertion failed") {
+            warn!("Visual assertion failure detected — entering visual recovery mode");
+            let assertion_data = self.current_checkpoint.as_ref().and_then(|cp| {
+                cp.pending_visual_assertion.as_ref().map(|a| {
+                    let hash = a
+                        .verification_result
+                        .as_ref()
+                        .map(|vr| vr.screenshot_hash.clone())
+                        .unwrap_or_default();
+                    let tool = a.tool_name.clone().unwrap_or_else(|| "unknown".to_string());
+                    let expected = a.expected.clone().unwrap_or_else(|| "unknown".to_string());
+                    let observed = a.observed.clone().unwrap_or_else(|| "unknown".to_string());
+                    (hash, tool, expected, observed)
+                })
+            });
+
+            let stuck_recovery = if let Some((hash, tool, _, _)) = assertion_data.as_ref() {
+                if !hash.is_empty() {
+                    self.detect_visual_stuck_loop_advanced(hash, tool, false)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let stuck_info = stuck_recovery
+                .as_ref()
+                .map(|strategy| self.handle_visual_stuck_loop(strategy));
+
+            let pending_assertion_info = assertion_data.map(|(_, tool, expected, observed)| {
+                format!(
+                    "\nPending assertion details:\n- Tool: {}\n- Expected: {}\n- Observed: {}{}",
+                    tool,
+                    expected,
+                    observed,
+                    stuck_info
+                        .as_deref()
+                        .map(|s| format!("\n{}", s))
+                        .unwrap_or_default()
+                )
+            });
+
+            cli_println!(
+                "{}",
+                "🖥️ Visual assertion failed — action did not produce expected UI state"
+                    .bright_red()
+            );
+
+            let recovery_msg = format!(
+                "VISUAL ASSERTION FAILED: The previous action did not produce the expected visual result.\n\n\
+                This is a HARD GATE — the UI state must be correct before continuing.\n\n\
+                RECOVERY STRATEGY:\n\
+                1. Use computer_screen to capture the current state\n\
+                2. Analyze what actually happened vs what was expected\n\
+                3. Try a different approach — the previous action did not work\n\
+                4. Consider: was the element not clickable? Was the window not ready?\n\n\
+                Error: {}\n{}\n{}",
+                error,
+                pending_assertion_info.as_deref().unwrap_or(""),
+                self.cognitive_state.summary()
+            );
+            self.messages.push(Message::user(recovery_msg));
+        } else {
+            #[cfg(feature = "resilience")]
+            if counters.recovery_attempts >= self.config.continuous_work.max_recovery_attempts {
+                warn!(
+                    "Auto-recovery exhausted ({} attempts) on a non-recoverable error — failing task instead of nudging",
+                    self.config.continuous_work.max_recovery_attempts
+                );
+                record_state_transition("ErrorRecovery", "Failed");
+                if let Some(ref mut checkpoint) = self.current_checkpoint {
+                    checkpoint.log_error(0, error.to_string(), false);
+                }
+                self.set_loop_state(AgentState::Failed {
+                    reason: format!("Auto-recovery exhausted: {}", error),
+                })?;
+                return Ok(());
+            }
+            let cognitive_summary = self.cognitive_state.summary();
+            let failure_advice = self.recovery_failure_advice(&error);
+            self.messages.push(Message::user(format!(
+                "The previous action failed with error: {}. Please try a different approach.\n\n{}{}",
+                error, cognitive_summary, failure_advice
+            )));
+        }
+
+        record_state_transition("ErrorRecovery", "Executing");
+        self.set_loop_state(AgentState::Executing {
+            step: self.loop_control.current_step(),
+        })?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn run_failed_state_boxed<'a>(
+        &'a mut self,
+        task_description: &'a str,
+        reason: String,
+        mode: LoopMode,
+        progress: &'a mut output::TaskProgress,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<LoopSegmentExit>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let mut reason = reason;
+            if reason == super::loop_control::MAX_ITERATIONS_STOP_REASON
+                && self
+                    .complete_at_cap_boxed(
+                        task_description,
+                        (mode == LoopMode::NewTask).then_some(progress),
+                    )
+                    .await?
+            {
+                if self.is_cancelled() {
+                    return Err(self.cancellation_loop_exit(task_description));
+                }
+                return Ok(LoopSegmentExit::Finished);
+            }
+            if self.is_cancelled() {
+                return Err(self.cancellation_loop_exit(task_description));
+            }
+            if reason == super::loop_control::MAX_ITERATIONS_STOP_REASON {
+                if self.loop_control.auto_continue_count()
+                    >= super::loop_control::MAX_AUTO_CONTINUES
+                {
+                    reason = format!(
+                        "AUTO_CONTINUE_LIMIT: automatic continuation chained {} times on this task and the iteration cap was reached again",
+                        super::loop_control::MAX_AUTO_CONTINUES
+                    );
+                } else if self.prepare_auto_continue(task_description) {
+                    return Ok(LoopSegmentExit::AutoContinue);
+                }
+            }
+            record_state_transition("Executing", "Failed");
+            if mode == LoopMode::NewTask {
+                progress.fail_phase();
+            }
+
+            let already_finalized = self.failure_mode_finalized;
+            let fm = self
+                .finalize_failure_mode_boxed(RunOutcome::Failed {
+                    reason: reason.clone(),
+                })
+                .await;
+            self.emit_terminal_event_once(AgentEvent::Error {
+                message: format!("Task aborted ({}): {}", fm.kind.tag(), fm.evidence),
+            });
+            if !already_finalized {
+                self.record_typed_task_outcome(
+                    task_description,
+                    Outcome::Failure,
+                    OutcomeDetail::Failure(&format!("{} [{}]", reason, fm.kind.tag())),
+                );
+            }
+            let persist_err = self.fail_checkpoint(&reason).err();
+            if let Some(ref pe) = persist_err {
+                warn!("Failed to save failed checkpoint: {pe:#}");
+            }
+            if let Some(tool_name) = self.confirmation_stop_tool.take() {
+                let err = anyhow::Error::new(crate::errors::AgentError::ConfirmationRequired {
+                    tool_name,
+                });
+                return Err(match persist_err {
+                    Some(pe) => {
+                        err.context(format!("failed to persist failed task journal: {pe:#}"))
+                    }
+                    None => err,
+                });
+            }
+            let err = anyhow::anyhow!("Agent failed: {}", reason);
+            Err(match persist_err {
+                Some(pe) => err.context(format!("failed to persist failed task journal: {pe:#}")),
+                None => err,
+            })
+        })
+    }
+
     async fn run_execution_loop_inner(
         &mut self,
         task_description: &str,
         mode: LoopMode,
     ) -> Result<LoopSegmentExit> {
-        #[cfg(feature = "resilience")]
-        let mut recovery_attempts = 0u32;
-        // Ungated hard backstop: count error-recovery entries between successful
-        // tool continuations (consecutive cap) AND over the whole run (lifetime
-        // cap — see MAX_RUN_ERROR_RECOVERIES). Independent of the resilience
-        // feature and of the per-branch recovery paths (context-overflow /
-        // visual / generic), so a recurring error that keeps returning to
-        // Executing terminates instead of burning the entire max_iterations
-        // budget — also when successful steps interleave with it.
-        let mut error_recoveries = ErrorRecoveryBudget::default();
-        // Tighter bound for context-overflow compress-and-retry: see
-        // MAX_CONSECUTIVE_CONTEXT_OVERFLOW_RECOVERIES. Reset with the generic
-        // counter on every successful continuation.
-        let mut consecutive_context_overflow_recoveries = 0u32;
-        // Tighter bound for proxy/tunnel gateway timeouts (ERR_NGROK_3004):
-        // `request_step_completion_with_reasoning_recovery` already retries
-        // once with streaming + stepped-down thinking inside the turn, so
-        // looping 4×300s in ErrorRecovery burns 20 minutes of wall budget.
-        let mut consecutive_gateway_timeout_recoveries = 0u32;
-
-        // Bounded guard: track consecutive planning turns that make no progress
-        // (no tool calls / no state transition). Planning does not consume the
-        // iteration budget, so without this guard the model could spin forever
-        // in the Planning state re-entering planning when the LLM returns plain
-        // text with no tool calls. After a small cap, force a transition to
-        // Executing so the normal iteration budget and progress guards apply.
-        let mut consecutive_planning_no_progress = 0u32;
-        const MAX_CONSECUTIVE_PLANNING_NO_PROGRESS: u32 = 4;
-        // Planning is the run's first, most fragile turn. A transient provider
-        // outage that outlasts the client's per-request retry budget must not
-        // instantly kill an unattended run — retry a few times with backoff.
-        const MAX_PLANNING_RETRIES: u32 = 3;
-
-        // Phase names are discovered as the run proceeds rather than fixed up
-        // front: only planning is known before the first turn, and each
-        // execution step is appended when it is actually taken. A fixed
-        // plan/execute pair cannot represent a retry, an error recovery, or a
-        // run that needed nine steps instead of one.
-        // Open-ended from the start: the run's total is unknown, so even the
-        // planning phase renders as "Planning · Ns elapsed", never "[1/1] 0%".
+        let mut counters = ExecutionLoopCounters::default();
         let mut progress = output::TaskProgress::open_ended(&["Planning"]);
         if mode == LoopMode::NewTask {
             progress.start_phase();
@@ -2859,16 +4038,8 @@ impl Agent {
             "Resume"
         };
 
-        // Push each iteration-limit warning band (80%, 90%) at most once, instead
-        // of every iteration past the threshold (which piled up duplicate system
-        // messages and wasted context — GLM-5.2 finding on task_runner.rs).
         let mut last_warned_band = 0u8;
         while let Some(state) = self.loop_control.next_state() {
-            // Adaptive turn budget: the iteration cap just tripped. If the
-            // recent turns show real forward progress, grant ONE bounded
-            // extension and keep working instead of aborting productive
-            // deep-review runs (qwen capstone: died at the 30-turn cap with
-            // 23 productive tool calls and no derailment).
             let state = match state {
                 AgentState::Failed { ref reason }
                     if reason == super::loop_control::MAX_ITERATIONS_STOP_REASON =>
@@ -2880,12 +4051,7 @@ impl Agent {
                 }
                 other => other,
             };
-            // Self-healing restores can move the loop to Executing outside
-            // set_loop_state; keep the task lifecycle in step.
-            self.lifecycle_note_loop_state();
-            // Liveness heartbeat: a turning loop stays healthy on the health
-            // endpoint; a hung process stops pinging and goes stale so a
-            // systemd/k8s watchdog can restart it.
+            self.try_lifecycle_note_loop_state()?;
             crate::supervision::health::record_heartbeat();
             let band = self.loop_control.approaching_limit_band();
             if band > last_warned_band {
@@ -2894,546 +4060,63 @@ impl Agent {
                 }
                 last_warned_band = band;
             }
-            // Loop 12: one-time verification-deadline directive — at 60% of the
-            // iteration budget with no passing verification, converge NOW.
             self.maybe_inject_verification_deadline_directive();
-            // Wall-clock commit-mode bands (65% / 85%), each once per task.
             self.maybe_inject_commit_mode_directive();
-            // Wrap-up (once, whichever limit first): remaining wall time,
-            // tokens or cost below the reserve measured from this run's own
-            // call latency / per-turn usage.
             self.maybe_inject_wrap_up();
-            // Limit acceptance: a citation-rejected draft is pending and not
-            // even one more turn fits the deadline or the budget — finish
-            // with that draft (⚠️, "citations not corrected: …") instead of
-            // starting a turn the limit will cut off (val083 b2_350000).
-            //
-            // An EXHAUSTED hard budget (tokens, cost, wall time on the agent's
-            // own clock, which includes time from earlier sessions on resume)
-            // is checked first. It fails as a timeout/budget stop with the
-            // PARTIAL label for every task class, never "Completed" with
-            // exit 0 (review D-b, 0.9.1).
-            self.enforce_hard_budgets(task_description).await?;
+            self.enforce_hard_budgets_boxed(task_description).await?;
             if self.is_cancelled() {
                 return Err(self.cancellation_loop_exit(task_description));
             }
             if let Some(draft) = self.take_rejected_draft_at_limit() {
-                // The draft never reached the requirements audit (the citation
-                // gate runs first). No turn fits, so the audit steps aside
-                // without a model call and records NOT PERFORMED.
-                let read_only = self.current_task_is_read_only();
-                // Boxed: the run-loop future is already near the debug stack
-                // limit under auto-continue re-entry; the audit future is large.
-                if Box::pin(self.requirements_audit_at_limit(read_only))
-                    .await
-                    .is_none()
-                    && self
-                        .check_stop_hooks_before_completion(true)
-                        .await
-                        .is_none()
+                if self
+                    .accept_rejected_draft_at_limit_boxed(
+                        task_description,
+                        draft,
+                        mode,
+                        &mut progress,
+                    )
+                    .await?
                 {
-                    if self.is_cancelled() {
-                        return Err(self.cancellation_loop_exit(task_description));
-                    }
-                    output::final_answer(&draft);
-                    record_state_transition("Executing", "Completed");
-                    let fm = self.finalize_natural_completion(task_description).await;
-                    if self.is_cancelled() {
-                        return Err(self.cancellation_loop_exit(task_description));
-                    }
-                    self.settle_natural_completion(
-                        &fm,
-                        (mode == LoopMode::NewTask).then_some(&mut progress),
-                        NaturalProgressAction::FinishAll,
-                    );
                     return Ok(LoopSegmentExit::Finished);
-                }
-                if self.is_cancelled() {
-                    return Err(self.cancellation_loop_exit(task_description));
                 }
             }
             self.trim_message_history();
             if !matches!(state, AgentState::Failed { .. }) {
-                // Safe point for the Tasks pane: a requested pause/edit happens
-                // here, between steps, never inside a model or tool call.
-                self.task_control_safe_point().await;
-
-                // Surface the current step in the live TUI status bar so a
-                // converging run is distinguishable from a stalled one (the TUI had
-                // no step signal — step/iteration never reached it). Reuses the
-                // existing Status event path; a no-op when there is no TUI emitter.
-                // "Step N" only: max_iterations is a safety cap, not the task's
-                // total, so "Step 2/400" read as 0.5% done (TUI log pane, 0.9.1).
+                self.try_task_control_safe_point_boxed().await?;
                 self.emit_event(AgentEvent::Status {
                     message: step_status_message(self.loop_control.current_step()),
                 });
-                // Hard limits: token budget, USD cost, and wall-clock timeout
-                self.enforce_hard_budgets(task_description).await?;
+                self.enforce_hard_budgets_boxed(task_description).await?;
             }
 
             if self.is_cancelled() {
-                // Return a typed cancellation. `run_execution_loop` maps errors
-                // to the single authoritative terminal Error event AND saves the
-                // resumable checkpoint (one save for every cancellation exit);
-                // returning Ok here would emit a misleading Completed event and
-                // make headless callers exit 0.
                 return Err(self.cancellation_loop_exit(task_description));
             }
 
             match state {
                 AgentState::Planning => {
-                    let _span = enter_agent_step("Planning", 0);
-                    record_state_transition(planning_label, "Planning");
-                    if mode == LoopMode::NewTask {
-                        output::phase_transition(planning_label, "Planning");
-                        self.emit_event(AgentEvent::Status {
-                            message: "Planning...".to_string(),
-                        });
-                    } else {
-                        cli_println!("{}", "📋 Planning...".bright_yellow());
-                    }
-
-                    self.cognitive_state.set_phase(CyclePhase::Plan);
-
-                    let has_tool_calls = {
-                        let mut planning_attempt = 0u32;
-                        // One bounded reasoning step-down retry per planning
-                        // turn (same recovery as the execution turn): set once
-                        // a planning call exhausts its budget on hidden
-                        // reasoning, never re-armed.
-                        let mut planning_step_down: Option<crate::api::client::ReasoningStepDown> =
-                            None;
-                        let mut planning_gateway_step_down = false;
-                        let mut planning_endpoint_scout_used = false;
-                        loop {
-                            let thinking =
-                                if planning_step_down.is_some() || planning_gateway_step_down {
-                                    crate::api::ThinkingMode::StepDown(Some(
-                                        crate::config::TurnWorkload::Planning,
-                                    ))
-                                } else {
-                                    crate::api::ThinkingMode::Workload(
-                                        crate::config::TurnWorkload::Planning,
-                                    )
-                                };
-                            match self.plan_with_thinking_boxed(thinking).await {
-                                Ok(has_tool_calls) => break has_tool_calls,
-                                Err(e) => {
-                                    if !planning_endpoint_scout_used
-                                        && !self.is_cancelled()
-                                        && !self.offline_fallback.is_active()
-                                        && !crate::boot::offline_fallback::is_offline_forced(
-                                            &self.config,
-                                        )
-                                        && crate::boot::endpoint_scout::is_endpoint_down_error(
-                                            &format!("{e:#}"),
-                                        )
-                                        && endpoint_scout_opted_in()
-                                    {
-                                        planning_endpoint_scout_used = true;
-                                        if let Ok(Some(report)) = self
-                                            .recover_unreachable_endpoint_with_functiongemma(true)
-                                            .await
-                                        {
-                                            let summary = report.summary_line();
-                                            warn!("{summary}");
-                                            cli_println!("{} {}", "🦊".cyan(), summary);
-                                            self.emit_event(AgentEvent::Status {
-                                                message: summary,
-                                            });
-                                            continue;
-                                        }
-                                    }
-                                    if !self.offline_fallback.is_active()
-                                        && !self.is_cancelled()
-                                        && crate::boot::offline_fallback::should_auto_offline_fallback(
-                                            &self.config,
-                                        )
-                                        && crate::boot::offline_fallback::is_offline_connectivity_error(
-                                            &format!("{e:#}"),
-                                        )
-                                    {
-                                        let air_gap =
-                                            crate::boot::offline_fallback::is_offline_forced(
-                                                &self.config,
-                                            );
-                                        match self.activate_offline_fallback_live(None, air_gap).await
-                                        {
-                                            Ok(banner) => {
-                                                self.offline_fallback
-                                                    .queue_deep_synthesis_task(task_description);
-                                                warn!("{banner}");
-                                                cli_println!("  {}", banner);
-                                                self.emit_event(AgentEvent::Status {
-                                                    message: banner,
-                                                });
-                                                continue;
-                                            }
-                                            Err(fallback_err) => {
-                                                warn!(
-                                                    "Offline neural fallback unavailable: {fallback_err:#}"
-                                                );
-                                            }
-                                        }
-                                    }
-                                    if (crate::errors::is_gateway_timeout_error(&e)
-                                        || crate::errors::is_stream_truncated_error(&e)
-                                        || (crate::errors::is_call_time_budget_error(&e)
-                                            && self.has_explicit_reasoning_to_step_down()))
-                                        && !self.is_cancelled()
-                                        && !planning_gateway_step_down
-                                    {
-                                        planning_gateway_step_down = true;
-                                        self.force_non_streaming = false;
-                                        let detail = format!(
-                                            "{e} — retrying planning turn once over streaming with stepped-down reasoning"
-                                        );
-                                        warn!("{detail}");
-                                        cli_println!("{} {}", "⚠".yellow(), detail);
-                                        self.emit_progress(
-                                            super::progress::ProgressEvent::TurnDecision {
-                                                decision: "gateway_timeout_retry".to_string(),
-                                                detail,
-                                            },
-                                        );
-                                        continue;
-                                    }
-                                    // Reasoning-budget exhaustion is not a
-                                    // transient failure: re-sending the same
-                                    // request burns the budget again. Retry
-                                    // ONCE with reasoning stepped down; a
-                                    // second exhaustion (or no lower setting)
-                                    // is terminal, typed, and names the retry.
-                                    let e = match crate::errors::reasoning_budget_exhaustion(&e) {
-                                        Some((reasoning_chars, None)) if !self.is_cancelled() => {
-                                            match &planning_step_down {
-                                                None => match self.begin_reasoning_step_down(
-                                                    reasoning_chars,
-                                                    "planning turn",
-                                                ) {
-                                                    Ok(step) => {
-                                                        planning_step_down = Some(step);
-                                                        continue;
-                                                    }
-                                                    Err(no_retry) => no_retry,
-                                                },
-                                                Some(step) => self.reasoning_step_down_failed(
-                                                    reasoning_chars,
-                                                    step,
-                                                ),
-                                            }
-                                        }
-                                        _ => e,
-                                    };
-                                    let reasoning_exhausted =
-                                        crate::errors::reasoning_budget_exhaustion(&e).is_some();
-                                    // Persist resumable state before we risk giving up,
-                                    // so the task can be resumed even if planning
-                                    // ultimately fails on the first turn.
-                                    if let Err(ce) = self.save_checkpoint(task_description) {
-                                        warn!("Failed to checkpoint after planning error: {}", ce);
-                                    }
-                                    planning_attempt += 1;
-                                    // A terminal 4xx from the API (e.g. 401
-                                    // from a missing/invalid key) can never
-                                    // succeed on retry — fail fast so the user
-                                    // sees the remediation hint immediately
-                                    // instead of after duplicated retries.
-                                    // Fatal loop errors (EMPTY_RESPONSE_LOOP,
-                                    // NONTERM_PROSE_NO_TOOL, ...) are terminal
-                                    // for the same reason: their recovery was
-                                    // already exhausted inside the step, so
-                                    // retrying planning only duplicates a
-                                    // request that is going to fail again.
-                                    let terminal_client_error =
-                                        super::assistant_response::is_terminal_api_client_error(&e);
-                                    let gateway_exhausted = planning_gateway_step_down
-                                        && (crate::errors::is_gateway_timeout_error(&e)
-                                            || crate::errors::is_stream_truncated_error(&e));
-                                    if self.is_cancelled()
-                                        || planning_attempt >= MAX_PLANNING_RETRIES
-                                        || terminal_client_error
-                                        || reasoning_exhausted
-                                        || gateway_exhausted
-                                        || is_fatal_loop_error(&e)
-                                    {
-                                        if mode == LoopMode::NewTask {
-                                            self.emit_event(AgentEvent::Error {
-                                                message: format!("Planning failed: {}", e),
-                                            });
-                                        }
-                                        self.record_typed_task_outcome(
-                                            task_description,
-                                            Outcome::Failure,
-                                            OutcomeDetail::Failure(&e.to_string()),
-                                        );
-                                        return Err(e);
-                                    }
-                                    // A context-window overflow will fail
-                                    // identically on retry unless the history
-                                    // shrinks first — compress before the
-                                    // (bounded) planning retry. No backoff: the
-                                    // provider is healthy, the payload changed.
-                                    if crate::errors::is_context_overflow_error(&e) {
-                                        warn!(
-                                            "Planning hit a context-window overflow (attempt {}/{}) — hard-compressing before retry",
-                                            planning_attempt, MAX_PLANNING_RETRIES
-                                        );
-                                        self.hard_compress_logged(
-                                            "hard_overflow",
-                                            "planning request hit a context-window overflow",
-                                        );
-                                        self.trim_message_history();
-                                        continue;
-                                    }
-                                    let backoff = std::time::Duration::from_secs(
-                                        2u64.saturating_pow(planning_attempt).min(30),
-                                    );
-                                    warn!(
-                                        "Planning failed (attempt {}/{}): {} — retrying in {:?}",
-                                        planning_attempt, MAX_PLANNING_RETRIES, e, backoff
-                                    );
-                                    tokio::time::sleep(backoff).await;
-                                }
-                            }
-                        }
-                    };
-
-                    if self.is_cancelled() {
-                        return Err(self.cancellation_loop_exit(task_description));
-                    }
-
-                    // A planning response with no tool calls may already BE the
-                    // final answer for a plain chat / analysis task. Accept it
-                    // right here — under the same sanity gates the execution
-                    // path applies (execution.rs:650-687) — instead of falling
-                    // through to Executing, which would spend a second streaming
-                    // call only for the model to repeat the same answer (the TUI
-                    // then renders it twice).
-                    if !has_tool_calls {
-                        if let Some(answer) = self.planning_answer_ready_to_finalize().await {
-                            // The planning call was billable; a crossed cap must
-                            // stop the run rather than report success over budget
-                            // (same post-step enforcement the Executing arm applies).
-                            self.enforce_hard_budgets(task_description).await?;
-                            if self.is_cancelled() {
-                                return Err(self.cancellation_loop_exit(task_description));
-                            }
-                            if self
-                                .check_stop_hooks_before_completion(true)
-                                .await
-                                .is_none()
-                            {
-                                if self.is_cancelled() {
-                                    return Err(self.cancellation_loop_exit(task_description));
-                                }
-                                output::final_answer(&answer);
-                                self.last_assistant_response = answer;
-                                record_state_transition("Planning", "Completed");
-                                let fm = self.finalize_natural_completion(task_description).await;
-                                if self.is_cancelled() {
-                                    return Err(self.cancellation_loop_exit(task_description));
-                                }
-                                self.settle_natural_completion(
-                                    &fm,
-                                    (mode == LoopMode::NewTask).then_some(&mut progress),
-                                    NaturalProgressAction::CompleteCurrentPhase,
-                                );
-                                return Ok(LoopSegmentExit::Finished);
-                            }
-                            if self.is_cancelled() {
-                                return Err(self.cancellation_loop_exit(task_description));
-                            }
-                        }
-                        if self.is_cancelled() {
-                            return Err(self.cancellation_loop_exit(task_description));
-                        }
-                        // Bounded planning guard: if planning returned no tool calls,
-                        // count it as a no-progress turn. After a small cap, force a
-                        // transition to Executing instead of re-planning forever
-                        // (Planning does not consume the iteration budget).
-                        consecutive_planning_no_progress += 1;
-                        if consecutive_planning_no_progress >= MAX_CONSECUTIVE_PLANNING_NO_PROGRESS
-                        {
-                            warn!(
-                                "Planning made no progress {} consecutive turns — forcing transition to Executing",
-                                consecutive_planning_no_progress
-                            );
-                            consecutive_planning_no_progress = 0;
-                            // Inject a directive so the model knows to act.
-                            self.messages.push(Message::user(
-                                "<selfware_system_directive>\n\
-                                 Planning has not produced any tool calls after multiple attempts. \
-                                 Stop planning and start executing now: read a file, run a search, \
-                                 or take any concrete action.\n\
-                                 </selfware_system_directive>"
-                                    .to_string(),
-                            ));
-                            // Fall through to the normal Planning→Executing
-                            // transition so the iteration budget applies.
-                        }
-                    } else {
-                        consecutive_planning_no_progress = 0;
-                    }
-
-                    record_state_transition("Planning", "Executing");
-                    if mode == LoopMode::NewTask {
-                        output::phase_transition("Planning", "Executing");
-                        self.emit_event(AgentEvent::Status {
-                            message: "Executing...".to_string(),
-                        });
-                        progress.complete_phase();
-                    }
-                    self.transition_from_planning_to_executing()?;
-
-                    // A planning turn is billable (plan() records tokens + cost).
-                    // If it pushed us over a hard cap, stop BEFORE executing the
-                    // planned tool calls — those can mutate files. Without this,
-                    // the only budget check is at the top of the *next* iteration,
-                    // a full tool batch too late.
-                    self.enforce_hard_budgets(task_description).await?;
-
-                    match self
-                        .execute_planned_tool_calls_if_any_boxed(
+                    if let Some(exit) = self
+                        .run_planning_state_boxed(
                             task_description,
-                            has_tool_calls,
-                            1,
+                            mode,
+                            planning_label,
+                            &mut progress,
+                            &mut counters,
                         )
-                        .await
+                        .await?
                     {
-                        Ok(PlannedToolExecution::Interrupted) => {
-                            return Err(self.cancellation_loop_exit(task_description));
-                        }
-                        Ok(PlannedToolExecution::Completed) => {
-                            if self.is_cancelled() {
-                                return Err(self.cancellation_loop_exit(task_description));
-                            }
-                            #[cfg(feature = "resilience")]
-                            {
-                                let _ = &recovery_attempts;
-                                self.reset_self_healing_retry();
-                            }
-                            record_state_transition("Executing", "Completed");
-                            let fm = self.finalize_natural_completion(task_description).await;
-                            if self.is_cancelled() {
-                                return Err(self.cancellation_loop_exit(task_description));
-                            }
-                            // A failure-classified completion (e.g. a required
-                            // edit never landed) must not emit `Completed`:
-                            // the wrapper turns it into a typed error and
-                            // emits the single terminal `Error` event.
-                            if fm.kind.is_nonfailure() {
-                                let message = self.last_assistant_response.trim().to_string();
-                                if fm.is_clean_success() {
-                                    self.emit_terminal_event_once(AgentEvent::Completed {
-                                        message,
-                                    });
-                                } else {
-                                    let caveat = fm.clean_success_caveat().unwrap_or_else(|| {
-                                        "outcome not verified clean".to_string()
-                                    });
-                                    self.emit_micro_tip_once(
-                                        crate::cli::tour_cmd::MicroTipKind::CompletedWithCaveat,
-                                    );
-                                    self.emit_terminal_event_once(
-                                        AgentEvent::CompletedWithCaveat { message, caveat },
-                                    );
-                                }
-                            }
-                            self.settle_natural_completion(&fm, None, NaturalProgressAction::None);
-                            return Ok(LoopSegmentExit::Finished);
-                        }
-                        Ok(PlannedToolExecution::Continued) => {
-                            #[cfg(feature = "resilience")]
-                            {
-                                recovery_attempts = 0;
-                                self.reset_self_healing_retry();
-                            }
-                            error_recoveries.note_progress();
-                            consecutive_context_overflow_recoveries = 0;
-                            consecutive_gateway_timeout_recoveries = 0;
-                            self.rigor_mode = false;
-                            self.rigor_directive_injected = false;
-                        }
-                        Ok(PlannedToolExecution::NoToolCalls) => {}
-                        Err(e) => {
-                            if self.is_cancelled() {
-                                return Err(self.cancellation_loop_exit(task_description));
-                            }
-                            warn!("Initial execution failed: {}", e);
-
-                            if is_confirmation_error(&e) {
-                                self.confirmation_stop_tool =
-                                    crate::errors::confirmation_required_tool(&e);
-                                record_state_transition("Planning", "Failed");
-                                if let Some(ref mut checkpoint) = self.current_checkpoint {
-                                    checkpoint.log_error(0, e.to_string(), false);
-                                }
-                                self.set_loop_state(AgentState::Failed {
-                                    reason: e.to_string(),
-                                })?;
-                                continue;
-                            }
-
-                            if is_fatal_loop_error(&e) {
-                                record_state_transition("Planning", "Failed");
-                                if let Some(ref mut checkpoint) = self.current_checkpoint {
-                                    checkpoint.log_error(0, e.to_string(), false);
-                                }
-                                self.set_loop_state(AgentState::Failed {
-                                    reason: e.to_string(),
-                                })?;
-                                continue;
-                            }
-
-                            // No-action during planning is recoverable — reset and retry
-                            if is_no_action_error(&e) {
-                                warn!("No-action during planning — resetting and retrying");
-                                self.reset_no_action_prompt_state();
-                                self.messages.push(Message::user(
-                                    "<selfware_system_directive>\n\
-                                     Planning failed because you described intent without calling tools. \
-                                     Start by reading a relevant file or searching the codebase.\n\
-                                     </selfware_system_directive>"
-                                        .to_string(),
-                                ));
-                            }
-
-                            self.cognitive_state
-                                .working_memory
-                                .fail_step(1, &e.to_string());
-                            self.cognitive_state
-                                .fail_operational_step(1, &e.to_string());
-                            if let Some(ref mut checkpoint) = self.current_checkpoint {
-                                checkpoint.log_error(0, e.to_string(), true);
-                            }
-                            self.set_loop_state(AgentState::ErrorRecovery {
-                                error: recovery_error_text(&e),
-                            })?;
-                        }
-                    }
-
-                    if let Err(e) = self.save_checkpoint(task_description) {
-                        warn!("Failed to save checkpoint: {}", e);
+                        return Ok(exit);
                     }
                 }
                 AgentState::Executing { step } => {
                     let _span = enter_agent_step("Executing", step);
 
-                    // Rigor mode directive injection (Increment 3): when
-                    // rigor_mode is active and we haven't yet injected the
-                    // careful-mode directive for this episode, inject it now
-                    // so the model sees it before its next action. The
-                    // directive is injected exactly once per rigor episode.
                     if self.rigor_mode && !self.rigor_directive_injected {
                         self.messages
                             .push(Message::system(Self::careful_mode_directive().to_string()));
                         self.rigor_directive_injected = true;
                     }
 
-                    // The descriptive step line ("📝 Step N → <action>") is printed
-                    // inside execute_step_internal once the model's response is known;
-                    // a generic "Executing" here would just be uninformative noise.
                     if let Some(task_id) =
                         self.current_checkpoint.as_ref().map(|c| c.task_id.clone())
                     {
@@ -3447,204 +4130,23 @@ impl Agent {
                         self.messages.push(Message::system(progress_msg));
                     }
                     if mode == LoopMode::NewTask {
-                        // One phase per executed step. The previous curve
-                        // ((step + 1) * 0.1) reported a fraction of a fixed
-                        // two-phase script, so it read "50%" for the first step
-                        // of a one-step run and never reflected the steps
-                        // actually taken.
                         progress.begin_step(step);
                     }
-                    // Phase-2 synthesis: if the model gathered data but can't
-                    // produce a text answer, make a tool-free API call.
-                    if let Some(ref synthesis_task) = self.pending_synthesis.take() {
-                        info!("Running phase-2 synthesis for stuck model");
-                        match self.synthesize_answer(synthesis_task).await {
-                            Ok(Some(answer)) => {
-                                // synthesize_answer is billable. Enforce hard
-                                // budgets BEFORE the auto-write branch below —
-                                // otherwise an over-budget synthesis writes
-                                // generated code to disk (execute_tool_batch)
-                                // before ever being stopped.
-                                self.enforce_hard_budgets(task_description).await?;
-                                // Check if synthesis produced code that should be
-                                // written to a file instead of accepted as text.
-                                if super::execution::contains_unwritten_code(&answer) {
-                                    if let Some((path, code)) =
-                                        super::execution::extract_code_and_path(&answer).await
-                                    {
-                                        info!("Synthesis produced code — auto-writing to {}", path);
-                                        match self
-                                            .execute_fence_auto_write_batch(&path, &code)
-                                            .await
-                                        {
-                                            Ok(Ok(())) => {
-                                                self.consecutive_read_only_steps = 0;
-                                                self.seen_read_targets.clear();
-                                                self.has_written_any_file = true;
-                                                self.terminal_guard_hits = 0;
-                                                let verify_directive = auto_write_verification_directive(
-                                                    super::verification_scope::cargo_applies_to_task(
-                                                        &self.verification_task_root(),
-                                                    ),
-                                                );
-                                                self.messages.push(Message::user(
-                                                    format!(
-                                                        "<selfware_system_directive>\n\
-                                                         Code from your response was auto-written to file. \
-                                                         {verify_directive}\n\
-                                                         </selfware_system_directive>"
-                                                    )
-                                                    .to_string(),
-                                                ));
-                                            }
-                                            Ok(Err(reason)) => {
-                                                if self.is_cancelled() {
-                                                    return Err(self
-                                                        .cancellation_loop_exit(task_description));
-                                                }
-                                                warn!(
-                                                    "Auto-write from synthesis did not write file: {}",
-                                                    reason
-                                                );
-                                                let verify_directive = auto_write_verification_directive(
-                                                    super::verification_scope::cargo_applies_to_task(
-                                                        &self.verification_task_root(),
-                                                    ),
-                                                );
-                                                self.messages.push(Message::user(format!(
-                                                    "<selfware_system_directive>\n\
-                                                     Auto-writing the code from your response FAILED: {reason}. \
-                                                     Nothing was written to disk. Apply the change yourself \
-                                                     with file_edit (or file_read any missing line range first; \
-                                                     use file_write only for new files or files already read in full), \
-                                                     then {verify_directive}\n\
-                                                     </selfware_system_directive>"
-                                                )));
-                                            }
-                                            Err(e) => {
-                                                if self.is_cancelled() {
-                                                    return Err(self
-                                                        .cancellation_loop_exit(task_description));
-                                                }
-                                                if super::is_cancellation_or_hard_budget_error(&e) {
-                                                    return Err(e);
-                                                }
-                                                // Honest status (AGENTS.md rule 3): the write
-                                                // did not happen, so say so — do NOT claim the
-                                                // code is on disk or credit a file write.
-                                                warn!("Auto-write from synthesis failed: {}", e);
-                                                let verify_directive = auto_write_verification_directive(
-                                                    super::verification_scope::cargo_applies_to_task(
-                                                        &self.verification_task_root(),
-                                                    ),
-                                                );
-                                                self.messages.push(Message::user(format!(
-                                                    "<selfware_system_directive>\n\
-                                                     Auto-writing the code from your response FAILED: {e}. \
-                                                     Nothing was written to disk. Write the code yourself \
-                                                     with file_write, then {verify_directive}\n\
-                                                     </selfware_system_directive>"
-                                                )));
-                                            }
-                                        }
-                                        // Don't complete — let the agent verify
-                                        continue;
-                                    }
-                                    // Has code but can't extract path — skip synthesis completion
-                                    info!("Synthesis produced unwritable code — continuing loop");
-                                    continue;
-                                }
-                                // A synthesized answer must clear the same gates as a normal final
-                                // answer, otherwise phase-2 synthesis is a backdoor that completes a task
-                                // the completion gate would reject.
-                                if super::recovery::strip_think_blocks(&answer)
-                                    .trim()
-                                    .is_empty()
-                                {
-                                    info!("Synthesis produced an empty answer after stripping think blocks — continuing normal loop");
-                                    continue;
-                                }
-                                // Same progress-note predicate as every other
-                                // final-answer path: a synthesis that only
-                                // announces its next read is not the answer
-                                // (the gate below judges the stored response,
-                                // not this synthesized text).
-                                if super::verification::is_incomplete_action_response(&answer) {
-                                    info!("Synthesis produced a progress note — continuing normal loop");
-                                    self.messages.push(Message::user(
-                                        super::verification::PROGRESS_NOTE_NUDGE.to_string(),
-                                    ));
-                                    continue;
-                                }
-                                Box::pin(self.attribute_blocking_failures()).await;
-                                if self.is_cancelled() {
-                                    return Err(self.cancellation_loop_exit(task_description));
-                                }
-                                let gate_verdict = self.check_completion_gate().await;
-                                if self.is_cancelled() {
-                                    return Err(self.cancellation_loop_exit(task_description));
-                                }
-                                if let Some(gate_msg) = gate_verdict {
-                                    info!(
-                                        "Synthesis answer rejected by completion gate: {}",
-                                        gate_msg
-                                    );
-                                    // Same visibility gap as the normal path:
-                                    // the rejection only reaches the model.
-                                    output::gate_blocked(&gate_msg);
-                                    self.messages.push(Message::user(format!(
-                                        "<selfware_system_directive>\n{}\n</selfware_system_directive>",
-                                        gate_msg
-                                    )));
-                                    continue;
-                                }
-                                // Synthesis made a billable LLM call; a crossed
-                                // cap must stop the run rather than let an
-                                // over-budget synthesized answer report success
-                                // (the post-step check on the normal path does
-                                // not cover this synthesis-completion branch).
-                                self.enforce_hard_budgets(task_description).await?;
-                                if self.is_cancelled() {
-                                    return Err(self.cancellation_loop_exit(task_description));
-                                }
-                                if let Some(hook_err) =
-                                    self.check_stop_hooks_before_completion(true).await
-                                {
-                                    if self.is_cancelled() {
-                                        return Err(self.cancellation_loop_exit(task_description));
-                                    }
-                                    output::gate_blocked(&format!("Stop hook failed: {hook_err}"));
-                                    continue;
-                                }
-                                if self.is_cancelled() {
-                                    return Err(self.cancellation_loop_exit(task_description));
-                                }
-                                output::final_answer(&answer);
-                                self.last_assistant_response = answer;
-                                record_state_transition("Executing", "Completed");
-                                let fm = self.finalize_natural_completion(task_description).await;
-                                if self.is_cancelled() {
-                                    return Err(self.cancellation_loop_exit(task_description));
-                                }
-                                self.settle_natural_completion(
-                                    &fm,
-                                    (mode == LoopMode::NewTask).then_some(&mut progress),
-                                    NaturalProgressAction::CompleteCurrentPhase,
-                                );
+                    if let Some(synthesis_task) = self.pending_synthesis.take() {
+                        match self
+                            .run_pending_synthesis_boxed(
+                                &synthesis_task,
+                                task_description,
+                                mode,
+                                &mut progress,
+                            )
+                            .await?
+                        {
+                            PendingSynthesisOutcome::ContinueLoop => continue,
+                            PendingSynthesisOutcome::Finished => {
                                 return Ok(LoopSegmentExit::Finished);
                             }
-                            Ok(None) => {
-                                info!("Synthesis returned empty — continuing normal loop");
-                            }
-                            Err(e) => {
-                                if self.is_cancelled() {
-                                    return Err(self.cancellation_loop_exit(task_description));
-                                }
-                                if super::is_cancellation_or_hard_budget_error(&e) {
-                                    return Err(e);
-                                }
-                                warn!("Synthesis failed: {} — continuing normal loop", e);
-                            }
+                            PendingSynthesisOutcome::FallthroughToExecuteStep => {}
                         }
                     }
 
@@ -3654,36 +4156,31 @@ impl Agent {
                                 return Err(self.cancellation_loop_exit(task_description));
                             }
                             #[cfg(feature = "resilience")]
-                            {
-                                recovery_attempts = 0;
-                                self.reset_self_healing_retry();
-                            }
-                            error_recoveries.note_progress();
-                            consecutive_context_overflow_recoveries = 0;
-                            consecutive_gateway_timeout_recoveries = 0;
+                            self.reset_self_healing_retry();
+                            counters.note_step_progress();
                             self.rigor_mode = false;
                             self.rigor_directive_injected = false;
-                            // A billable step just ran; a crossed cap must stop the run rather than
-                            // let a final response that overshot the budget still report success.
-                            self.enforce_hard_budgets(task_description).await?;
+                            self.enforce_hard_budgets_boxed(task_description).await?;
                             if completed {
                                 if self.is_cancelled() {
                                     return Err(self.cancellation_loop_exit(task_description));
                                 }
                                 record_state_transition("Executing", "Completed");
-                                let fm = self.finalize_natural_completion(task_description).await;
+                                let fm = self
+                                    .finalize_natural_completion_boxed(task_description)
+                                    .await;
                                 if self.is_cancelled() {
                                     return Err(self.cancellation_loop_exit(task_description));
                                 }
-                                self.settle_natural_completion(
+                                self.try_settle_natural_completion(
                                     &fm,
                                     (mode == LoopMode::NewTask).then_some(&mut progress),
                                     NaturalProgressAction::CompleteCurrentPhase,
-                                );
+                                )?;
                                 return Ok(LoopSegmentExit::Finished);
                             }
                             self.loop_control.increment_step()?;
-                            self.reflect_on_step(step + 1).await;
+                            self.reflect_on_step_boxed(step + 1).await;
 
                             if let Err(e) = self.save_checkpoint(task_description) {
                                 warn!("Failed to save checkpoint: {}", e);
@@ -3701,7 +4198,6 @@ impl Agent {
                                 });
                             }
 
-                            // Confirmation errors (user denied) are truly fatal
                             if is_confirmation_error(&e) {
                                 self.confirmation_stop_tool =
                                     crate::errors::confirmation_required_tool(&e);
@@ -3726,8 +4222,6 @@ impl Agent {
                                 continue;
                             }
 
-                            // No-action errors are recoverable — reset counters
-                            // and inject a context nudge so the model can try again.
                             if is_no_action_error(&e) {
                                 cli_println!(
                                     "{} {}",
@@ -3770,493 +4264,37 @@ impl Agent {
                     }
                 }
                 AgentState::ErrorRecovery { error } => {
-                    let _span = enter_agent_step("ErrorRecovery", self.loop_control.current_step());
-
-                    self.emit_event(AgentEvent::Status {
-                        message: "Recovering from error...".to_string(),
-                    });
-                    cli_println!("{} {}", "⚠️ Recovering from error:".bright_red(), error);
-
-                    if mode == LoopMode::NewTask {
-                        // Recovery is real work, and it used to have no phase at
-                        // all — a run that spent several turns recovering looked
-                        // like it was still on its last step.
-                        progress.begin_phase("Recovery");
-                    }
-
-                    // Any pending checkpoint-restore recovery from an earlier
-                    // ErrorRecovery pass failed to produce a clean step.
-                    #[cfg(feature = "resilience")]
-                    self.fail_pending_self_healing_recovery();
-
-                    // Hard terminal for recurring errors (any recovery branch):
-                    // the consecutive cap, and the lifetime cap that successful
-                    // steps in between do not reset.
-                    if let Some(reason) = error_recoveries.enter(&error) {
-                        warn!(
-                            "Error recovery exhausted ({} consecutive, {} this run) — failing task",
-                            error_recoveries.consecutive(),
-                            error_recoveries.lifetime()
-                        );
-                        record_state_transition("ErrorRecovery", "Failed");
-                        if let Some(ref mut checkpoint) = self.current_checkpoint {
-                            checkpoint.log_error(0, error.to_string(), false);
-                        }
-                        self.set_loop_state(AgentState::Failed { reason })?;
-                        continue;
-                    }
-
-                    // Bounded context-overflow recovery: each pass compresses
-                    // and re-sends. If the provider still rejects the request
-                    // after MAX passes, compression cannot fit it — fail with
-                    // a typed reason rather than spend the generic 12-pass
-                    // budget on requests the provider will keep rejecting.
-                    if is_context_overflow_text(&error) {
-                        consecutive_context_overflow_recoveries += 1;
-                        if consecutive_context_overflow_recoveries
-                            > MAX_CONSECUTIVE_CONTEXT_OVERFLOW_RECOVERIES
-                        {
-                            warn!(
-                                "Context overflow persisted after {} compress-and-retry passes — failing task",
-                                MAX_CONSECUTIVE_CONTEXT_OVERFLOW_RECOVERIES
-                            );
-                            record_state_transition("ErrorRecovery", "Failed");
-                            if let Some(ref mut checkpoint) = self.current_checkpoint {
-                                checkpoint.log_error(0, error.to_string(), false);
-                            }
-                            self.set_loop_state(AgentState::Failed {
-                                reason: format!(
-                                    "Context overflow recovery exhausted after {} compress-and-retry passes: {}",
-                                    MAX_CONSECUTIVE_CONTEXT_OVERFLOW_RECOVERIES, error
-                                ),
-                            })?;
-                            continue;
-                        }
-                    }
-
-                    // Bounded gateway-timeout / stream-truncation / long-cooldown recovery:
-                    // - If an operator queue-purge cooldown exceeds 180s, fail immediately
-                    //   rather than sleeping and retrying into a multi-minute hold.
-                    // - If a proxy/tunnel cut the request at 300s (`ERR_NGROK_3004`) or
-                    //   truncated the stream mid-response, allow at most one ErrorRecovery
-                    //   pass (with `force_non_streaming` cleared) instead of looping 4 × 300s.
-                    if crate::api::client::parse_retry_after_secs_unclamped(&error)
-                        .is_some_and(|secs| secs > 180)
-                    {
-                        warn!(
-                            "Provider reported long cooldown ({}) — failing fast so checkpoint can be resumed after cooldown",
-                            error
-                        );
-                        record_state_transition("ErrorRecovery", "Failed");
-                        if let Some(ref mut checkpoint) = self.current_checkpoint {
-                            checkpoint.log_error(0, error.to_string(), false);
-                        }
-                        self.set_loop_state(AgentState::Failed {
-                            reason: format!("Provider cooldown active: {}", error),
-                        })?;
-                        continue;
-                    }
-                    if error.to_lowercase().contains("gateway timeout:")
-                        || error.contains("stream ended before an accepted terminal indication")
-                    {
-                        self.force_non_streaming = false;
-                        consecutive_gateway_timeout_recoveries += 1;
-                        if consecutive_gateway_timeout_recoveries > 1 {
-                            warn!(
-                                "Gateway timeout or stream truncation persisted after stepped-down retry and recovery — failing task"
-                            );
-                            record_state_transition("ErrorRecovery", "Failed");
-                            if let Some(ref mut checkpoint) = self.current_checkpoint {
-                                checkpoint.log_error(0, error.to_string(), false);
-                            }
-                            self.set_loop_state(AgentState::Failed {
-                                reason: format!("Auto-recovery exhausted: {}", error),
-                            })?;
-                            continue;
-                        }
-                    }
-
-                    // --- Recovery tree (INCREMENT 2) ---
-                    // When auto_recovery is enabled, classify the error and
-                    // walk the offline-first resolution tree.  If a resolver
-                    // produces a concrete RecoveryAction, apply it and retry.
-                    // This sits BETWEEN the error_recoveries
-                    // terminal and the existing nudge/advice logic so the
-                    // terminal guard still fires at MAX.
-                    #[cfg(feature = "resilience")]
-                    if self.config.continuous_work.auto_recovery {
-                        let kind = crate::self_healing::recovery_tree::classify(&error);
-                        let signal = crate::self_healing::FailureSignal {
-                            kind,
-                            message: error.clone(),
-                        };
-                        let ctx = crate::self_healing::RecoveryContext {
-                            config: &self.config,
-                            message: &error,
-                        };
-                        let outcome = crate::self_healing::RecoveryTree::with_defaults()
-                            .resolve(&signal, &ctx);
-                        if let crate::self_healing::ResolutionOutcome::Resolved(ref directive) =
-                            outcome
-                        {
-                            match self.apply_recovery_action(directive).await {
-                                Ok(true) => {
-                                    tracing::info!(
-                                        "Recovery tree resolved failure (kind={:?}) — retrying execution",
-                                        kind
-                                    );
-                                    record_state_transition("ErrorRecovery", "Executing");
-                                    self.set_loop_state(AgentState::Executing {
-                                        step: self.loop_control.current_step(),
-                                    })?;
-                                    continue;
-                                }
-                                Ok(false) => {
-                                    if !self.rigor_mode {
-                                        tracing::warn!(
-                                            "Auto-recovery action was not applicable (kind={:?}) — entering rigor mode",
-                                            kind
-                                        );
-                                        self.rigor_mode = true;
-                                        self.rigor_directive_injected = false;
-                                    }
-                                }
-                                Err(e) => {
-                                    let scout_opted_in = endpoint_scout_opted_in();
-                                    if scout_opted_in
-                                        && !self.offline_fallback.is_active()
-                                        && !crate::boot::offline_fallback::is_offline_forced(
-                                            &self.config,
-                                        )
-                                        && crate::boot::endpoint_scout::is_endpoint_down_error(
-                                            &error,
-                                        )
-                                    {
-                                        if let Ok(Some(report)) = self
-                                            .recover_unreachable_endpoint_with_functiongemma(true)
-                                            .await
-                                        {
-                                            let summary = report.summary_line();
-                                            tracing::info!("{summary}");
-                                            self.emit_event(AgentEvent::Status {
-                                                message: summary,
-                                            });
-                                            record_state_transition("ErrorRecovery", "Executing");
-                                            self.set_loop_state(AgentState::Executing {
-                                                step: self.loop_control.current_step(),
-                                            })?;
-                                            continue;
-                                        }
-                                    }
-                                    tracing::warn!(
-                                        "Auto-recovery action failed to apply (kind={:?}): {} — entering rigor mode",
-                                        kind,
-                                        e
-                                    );
-                                    if !self.rigor_mode {
-                                        self.rigor_mode = true;
-                                        self.rigor_directive_injected = false;
-                                    }
-                                }
-                            }
-                        } else if Self::should_enter_rigor(&outcome) {
-                            // Escalate / Unresolvable: auto-recovery could NOT
-                            // resolve this failure. Enter rigor mode so the
-                            // next attempt gets a careful-mode directive and
-                            // a tightened completion gate.
-                            if !self.rigor_mode {
-                                tracing::warn!(
-                                    "Auto-recovery failed (outcome={:?}, kind={:?}) — entering rigor mode",
-                                    outcome, kind
-                                );
-                                self.rigor_mode = true;
-                                self.rigor_directive_injected = false;
-                            }
-                        }
-                        // Escalate / Unresolvable with auto_recovery disabled:
-                        // fall through to existing nudge/advice behavior unchanged.
-                    }
-
-                    #[cfg(feature = "resilience")]
-                    let mut recovered = false;
-                    #[cfg(not(feature = "resilience"))]
-                    let recovered = false;
-                    #[cfg(feature = "resilience")]
-                    {
-                        if recovery_attempts < self.config.continuous_work.max_recovery_attempts {
-                            recovery_attempts += 1;
-                            recovered = self
-                                .try_self_healing_recovery(&error, "run_execution_loop")
-                                .await;
-                        } else {
-                            warn!(
-                                "Auto-recovery attempts exhausted ({})",
-                                self.config.continuous_work.max_recovery_attempts
-                            );
-                        }
-                    }
-
-                    if recovered {
-                        record_state_transition("ErrorRecovery", "Executing");
-                        self.set_loop_state(AgentState::Executing {
-                            step: self.loop_control.current_step(),
-                        })?;
-                        continue;
-                    }
-
-                    if !self.offline_fallback.is_active()
-                        && !self.is_cancelled()
-                        && crate::boot::offline_fallback::should_auto_offline_fallback(&self.config)
-                        && crate::boot::offline_fallback::is_offline_connectivity_error(&error)
-                    {
-                        let air_gap =
-                            crate::boot::offline_fallback::is_offline_forced(&self.config);
-                        match self.activate_offline_fallback_live(None, air_gap).await {
-                            Ok(banner) => {
-                                self.offline_fallback
-                                    .queue_deep_synthesis_task(task_description);
-                                warn!("{banner}");
-                                cli_println!("  {}", banner);
-                                self.emit_event(AgentEvent::Status { message: banner });
-                                record_state_transition("ErrorRecovery", "Executing");
-                                self.set_loop_state(AgentState::Executing {
-                                    step: self.loop_control.current_step(),
-                                })?;
-                                continue;
-                            }
-                            Err(fallback_err) => {
-                                warn!("Offline neural fallback unavailable: {fallback_err:#}");
-                            }
-                        }
-                    }
-
-                    // Context overflow: the message history is too large.
-                    // Hard-compress before retrying — adding more messages would
-                    // only make things worse.
-                    if is_context_overflow_text(&error) {
-                        warn!("Context overflow detected — hard-compressing before retry");
-                        self.hard_compress_logged(
-                            "hard_overflow",
-                            "request hit a context-window overflow",
-                        );
-                        self.trim_message_history();
-                    } else if error.contains("Visual assertion failed") {
-                        // Visual assertion failure: provide specific recovery guidance
-                        warn!("Visual assertion failure detected — entering visual recovery mode");
-
-                        // Use pending visual assertion for smarter recovery if available
-                        // First, extract the data we need from the checkpoint
-                        let assertion_data = self.current_checkpoint.as_ref().and_then(|cp| {
-                            cp.pending_visual_assertion.as_ref().map(|a| {
-                                let hash = a
-                                    .verification_result
-                                    .as_ref()
-                                    .map(|vr| vr.screenshot_hash.clone())
-                                    .unwrap_or_default();
-                                let tool =
-                                    a.tool_name.clone().unwrap_or_else(|| "unknown".to_string());
-                                let expected =
-                                    a.expected.clone().unwrap_or_else(|| "unknown".to_string());
-                                let observed =
-                                    a.observed.clone().unwrap_or_else(|| "unknown".to_string());
-                                (hash, tool, expected, observed)
-                            })
-                        });
-
-                        // Check for visual stuck loop if we have assertion data with a hash
-                        let stuck_recovery =
-                            if let Some((hash, tool, _, _)) = assertion_data.as_ref() {
-                                if !hash.is_empty() {
-                                    self.detect_visual_stuck_loop_advanced(hash, tool, false)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            };
-
-                        // Format stuck loop info using the dedicated handler
-                        let stuck_info = stuck_recovery
-                            .as_ref()
-                            .map(|strategy| self.handle_visual_stuck_loop(strategy));
-
-                        let pending_assertion_info = assertion_data.map(|(_, tool, expected, observed)| {
-                            format!(
-                                "\nPending assertion details:\n- Tool: {}\n- Expected: {}\n- Observed: {}{}",
-                                tool, expected, observed,
-                                stuck_info.as_deref().map(|s| format!("\n{}", s)).unwrap_or_default()
-                            )
-                        });
-
-                        // Clear the pending visual assertion since we're handling the recovery
-                        if self.current_checkpoint.is_some() {
-                            // Pending assertion preserved for retry — cleared only on successful re-verification
-                        }
-
-                        cli_println!(
-                            "{}",
-                            "🖥️ Visual assertion failed — action did not produce expected UI state"
-                                .bright_red()
-                        );
-
-                        let recovery_msg = format!(
-                            "VISUAL ASSERTION FAILED: The previous action did not produce the expected visual result.\n\n\
-                            This is a HARD GATE — the UI state must be correct before continuing.\n\n\
-                            RECOVERY STRATEGY:\n\
-                            1. Use computer_screen to capture the current state\n\
-                            2. Analyze what actually happened vs what was expected\n\
-                            3. Try a different approach — the previous action did not work\n\
-                            4. Consider: was the element not clickable? Was the window not ready?\n\n\
-                            Error: {}\n{}\n{}",
-                            error,
-                            pending_assertion_info.as_deref().unwrap_or(""),
-                            self.cognitive_state.summary()
-                        );
-                        self.messages.push(Message::user(recovery_msg));
-                    } else {
-                        // Generic, non-self-recoverable error. Under resilience, once
-                        // recovery attempts are exhausted, stop nudging — a generic
-                        // "try a different approach" just burns the remaining
-                        // iterations to MAX_ITERATIONS. Fail the task instead.
-                        #[cfg(feature = "resilience")]
-                        if recovery_attempts >= self.config.continuous_work.max_recovery_attempts {
-                            warn!(
-                                "Auto-recovery exhausted ({} attempts) on a non-recoverable error — failing task instead of nudging",
-                                self.config.continuous_work.max_recovery_attempts
-                            );
-                            record_state_transition("ErrorRecovery", "Failed");
-                            if let Some(ref mut checkpoint) = self.current_checkpoint {
-                                checkpoint.log_error(0, error.to_string(), false);
-                            }
-                            self.set_loop_state(AgentState::Failed {
-                                reason: format!("Auto-recovery exhausted: {}", error),
-                            })?;
-                            continue;
-                        }
-                        let cognitive_summary = self.cognitive_state.summary();
-                        // Derive structured failure-mode advice for the current
-                        // recovery situation and inject it so the model gets a
-                        // concrete next step instead of only a generic nudge.
-                        let failure_advice = self.recovery_failure_advice(&error);
-                        self.messages.push(Message::user(format!(
-                            "The previous action failed with error: {}. Please try a different approach.\n\n{}{}",
-                            error, cognitive_summary, failure_advice
-                        )));
-                    }
-
-                    record_state_transition("ErrorRecovery", "Executing");
-                    self.set_loop_state(AgentState::Executing {
-                        step: self.loop_control.current_step(),
-                    })?;
+                    self.run_error_recovery_state_boxed(
+                        task_description,
+                        error,
+                        mode,
+                        &mut progress,
+                        &mut counters,
+                    )
+                    .await?;
                 }
                 AgentState::Completed => {
                     if self.is_cancelled() {
                         return Err(self.cancellation_loop_exit(task_description));
                     }
                     record_state_transition("Executing", "Completed");
-                    let fm = self.finalize_natural_completion(task_description).await;
+                    let fm = self
+                        .finalize_natural_completion_boxed(task_description)
+                        .await;
                     if self.is_cancelled() {
                         return Err(self.cancellation_loop_exit(task_description));
                     }
-                    self.settle_natural_completion(
+                    self.try_settle_natural_completion(
                         &fm,
                         (mode == LoopMode::NewTask).then_some(&mut progress),
                         NaturalProgressAction::FinishAll,
-                    );
+                    )?;
                     return Ok(LoopSegmentExit::Finished);
                 }
-                AgentState::Failed { mut reason } => {
-                    // Auto-checkpoint-and-continue (long-task caps,
-                    // USER-APPROVED policy): a PRODUCTIVE run that already
-                    // exhausted the +25%×4 adaptive extensions checkpoints and
-                    // chains `continue_execution` — the manual-`resume` path —
-                    // instead of dying at the cap. The chain is bounded at
-                    // [`MAX_AUTO_CONTINUES`] per task; past that the run stops
-                    // with the typed AUTO_CONTINUE_LIMIT reason rather than
-                    // looping forever. Unproductive runs keep the existing
-                    // typed MaxIterations failure unchanged.
-                    // The cap tripped right after a green verification that
-                    // covers every edit (e2e lowcap: cargo_test passed on the
-                    // last permitted iteration, then the run hard-failed and
-                    // rolled the files back). The work is done and verified —
-                    // run the SAME completion gate a completion claim runs,
-                    // and finish naturally if it accepts. The cap itself is
-                    // not loosened: no further model turn is granted.
-                    // The cap tripped: a done-check (when switched on, see
-                    // `done_check`) or the cap completion gate may still end
-                    // the run completed. One boxed call keeps the run-loop
-                    // future small (it recurses under auto-continue and sits
-                    // within ~10 % of the 2 MiB debug test stack).
-                    if reason == super::loop_control::MAX_ITERATIONS_STOP_REASON
-                        && self
-                            .complete_at_cap_boxed(
-                                task_description,
-                                (mode == LoopMode::NewTask).then_some(&mut progress),
-                            )
-                            .await
-                    {
-                        if self.is_cancelled() {
-                            return Err(self.cancellation_loop_exit(task_description));
-                        }
-                        return Ok(LoopSegmentExit::Finished);
-                    }
-                    if self.is_cancelled() {
-                        return Err(self.cancellation_loop_exit(task_description));
-                    }
-                    if reason == super::loop_control::MAX_ITERATIONS_STOP_REASON {
-                        if self.loop_control.auto_continue_count()
-                            >= super::loop_control::MAX_AUTO_CONTINUES
-                        {
-                            // Note: do NOT `set_state` here — the loop is
-                            // already `Failed`, and the state machine rejects
-                            // a `Failed → Failed` transition (set_state would
-                            // panic). The local `reason` binding carries the
-                            // typed stop through the failure machinery below.
-                            reason = format!(
-                                "AUTO_CONTINUE_LIMIT: automatic continuation chained {} times on this task and the iteration cap was reached again",
-                                super::loop_control::MAX_AUTO_CONTINUES
-                            );
-                        } else if self.prepare_auto_continue(task_description) {
-                            return Ok(LoopSegmentExit::AutoContinue);
-                        }
-                    }
-                    record_state_transition("Executing", "Failed");
-                    if mode == LoopMode::NewTask {
-                        progress.fail_phase();
-                    }
-
-                    // A stop that already finalized (hard budget) recorded its
-                    // outcome where it tripped; do not record the run twice.
-                    let already_finalized = self.failure_mode_finalized;
-                    let fm = self
-                        .finalize_failure_mode(RunOutcome::Failed {
-                            reason: reason.clone(),
-                        })
+                AgentState::Failed { reason } => {
+                    return self
+                        .run_failed_state_boxed(task_description, reason, mode, &mut progress)
                         .await;
-                    self.emit_terminal_event_once(AgentEvent::Error {
-                        message: format!("Task aborted ({}): {}", fm.kind.tag(), fm.evidence),
-                    });
-                    if !already_finalized {
-                        self.record_typed_task_outcome(
-                            task_description,
-                            Outcome::Failure,
-                            OutcomeDetail::Failure(&format!("{} [{}]", reason, fm.kind.tag())),
-                        );
-                    }
-                    if let Err(e) = self.fail_checkpoint(&reason) {
-                        warn!("Failed to save failed checkpoint: {}", e);
-                    }
-                    // A headless confirmation stop stays TYPED to the caller
-                    // (exit code 6, `RunEnd::Failed`): the loop state only
-                    // carried its text, and a plain bail exited 1. Returned
-                    // bare: its message already is the reason, and a context
-                    // layer printed it twice ("Caused by: …").
-                    if let Some(tool_name) = self.confirmation_stop_tool.take() {
-                        return Err(
-                            crate::errors::AgentError::ConfirmationRequired { tool_name }.into(),
-                        );
-                    }
-                    anyhow::bail!("Agent failed: {}", reason);
                 }
             }
         }
@@ -4265,10 +4303,7 @@ impl Agent {
             return Err(self.cancellation_loop_exit(task_description));
         }
 
-        // Classify the outcome for instrumentation. Use the canonical
-        // `FailureMode::classify` so the partial-exit log line matches the
-        // structured artifact and CLI banner emitted just below.
-        let fm = self.finalize_failure_mode(RunOutcome::Partial).await;
+        let fm = self.finalize_failure_mode_boxed(RunOutcome::Partial).await;
         if self.is_cancelled() {
             return Err(self.cancellation_loop_exit(task_description));
         }
@@ -4283,11 +4318,11 @@ impl Agent {
             OutcomeDetail::Failure(&detail)
         };
         self.record_typed_task_outcome(task_description, Outcome::Partial, detail);
-        self.settle_natural_completion(
+        self.try_settle_natural_completion(
             &fm,
             (mode == LoopMode::NewTask).then_some(&mut progress),
             NaturalProgressAction::None,
-        );
+        )?;
         Ok(LoopSegmentExit::Finished)
     }
 
@@ -4355,21 +4390,20 @@ impl Agent {
         fm
     }
 
-    pub(super) fn settle_natural_completion(
+    pub(super) fn try_settle_natural_completion(
         &mut self,
         fm: &FailureMode,
         progress: Option<&mut output::TaskProgress>,
         progress_action: NaturalProgressAction,
-    ) {
+    ) -> Result<()> {
         if !fm.kind.is_nonfailure() {
             if let Some(p) = progress {
                 p.fail_phase();
             }
             let reason = format!("task incomplete ({}): {}", fm.kind.tag(), fm.evidence);
-            if let Err(e) = self.fail_checkpoint(&reason) {
-                warn!("Failed to save failed checkpoint: {}", e);
-            }
-            return;
+            self.fail_checkpoint(&reason)
+                .context("failed to persist failed task journal")?;
+            return Ok(());
         }
         if fm.is_clean_success() {
             if let Some(p) = progress {
@@ -4379,11 +4413,24 @@ impl Agent {
                     NaturalProgressAction::None => {}
                 }
             }
-            if let Err(e) = self.complete_checkpoint() {
-                warn!("Failed to save completed checkpoint: {}", e);
-            }
-        } else if let Err(e) = self.complete_checkpoint_with_caveat() {
-            warn!("Failed to save caveated checkpoint: {}", e);
+            self.complete_checkpoint()
+                .context("failed to persist completed task journal")?;
+        } else {
+            self.complete_checkpoint_with_caveat()
+                .context("failed to persist caveated task journal")?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn settle_natural_completion(
+        &mut self,
+        fm: &FailureMode,
+        progress: Option<&mut output::TaskProgress>,
+        progress_action: NaturalProgressAction,
+    ) {
+        if let Err(e) = self.try_settle_natural_completion(fm, progress, progress_action) {
+            warn!("Failed to save terminal checkpoint: {e:#}");
         }
     }
 
@@ -4928,5 +4975,81 @@ mod mixed_verification_and_scout_tests {
             Some((false, 1)),
             "mixed ran-pass + not_run report with overall_passed=false must never upgrade to passed"
         );
+    }
+
+    #[tokio::test]
+    async fn continue_execution_propagates_unreadable_lifecycle_event_log_error() {
+        let _state = crate::test_support::ExecGuard::hold();
+        let dir = tempfile::tempdir().unwrap();
+        let bad_log_path = dir.path().join("bad_events.jsonl");
+        std::fs::create_dir(&bad_log_path).unwrap();
+
+        let cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        let mut agent = Agent::new(cfg).await.unwrap();
+        agent.event_log = crate::lifecycle::EventLog::at(&bad_log_path);
+        agent.current_checkpoint = Some(TaskCheckpoint::new(
+            "t-corrupt-log".to_string(),
+            "Resume task".to_string(),
+        ));
+
+        let err = agent
+            .continue_execution()
+            .await
+            .expect_err("continue_execution must propagate unreadable lifecycle event log error");
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("Refusing to open resumed task lifecycle segment"),
+            "{rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_journal_save_final_failure_propagates_instead_of_claiming_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let cp_dir = dir.path().join("checkpoints");
+        let manager = CheckpointManager::new(cp_dir.clone()).unwrap();
+        // Poison `<task_id>.json` with a directory so `save_final` fails on disk.
+        std::fs::create_dir_all(cp_dir.join("t-poisoned.json")).unwrap();
+
+        let cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        let mut agent = Agent::new(cfg).await.unwrap();
+        agent.checkpoint_manager = Some(manager);
+        agent.current_checkpoint = Some(TaskCheckpoint::new(
+            "t-poisoned".to_string(),
+            "Verify journal persistence propagation".to_string(),
+        ));
+
+        let clean_fm = FailureMode {
+            kind: FailureKind::Success,
+            evidence: "1 file modified; verification passed".to_string(),
+            advice: "done".to_string(),
+            restored_files: Vec::new(),
+        };
+        let err = agent
+            .try_settle_natural_completion(&clean_fm, None, NaturalProgressAction::FinishAll)
+            .expect_err("failed save_final must return Err rather than silently succeeding");
+        assert!(
+            format!("{err:#}").contains("failed to persist completed task journal"),
+            "{err:#}"
+        );
+
+        // Also verify `run_task_bounded` surfaces `fail_checkpoint` persistence failure.
+        let mut bounded_agent = Agent::new(crate::test_support::mock_agent_config(
+            "http://127.0.0.1:9/v1",
+        ))
+        .await
+        .unwrap();
+        let bounded_cp_dir = dir.path().join("bounded_cp");
+        let bounded_mgr = CheckpointManager::new(bounded_cp_dir.clone()).unwrap();
+        std::fs::create_dir_all(bounded_cp_dir.join("t-bounded-poison.json")).unwrap();
+        bounded_agent.checkpoint_manager = Some(bounded_mgr);
+        bounded_agent.current_checkpoint = Some(TaskCheckpoint::new(
+            "t-bounded-poison".to_string(),
+            "Bounded timeout persistence test".to_string(),
+        ));
+        let fail_err = bounded_agent
+            .fail_checkpoint("timed out")
+            .expect_err("poisoned checkpoint path must fail save_final");
+        assert!(!fail_err.to_string().is_empty());
     }
 }

@@ -75,6 +75,21 @@ impl SessionUsage {
         task: &TaskUsage,
         task_has_estimated_fallback: bool,
     ) -> Self {
+        self.with_task_and_endpoint(task, task_has_estimated_fallback, "")
+    }
+
+    /// Fold one task's usage into the session totals.
+    ///
+    /// Note: `_endpoint` is never used to infer `$0.00` billing or
+    /// `cost_complete = true` — loopback URLs (`127.0.0.1`, `localhost`, `[::1]`)
+    /// frequently front billed proxies, tunnels, or gateways that omit billing
+    /// fields (`AGENTS.md` Rules 3 & 4).
+    pub(crate) fn with_task_and_endpoint(
+        &self,
+        task: &TaskUsage,
+        task_has_estimated_fallback: bool,
+        _endpoint: &str,
+    ) -> Self {
         let cost_usd = match (self.cost_usd, task.cost_usd) {
             (None, None) => None,
             (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
@@ -95,6 +110,17 @@ impl SessionUsage {
             has_estimated_fallback: self.has_estimated_fallback
                 || (used && task_has_estimated_fallback),
         }
+    }
+
+    /// Session-level cost provenance across all folded tasks (`AGENTS.md` Rules 3 & 4).
+    ///
+    /// Requires explicit provider-reported cost provenance across every
+    /// token-consuming task; never infers `$0.00` from a loopback URL.
+    pub(crate) fn cost_provenance(&self) -> CostProvenance {
+        if self.tasks == 0 {
+            return CostProvenance::Unreported;
+        }
+        CostProvenance::from_usage(self.cost_usd, self.cost_complete)
     }
 
     /// Tokens not attributable to main-loop calls: side calls (compaction,
@@ -262,6 +288,75 @@ impl OpenRouterReferencePricing {
     }
 }
 
+/// True strictly when `endpoint` is an `http`/`https` URL without embedded
+/// userinfo (`user[:pass]@`) or sentinel port `0`, whose parsed host is a
+/// local loopback address (`localhost`, `127.0.0.0/8`, or `[::1]`).
+///
+/// Transport/topology helper only: MUST NOT be used to infer `$0.00` billing
+/// or `cost_complete = true`, because loopback ports commonly front billed
+/// proxies, SSH tunnels, or gateways.
+#[cfg(test)]
+pub fn is_verified_local_loopback_endpoint(endpoint: &str) -> bool {
+    let Ok(url) = url::Url::parse(endpoint.trim()) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    if url.port() == Some(0) {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Domain(h)) => h.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// Explicit provenance of the actual inference cost behind an
+/// [`OpenRouterSavings`] comparison (`AGENTS.md` Rules 3 & 4).
+///
+/// Zero billing is never inferred from a loopback URL (`127.0.0.1`, `[::1]`,
+/// `localhost`); actual cost requires explicit provider cost receipts on every
+/// completed attempt.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CostProvenance {
+    /// Complete provider-reported actual USD cost (`cost_complete == true`,
+    /// finite, `>= 0.0`, including explicit `0.0` from free/local runtimes).
+    ProviderReported(f64),
+    /// Provider omitted `cost_usd` on one or more attempts (`cost_complete == false`
+    /// or `cost_usd == None`).
+    Unreported,
+}
+
+impl CostProvenance {
+    /// Derive cost provenance strictly from explicit provider usage receipts.
+    pub fn from_usage(cost_usd: Option<f64>, cost_complete: bool) -> Self {
+        if cost_complete {
+            if let Some(actual) = cost_usd.filter(|c| c.is_finite() && *c >= 0.0) {
+                return Self::ProviderReported(actual);
+            }
+        }
+        Self::Unreported
+    }
+
+    /// Derive cost provenance for one task. `_endpoint` is intentionally
+    /// ignored so a loopback URL never infers `$0.00` billing without explicit
+    /// provider cost metadata.
+    #[cfg(test)]
+    pub fn from_endpoint_and_usage(
+        _endpoint: &str,
+        cost_usd: Option<f64>,
+        cost_complete: bool,
+    ) -> Self {
+        Self::from_usage(cost_usd, cost_complete)
+    }
+}
+
 /// Breakdown of OpenRouter-equivalent dollar value saved and token speed.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OpenRouterSavings {
@@ -278,17 +373,28 @@ pub struct OpenRouterSavings {
 }
 
 impl OpenRouterSavings {
-    /// Compute measured OpenRouter-equivalent savings strictly when BOTH:
-    /// 1) `model` has an explicit entry in [`OpenRouterReferencePricing::for_model`], AND
-    /// 2) `cached_prompt_tokens > 0` was reported by actual provider wire usage receipts.
+    /// Compute measured OpenRouter-equivalent savings strictly when ALL hold:
+    /// 1) `cost_provenance` establishes explicit `ProviderReported(actual)` cost
+    ///    (`cost_complete == true`, finite, `>= 0.0`),
+    /// 2) `model` has an explicit entry in [`OpenRouterReferencePricing::for_model`],
+    /// 3) `cached_prompt_tokens > 0` was reported by actual provider wire usage receipts, AND
+    /// 4) positive dollar value was saved relative to `actual_cost_usd`.
     pub fn compute(
         model: &str,
         prompt_tokens: usize,
         cached_prompt_tokens: usize,
         completion_tokens: usize,
-        actual_cost_usd: Option<f64>,
+        cost_provenance: CostProvenance,
         tok_per_sec: Option<f64>,
     ) -> Option<Self> {
+        let actual_cost_usd = match cost_provenance {
+            CostProvenance::ProviderReported(actual) if actual.is_finite() && actual >= 0.0 => {
+                actual
+            }
+            CostProvenance::ProviderReported(_) | CostProvenance::Unreported => {
+                return None;
+            }
+        };
         let pricing = OpenRouterReferencePricing::for_model(model)?;
         let cached = cached_prompt_tokens.min(prompt_tokens);
         if cached == 0 {
@@ -303,7 +409,10 @@ impl OpenRouterSavings {
             (full_uncached_input_usd - (uncached_input_usd + cached_input_usd)).max(0.0);
         let output_usd = (completion_tokens as f64 / 1_000_000.0) * pricing.output_per_million;
         let openrouter_equiv_usd = uncached_input_usd + cached_input_usd + output_usd;
-        let total_saved_usd = (openrouter_equiv_usd - actual_cost_usd.unwrap_or(0.0)).max(0.0);
+        let total_saved_usd = openrouter_equiv_usd - actual_cost_usd;
+        if !total_saved_usd.is_finite() || total_saved_usd <= 0.0 {
+            return None;
+        }
         Some(Self {
             uncached_input_tokens: uncached,
             cached_input_tokens: cached,

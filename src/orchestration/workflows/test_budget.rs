@@ -2506,3 +2506,148 @@ steps:
         }) if elapsed_ms >= 1000
     ));
 }
+
+#[tokio::test]
+async fn zero_valued_declarative_budgets_normalize_consistently_with_agent_config() {
+    // 1. `WorkflowBudget::from_agent_config` and `.normalized()` treat 0 as unset (`None`),
+    //    matching `AgentConfig` / `RunBudgets::from_config`.
+    let agent_cfg = crate::config::AgentConfig {
+        max_wall_secs: Some(0),
+        max_budget_tokens: Some(0),
+        ..Default::default()
+    };
+    let wf_budget = WorkflowBudget::from_agent_config(&agent_cfg);
+    assert!(wf_budget.is_unbounded(), "{wf_budget:?}");
+    assert_eq!(
+        WorkflowBudget {
+            max_wall_secs: Some(0),
+            max_tokens: Some(0),
+        }
+        .normalized(),
+        WorkflowBudget::default()
+    );
+
+    // 2. Declarative YAML `max_wall_secs: 0`, `max_tokens: 0`, step `timeout_secs: 0`,
+    //    and LLM step `max_tokens: 0` normalize to unset/defaults so the workflow runs
+    //    cleanly instead of timing out at 0ms or assuming a 0-token completion cap.
+    let seen_runtime_max = Arc::new(std::sync::Mutex::new(Vec::<Option<usize>>::new()));
+    let seen_cl = Arc::clone(&seen_runtime_max);
+    let mut exec = WorkflowExecutor::new()
+        .with_step_timeout_secs(5)
+        .with_async_llm_handler(Box::new(move |_p, _c| {
+            let step_max = CURRENT_WORKFLOW_STEP.try_with(|ctx| ctx.max_tokens).ok();
+            seen_cl.lock().unwrap().push(step_max.flatten());
+            Box::pin(async move {
+                Ok(LlmCallOutput::text("ok").with_usage(LlmTokenUsage {
+                    prompt_tokens: 10,
+                    completion_tokens: 10,
+                    total_tokens: 20,
+                }))
+            })
+        }));
+    exec.load_yaml(
+        r#"
+name: yaml_zero_normalized
+max_wall_secs: 0
+max_tokens: 0
+steps:
+  - id: ask
+    name: Ask
+    type: llm
+    prompt: hello
+    max_tokens: 0
+    timeout_secs: 0
+"#,
+    )
+    .unwrap();
+    assert!(
+        exec.budget("yaml_zero_normalized").is_unbounded(),
+        "YAML 0-valued workflow caps must normalize to unbounded"
+    );
+    let res = exec
+        .execute(
+            "yaml_zero_normalized",
+            HashMap::new(),
+            PathBuf::from("/tmp"),
+        )
+        .await
+        .unwrap();
+    assert!(res.is_success(), "{res:?}");
+    assert_eq!(*seen_runtime_max.lock().unwrap(), vec![None]);
+
+    // 3. Explicit programmatic `set_budget(..., WorkflowBudget { max_wall_secs: Some(0), .. })`
+    //    preserves immediate 0-second budget exhaustion.
+    exec.set_budget(
+        "yaml_zero_normalized",
+        WorkflowBudget {
+            max_wall_secs: Some(0),
+            max_tokens: None,
+        },
+    );
+    let stopped = exec
+        .execute(
+            "yaml_zero_normalized",
+            HashMap::new(),
+            PathBuf::from("/tmp"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stopped.status, WorkflowStatus::Failed);
+    assert!(matches!(
+        stopped.stop_reason,
+        Some(WorkflowStopReason::WallClockBudget {
+            max_wall_secs: 0,
+            ..
+        })
+    ));
+
+    // 4. Unified zero semantics & invalid cost-cap rejection:
+    //    `max_cost_usd: Some(0.0)` normalizes cleanly to unbounded, whereas
+    //    negative or non-finite cost caps (`-1.0`, `NaN`, `INFINITY`) return `Err`
+    //    in `WorkflowBudget::try_from_agent_config` and `WorkflowExecutor::load_yaml`,
+    //    and fail closed (`max_tokens: Some(0)`) in infallible `from_agent_config`.
+    let zero_cost_cfg = crate::config::AgentConfig {
+        max_wall_secs: Some(0),
+        max_budget_tokens: Some(0),
+        max_cost_usd: Some(0.0),
+        ..Default::default()
+    };
+    assert!(WorkflowBudget::try_from_agent_config(&zero_cost_cfg)
+        .unwrap()
+        .is_unbounded());
+    assert!(WorkflowBudget::from_agent_config(&zero_cost_cfg).is_unbounded());
+
+    for invalid_cost in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let bad_cfg = crate::config::AgentConfig {
+            max_cost_usd: Some(invalid_cost),
+            ..Default::default()
+        };
+        assert!(
+            WorkflowBudget::try_from_agent_config(&bad_cfg).is_err(),
+            "try_from_agent_config must reject invalid max_cost_usd={invalid_cost}"
+        );
+        let fallback_budget = WorkflowBudget::from_agent_config(&bad_cfg);
+        assert!(
+            !fallback_budget.is_unbounded() && fallback_budget.max_tokens == Some(0),
+            "infallible from_agent_config must fail closed for {invalid_cost}, got {fallback_budget:?}"
+        );
+    }
+
+    for bad_yaml_cost in ["-1.0", ".nan", ".inf", "-.inf"] {
+        let yaml = format!(
+            "name: invalid_cost\nmax_cost_usd: {bad_yaml_cost}\nsteps:\n  - id: s1\n    name: S1\n    type: llm\n    prompt: hi\n"
+        );
+        let mut bad_exec = WorkflowExecutor::new();
+        assert!(
+            bad_exec.load_yaml(&yaml).is_err(),
+            "load_yaml must reject max_cost_usd: {bad_yaml_cost}"
+        );
+    }
+    let mut zero_cost_exec = WorkflowExecutor::new();
+    zero_cost_exec
+        .load_yaml(
+            "name: zero_cost_ok\nmax_cost_usd: 0.0\nsteps:\n  - id: s1\n    name: S1\n    type: llm\n    prompt: hi\n",
+        )
+        .expect("YAML max_cost_usd: 0.0 normalizes cleanly");
+    assert!(zero_cost_exec.budget("zero_cost_ok").is_unbounded());
+}

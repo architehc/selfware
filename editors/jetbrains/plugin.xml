@@ -6,10 +6,15 @@
   <description>Interactive code graph visualization</description>
   <depends>com.intellij.modules.platform</depends>
   <extensions defaultExtensionNs="com.intellij">
-    <toolWindow id="Selfware" factoryClass="com.selfware.CodeMapToolWindowFactory"/>
+    <toolWindow id="Selfware" anchor="right" factoryClass="com.selfware.CodeMapToolWindowFactory"/>
   </extensions>
   <actions>
-    <action id="selfware.openCodeMap" class="com.selfware.OpenCodeMapAction" text="Open Code Map"/>
-    <action id="selfware.contextAdd" class="com.selfware.ContextAddAction" text="Add to Context"/>
+    <action id="selfware.openCodeMap" class="com.selfware.OpenCodeMapAction" text="Selfware: Open Code Map">
+      <add-to-group group-id="ToolsMenu" anchor="last"/>
+    </action>
+    <action id="selfware.contextAdd" class="com.selfware.ContextAddAction" text="Selfware: Add to Context">
+      <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+      <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+    </action>
   </actions>
 </idea-plugin>

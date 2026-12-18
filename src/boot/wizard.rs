@@ -726,11 +726,8 @@ fn detect_model_at(endpoint: &str) -> Option<DetectedModel> {
     if crate::boot::model::is_stub_json_value(&body) {
         return None;
     }
-    let model = body.get("data")?.as_array()?.first()?;
-    if crate::boot::model::is_stub_json_value(model) {
-        return None;
-    }
-    let id = model.get("id")?.as_str()?.to_string();
+    let models = body.get("data")?.as_array()?;
+    let (model, id) = crate::config::unpack::select_openai_chat_model_entry(models)?;
     Some(DetectedModel {
         id,
         context_length: model

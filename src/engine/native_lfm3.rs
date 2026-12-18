@@ -841,7 +841,12 @@ struct MatvecPool {
 }
 
 impl MatvecPool {
+    #[cfg(test)]
     fn new(num_threads: usize) -> Self {
+        Self::try_new(num_threads).expect("test LFM3 MatvecPool")
+    }
+
+    fn try_new(num_threads: usize) -> Result<Self> {
         let num_threads = num_threads.max(1);
         let shared = Arc::new(PoolShared {
             generation: CachePadded(AtomicU64::new(0)),
@@ -860,10 +865,10 @@ impl MatvecPool {
             done_cv: Condvar::new(),
         });
 
-        let mut workers = Vec::with_capacity(num_threads.saturating_sub(1));
+        let mut workers: Vec<JoinHandle<()>> = Vec::with_capacity(num_threads.saturating_sub(1));
         for worker_idx in 1..num_threads {
             let s = Arc::clone(&shared);
-            let handle = thread::Builder::new()
+            let handle = match thread::Builder::new()
                 .name(format!("selfware-lfm3-w{worker_idx}"))
                 .spawn(move || {
                     let mut seen_gen = 0u64;
@@ -943,16 +948,33 @@ impl MatvecPool {
                             }
                         }
                     }
-                })
-                .expect("failed to spawn LFM3 matvec worker thread");
+                }) {
+                Ok(h) => h,
+                Err(err) => {
+                    shared.shutdown.store(true, Ordering::SeqCst);
+                    {
+                        let _g = shared
+                            .park_mu
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner());
+                        shared.park_cv.notify_all();
+                    }
+                    for h in workers {
+                        let _ = h.join();
+                    }
+                    anyhow::bail!(
+                        "failed to spawn LFM3 matvec worker thread {worker_idx}/{num_threads}: {err}"
+                    );
+                }
+            };
             workers.push(handle);
         }
 
-        Self {
+        Ok(Self {
             num_threads,
             shared,
             workers,
-        }
+        })
     }
 
     /// Execute 1..=3 matrices `out_i = W_i @ x` sharing a single caller-prepared
@@ -3555,6 +3577,9 @@ pub struct NativeLfm3Engine {
     /// Sequence length at which `self.scratch.logits` was most recently computed,
     /// enabling zero-prefill exact-prompt replay when unchanged.
     logits_seq_len: Option<usize>,
+    last_prefill_batches_executed: usize,
+    #[cfg(test)]
+    on_prefill_batch_complete: Option<Box<dyn FnMut(usize) + Send>>,
 }
 
 type Lfm3LogitMask<'a> = &'a mut dyn FnMut(&mut [f32], Option<u32>);
@@ -3997,7 +4022,7 @@ impl NativeLfm3Engine {
 
         let num_threads = resolve_native_thread_count(&config);
         let scratch = ScratchBuffers::new(&config, kv_cache.required_scratch_len())?;
-        let pool = MatvecPool::new(num_threads);
+        let pool = MatvecPool::try_new(num_threads)?;
 
         let resolved_model_id = {
             let trimmed = model_id.trim();
@@ -4147,6 +4172,9 @@ impl NativeLfm3Engine {
             token_cache: IncrementalTokenState::default(),
             prefix_checkpoints: Vec::new(),
             logits_seq_len: None,
+            last_prefill_batches_executed: 0,
+            #[cfg(test)]
+            on_prefill_batch_complete: None,
         })
     }
 
@@ -4871,6 +4899,7 @@ impl NativeLfm3Engine {
         let mut offset = 0usize;
         while offset < tokens.len() {
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                self.reset_kv();
                 return Err(super::native_server::NativeInferenceError::Cancelled(
                     "request cancelled during prompt prefill".to_string(),
                 )
@@ -4888,7 +4917,19 @@ impl NativeLfm3Engine {
                     compute_logits,
                 )?;
             }
+            self.last_prefill_batches_executed += 1;
+            #[cfg(test)]
+            if let Some(ref mut hook) = self.on_prefill_batch_complete {
+                hook(self.last_prefill_batches_executed);
+            }
             offset += batch;
+        }
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            self.reset_kv();
+            return Err(super::native_server::NativeInferenceError::Cancelled(
+                "request cancelled during prompt prefill".to_string(),
+            )
+            .into());
         }
         Ok(())
     }
@@ -6973,6 +7014,7 @@ impl NativeLfm3Engine {
             )
             .into());
         }
+        self.last_prefill_batches_executed = 0;
         if reuse_len < prompt_tokens {
             let sys_boundary = self
                 .find_system_prefix_boundary(
@@ -7274,51 +7316,35 @@ impl NativeCausalModel for NativeLfm3Engine {
         grammar_mask: Option<&mut super::native_server::FunctionGemmaCallGrammarMask>,
         on_piece: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(NativeStreamResult, usize)> {
+        if grammar_mask.is_some() {
+            return Err(
+                super::native_server::NativeInferenceError::GrammarMaskFailed(
+                    super::native_server::GrammarMaskError::UnsupportedModel {
+                        model_id: self.model_id().to_string(),
+                        architecture: self.architecture().to_string(),
+                    },
+                )
+                .into(),
+            );
+        }
         let mut wrapped_on_piece = |piece: &str| {
             if cancel.load(std::sync::atomic::Ordering::Acquire) {
                 return false;
             }
             on_piece(piece)
         };
-        if let Some(mask) = grammar_mask {
-            let res = {
-                let mut mask_fn = |logits: &mut [f32], prev: Option<u32>| {
-                    mask.apply_logits(logits, prev);
-                };
-                self.generate_streaming_inner_cancellable(
-                    prompt,
-                    max_tokens,
-                    temperature,
-                    top_k,
-                    top_p,
-                    seed,
-                    reuse_prefix,
-                    &mut wrapped_on_piece,
-                    Some(&mut mask_fn),
-                    Some(cancel),
-                )
-            };
-            if let Some(mask_err) = mask.mask_error() {
-                return Err(
-                    super::native_server::NativeInferenceError::GrammarMaskFailed(mask_err.clone())
-                        .into(),
-                );
-            }
-            res
-        } else {
-            self.generate_streaming_inner_cancellable(
-                prompt,
-                max_tokens,
-                temperature,
-                top_k,
-                top_p,
-                seed,
-                reuse_prefix,
-                &mut wrapped_on_piece,
-                None,
-                Some(cancel),
-            )
-        }
+        self.generate_streaming_inner_cancellable(
+            prompt,
+            max_tokens,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            reuse_prefix,
+            &mut wrapped_on_piece,
+            None,
+            Some(cancel),
+        )
     }
 }
 
@@ -10545,5 +10571,123 @@ mod tests {
             0,
             "prefill cancellation must reset KV cache cleanly"
         );
+    }
+
+    #[test]
+    fn lfm3_cancels_after_first_prefill_batch_and_leaves_kv_consistent() {
+        let gguf = build_micro_lfm3_gguf_with_opts(true, true, Some(256), false);
+        let mut engine = NativeLfm3Engine::from_gguf_with_kv(
+            gguf,
+            256,
+            Some(KvPrecision::Q8_0),
+            "micro-lfm3-batch-cancel".to_string(),
+        )
+        .expect("build LFM3 test engine");
+
+        let mut noop = |_s: &str| true;
+        let _ = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            "hello world",
+            1,
+            0.0,
+            1,
+            1.0,
+            42,
+            &mut noop,
+        )
+        .expect("seed prefix cache");
+        assert!(engine.cached_prefix_len() > 0);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_hook = Arc::clone(&cancel);
+        let observed_batches = Arc::new(AtomicUsize::new(0));
+        let observed_for_hook = Arc::clone(&observed_batches);
+        engine.on_prefill_batch_complete = Some(Box::new(move |batch_idx| {
+            observed_for_hook.fetch_add(1, Ordering::SeqCst);
+            if batch_idx == 1 {
+                cancel_for_hook.store(true, Ordering::SeqCst);
+            }
+        }));
+
+        let long_prompt = format!("hello world {}", "hello world ".repeat(8));
+        let uncached = engine
+            .tokenizer()
+            .encode(&long_prompt)
+            .len()
+            .saturating_sub(engine.cached_prefix_len());
+        assert!(
+            uncached > 2 * CPU_PREFILL_BATCH_SIZE,
+            "expected > 2 prefill batches, got {uncached} uncached tokens"
+        );
+
+        let err = NativeCausalModel::generate_streaming_cancellable(
+            &mut engine,
+            &long_prompt,
+            4,
+            0.0,
+            1,
+            1.0,
+            42,
+            true,
+            &cancel,
+            None,
+            &mut noop,
+        )
+        .expect_err("mid-prefill cancellation after batch 1 must abort");
+        assert!(
+            matches!(
+                err.downcast_ref::<super::super::native_server::NativeInferenceError>(),
+                Some(super::super::native_server::NativeInferenceError::Cancelled(msg))
+                    if msg == "request cancelled during prompt prefill"
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert!(cancel.load(Ordering::SeqCst));
+        assert_eq!(observed_batches.load(Ordering::SeqCst), 1);
+        assert_eq!(engine.last_prefill_batches_executed, 1);
+        assert_eq!(engine.cached_prefix_len(), 0);
+        assert_eq!(engine.kv_stats().seq_len, 0);
+
+        engine.on_prefill_batch_complete = None;
+        let (recovered, _) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            "hello world",
+            2,
+            0.0,
+            1,
+            1.0,
+            42,
+            &mut noop,
+        )
+        .expect("subsequent generation after mid-prefill cancellation must succeed");
+        assert!(!recovered.token_ids.is_empty());
+
+        // Single-batch (<= 16 tokens) / final-batch cancellation must also abort and reset KV.
+        let single_cancel = Arc::new(AtomicBool::new(false));
+        let single_cancel_hook = Arc::clone(&single_cancel);
+        engine.on_prefill_batch_complete = Some(Box::new(move |_batch_idx| {
+            single_cancel_hook.store(true, Ordering::SeqCst);
+        }));
+        let single_err = NativeCausalModel::generate_streaming_cancellable(
+            &mut engine,
+            "hello world extra",
+            4,
+            0.0,
+            1,
+            1.0,
+            42,
+            true,
+            &single_cancel,
+            None,
+            &mut noop,
+        )
+        .expect_err("single/final-batch prefill cancellation must return Err(Cancelled)");
+        assert!(matches!(
+            single_err.downcast_ref::<super::super::native_server::NativeInferenceError>(),
+            Some(super::super::native_server::NativeInferenceError::Cancelled(_))
+        ));
+        assert_eq!(engine.cached_prefix_len(), 0);
+        assert_eq!(engine.kv_stats().seq_len, 0);
+        engine.on_prefill_batch_complete = None;
     }
 }

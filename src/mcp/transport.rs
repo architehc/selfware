@@ -918,7 +918,8 @@ impl Transport for StdioTransport {
             return Err(cause.into());
         }
 
-        debug!("Sent JSON-RPC request: {} (id={})", method, id);
+        let safe_method = crate::api::usage::redact_and_bound_preview(method, 120);
+        debug!("Sent JSON-RPC request: {} (id={})", safe_method, id);
 
         // Wait for response with timeout
         let response = match tokio::time::timeout(self.request_timeout, rx).await {
@@ -938,7 +939,7 @@ impl Transport for StdioTransport {
                 self.pending.lock().await.remove(&id);
                 return Err(McpTransportError::TimedOut {
                     server: self.server_name.clone(),
-                    method: method.to_string(),
+                    method: safe_method,
                     secs: self.request_timeout.as_secs(),
                 }
                 .into());
@@ -946,12 +947,12 @@ impl Transport for StdioTransport {
         };
 
         if let Some(error) = response.error {
-            bail!("MCP error for '{}': {}", method, error);
+            bail!("MCP error for '{}': {}", safe_method, error);
         }
 
         response
             .result
-            .ok_or_else(|| anyhow::anyhow!("MCP response for '{}' has no result", method))
+            .ok_or_else(|| anyhow::anyhow!("MCP response for '{}' has no result", safe_method))
     }
 
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<()> {
@@ -969,7 +970,10 @@ impl Transport for StdioTransport {
         }
         self.write_body(&body).await?;
 
-        debug!("Sent JSON-RPC notification: {}", method);
+        debug!(
+            "Sent JSON-RPC notification: {}",
+            crate::api::usage::redact_and_bound_preview(method, 120)
+        );
         Ok(())
     }
 

@@ -1276,19 +1276,11 @@ fn scrub_inline_secrets_for_preview(input: &str) -> String {
 
     let pem_re = PEM_PRIVATE_KEY_RE.get_or_init(|| {
         Regex::new(
-            r#"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|"|\z)"#,
+            r#"-----BEGIN [A-Z0-9 _-]*(?:PRIVATE KEY(?: BLOCK)?|AGE-SECRET-KEY|SECRET KEY(?: BLOCK)?)[A-Z0-9 _-]*-----[\s\S]*?(?:-----END [A-Z0-9 _-]+-----|\z)"#,
         )
         .expect("pem private key regex")
     });
-    let mut cur = pem_re
-        .replace_all(input, |caps: &regex::Captures<'_>| {
-            if caps[0].ends_with('"') {
-                "[REDACTED]\"".to_string()
-            } else {
-                "[REDACTED]".to_string()
-            }
-        })
-        .into_owned();
+    let mut cur = pem_re.replace_all(input, "[REDACTED]").into_owned();
 
     let url_re = URL_RE.get_or_init(|| {
         Regex::new(r#"[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>\\)\]}]+"#).expect("url regex")
@@ -1455,7 +1447,11 @@ fn redact_json_array_elements(arr: &[serde_json::Value]) -> Vec<serde_json::Valu
             .zip(arr.get(idx + 1).and_then(|v| v.as_str()));
         if let Some((s, next_str)) = pair_opt {
             let trimmed = s.trim();
-            if trimmed.starts_with('-') && !trimmed.contains('=') && !trimmed.contains(':') {
+            if !next_str.trim_start().starts_with('-')
+                && trimmed.starts_with('-')
+                && !trimmed.contains('=')
+                && !trimmed.contains(':')
+            {
                 let is_basic_user_flag = matches!(trimmed, "-u" | "-U")
                     || matches!(
                         trimmed.to_ascii_lowercase().as_str(),
@@ -1747,17 +1743,22 @@ pub fn redact_command_args_for_log(args: &[String]) -> Vec<String> {
         let arg = &args[idx];
         let trimmed = arg.trim();
 
-        // Check standalone flag followed by its value in `args[idx + 1]`.
-        if trimmed.starts_with('-') && !trimmed.contains('=') && !trimmed.contains(':') {
+        // Check standalone flag followed by its non-flag value in `args[idx + 1]`.
+        if trimmed.starts_with('-')
+            && !trimmed.contains('=')
+            && !trimmed.contains(':')
+            && idx + 1 < args.len()
+            && !args[idx + 1].trim_start().starts_with('-')
+        {
+            let next = &args[idx + 1];
             let is_basic_user_flag = matches!(trimmed, "-u" | "-U")
                 || matches!(
                     trimmed.to_ascii_lowercase().as_str(),
                     "--user" | "--proxy-user"
                 );
             let is_header_flag = trimmed == "-H" || trimmed.eq_ignore_ascii_case("--header");
-            if is_basic_user_flag && idx + 1 < args.len() {
+            if is_basic_user_flag {
                 out.push(redact_and_bound_preview(arg, ARG_MAX_CHARS));
-                let next = &args[idx + 1];
                 if next.contains(':') {
                     out.push("[REDACTED]".to_string());
                 } else {
@@ -1766,9 +1767,8 @@ pub fn redact_command_args_for_log(args: &[String]) -> Vec<String> {
                 idx += 2;
                 continue;
             }
-            if is_header_flag && idx + 1 < args.len() {
+            if is_header_flag {
                 out.push(redact_and_bound_preview(arg, ARG_MAX_CHARS));
-                let next = &args[idx + 1];
                 if let Some((h_name, _)) = next.split_once(':') {
                     if !is_non_secret_standard_header(h_name) {
                         out.push(format!("{}: [REDACTED]", h_name.trim()));
@@ -1780,7 +1780,7 @@ pub fn redact_command_args_for_log(args: &[String]) -> Vec<String> {
                 idx += 2;
                 continue;
             }
-            if is_sensitive_param_or_flag_name(trimmed) && idx + 1 < args.len() {
+            if is_sensitive_param_or_flag_name(trimmed) {
                 out.push(redact_and_bound_preview(arg, ARG_MAX_CHARS));
                 out.push("[REDACTED]".to_string());
                 idx += 2;
@@ -2477,5 +2477,86 @@ mod tests {
         // Plain English "Basic validation" must not false-positive.
         let prose = redact_and_bound_preview("Basic validation passed for hf_hub", 200);
         assert_eq!(prose, "Basic validation passed for hf_hub");
+    }
+
+    #[test]
+    fn adjacent_boolean_cli_flags_and_interior_quoted_pems_never_leak_secrets() {
+        // 1. `["--auth", "--api-key", "evo_secret"]` (and `-u`/`-H` followed by another flag):
+        //    must NOT consume `--api-key` as `--auth`'s value and skip `"evo_secret"`.
+        let argv = vec![
+            "--auth".to_string(),
+            "--api-key".to_string(),
+            "evo_secret_val_1".to_string(),
+            "-u".to_string(),
+            "--password".to_string(),
+            "evo_secret_pw_2".to_string(),
+            "-H".to_string(),
+            "--token".to_string(),
+            "evo_secret_tok_3".to_string(),
+        ];
+        let scrubbed_argv = redact_command_args_for_log(&argv);
+        assert_eq!(
+            scrubbed_argv,
+            vec![
+                "--auth",
+                "--api-key",
+                "[REDACTED]",
+                "-u",
+                "--password",
+                "[REDACTED]",
+                "-H",
+                "--token",
+                "[REDACTED]",
+            ]
+        );
+
+        // 2. PEM block containing interior double quotes (e.g. `Comment: "prod"`):
+        //    must match all the way through `-----END ...-----` (or `\z` when unterminated),
+        //    never terminating lazily at the interior `"`.
+        let quoted_pgp_pem = concat!(
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n",
+            "Comment: \"prod\"\n",
+            "lQdGBGZSecretPgpKeyMaterial9876543210==\n",
+            "-----END PGP PRIVATE KEY BLOCK-----"
+        );
+        let unterm_quoted_pem = concat!(
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+            "Proc-Type: 4,ENCRYPTED\n",
+            "Comment: \"staging\"\n",
+            "MIIEpAIBAAKCAQEASecretUntermKey999"
+        );
+
+        let preview = redact_and_bound_preview(&format!("before {quoted_pgp_pem} after"), 500);
+        assert!(!preview.contains("prod"), "{preview}");
+        assert!(!preview.contains("SecretPgpKeyMaterial"), "{preview}");
+        assert!(!preview.contains("END PGP PRIVATE KEY BLOCK"), "{preview}");
+        assert!(preview.contains("before [REDACTED] after"), "{preview}");
+
+        let unterm_preview = redact_and_bound_preview(unterm_quoted_pem, 500);
+        assert!(!unterm_preview.contains("staging"), "{unterm_preview}");
+        assert!(
+            !unterm_preview.contains("SecretUntermKey999"),
+            "{unterm_preview}"
+        );
+
+        let event = serde_json::json!({
+            "args": ["--auth", "--api-key", "evo_json_secret_4"],
+            "note": format!("loaded key: {quoted_pgp_pem} OK"),
+            "unterm": unterm_quoted_pem,
+        });
+        let redacted_json = redact_json_value_secrets(&event);
+        assert_eq!(
+            redacted_json["args"],
+            serde_json::json!(["--auth", "--api-key", "[REDACTED]"])
+        );
+        let dumped = redacted_json.to_string();
+        for secret in [
+            "evo_json_secret_4",
+            "SecretPgpKeyMaterial",
+            "SecretUntermKey999",
+            "END PGP PRIVATE KEY BLOCK",
+        ] {
+            assert!(!dumped.contains(secret), "leaked `{secret}` in {dumped}");
+        }
     }
 }

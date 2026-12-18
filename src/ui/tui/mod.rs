@@ -623,6 +623,9 @@ fn apply_agent_event(
         TuiEvent::PermissionRequested { prompt } => {
             *pending_permission = Some(prompt.clone());
         }
+        TuiEvent::PermissionDismissed => {
+            *pending_permission = None;
+        }
         TuiEvent::AssistantDelta { text } => {
             app.append_streaming(text);
         }
@@ -1973,7 +1976,12 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                             apply_agent_event(&mut app, &mut pending_permission, &held);
                             with_dashboard_state(&shared_state, |state| state.process_event(held));
                         }
-                    } else if paused && !matches!(event, TuiEvent::PermissionRequested { .. }) {
+                    } else if paused
+                        && !matches!(
+                            event,
+                            TuiEvent::PermissionRequested { .. } | TuiEvent::PermissionDismissed
+                        )
+                    {
                         held_events.push(event);
                         continue;
                     }

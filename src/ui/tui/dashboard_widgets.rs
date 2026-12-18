@@ -75,6 +75,8 @@ pub enum TuiEvent {
     PermissionRequested {
         prompt: crate::safety::confirm_view::PermissionPrompt,
     },
+    /// Active permission modal dismissed (e.g., settled via Device Mesh or timed out)
+    PermissionDismissed,
     /// Mode change requested (e.g., user selected "Yolo" from permission prompt)
     ModeChangeRequested { mode: crate::config::ExecutionMode },
     /// End-of-task outcome: the failure-mode banner line and the run
@@ -503,6 +505,11 @@ impl DashboardState {
                     LogLevel::Warning,
                     &format!("Permission requested: {}", prompt.summary()),
                 );
+            }
+            TuiEvent::PermissionDismissed => {
+                if self.status_message.starts_with("Permission needed:") {
+                    self.status_message = "Running...".to_string();
+                }
             }
             TuiEvent::RunOutcome { summary } => {
                 self.active_tools.clear();

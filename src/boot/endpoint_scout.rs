@@ -745,10 +745,22 @@ async fn probe_openai_endpoint_inner(
                         .is_some_and(|id| boot_model_ids_agree(id, pref))
                 })
             })?
-    } else if models.len() == 1 {
-        models.first()?
     } else {
-        return None;
+        let chat_models: Vec<&serde_json::Value> = models
+            .iter()
+            .filter(|m| {
+                m.get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|id| !crate::config::unpack::is_non_chat_model_entry(id, Some(m)))
+            })
+            .collect();
+        if chat_models.len() == 1 {
+            chat_models[0]
+        } else {
+            return None;
+        }
     };
 
     let model_id = chosen_entry.get("id")?.as_str()?.to_string();

@@ -312,8 +312,9 @@ pub struct Config {
     pub sources: ConfigSources,
 }
 
-/// Typed validation error returned when a budget, iteration cap, token bound,
-/// or timeout is configured with zero or another non-positive invalid value.
+/// Typed validation error returned when a budget, cost cap, iteration cap,
+/// token bound, or timeout is configured with a negative, non-finite, or
+/// otherwise invalid value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetValidationError {
     pub field: String,

@@ -4,7 +4,8 @@
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.1.x   | :white_check_mark: |
+| 0.9.x   | :white_check_mark: |
+| < 0.9   | :x:                |
 
 ## Security Features
 
@@ -111,21 +112,23 @@ require_confirmation = ["git push", "rm"]
 6. **LLM-generated code is not guaranteed to be secure** — always review generated code before deploying to production
 7. **FIM (Fill-in-the-Middle) editing** constructs prompts from file content — adversarial file content could potentially influence the edit instruction
 
-## Security Enhancements (v0.1.0)
+## Security Architecture & Enhancements (v0.9.x)
 
-### Shell Command Validation
-- Regex-based pattern matching instead of simple string contains
-- Command normalization to detect obfuscation (whitespace collapsing, slash normalization)
-- Command chain detection (`;`, `&&`, `||` separated commands are individually validated)
-- Base64-encoded command execution detection
-- Netcat reverse shell detection
-- Eval with command substitution detection
+### Filesystem & Repository Trust Isolation
+- `O_NOFOLLOW` descriptor-verified reads, hard-link (`nlink == 1`) broad-discovery guards, and symlink chain validation (capped at 40 hops)
+- Private-discovery state isolation blocking automatic traversal of `.git`, `.selfware`, `.claude`, `.codex`, `.agents`, `.qwen`, and `.superpowers`
+- Explicit checkout trust gating (`selfware trust`): untrusted repository-local `selfware.toml` files cannot override `[safety]` path lists, `[hooks]`, `[mcp]`, `[yolo]`, or redirect prompts/keys to remote endpoints
+- Git config hardening (`apply_shell_git_env`) disabling repository-supplied `fsmonitor`, `core.hooksPath`, `filter`, and `diff` programs unless explicitly trusted
 
-### Path Traversal Protection
-- Symlink chain validation (detects loops and chains to protected paths)
-- Canonical path validation only (original path not checked against allowed patterns)
-- Protected system path detection via symlinks
-- Maximum symlink depth enforcement (40 levels, matching Linux default)
+### Shell, Network, SSRF & Offline Zero-Egress Controls
+- Pipeline-aware shell command validation with obfuscation, base64-execution, reverse-shell, command-substitution, and argument-injection detection
+- Connection-time DNS pinning (`PinnedDnsResolver` / `resolve_to_addrs`) and `redirect::Policy::none()` across HTTP tools and model upgrade/behavior canaries to block DNS rebinding to `169.254.169.254`, `fd00:ec2::254`, loopback, or RFC1918 addresses
+- Process-wide `--offline` (`SELFWARE_OFFLINE=1`) zero-egress latch blocking all non-loopback LLM, Hugging Face, and OTLP connections before DNS lookup or socket connect
+
+### Taint Airlock, MCP Boundaries & Supply-Chain Integrity
+- Capability-dropping `SessionTaintState` airlock and model-facing secret redaction (`redact_for_model`, `redact_and_bound_preview`) across tool outputs, MCP diagnostics, and process logs
+- Default `RiskLevel::High` + write-gate (`SELFWARE_MCP_ALLOW_DESTRUCTIVE=1`) on MCP servers, with control/ANSI stripping and strict length/depth bounds on discovered MCP tool and resource schemas
+- Mandatory pre-swap 64-hex SHA-256 verification on GGUF/runtime downloads, 8-axis + sandboxed honeypot model behavior auditing (`selfware models test --honeypot`), and Sigstore `cosign` v2+ keyless OIDC + `SHA256SUMS` verification in `scripts/install.sh` and `scripts/install.ps1`
 
 ## Security Updates
 

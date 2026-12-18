@@ -139,6 +139,293 @@ pub(crate) fn wait_std_child_bounded(
     }
 }
 
+/// Run a synchronous probe subprocess (e.g. `<bin> --version`, `sysctl`, `sw_vers`)
+/// in its own process group (`process_group(0)` on Unix) with a hard wall-clock
+/// `timeout`, per-stream `max_output_bytes` cap, and unconditional `killpg(SIGKILL)`
+/// cleanup before reaping the leader so forked descendants can never survive a
+/// timed-out or completed probe.
+pub fn std_output_bounded_in_process_group(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> std::io::Result<std::process::Output> {
+    fn run_once_bounded(
+        cmd: &mut std::process::Command,
+        timeout: Duration,
+        max_output_bytes: usize,
+    ) -> std::io::Result<std::process::Output> {
+        use std::io::Read;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc, Mutex};
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        cmd.stdin(std::process::Stdio::null());
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+
+        let mut attempt = 0u32;
+        let mut child = loop {
+            match cmd.spawn() {
+                Ok(c) => break c,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 10 =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => return Err(err),
+            }
+        };
+
+        let pgid = child.id();
+        let mut guard = ProcessGroupGuard::new(Some(pgid));
+        let aborted = Arc::new(AtomicBool::new(false));
+        let reaped_lock = Arc::new(Mutex::new(false));
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+
+        fn terminate_pg_and_reap(
+            guard: &mut ProcessGroupGuard,
+            child: &mut std::process::Child,
+            reaped_lock: &Mutex<bool>,
+            kill_direct_child: bool,
+        ) -> std::io::Result<Option<std::process::ExitStatus>> {
+            {
+                let mut reaped = reaped_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if !*reaped {
+                    // Deliver final `killpg(SIGKILL)` while `child` is still unreaped,
+                    // then latch `*reaped = true` and disarm `guard` before unlocking
+                    // so no detached pipe reader can ever signal `pgid` post-reap.
+                    guard.kill();
+                    if kill_direct_child {
+                        let _ = child.kill();
+                    }
+                    *reaped = true;
+                } else {
+                    guard.disarm();
+                }
+            }
+            wait_std_child_bounded(child, Duration::from_millis(500))
+        }
+
+        fn spawn_pipe_reader<R: Read + Send + 'static>(
+            pipe: Option<R>,
+            stream_name: &'static str,
+            max_output_bytes: usize,
+            aborted: Arc<AtomicBool>,
+            reaped_lock: Arc<Mutex<bool>>,
+            pgid: u32,
+        ) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let res = (|| -> std::io::Result<Vec<u8>> {
+                    let mut buf = Vec::new();
+                    let Some(mut pipe) = pipe else {
+                        return Ok(buf);
+                    };
+                    let mut chunk = [0u8; 8192];
+                    loop {
+                        match pipe.read(&mut chunk) {
+                            Ok(0) => return Ok(buf),
+                            Ok(n) => {
+                                if buf.len().saturating_add(n) > max_output_bytes {
+                                    aborted.store(true, Ordering::Release);
+                                    #[cfg(unix)]
+                                    {
+                                        let reaped =
+                                            reaped_lock.lock().unwrap_or_else(|e| e.into_inner());
+                                        if !*reaped {
+                                            if let Ok(raw_pgid) = i32::try_from(pgid) {
+                                                if raw_pgid > 0 {
+                                                    use nix::sys::signal::{killpg, Signal};
+                                                    use nix::unistd::Pid;
+                                                    let _ = killpg(
+                                                        Pid::from_raw(raw_pgid),
+                                                        Signal::SIGKILL,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    #[cfg(not(unix))]
+                                    let _ = (&reaped_lock, pgid);
+                                    return Err(std::io::Error::other(format!(
+                                        "bounded probe subprocess {stream_name} exceeded {max_output_bytes}-byte output limit"
+                                    )));
+                                }
+                                buf.extend_from_slice(&chunk[..n]);
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                })();
+                let _ = tx.send(res);
+            });
+            rx
+        }
+
+        let out_rx = spawn_pipe_reader(
+            stdout_pipe,
+            "stdout",
+            max_output_bytes,
+            Arc::clone(&aborted),
+            Arc::clone(&reaped_lock),
+            pgid,
+        );
+        let err_rx = spawn_pipe_reader(
+            stderr_pipe,
+            "stderr",
+            max_output_bytes,
+            Arc::clone(&aborted),
+            Arc::clone(&reaped_lock),
+            pgid,
+        );
+
+        let deadline = std::time::Instant::now() + timeout;
+        #[cfg(not(unix))]
+        let mut non_unix_status: Option<std::process::ExitStatus> = None;
+        loop {
+            if aborted.load(Ordering::Acquire) {
+                let _ = terminate_pg_and_reap(&mut guard, &mut child, &reaped_lock, true);
+                let err = out_rx
+                    .recv_timeout(Duration::from_millis(100))
+                    .ok()
+                    .and_then(Result::err)
+                    .or_else(|| {
+                        err_rx
+                            .recv_timeout(Duration::from_millis(100))
+                            .ok()
+                            .and_then(Result::err)
+                    })
+                    .unwrap_or_else(|| {
+                        std::io::Error::other("bounded probe subprocess exceeded output cap")
+                    });
+                return Err(err);
+            }
+
+            #[cfg(unix)]
+            let leader_exited = match process_has_exited_without_reaping(pgid) {
+                Ok(exited) => exited,
+                Err(wait_err) => {
+                    let _ = terminate_pg_and_reap(&mut guard, &mut child, &reaped_lock, true);
+                    return Err(wait_err);
+                }
+            };
+            #[cfg(not(unix))]
+            let leader_exited = {
+                non_unix_status = child.try_wait()?;
+                non_unix_status.is_some()
+            };
+
+            if leader_exited {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = terminate_pg_and_reap(&mut guard, &mut child, &reaped_lock, true);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("probe subprocess timed out after {timeout:?}"),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Give stdout/stderr drains a brief slice up to `deadline` before killing any
+        // surviving background descendants in `pgid` (leader is still unreaped on Unix,
+        // pinning `pgid` against PID reuse).
+        let pipe_grace = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .min(Duration::from_millis(100));
+        let out_first = out_rx.recv_timeout(pipe_grace);
+        let err_grace = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .min(Duration::from_millis(50));
+        let err_first = err_rx.recv_timeout(err_grace);
+
+        // Unconditionally kill the entire process group while `child` is still unreaped,
+        // mark `*reaped = true` under `reaped_lock`, disarm `guard`, and only then reap `child`.
+        #[cfg(unix)]
+        let status = terminate_pg_and_reap(&mut guard, &mut child, &reaped_lock, false)?
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "probe subprocess leader could not be reaped within grace window",
+                )
+            })?;
+        #[cfg(not(unix))]
+        let status = {
+            guard.disarm();
+            match non_unix_status {
+                Some(st) => st,
+                None => wait_std_child_bounded(&mut child, Duration::from_millis(500))?
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "probe subprocess leader could not be reaped within grace window",
+                        )
+                    })?,
+            }
+        };
+
+        let stdout = match out_first {
+            Ok(res) => res?,
+            Err(_) => out_rx
+                .recv_timeout(Duration::from_millis(200))
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "probe subprocess stdout pipe held open past process-group kill",
+                    )
+                })??,
+        };
+        let stderr = match err_first {
+            Ok(res) => res?,
+            Err(_) => err_rx
+                .recv_timeout(Duration::from_millis(200))
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "probe subprocess stderr pipe held open past process-group kill",
+                    )
+                })??,
+        };
+
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
+    let overall_deadline = std::time::Instant::now() + timeout;
+    let mut subexec_attempt = 0u32;
+    loop {
+        let remaining = overall_deadline.saturating_duration_since(std::time::Instant::now());
+        let step_timeout = if subexec_attempt == 0 {
+            timeout
+        } else {
+            remaining.max(Duration::from_millis(50))
+        };
+        let out = run_once_bounded(cmd, step_timeout, max_output_bytes)?;
+        let busy_subexec = out.status.code() == Some(126)
+            && String::from_utf8_lossy(&out.stderr).contains("Text file busy");
+        if busy_subexec
+            && subexec_attempt < 10
+            && std::time::Instant::now() + Duration::from_millis(20) < overall_deadline
+        {
+            subexec_attempt += 1;
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        return Ok(out);
+    }
+}
+
 /// Bounded variant of [`std_output_retry_etxtbsy`] enforcing `max_output_bytes`
 /// per stream (`stdout` / `stderr`) and killing the spawned process group fail-closed
 /// if either stream exceeds the cap.
@@ -1138,6 +1425,119 @@ pub(crate) mod tests {
         assert!(
             err.to_string().contains("exceeded 8192-byte output limit"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn std_output_bounded_in_process_group_kills_descendants_on_timeout_and_early_leader_exit(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Timed-out `--version` probe that forks a `sleep 60` grandchild: both die.
+        let (stub, pidfile, sleep_pidfile) = forking_stub(dir.path(), "hung_version_probe");
+        let stub_clone = stub.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let mut cmd = std::process::Command::new(&stub_clone);
+            cmd.arg("--version");
+            std_output_bounded_in_process_group(&mut cmd, Duration::from_millis(1500), 64 * 1024)
+        })
+        .await
+        .unwrap();
+        let err = res.expect_err("hung --version probe must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let leader = wait_for_pidfile(&pidfile, deadline)
+            .await
+            .expect("leader pid");
+        let desc = wait_for_pidfile(&sleep_pidfile, deadline)
+            .await
+            .expect("descendant pid");
+        assert!(
+            all_gone(&[leader, desc]).await,
+            "timed-out version probe must kill both leader {leader} and descendant {desc}"
+        );
+
+        // 2. Fast `--version` probe whose leader prints version, detaches stdio on a background
+        //    child, and exits immediately: output succeeds AND background descendant is killed.
+        let detached_pidfile = dir.path().join("detached_desc.pid");
+        let fast_script = dir.path().join("fast_forking_version_probe");
+        std::fs::write(
+            &fast_script,
+            format!(
+                "#!/bin/sh\nsleep 60 </dev/null >/dev/null 2>&1 &\necho $! > '{}'\necho 'version 8888 (mock)'\nexit 0\n",
+                detached_pidfile.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fast_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let fast_clone = fast_script.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            let mut cmd = std::process::Command::new(&fast_clone);
+            cmd.arg("--version");
+            std_output_bounded_in_process_group(&mut cmd, Duration::from_secs(2), 64 * 1024)
+        })
+        .await
+        .unwrap()
+        .expect("fast version probe succeeds");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("version 8888"));
+        let detached_desc = wait_for_pidfile(
+            &detached_pidfile,
+            std::time::Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .expect("detached descendant pid");
+        assert!(
+            all_gone(&[detached_desc]).await,
+            "completed version probe must also kill forked background descendant {detached_desc}"
+        );
+
+        // 3. Output-cap breach in `std_output_bounded_in_process_group` kills both leader and
+        //    forked grandchild before reaping and fails closed with cap error.
+        let flood_leader_pid = dir.path().join("flood_leader.pid");
+        let flood_desc_pid = dir.path().join("flood_desc.pid");
+        let flood_script = dir.path().join("flood_version_probe");
+        std::fs::write(
+            &flood_script,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nsleep 60 &\necho $! > '{}'\nyes xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n",
+                flood_leader_pid.display(),
+                flood_desc_pid.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&flood_script, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let flood_clone = flood_script.clone();
+        let flood_err = tokio::task::spawn_blocking(move || {
+            let mut cmd = std::process::Command::new(&flood_clone);
+            std_output_bounded_in_process_group(&mut cmd, Duration::from_secs(5), 4096)
+        })
+        .await
+        .unwrap()
+        .expect_err("flooding version probe must fail closed on output cap");
+        assert!(
+            flood_err
+                .to_string()
+                .contains("exceeded 4096-byte output limit"),
+            "unexpected flood error: {flood_err}"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let fl_leader = wait_for_pidfile(&flood_leader_pid, deadline)
+            .await
+            .expect("flood leader pid");
+        let fl_desc = wait_for_pidfile(&flood_desc_pid, deadline)
+            .await
+            .expect("flood descendant pid");
+        assert!(
+            all_gone(&[fl_leader, fl_desc]).await,
+            "capped probe must kill both leader {fl_leader} and descendant {fl_desc}"
         );
     }
 }

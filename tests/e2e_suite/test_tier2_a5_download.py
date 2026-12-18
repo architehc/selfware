@@ -54,7 +54,8 @@ class TestTier2A5Download(unittest.TestCase):
         with IsolatedEnv("t2_a5_03") as env:
             dl_dir = env.workdir / "dl"
             dl_dir.mkdir(parents=True, exist_ok=True)
-            res = run_cli(
+            # Non-dry-run --simulate-free-disk-mb is rejected fail-closed before touching disk.
+            live_sim = run_cli(
                 [
                     "models",
                     "download",
@@ -68,9 +69,31 @@ class TestTier2A5Download(unittest.TestCase):
                 ],
                 env=env,
             )
+            self.assertNotEqual(live_sim.returncode, 0, live_sim.stdout + live_sim.stderr)
+            self.assertNotEqual(live_sim.returncode, 2, live_sim.stderr)
+            _assert_download_refusal(self, live_sim.json(), "Simulated live download rejected")
+            self.assertIn("simulated_inputs_require_dry_run", live_sim.stdout + live_sim.stderr)
+            self.assertEqual([p for p in dl_dir.iterdir() if p.suffix == ".gguf"], [])
+
+            # Explicit --dry-run reserve planning rejects < 4096 MiB post-download reserve cleanly.
+            res = run_cli(
+                [
+                    "models",
+                    "download",
+                    "gemma",
+                    "--yes",
+                    "--dry-run",
+                    "--dir",
+                    str(dl_dir),
+                    "--simulate-free-disk-mb",
+                    "4100",
+                    "--json",
+                ],
+                env=env,
+            )
+            self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertNotEqual(res.returncode, 2, f"models download subcommand missing: {res.stderr}")
-            if res.returncode == 0:
-                _assert_download_refusal(self, res.json(), "Disk reserve < 4096 MiB")
+            _assert_download_refusal(self, res.json(), "Disk reserve < 4096 MiB")
             self.assertIn("4096", res.stdout + res.stderr)
             self.assertEqual([p for p in dl_dir.iterdir() if p.suffix == ".gguf"], [])
 

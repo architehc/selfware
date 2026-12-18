@@ -904,7 +904,10 @@ impl Tool for FileRead {
         }
 
         // Relative paths resolve against the agent's workspace root.
-        let args = crate::tools::workspace_root::anchor_json(args, &["path"]);
+        let args = crate::tools::workspace_root::anchor_json(
+            args,
+            &["path", "file_path", "file", "filepath"],
+        );
         let args: Args = serde_json::from_value(args)?;
         let numbered = args.line_numbers.unwrap_or(args.line_range.is_some());
         let safety = resolve_safety_config(self.safety_config.as_ref());
@@ -1049,7 +1052,10 @@ impl Tool for FileWrite {
         }
 
         // Relative paths resolve against the agent's workspace root.
-        let args = crate::tools::workspace_root::anchor_json(args, &["path"]);
+        let args = crate::tools::workspace_root::anchor_json(
+            args,
+            &["path", "file_path", "file", "filepath"],
+        );
         let args: Args = serde_json::from_value(args)?;
         let safety = resolve_safety_config(self.safety_config.as_ref());
         validate_tool_path_for_write(&args.path, &safety)?;
@@ -1191,7 +1197,10 @@ impl Tool for FileEdit {
         }
 
         // Relative paths resolve against the agent's workspace root.
-        let args = crate::tools::workspace_root::anchor_json(args, &["path"]);
+        let args = crate::tools::workspace_root::anchor_json(
+            args,
+            &["path", "file_path", "file", "filepath"],
+        );
         let args: Args = serde_json::from_value(args)?;
         let safety = resolve_safety_config(self.safety_config.as_ref());
         validate_tool_path_for_write(&args.path, &safety)?;
@@ -1319,7 +1328,10 @@ impl Tool for FileDelete {
         }
 
         // Relative paths resolve against the agent's workspace root.
-        let args = crate::tools::workspace_root::anchor_json(args, &["path"]);
+        let args = crate::tools::workspace_root::anchor_json(
+            args,
+            &["path", "file_path", "file", "filepath"],
+        );
         let args: Args = serde_json::from_value(args)?;
         let safety = resolve_safety_config(self.safety_config.as_ref());
         let path = PathBuf::from(&args.path);
@@ -1432,7 +1444,10 @@ impl Tool for FileMultiEdit {
         }
 
         // Relative paths resolve against the agent's workspace root.
-        let args = crate::tools::workspace_root::anchor_json(args, &["path", "edits"]);
+        let args = crate::tools::workspace_root::anchor_json(
+            args,
+            &["path", "file_path", "file", "filepath", "edits"],
+        );
         let args: Args = serde_json::from_value(args)?;
         let safety = resolve_safety_config(self.safety_config.as_ref());
 
@@ -1762,7 +1777,10 @@ impl Tool for DirectoryTree {
         }
 
         // Relative paths resolve against the agent's workspace root.
-        let args = crate::tools::workspace_root::anchor_json(args, &["path"]);
+        let args = crate::tools::workspace_root::anchor_json(
+            args,
+            &["path", "file_path", "file", "filepath"],
+        );
         let args: Args = serde_json::from_value(args)?;
         let safety = resolve_safety_config(self.safety_config.as_ref());
         validate_tool_path(&args.path, &safety)?;

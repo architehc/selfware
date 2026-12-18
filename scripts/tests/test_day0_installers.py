@@ -122,7 +122,7 @@ def _install_mock_cosign(stub_dir: Path) -> Path:
             '  echo "signature mismatch: $actual_sig vs $expected_sig" >&2\n'
             "  exit 1\n"
             "fi\n"
-            'echo "Verified OK"\n'
+            'echo "Verified OK" >&2\n'
         ),
     )
     return cosign_path
@@ -2181,6 +2181,68 @@ class Day0InstallersTests(unittest.TestCase):
             "install.ps1 must verify cosign signature before Expand-Archive",
         )
 
+        # Windows PowerShell 5.1 guard: both cosign `2>&1` calls must temporarily set
+        # `$ErrorActionPreference = "Continue"` so `cosign.exe` writing `"Verified OK"` to stderr
+        # with `$LASTEXITCODE -eq 0` never triggers a terminating NativeCommandError.
+        self.assertEqual(
+            ps1_text.count("$cosignOutput = & $cosignCmd.Source @cosignArgs 2>&1"),
+            2,
+            "Both local and remote cosign verify-blob calls must use @cosignArgs under $ErrorActionPreference = 'Continue'",
+        )
+        self.assertGreaterEqual(ps1_text.count('$ErrorActionPreference = "Continue"'), 2)
+        self.assertGreaterEqual(ps1_text.count("$ErrorActionPreference = $prevEap"), 2)
+        self.assertEqual(ps1_text.count("if ($cosignExit -ne 0)"), 2)
+
+        pwsh = shutil.which("pwsh")
+        if pwsh:
+            win_buf = io.BytesIO()
+            with zipfile.ZipFile(win_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("selfware.exe", b"MZ-SELFWARE-REMOTE-COSIGN")
+                zf.writestr("vcruntime140.dll", b"MZ-VCRUNTIME")
+                zf.writestr("bin/llama-server.exe", b"MZ-LLAMA")
+                zf.writestr(f"models/{MODEL_FILENAME}", b"GGUF-WEIGHTS")
+            win_bytes = win_buf.getvalue()
+            win_sha = hashlib.sha256(win_bytes).hexdigest()
+            win_sig, win_pem = _make_cosign_sig_and_pem(win_bytes, repo="architehc/selfware")
+            win_asset = "selfware-windows-x86_64.zip"
+            routes = {
+                f"/{win_asset}": (200, win_bytes, "application/zip"),
+                f"/{win_asset}.sig": (200, win_sig, "text/plain"),
+                f"/{win_asset}.pem": (200, win_pem, "application/x-pem-file"),
+                "/SHA256SUMS": (200, f"{win_sha}  {win_asset}\n".encode("utf-8"), "text/plain"),
+            }
+            with _MockReleaseServer(routes) as srv, tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                stub_dir = tmp_path / "stubs"
+                stub_dir.mkdir()
+                _install_mock_cosign(stub_dir)
+                idir = tmp_path / "win_remote_install"
+                env = os.environ.copy()
+                env["PROCESSOR_ARCHITECTURE"] = "AMD64"
+                env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+                env.pop("SELFWARE_COSIGN_BIN", None)
+                proc = subprocess.run(
+                    [
+                        pwsh,
+                        "-NoProfile",
+                        "-File",
+                        str(INSTALL_PS1),
+                        "-BaseUrl",
+                        srv.base_url,
+                        "-InstallDir",
+                        str(idir),
+                        "-NoModifyPath",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if "Unsupported Windows architecture" not in (proc.stdout + proc.stderr):
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertIn("Verified cosign keyless signature (architehc/selfware)", proc.stdout)
+                    self.assertTrue((idir / "selfware.exe").is_file())
+
     def test_install_sh_accepts_manual_dispatch_main_oid_and_rejects_untrusted_refs(self) -> None:
         asset_name = "selfware-linux-x86_64.tar.gz"
         archive_bytes = _build_mock_tar_gz()
@@ -2239,6 +2301,330 @@ class Day0InstallersTests(unittest.TestCase):
                     else:
                         self.assertNotEqual(res.returncode, 0, f"expected {git_ref} to fail closed")
                         self.assertFalse((install_dir / "selfware").exists())
+
+    def test_from_archive_requires_trust_pin_cosign_or_allow_unverified_in_sh_and_ps1(self) -> None:
+        asset = "selfware-linux-x86_64.tar.gz"
+        good_bytes = _build_mock_tar_gz("offline-trust-pin")
+        good_sha = hashlib.sha256(good_bytes).hexdigest()
+        good_sig, good_pem = _make_cosign_sig_and_pem(good_bytes, repo="architehc/selfware")
+        forged_sig, _ = _make_cosign_sig_and_pem(b"tampered-offline-payload")
+
+        def _run_sh_offline(
+            tmp_root: Path,
+            tag: str,
+            extra_args: list[str],
+            *,
+            with_cosign: bool = False,
+            sidecar_sha: str | None = None,
+            sig_pem: tuple[bytes, bytes] | None = None,
+            extra_env: dict[str, str] | None = None,
+        ) -> tuple[subprocess.CompletedProcess[str], Path]:
+            case_dir = tmp_root / tag
+            case_dir.mkdir(parents=True, exist_ok=True)
+            stub_dir = _make_uname_stub_dir(case_dir, "Linux", "x86_64")
+            if with_cosign:
+                _install_mock_cosign(stub_dir)
+            archive_file = case_dir / asset
+            archive_file.write_bytes(good_bytes)
+            if sidecar_sha is not None:
+                (case_dir / f"{asset}.sha256").write_text(f"{sidecar_sha}  {asset}\n", encoding="utf-8")
+            if sig_pem is not None:
+                (case_dir / f"{asset}.sig").write_bytes(sig_pem[0])
+                (case_dir / f"{asset}.pem").write_bytes(sig_pem[1])
+
+            install_dir = case_dir / "install"
+            bin_dir = case_dir / "bin"
+            env = os.environ.copy()
+            env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+            env.pop("SELFWARE_SHA256", None)
+            env.pop("SELFWARE_CHECKSUMS_URL", None)
+            env.pop("SELFWARE_ALLOW_UNVERIFIED", None)
+            env.pop("SELFWARE_ALLOW_UNVERIFIED_COSIGN", None)
+            if not with_cosign:
+                env["SELFWARE_COSIGN_BIN"] = "cosign-definitely-missing"
+            if extra_env:
+                env.update(extra_env)
+
+            proc = subprocess.run(
+                [
+                    "bash",
+                    str(INSTALL_SH),
+                    "--from-archive",
+                    str(archive_file),
+                    "--install-dir",
+                    str(install_dir),
+                    "--bin-dir",
+                    str(bin_dir),
+                    "--no-modify-path",
+                    *extra_args,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return proc, install_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1. --from-archive with NO --sha256 and NO --allow-unverified -> fails closed
+            res_no_pin, dir_no_pin = _run_sh_offline(tmp_path, "sh_no_pin", [])
+            self.assertNotEqual(res_no_pin.returncode, 0)
+            self.assertIn("Refusing to install unverified local archive", res_no_pin.stderr)
+            self.assertIn("--sha256", res_no_pin.stderr)
+            self.assertIn("--allow-unverified", res_no_pin.stderr)
+            self.assertFalse((dir_no_pin / "selfware").exists())
+
+            # 2. --from-archive with ONLY an unauthenticated local .sha256 sidecar (no cosign, no --sha256, no --allow-unverified) -> fails closed
+            res_sidecar_only, dir_sidecar_only = _run_sh_offline(
+                tmp_path,
+                "sh_sidecar_only",
+                [],
+                sidecar_sha=good_sha,
+            )
+            self.assertNotEqual(res_sidecar_only.returncode, 0)
+            self.assertIn("not an independent trust root", res_sidecar_only.stderr)
+            self.assertIn("--sha256", res_sidecar_only.stderr)
+            self.assertIn("--allow-unverified", res_sidecar_only.stderr)
+            self.assertFalse((dir_sidecar_only / "selfware").exists())
+
+            # 2b. --from-archive with --allow-unverified-cosign and NO --sha256 -> fails closed
+            res_bad_cosign_flag, dir_bad_cosign_flag = _run_sh_offline(
+                tmp_path,
+                "sh_bad_cosign_flag",
+                ["--allow-unverified-cosign"],
+                sidecar_sha=good_sha,
+            )
+            self.assertNotEqual(res_bad_cosign_flag.returncode, 0)
+            self.assertIn("requires an explicit caller-pinned --sha256", res_bad_cosign_flag.stderr)
+            self.assertFalse((dir_bad_cosign_flag / "selfware").exists())
+
+            # 3. --from-archive with explicit --sha256 <good> -> succeeds
+            res_pinned, dir_pinned = _run_sh_offline(
+                tmp_path,
+                "sh_pinned",
+                ["--sha256", good_sha],
+            )
+            self.assertEqual(res_pinned.returncode, 0, res_pinned.stdout + res_pinned.stderr)
+            self.assertIn("Verified SHA-256 (explicit --sha256)", res_pinned.stdout)
+            self.assertTrue((dir_pinned / "selfware").is_file())
+
+            # 3b. --from-archive with explicit --checksums-url <good> -> succeeds
+            sums_routes = {"/SHA256SUMS": (200, f"{good_sha}  {asset}\n".encode("utf-8"), "text/plain")}
+            with _MockReleaseServer(sums_routes) as sums_srv:
+                res_url_pin, dir_url_pin = _run_sh_offline(
+                    tmp_path,
+                    "sh_url_pin",
+                    ["--checksums-url", f"{sums_srv.base_url}/SHA256SUMS"],
+                )
+                self.assertEqual(res_url_pin.returncode, 0, res_url_pin.stdout + res_url_pin.stderr)
+                self.assertIn("Verified SHA-256 (explicit --checksums-url", res_url_pin.stdout)
+                self.assertTrue((dir_url_pin / "selfware").is_file())
+
+            # 3c. --from-archive with verified local cosign .sig + .pem -> succeeds (and verifies local .sha256 if present)
+            res_cosign_ok, dir_cosign_ok = _run_sh_offline(
+                tmp_path,
+                "sh_cosign_ok",
+                [],
+                with_cosign=True,
+                sidecar_sha=good_sha,
+                sig_pem=(good_sig, good_pem),
+            )
+            self.assertEqual(res_cosign_ok.returncode, 0, res_cosign_ok.stdout + res_cosign_ok.stderr)
+            self.assertIn("Verified SHA-256 (local sidecar", res_cosign_ok.stdout)
+            self.assertIn("Verified cosign keyless signature (architehc/selfware)", res_cosign_ok.stdout)
+            self.assertTrue((dir_cosign_ok / "selfware").is_file())
+
+            # Forged local cosign .sig fails closed (even with matching .sha256 or --allow-unverified!)
+            res_cosign_forged, dir_cosign_forged = _run_sh_offline(
+                tmp_path,
+                "sh_cosign_forged",
+                ["--allow-unverified"],
+                with_cosign=True,
+                sidecar_sha=good_sha,
+                sig_pem=(forged_sig, good_pem),
+            )
+            self.assertNotEqual(res_cosign_forged.returncode, 0)
+            self.assertIn("Cosign cryptographic signature verification failed", res_cosign_forged.stderr)
+            self.assertFalse((dir_cosign_forged / "selfware").exists())
+
+            # 4. --from-archive with --allow-unverified (and SELFWARE_ALLOW_UNVERIFIED=1) -> succeeds with unmistakable warning
+            res_unverified, dir_unverified = _run_sh_offline(
+                tmp_path,
+                "sh_allow_unverified",
+                ["--allow-unverified"],
+            )
+            self.assertEqual(res_unverified.returncode, 0, res_unverified.stdout + res_unverified.stderr)
+            self.assertIn("Warning:", res_unverified.stderr)
+            self.assertIn("--from-archive", res_unverified.stderr)
+            self.assertIn("--allow-unverified", res_unverified.stderr)
+            self.assertTrue((dir_unverified / "selfware").is_file())
+
+            res_env_unverified, dir_env_unverified = _run_sh_offline(
+                tmp_path,
+                "sh_env_allow_unverified",
+                [],
+                sidecar_sha=good_sha,
+                extra_env={"SELFWARE_ALLOW_UNVERIFIED": "1"},
+            )
+            self.assertEqual(
+                res_env_unverified.returncode,
+                0,
+                res_env_unverified.stdout + res_env_unverified.stderr,
+            )
+            self.assertIn("Warning:", res_env_unverified.stderr)
+            self.assertIn("--allow-unverified", res_env_unverified.stderr)
+            self.assertTrue((dir_env_unverified / "selfware").is_file())
+
+            # Mismatched local .sha256 sidecar STILL fails closed even when --allow-unverified is passed!
+            res_bad_sidecar_unverified, dir_bad_sidecar_unverified = _run_sh_offline(
+                tmp_path,
+                "sh_bad_sidecar_unverified",
+                ["--allow-unverified"],
+                sidecar_sha="0" * 64,
+            )
+            self.assertNotEqual(res_bad_sidecar_unverified.returncode, 0)
+            self.assertIn("SHA-256 checksum mismatch", res_bad_sidecar_unverified.stderr)
+            self.assertFalse((dir_bad_sidecar_unverified / "selfware").exists())
+
+        # Verify install.ps1 -FromArchive trust-pin contract statically (always) AND via pwsh when available
+        ps1_text = INSTALL_PS1.read_text(encoding="utf-8")
+        self.assertIn('$allowUnverifiedFlag = $AllowUnverified.IsPresent -or ($env:SELFWARE_ALLOW_UNVERIFIED -eq "1")', ps1_text)
+        self.assertIn("if ($allowUnverifiedCosignFlag -and (-not $callerPinnedSha256))", ps1_text)
+        self.assertIn("if ((-not $callerTrustPin) -and (-not $cosignVerified))", ps1_text)
+        self.assertIn(
+            "unauthenticated local sidecar '$FromArchive.sha256' is not an independent trust root",
+            ps1_text,
+        )
+        self.assertIn(
+            "Refusing to install unverified local archive '$FromArchive' (-FromArchive)",
+            ps1_text,
+        )
+        self.assertIn("proceeding unverified only because -AllowUnverified was passed.", ps1_text)
+
+        # Ensure `$callerTrustPin = $true` is set ONLY in explicit -Sha256 and -ChecksumsUrl branches (2 occurrences),
+        # NEVER in the local `$FromArchive.sha256` sidecar branch, and gate runs before Expand-Archive.
+        self.assertEqual(ps1_text.count("$callerTrustPin = $true"), 2)
+        gate_idx = ps1_text.find("if ((-not $callerTrustPin) -and (-not $cosignVerified))")
+        expand_idx = ps1_text.find("Expand-Archive -Path $archivePath")
+        self.assertNotEqual(gate_idx, -1)
+        self.assertLess(gate_idx, expand_idx)
+
+        pwsh = shutil.which("pwsh")
+        if pwsh:
+            win_buf = io.BytesIO()
+            with zipfile.ZipFile(win_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("selfware.exe", b"MZ-SELFWARE-OFFLINE")
+                zf.writestr("vcruntime140.dll", b"MZ-VCRUNTIME")
+                zf.writestr("bin/llama-server.exe", b"MZ-LLAMA")
+                zf.writestr(f"models/{MODEL_FILENAME}", b"GGUF-WEIGHTS")
+            win_zip_bytes = win_buf.getvalue()
+            win_sha = hashlib.sha256(win_zip_bytes).hexdigest()
+            win_sig, win_pem = _make_cosign_sig_and_pem(win_zip_bytes, repo="architehc/selfware")
+
+            with tempfile.TemporaryDirectory() as tmp_ps:
+                ps_root = Path(tmp_ps)
+                stub_dir = ps_root / "stubs"
+                stub_dir.mkdir()
+                _install_mock_cosign(stub_dir)
+
+                def _run_ps1_offline(
+                    tag: str,
+                    extra_args: list[str],
+                    *,
+                    with_cosign: bool = False,
+                    sidecar_sha: str | None = None,
+                    with_sig_pem: bool = False,
+                ) -> tuple[subprocess.CompletedProcess[str], Path]:
+                    cdir = ps_root / tag
+                    cdir.mkdir(parents=True, exist_ok=True)
+                    zpath = cdir / "selfware-windows-x86_64.zip"
+                    zpath.write_bytes(win_zip_bytes)
+                    if sidecar_sha is not None:
+                        (cdir / "selfware-windows-x86_64.zip.sha256").write_text(
+                            f"{sidecar_sha}  selfware-windows-x86_64.zip\n",
+                            encoding="utf-8",
+                        )
+                    if with_sig_pem:
+                        (cdir / "selfware-windows-x86_64.zip.sig").write_bytes(win_sig)
+                        (cdir / "selfware-windows-x86_64.zip.pem").write_bytes(win_pem)
+                    idir = cdir / "win_install"
+                    env = os.environ.copy()
+                    env["PROCESSOR_ARCHITECTURE"] = "AMD64"
+                    env.pop("SELFWARE_SHA256", None)
+                    env.pop("SELFWARE_CHECKSUMS_URL", None)
+                    env.pop("SELFWARE_ALLOW_UNVERIFIED", None)
+                    if with_cosign:
+                        env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+                        env.pop("SELFWARE_COSIGN_BIN", None)
+                    else:
+                        env["SELFWARE_COSIGN_BIN"] = "cosign-definitely-missing"
+                    proc = subprocess.run(
+                        [
+                            pwsh,
+                            "-NoProfile",
+                            "-File",
+                            str(INSTALL_PS1),
+                            "-FromArchive",
+                            str(zpath),
+                            "-InstallDir",
+                            str(idir),
+                            "-NoModifyPath",
+                            *extra_args,
+                        ],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    return proc, idir
+
+                # Probe if host OSArchitecture is X64/AMD64 before running runtime assertions
+                probe_res, _ = _run_ps1_offline("ps_probe", ["-DryRun"])
+                if "Unsupported Windows architecture" not in (probe_res.stdout + probe_res.stderr):
+                    # 1. No -Sha256 and no -AllowUnverified -> fails closed
+                    p_nopin, d_nopin = _run_ps1_offline("ps_no_pin", [])
+                    self.assertNotEqual(p_nopin.returncode, 0)
+                    self.assertIn("Refusing to install unverified local archive", p_nopin.stdout + p_nopin.stderr)
+                    self.assertFalse((d_nopin / "selfware.exe").exists())
+
+                    # 2. Only local .sha256 sidecar without cosign / -Sha256 / -AllowUnverified -> fails closed
+                    p_side, d_side = _run_ps1_offline("ps_sidecar_only", [], sidecar_sha=win_sha)
+                    self.assertNotEqual(p_side.returncode, 0)
+                    self.assertIn("not an independent trust root", p_side.stdout + p_side.stderr)
+                    self.assertFalse((d_side / "selfware.exe").exists())
+
+                    # 3. Explicit -Sha256 <good> -> succeeds
+                    p_pin, d_pin = _run_ps1_offline("ps_pinned", ["-Sha256", win_sha])
+                    self.assertEqual(p_pin.returncode, 0, p_pin.stdout + p_pin.stderr)
+                    self.assertTrue((d_pin / "selfware.exe").is_file())
+
+                    # 4. Verified local cosign .sig + .pem -> succeeds
+                    p_cos, d_cos = _run_ps1_offline(
+                        "ps_cosign",
+                        [],
+                        with_cosign=True,
+                        sidecar_sha=win_sha,
+                        with_sig_pem=True,
+                    )
+                    self.assertEqual(p_cos.returncode, 0, p_cos.stdout + p_cos.stderr)
+                    self.assertTrue((d_cos / "selfware.exe").is_file())
+
+                    # 5. -AllowUnverified -> succeeds with warning (and still fails on mismatched .sha256!)
+                    p_unv, d_unv = _run_ps1_offline("ps_unverified", ["-AllowUnverified"])
+                    self.assertEqual(p_unv.returncode, 0, p_unv.stdout + p_unv.stderr)
+                    self.assertIn("-AllowUnverified", p_unv.stdout + p_unv.stderr)
+                    self.assertTrue((d_unv / "selfware.exe").is_file())
+
+                    p_bad_unv, d_bad_unv = _run_ps1_offline(
+                        "ps_bad_sidecar_unv",
+                        ["-AllowUnverified"],
+                        sidecar_sha="0" * 64,
+                    )
+                    self.assertNotEqual(p_bad_unv.returncode, 0)
+                    self.assertIn("SHA-256 checksum mismatch", p_bad_unv.stdout + p_bad_unv.stderr)
+                    self.assertFalse((d_bad_unv / "selfware.exe").exists())
 
 
 if __name__ == "__main__":

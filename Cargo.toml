@@ -1,7 +1,7 @@
 [package]
 name = "selfware"
 default-run = "selfware"
-version = "0.9.20"
+version = "0.9.21"
 edition = "2021"
 license = "MIT"
 description = "Your personal AI workshop — software you own, software that lasts"
@@ -26,6 +26,8 @@ exclude = [
     "/deny.toml",
     "/.pre-commit-config.yaml",
     "/.github/",
+    "/.cargo/",
+    "/website/",
     # Non-source residue that shouldn't ship in the crate (verified none is
     # include_str!'d or used by build.rs): editor/IDE sources.
     # NB: do NOT exclude scripts/ wholesale — scripts/playwright-bridge.js is a
@@ -35,6 +37,8 @@ exclude = [
     "/configs/",
     "/deploy/",
     "/benchmarks/",
+    "/bench_results/",
+    "/fuzz/",
     "/tests/",
     "/design/",
     "/crates/",
@@ -42,6 +46,9 @@ exclude = [
     "/zed-extension/",
     "/data/",
     "/models/",
+    "/scripts/benchmarks/",
+    "/scripts/knowledge_base/",
+    "/scripts/licenses/",
     "/scripts/tests/",
     "/scripts/boundary_lab/",
     "/scripts/live_eval/",

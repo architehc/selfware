@@ -906,6 +906,15 @@ pub fn derive_fox_posture_from_counts_with_completeness(
         {
             posture.emotion = FoxEmotion::Guard;
             posture.note = Some("observation incomplete or uncertain".to_string());
+        } else if (outstanding > 0
+            || unreviewed_lines > 0
+            || untested_lines > 0
+            || removal_obligations > 0
+            || unknown_size_obligations > 0)
+            && matches!(posture.emotion, FoxEmotion::Flow | FoxEmotion::Greeting)
+        {
+            posture.emotion = FoxEmotion::Skeptical;
+            posture.note = Some("more written than read".to_string());
         }
     }
     posture

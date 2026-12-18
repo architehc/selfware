@@ -1475,3 +1475,167 @@ async fn test_auto_calibrate_returns_false_when_no_config_field_modified() {
         "unmodified auto_calibrate must not write selfware.toml"
     );
 }
+
+#[test]
+fn test_non_chat_embedding_and_reranker_models_filtered_across_catalogs() {
+    // Regression for `nomic-embed-text:latest` being picked as the default chat LLM
+    // when Ollama or an OpenAI-compatible `/v1/models` server lists an embedding model first.
+    let only_embed_tags = serde_json::json!({
+        "models": [
+            {
+                "name": "nomic-embed-text:latest",
+                "details": { "family": "nomic-bert", "families": ["nomic-bert"] }
+            }
+        ]
+    });
+    assert_eq!(
+        select_ollama_chat_model_from_tags(&only_embed_tags),
+        None,
+        "Ollama with only nomic-embed-text:latest must return None so FunctionGemma / pull fallback runs"
+    );
+
+    let mixed_ollama_tags = serde_json::json!({
+        "models": [
+            {
+                "name": "nomic-embed-text:latest",
+                "details": { "family": "nomic-bert" }
+            },
+            {
+                "name": "mxbai-embed-large:latest"
+            },
+            {
+                "name": "gemma3:4b",
+                "details": { "family": "gemma3" }
+            }
+        ]
+    });
+    assert_eq!(
+        select_ollama_chat_model_from_tags(&mixed_ollama_tags).as_deref(),
+        Some("gemma3:4b")
+    );
+
+    let openai_models = serde_json::json!([
+        { "id": "nomic-embed-text:latest", "owned_by": "ollama" },
+        { "id": "BAAI/bge-reranker-v2-m3", "owned_by": "vllm" },
+        { "id": "custom-encoder", "capabilities": ["embedding"] },
+        { "id": "functiongemma-270m-it", "owned_by": "selfware-rust-native" }
+    ]);
+    let arr = openai_models.as_array().unwrap();
+    let (_, chosen_id) =
+        select_openai_chat_model_entry(arr).expect("should skip embedding/reranker models");
+    assert_eq!(chosen_id, "functiongemma-270m-it");
+
+    // Legitimate chat/code/function-calling models must never be misclassified.
+    for chat_slug in [
+        "functiongemma-270m-it",
+        "functiongemma-270m-it-UD-Q6_K_XL.gguf",
+        "LFM3-Omni-2B-Looped-Latent-v2.1.i1-IQ4_XS.gguf",
+        "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf",
+        "deepseek-v4.1-flash",
+        "qwen3.5:7b",
+        "local-fg",
+    ] {
+        assert!(
+            !is_non_chat_model_entry(chat_slug, None),
+            "{chat_slug} must remain eligible as a chat model"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_auto_calibrate_skips_endpoint_failing_chat_probe_and_adopts_working_fallback() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let _guard = UnpackTestGuard::enter();
+
+    // Server A advertises a custom slug that rejects `/v1/chat/completions` with HTTP 400
+    // (simulating an unrecognized embedding-only model).
+    let broken_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let broken_port = broken_listener.local_addr().unwrap().port();
+    broken_listener.set_nonblocking(true).unwrap();
+    let broken_stop = Arc::new(AtomicBool::new(false));
+    let broken_stop_ref = Arc::clone(&broken_stop);
+    let broken_handle = std::thread::spawn(move || {
+        while !broken_stop_ref.load(Ordering::Relaxed) {
+            match broken_listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut reader = BufReader::new(stream);
+                    let mut req_line = String::new();
+                    let _ = reader.read_line(&mut req_line);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let (status, body) = if req_line.contains("/models") {
+                        (
+                            "200 OK",
+                            r#"{"object":"list","data":[{"id":"mystery-encoder-v1","owned_by":"ollama"}]}"#,
+                        )
+                    } else {
+                        (
+                            "400 Bad Request",
+                            r#"{"error":{"message":"\"mystery-encoder-v1\" does not support chat"}}"#,
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let mut stream = reader.into_inner();
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Server B is a working FunctionGemma native server.
+    let (good_port, good_stop, _hits, good_handle) = spawn_mock_native_engine_server();
+    let broken_ep = DiscoveredEndpoint {
+        provider: "Ollama".to_string(),
+        endpoint: format!("http://localhost:{broken_port}/v1"),
+        model: "mystery-encoder-v1".to_string(),
+        context_length: 32768,
+        multimodal: false,
+    };
+    let good_ep = DiscoveredEndpoint {
+        provider: format!("Selfware Native (selfware-rust-native, port {good_port})"),
+        endpoint: format!("http://localhost:{good_port}/v1"),
+        model: "local-fg".to_string(),
+        context_length: 32768,
+        multimodal: false,
+    };
+
+    let mut cfg = Config::default();
+    let calibrated = auto_calibrate_with_probes(
+        &mut cfg,
+        false,
+        move || {
+            let eps = vec![broken_ep.clone(), good_ep.clone()];
+            async move { eps }
+        },
+        || false,
+        |_req, _exp| async { anyhow::bail!("unused") },
+    )
+    .await
+    .expect("auto_calibrate should skip non-chat endpoint and adopt working fallback");
+
+    broken_stop.store(true, Ordering::Relaxed);
+    good_stop.store(true, Ordering::Relaxed);
+    let _ = broken_handle.join();
+    let _ = good_handle.join();
+
+    assert!(calibrated);
+    assert_eq!(cfg.model, "local-fg");
+    assert_eq!(cfg.endpoint, format!("http://localhost:{good_port}/v1"));
+}

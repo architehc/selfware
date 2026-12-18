@@ -799,6 +799,50 @@ pub struct WorkflowBudget {
 }
 
 impl WorkflowBudget {
+    /// Normalize zero-valued declarative limits (`Some(0)`) to `None` (unset /
+    /// unbounded), matching `[agent] max_wall_secs`, `[agent] max_budget_tokens`,
+    /// and `[agent] max_cost_usd` (`0` / `0.0` = uncapped) in
+    /// `crate::agent::RunBudgets::try_from_config`.
+    ///
+    /// Explicit programmatic `WorkflowBudget { max_wall_secs: Some(0), .. }`
+    /// passed directly to [`WorkflowExecutor::set_budget`] or [`Self::exceeded`]
+    /// continues to represent an exhausted 0-second/0-token cap.
+    pub fn normalized(self) -> Self {
+        Self {
+            max_wall_secs: self.max_wall_secs.filter(|&s| s > 0),
+            max_tokens: self.max_tokens.filter(|&t| t > 0),
+        }
+    }
+
+    /// Validate and build a normalized [`WorkflowBudget`] from
+    /// [`crate::config::AgentConfig`], treating zero-valued caps (`0` / `0.0`)
+    /// as unset (`None`) while rejecting negative or non-finite `max_cost_usd`
+    /// with [`crate::config::BudgetValidationError`].
+    pub fn try_from_agent_config(agent: &crate::config::AgentConfig) -> Result<Self> {
+        crate::config::validate_cost_cap_usd(agent.max_cost_usd).map_err(anyhow::Error::new)?;
+        Ok(Self::from_agent_config(agent))
+    }
+
+    /// Build a normalized [`WorkflowBudget`] from [`crate::config::AgentConfig`],
+    /// treating zero-valued caps as unset (`None`). If `agent.max_cost_usd` holds
+    /// an unvalidated negative or non-finite cap, fails closed with a 0-token cap
+    /// rather than returning an unbounded budget.
+    pub fn from_agent_config(agent: &crate::config::AgentConfig) -> Self {
+        if crate::config::validate_cost_cap_usd(agent.max_cost_usd).is_err() {
+            return Self {
+                max_wall_secs: agent.max_wall_secs.filter(|&s| s > 0),
+                max_tokens: Some(0),
+            };
+        }
+        Self {
+            max_wall_secs: agent.max_wall_secs,
+            max_tokens: agent
+                .max_budget_tokens
+                .map(|b| u64::try_from(b).unwrap_or(u64::MAX)),
+        }
+        .normalized()
+    }
+
     /// True when no limit is set.
     pub fn is_unbounded(&self) -> bool {
         self.max_wall_secs.is_none() && self.max_tokens.is_none()
@@ -2178,13 +2222,24 @@ impl WorkflowExecutor {
     }
 
     /// Load workflow from YAML string (including its top-level
-    /// `max_wall_secs` / `max_tokens` budget, if any).
+    /// `max_wall_secs` / `max_tokens` budget, if any; zero-valued declarative
+    /// caps normalize to unset, matching `AgentConfig`, while negative or
+    /// non-finite `max_cost_usd` is rejected).
     pub fn load_yaml(&mut self, yaml: &str) -> Result<()> {
+        #[derive(Deserialize)]
+        struct RawWorkflowCostProbe {
+            #[serde(default)]
+            max_cost_usd: Option<f64>,
+        }
         let workflow: Workflow = serde_yaml::from_str(yaml)
             .map_err(|e| anyhow!("Failed to parse workflow YAML: {}", e))?;
         let budget: WorkflowBudget = serde_yaml::from_str(yaml)
             .map_err(|e| anyhow!("Failed to parse workflow budget: {}", e))?;
-        self.set_budget(workflow.name.clone(), budget);
+        let cost_probe: RawWorkflowCostProbe = serde_yaml::from_str(yaml)
+            .map_err(|e| anyhow!("Failed to parse workflow cost cap: {}", e))?;
+        crate::config::validate_cost_cap_usd(cost_probe.max_cost_usd)
+            .map_err(anyhow::Error::new)?;
+        self.set_budget(workflow.name.clone(), budget.normalized());
         self.register(workflow);
         Ok(())
     }
@@ -3085,9 +3140,9 @@ impl WorkflowExecutor {
                             ..
                         } = &workflow.steps[idx].step_type
                         {
-                            // Tool-loop branches or branches without an explicit
+                            // Tool-loop branches or branches without an explicit positive
                             // `max_tokens` ceiling have unbounded per-branch token spend.
-                            let Some(cap) = step_max.filter(|_| tools.is_empty()) else {
+                            let Some(cap) = step_max.filter(|&c| c > 0 && tools.is_empty()) else {
                                 unbounded_branch = true;
                                 break;
                             };
@@ -3685,9 +3740,10 @@ impl WorkflowExecutor {
         let mut last_error = None;
         let mut attempts_made: u32 = 0;
 
-        // Apply timeout if specified
+        // Apply timeout if specified (`0` normalizes to the executor's default step timeout)
         let timeout_duration = step
             .timeout_secs
+            .filter(|&s| s > 0)
             .map(Duration::from_secs)
             .unwrap_or_else(|| {
                 default_step_timeout_with(&step.step_type, self.default_step_timeout_secs)
@@ -9972,7 +10028,7 @@ impl WorkflowExecutor {
                             .unwrap_or_default(),
                         variables: context.variables.clone(),
                         tools: tools.clone(),
-                        max_tokens: *max_tokens,
+                        max_tokens: max_tokens.filter(|&m| m > 0),
                         temperature: *temperature,
                         system_prompt: resolved_system_prompt,
                         model: model.clone(),
@@ -11152,7 +11208,7 @@ impl WorkflowExecutor {
                         step_id: step.id.clone(),
                         variables: context.variables.clone(),
                         tools: tools.clone(),
-                        max_tokens: *max_tokens,
+                        max_tokens: max_tokens.filter(|&m| m > 0),
                         temperature: *temperature,
                         system_prompt: system_prompt.as_deref().map(|s| context.substitute(s)),
                         model: model.clone(),
@@ -11182,6 +11238,7 @@ impl WorkflowExecutor {
             let retry = step.retry.clone();
             let step_timeout = step
                 .timeout_secs
+                .filter(|&s| s > 0)
                 .map(Duration::from_secs)
                 .unwrap_or_else(|| {
                     default_step_timeout_with(&step.step_type, self.default_step_timeout_secs)
@@ -13460,6 +13517,10 @@ guardrails:
         // Failing smoke_test_command in product_build must fail the workflow (no false green).
         let fail_inputs = HashMap::from([
             ("idea".to_string(), VarValue::String("ship feature".into())),
+            (
+                "verification_command".to_string(),
+                VarValue::String("echo ok".into()),
+            ),
             (
                 "smoke_test_command".to_string(),
                 VarValue::String("false".into()),

@@ -950,16 +950,43 @@ fn runtime_bin_marker_matches(bin_dir: &Path, expected_bin: &Path) -> bool {
     sha256_file(expected_bin).is_ok_and(|actual| actual.eq_ignore_ascii_case(recorded))
 }
 
-fn write_runtime_marker(bin_dir: &Path, sha256: &str) -> Result<()> {
-    let marker = bin_dir.join(LLAMA_RUNTIME_MARKER_FILE);
-    std::fs::write(&marker, format!("{}\n", sha256.trim()))
+fn write_runtime_marker_nofollow(bin_dir: &Path, file_name: &str, value: &str) -> Result<()> {
+    validate_safe_host_target_path(bin_dir)?;
+    let bin_meta = std::fs::symlink_metadata(bin_dir)
+        .with_context(|| format!("inspecting runtime directory {}", bin_dir.display()))?;
+    if bin_meta.file_type().is_symlink() || !bin_meta.is_dir() {
+        bail!(
+            "refusing to write runtime marker under symlinked or non-directory path {}",
+            bin_dir.display()
+        );
+    }
+    let marker = bin_dir.join(file_name);
+    validate_safe_host_target_path(&marker)?;
+    match std::fs::symlink_metadata(&marker) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            bail!(
+                "refusing to overwrite symlinked or non-regular runtime marker {}",
+                marker.display()
+            );
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("inspecting runtime marker {}", marker.display()));
+        }
+    }
+    let payload = format!("{}\n", value.trim());
+    crate::session::checkpoint::write_bytes_atomically(&marker, payload.as_bytes(), 0o600)
         .with_context(|| format!("writing runtime marker {}", marker.display()))
 }
 
+fn write_runtime_marker(bin_dir: &Path, sha256: &str) -> Result<()> {
+    write_runtime_marker_nofollow(bin_dir, LLAMA_RUNTIME_MARKER_FILE, sha256)
+}
+
 fn write_runtime_bin_marker(bin_dir: &Path, bin_sha256: &str) -> Result<()> {
-    let marker = bin_dir.join(LLAMA_RUNTIME_BIN_MARKER_FILE);
-    std::fs::write(&marker, format!("{}\n", bin_sha256.trim()))
-        .with_context(|| format!("writing runtime binary marker {}", marker.display()))
+    write_runtime_marker_nofollow(bin_dir, LLAMA_RUNTIME_BIN_MARKER_FILE, bin_sha256)
 }
 
 fn is_usable_executable_file(path: &Path) -> bool {
@@ -1893,7 +1920,65 @@ fn hf_auth_token_for_url(url: &str) -> Option<String> {
     None
 }
 
+fn open_regular_read_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing symlink or non-regular file {}", path.display()),
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("opened descriptor is not a regular file {}", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+fn open_nofollow_stderr_log(log_dir: &Path, stderr_log_path: &Path) -> Option<std::fs::File> {
+    validate_safe_host_target_path(log_dir).ok()?;
+    let _ = std::fs::create_dir_all(log_dir);
+    let dir_meta = std::fs::symlink_metadata(log_dir).ok()?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return None;
+    }
+    validate_safe_host_target_path(stderr_log_path).ok()?;
+    match std::fs::symlink_metadata(stderr_log_path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            return None;
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = opts.open(stderr_log_path).ok()?;
+    if !file.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    Some(file)
+}
+
 fn backup_existing_regular_file(src: &Path, backup_dest: &Path) -> Result<bool> {
+    validate_safe_host_target_path(src)?;
+    validate_safe_host_target_path(backup_dest)?;
     let Ok(meta) = std::fs::symlink_metadata(src) else {
         return Ok(false);
     };
@@ -1906,9 +1991,40 @@ fn backup_existing_regular_file(src: &Path, backup_dest: &Path) -> Result<bool> 
     if !meta.file_type().is_file() {
         return Ok(false);
     }
-    let _ = std::fs::remove_file(backup_dest);
+    match std::fs::symlink_metadata(backup_dest) {
+        Ok(bmeta) => {
+            if bmeta.file_type().is_symlink() || !bmeta.file_type().is_file() {
+                bail!(
+                    "refusing to overwrite symlinked or non-regular backup target at {}",
+                    backup_dest.display()
+                );
+            }
+            let _ = std::fs::remove_file(backup_dest);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("inspecting backup target {}", backup_dest.display()));
+        }
+    }
     if std::fs::hard_link(src, backup_dest).is_err() {
-        std::fs::copy(src, backup_dest).with_context(|| {
+        let mut reader = open_regular_read_nofollow(src)
+            .with_context(|| format!("opening {} for rollback backup", src.display()))?;
+        let (tmp_path, mut tmp_file) =
+            crate::session::checkpoint::create_atomic_temp_file(backup_dest, 0o600).with_context(
+                || format!("creating temp backup beside {}", backup_dest.display()),
+            )?;
+        let copy_res = (|| -> Result<()> {
+            std::io::copy(&mut reader, &mut tmp_file)?;
+            tmp_file.sync_all()?;
+            drop(tmp_file);
+            crate::session::checkpoint::replace_atomically(&tmp_path, backup_dest)?;
+            Ok(())
+        })();
+        if copy_res.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        copy_res.with_context(|| {
             format!(
                 "creating rollback backup of {} at {}",
                 src.display(),
@@ -2067,6 +2183,20 @@ pub async fn download_verified_model_file_with_backup(
     spec: &VerifiedDownloadSpec,
     backup_dest: Option<&Path>,
 ) -> Result<bool> {
+    if let Some(sim_mb) = spec.simulated_free_disk_mb {
+        check_download_disk_reserve_with_provenance(
+            &spec.id,
+            spec.expected_size_bytes.unwrap_or(0),
+            false,
+            sim_mb,
+            false,
+            true,
+        )?;
+        bail!(
+            "simulated_inputs_require_dry_run: refusing live model download for `{}` with simulated_free_disk_mb",
+            spec.id
+        );
+    }
     download_verified_model_file_with_disk_probe(
         dir,
         dest,
@@ -2092,8 +2222,9 @@ where
     use futures::StreamExt;
     use std::io::IsTerminal;
 
-    if crate::boot::offline_fallback::env_flag_truthy("SELFWARE_OFFLINE")
-        || crate::boot::hf_hub::is_hf_offline_env()
+    if (crate::boot::offline_fallback::env_flag_truthy("SELFWARE_OFFLINE")
+        || crate::boot::hf_hub::is_hf_offline_env())
+        && !(cfg!(test) && crate::boot::offline_fallback::is_offline_loopback_url(&spec.url))
     {
         bail!(
             "Refusing outbound model download for `{}` while offline mode (`SELFWARE_OFFLINE` / `HF_HUB_OFFLINE`) is active.",
@@ -2332,7 +2463,6 @@ pub async fn download_model_spec_with_options(
     simulated_free_disk_mb: Option<u64>,
 ) -> Result<()> {
     validate_safe_host_target_path(dir)?;
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let default_ctx = resolve_boot_model_context(Some(spec.id), None);
     let mem = measure_memory_snapshot();
     let (avail_disk_mb, disk_measured, disk_simulated) = match simulated_free_disk_mb {
@@ -2355,12 +2485,6 @@ pub async fn download_model_spec_with_options(
         readiness.disk_simulated = true;
         readiness.disk_ok = avail_disk_mb >= readiness.required_disk_mb;
     }
-    if !stdout_progress_suppressed() {
-        println!(
-            "{}",
-            format_download_preflight_banner(spec, dest, &readiness)
-        );
-    }
     if enforce_disk_reserve {
         check_download_disk_reserve_with_provenance(
             spec.id,
@@ -2373,6 +2497,19 @@ pub async fn download_model_spec_with_options(
     } else {
         validate_download_disk_preflight(spec, dir, &readiness)?;
     }
+    if simulated_free_disk_mb.is_some() {
+        bail!(
+            "simulated_inputs_require_dry_run: refusing live model download for `{}` with simulated_free_disk_mb",
+            spec.id
+        );
+    }
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    if !stdout_progress_suppressed() {
+        println!(
+            "{}",
+            format_download_preflight_banner(spec, dest, &readiness)
+        );
+    }
     let verified_spec = VerifiedDownloadSpec {
         id: spec.id.to_string(),
         file_name: spec.file_name.to_string(),
@@ -2380,7 +2517,7 @@ pub async fn download_model_spec_with_options(
         expected_sha256: spec.sha256.to_string(),
         expected_size_bytes: Some(spec.size_bytes),
         enforce_disk_reserve,
-        simulated_free_disk_mb,
+        simulated_free_disk_mb: None,
     };
     download_verified_model_file(dir, dest, &verified_spec).await
 }
@@ -3779,7 +3916,14 @@ fn take_native_boot_server() -> Option<NativeBootServerGuard> {
 
 pub(crate) async fn shutdown_native_boot_server_async() {
     if let Some(guard) = take_native_boot_server() {
-        guard.handle.shutdown().await;
+        let outcome = guard.handle.shutdown().await;
+        if !outcome.is_clean() {
+            tracing::warn!(
+                alias = %guard.alias,
+                ?outcome,
+                "background native boot server shutdown did not complete cleanly"
+            );
+        }
     }
 }
 
@@ -4838,6 +4982,40 @@ pub(crate) async fn spawn_native_boot_server_with_options(
     explicit_device: Option<crate::engine::ComputeDevicePreference>,
 ) -> Result<String> {
     shutdown_native_boot_server_async().await;
+    // Live startup capacity gate (`P1 #6.2`): verify measured host RAM/VRAM can hold
+    // on-disk weight bytes + runtime reserve before opening weights (never relying
+    // on heuristic KV projections to authorize an oversize model).
+    if let Ok(meta) = std::fs::symlink_metadata(model_path) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing symlinked GGUF model path at {}",
+                model_path.display()
+            );
+        }
+        let weight_mb = meta.len().div_ceil(1024 * 1024);
+        if weight_mb >= 128 {
+            let hw = crate::engine::hardware_probe::try_probe_hardware()?;
+            if !hw.simulated {
+                let discrete_vram_mb = if hw.preferred_backend().is_gpu() {
+                    hw.usable_discrete_vram_mb()
+                } else {
+                    0
+                };
+                let usable_mem_mb = if hw.ram_available_measured {
+                    hw.ram_available_mb.max(discrete_vram_mb)
+                } else {
+                    discrete_vram_mb
+                };
+                let min_weight_budget_mb = weight_mb.saturating_add(128);
+                if usable_mem_mb < min_weight_budget_mb {
+                    bail!(
+                        "insufficient measured available RAM/VRAM to load `{alias}` ({}): measured weight bytes + runtime safety reserve ({min_weight_budget_mb} MiB) exceed available memory ({usable_mem_mb} MiB)",
+                        model_path.display()
+                    );
+                }
+            }
+        }
+    }
     let path_owned = model_path.to_path_buf();
     let env_kv = std::env::var("SELFWARE_KV_PRECISION").ok();
     let kv_override =
@@ -4910,6 +5088,13 @@ pub(crate) async fn spawn_native_boot_server_with_options(
         server_config,
     )
     .await?;
+    handle.register_model_alias(alias);
+    if let Some(stem) = model_path.file_stem().and_then(|s| s.to_str()) {
+        handle.register_model_alias(stem);
+    }
+    if let Some(fname) = model_path.file_name().and_then(|s| s.to_str()) {
+        handle.register_model_alias(fname);
+    }
     let bound_port = handle.port();
     let base_url = handle.base_url();
     if let Ok(mut slot) = background_native_server_slot().lock() {
@@ -5350,15 +5535,64 @@ pub async fn ensure_background_boot_server_for_model_with_context_provenance(
     }
 }
 
-/// Cleanly terminate any background `llama-server` child started by
-/// [`ensure_background_boot_server`], any in-process pure-Rust neural server
-/// (`EngineKind::InProcessRust`), AND any in-process `StubHarness` TCP
-/// listener started by [`ensure_embedded_functiongemma_server`], resetting
-/// `EMBEDDED_FUNCTIONGEMMA_PORT` and `BACKGROUND_NATIVE_PORT` to `0`.
-pub fn shutdown_background_boot_server() {
+/// Honest typed outcome of terminating and reaping a managed `llama-server`
+/// process group (`AGENTS.md` Rule 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum LlamaShutdownOutcome {
+    /// Leader was reaped and `killpg(pgid, None)` confirmed `ESRCH` (zero surviving members).
+    TerminatedCleanly,
+    /// Bounded wait expired while the leader remained unreaped or a descendant remained alive in `pgid`.
+    TimedOutDetached { pid: u32 },
+}
+
+impl LlamaShutdownOutcome {
+    pub const fn is_clean(self) -> bool {
+        matches!(self, Self::TerminatedCleanly)
+    }
+}
+
+/// Descendant-safe `<bin> --version` probe running in `process_group(0)` with a
+/// hard timeout, output cap, and unconditional `killpg(SIGKILL)` cleanup so
+/// forked descendants can never outlive a `--version` check.
+pub fn probe_llama_binary_version_bounded(bin: &Path, timeout: Duration) -> Option<String> {
+    use crate::safety::process_env::SanitizedEnvExt;
+    if validate_safe_host_target_path(bin).is_err() || !is_regular_non_symlink_file(bin) {
+        return None;
+    }
+    let mut cmd = Command::new(bin);
+    cmd.sanitized_gpu_env().arg("--version");
+    let out = crate::tools::process_guard::std_output_bounded_in_process_group(
+        &mut cmd,
+        timeout,
+        64 * 1024,
+    )
+    .ok()?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let trimmed = combined.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Shut down any active managed background `llama-server` process group and
+/// return `Some(outcome)` when an external `llama-server` child was present, or
+/// `None` when no external `llama-server` child was active.
+pub fn try_shutdown_background_boot_server() -> Option<LlamaShutdownOutcome> {
+    let mut llama_outcome = None;
     if let Some(mutex) = BACKGROUND_BOOT_SERVER.get() {
         if let Ok(mut slot) = mutex.lock() {
-            let _ = slot.take();
+            if let Some(guard) = slot.take() {
+                let outcome = guard.shutdown();
+                if let LlamaShutdownOutcome::TimedOutDetached { pid } = outcome {
+                    tracing::warn!(
+                        pid,
+                        "background llama-server process group timed out during shutdown and remains detached"
+                    );
+                }
+                llama_outcome = Some(outcome);
+            }
         }
     }
     if let Some(guard) = take_native_boot_server() {
@@ -5366,44 +5600,239 @@ pub fn shutdown_background_boot_server() {
     }
     shutdown_embedded_functiongemma_server();
     set_active_boot_server_kind(None);
+    llama_outcome
+}
+
+/// Cleanly terminate any background `llama-server` child started by
+/// [`ensure_background_boot_server`], any in-process pure-Rust neural server
+/// (`EngineKind::InProcessRust`), AND any in-process `StubHarness` TCP
+/// listener started by [`ensure_embedded_functiongemma_server`], resetting
+/// `EMBEDDED_FUNCTIONGEMMA_PORT` and `BACKGROUND_NATIVE_PORT` to `0`.
+pub fn shutdown_background_boot_server() -> LlamaShutdownOutcome {
+    try_shutdown_background_boot_server().unwrap_or(LlamaShutdownOutcome::TerminatedCleanly)
 }
 
 /// Running llama-server child. Killing on drop means a Ctrl-C or early return
 /// never leaks a model server holding RAM.
+///
+/// Process-group safety invariant (`P1 #6.3`): `child` is spawned with
+/// `process_group(0)` (`pgid == child.id()`). While `!leader_reaped`, the OS
+/// kernel reserves `child.id()` in the process table (even if the leader
+/// already exited into zombie state), guaranteeing `pgid` can NEVER be recycled
+/// to an unrelated process. All `killpg` signals are sent strictly BEFORE
+/// reaping `child`, and `leader_reaped` is latched immediately upon reaping so
+/// no subsequent `shutdown` or `Drop` ever signals a potentially recycled PGID.
 pub struct LlamaServerGuard {
     child: Child,
+    terminated: bool,
+    leader_reaped: bool,
+    killpg_signals_sent: std::sync::atomic::AtomicUsize,
     pub port: u16,
     pub alias: String,
     pub ctx_size: usize,
     pub model_path: Option<PathBuf>,
 }
 
+#[cfg(unix)]
+fn peek_child_exited_without_reap(pid: u32) -> bool {
+    let raw_pid = pid as libc::id_t;
+    if raw_pid == 0 {
+        return false;
+    }
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let rc = libc::waitid(
+            libc::P_PID,
+            raw_pid,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+        );
+        rc == 0 && info.si_pid() != 0
+    }
+}
+
+fn terminate_and_reap_llama_child_with_counter(
+    child: &mut std::process::Child,
+    timeout: Duration,
+    killpg_counter: Option<&std::sync::atomic::AtomicUsize>,
+) -> (LlamaShutdownOutcome, bool) {
+    let deadline = std::time::Instant::now() + timeout;
+    let pid = child.id();
+
+    #[cfg(unix)]
+    if let Ok(raw_pgid) = i32::try_from(pid) {
+        if raw_pgid > 0 {
+            use nix::sys::signal::{killpg, Signal};
+            use nix::unistd::Pid;
+            let pg = Pid::from_raw(raw_pgid);
+
+            // 1. Deliver SIGTERM to `-pgid` while `child` is guaranteed unreaped
+            //    (pinning `pgid` in the OS kernel against PID recycling).
+            if let Some(counter) = killpg_counter {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            let _ = killpg(pg, Signal::SIGTERM);
+
+            // 2. Poll leader exit via `waitid(WNOWAIT)` (never reaping yet!) during a
+            //    brief grace window so `llama-server` can flush/exit cleanly.
+            let grace = (timeout / 4).min(Duration::from_millis(150));
+            let grace_deadline = (std::time::Instant::now() + grace).min(deadline);
+            while std::time::Instant::now() < grace_deadline {
+                if peek_child_exited_without_reap(pid) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            // 3. Escalate SIGKILL to `-pgid` BEFORE reaping `child`, so even if
+            //    the leader already exited early (zombie) while a forked background
+            //    grandchild ignored SIGTERM, the kernel delivers uncatchable SIGKILL
+            //    to every surviving member of `pgid` while `pgid` is still pinned!
+            if let Some(counter) = killpg_counter {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            let _ = killpg(pg, Signal::SIGKILL);
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+    }
+
+    // 4. Now — and ONLY now — reap the leader zombie.
+    let remaining_for_leader = deadline.saturating_duration_since(std::time::Instant::now());
+    let reaped = matches!(
+        crate::tools::process_guard::wait_std_child_bounded(child, remaining_for_leader),
+        Ok(Some(_))
+    );
+    if reaped {
+        (LlamaShutdownOutcome::TerminatedCleanly, true)
+    } else {
+        (LlamaShutdownOutcome::TimedOutDetached { pid }, false)
+    }
+}
+
+#[cfg(test)]
+fn terminate_and_reap_llama_child(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> LlamaShutdownOutcome {
+    terminate_and_reap_llama_child_with_counter(child, timeout, None).0
+}
+
 impl LlamaServerGuard {
     pub fn base_url(&self) -> String {
         format!("http://127.0.0.1:{}/v1", self.port)
     }
-}
 
-fn terminate_and_reap_llama_child(child: &mut Child, timeout: Duration) {
-    let still_running = matches!(child.try_wait(), Ok(None));
-    if still_running {
+    /// Returns `true` once the process-group leader `Child` has been reaped and
+    /// its PID/PGID released back to the OS kernel (`killpg` is permanently
+    /// disabled once this returns `true`).
+    pub const fn is_leader_reaped(&self) -> bool {
+        self.leader_reaped
+    }
+
+    #[cfg(test)]
+    pub(crate) fn killpg_signal_count(&self) -> usize {
+        self.killpg_signals_sent
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Explicitly terminate the `llama-server` process group and verify reaping
+    /// within [`LLAMA_SERVER_SHUTDOWN_WAIT_TIMEOUT`].
+    pub fn shutdown(self) -> LlamaShutdownOutcome {
+        self.shutdown_with_timeout(LLAMA_SERVER_SHUTDOWN_WAIT_TIMEOUT)
+    }
+
+    /// Explicitly terminate the `llama-server` process group and verify reaping
+    /// within `timeout`.
+    pub fn shutdown_with_timeout(mut self, timeout: Duration) -> LlamaShutdownOutcome {
+        self.shutdown_ref_with_timeout(timeout)
+    }
+
+    /// Mutable-reference shutdown that kills the process group BEFORE reaping
+    /// the leader zombie, then latches `leader_reaped = true` so subsequent
+    /// calls or `Drop` issue zero `killpg` signals.
+    pub fn shutdown_ref_with_timeout(&mut self, timeout: Duration) -> LlamaShutdownOutcome {
+        if self.leader_reaped {
+            self.terminated = true;
+            return LlamaShutdownOutcome::TerminatedCleanly;
+        }
+        let (outcome, reaped) = terminate_and_reap_llama_child_with_counter(
+            &mut self.child,
+            timeout,
+            Some(&self.killpg_signals_sent),
+        );
+        self.terminated = true;
+        if reaped {
+            self.leader_reaped = true;
+        }
+        outcome
+    }
+
+    /// Check whether the leader process exited early during boot WITHOUT
+    /// reaping it before killing any forked process-group descendants. If the
+    /// leader has exited, kills `-pgid` while the zombie still pins `pgid`,
+    /// then reaps `self.child` to return its `ExitStatus` and latches
+    /// `leader_reaped = true`.
+    fn take_early_exit_after_group_kill(
+        &mut self,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+        if self.leader_reaped {
+            return Ok(None);
+        }
         #[cfg(unix)]
         {
-            let pid = child.id();
-            if pid > 0 {
-                use nix::sys::signal::{killpg, Signal};
-                use nix::unistd::Pid;
-                let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
+            let pid = self.child.id();
+            if !peek_child_exited_without_reap(pid) {
+                return Ok(None);
             }
+            if let Ok(raw_pgid) = i32::try_from(pid) {
+                if raw_pgid > 0 {
+                    use nix::sys::signal::{killpg, Signal};
+                    use nix::unistd::Pid;
+                    let pg = Pid::from_raw(raw_pgid);
+                    self.killpg_signals_sent
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = killpg(pg, Signal::SIGTERM);
+                    self.killpg_signals_sent
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = killpg(pg, Signal::SIGKILL);
+                }
+            }
+            let status = self.child.try_wait()?;
+            if status.is_some() {
+                self.leader_reaped = true;
+                self.terminated = true;
+            }
+            Ok(status)
         }
-        let _ = child.kill();
+        #[cfg(not(unix))]
+        {
+            let status = self.child.try_wait()?;
+            if status.is_some() {
+                self.leader_reaped = true;
+                self.terminated = true;
+            }
+            Ok(status)
+        }
     }
-    let _ = crate::tools::process_guard::wait_std_child_bounded(child, timeout);
 }
 
 impl Drop for LlamaServerGuard {
     fn drop(&mut self) {
-        terminate_and_reap_llama_child(&mut self.child, LLAMA_SERVER_SHUTDOWN_WAIT_TIMEOUT);
+        if !self.leader_reaped && !self.terminated {
+            let outcome = self.shutdown_ref_with_timeout(LLAMA_SERVER_SHUTDOWN_WAIT_TIMEOUT);
+            if let LlamaShutdownOutcome::TimedOutDetached { pid } = outcome {
+                tracing::warn!(
+                    pid,
+                    alias = %self.alias,
+                    port = self.port,
+                    "llama-server process group timed out during drop shutdown and remains detached"
+                );
+            }
+        }
     }
 }
 
@@ -5454,7 +5883,10 @@ pub async fn spawn_server_with_context(
 pub(crate) fn read_stderr_log_tail(log_path: &Path, max_lines: usize) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let mut file = std::fs::File::open(log_path).ok()?;
+    if validate_safe_host_target_path(log_path).is_err() {
+        return None;
+    }
+    let mut file = open_regular_read_nofollow(log_path).ok()?;
     let len = file.metadata().ok()?.len();
     let max_bytes: u64 = 64 * 1024;
     if len > max_bytes {
@@ -5575,8 +6007,16 @@ pub(crate) fn required_external_llama_ram_mb(
                 .total_mib()
         })
         .unwrap_or(0);
+    let tensor_weight_mb = preflight
+        .map(|pf| pf.total_tensor_bytes.div_ceil(1024 * 1024))
+        .unwrap_or(0);
+    let min_weight_reserve_mb = if tensor_weight_mb >= 128 {
+        tensor_weight_mb.saturating_add(128)
+    } else {
+        tensor_weight_mb
+    };
 
-    scaled_spec_mb.max(pf_mb)
+    scaled_spec_mb.max(pf_mb).max(min_weight_reserve_mb)
 }
 
 pub(crate) fn validate_external_llama_server_ram_fit_for_hardware(
@@ -5789,6 +6229,26 @@ pub(crate) async fn spawn_server_with_args_and_provenance_with_hardware(
     let preflight = arg_model_path
         .as_deref()
         .and_then(|p| crate::engine::inspect_gguf_file(p).ok());
+    if let Some(ref mp) = arg_model_path {
+        if let Ok(meta) = std::fs::symlink_metadata(mp) {
+            let file_mb = meta.len().div_ceil(1024 * 1024);
+            if file_mb >= 128 && hw.ram_available_measured && !hw.simulated {
+                let discrete_vram_mb = if hw.preferred_backend().is_gpu() {
+                    hw.usable_discrete_vram_mb()
+                } else {
+                    0
+                };
+                let usable_mem_mb = hw.ram_available_mb.max(discrete_vram_mb);
+                let min_weight_budget_mb = file_mb.saturating_add(128);
+                if usable_mem_mb < min_weight_budget_mb {
+                    bail!(
+                        "insufficient measured available RAM/VRAM to launch llama-server for `{alias}` ({}): measured weight bytes + runtime safety reserve ({min_weight_budget_mb} MiB) exceed available memory ({usable_mem_mb} MiB)",
+                        mp.display()
+                    );
+                }
+            }
+        }
+    }
     validate_external_llama_server_ram_fit_for_hardware(
         hw,
         alias,
@@ -5805,15 +6265,10 @@ pub(crate) async fn spawn_server_with_args_and_provenance_with_hardware(
     }
 
     let log_dir = boot_dir();
-    let _ = std::fs::create_dir_all(&log_dir);
     let stderr_log_path = log_dir.join("llama-server.stderr.log");
-    let stderr_stdio = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&stderr_log_path)
+    let stderr_stdio = open_nofollow_stderr_log(&log_dir, &stderr_log_path)
         .map(Stdio::from)
-        .unwrap_or_else(|_| Stdio::null());
+        .unwrap_or_else(Stdio::null);
 
     let mut cmd = Command::new(binary);
     cmd.sanitized_gpu_env()
@@ -5837,6 +6292,9 @@ pub(crate) async fn spawn_server_with_args_and_provenance_with_hardware(
     // immediately kill the entire process group and reap `child`.
     let mut guard = LlamaServerGuard {
         child,
+        terminated: false,
+        leader_reaped: false,
+        killpg_signals_sent: std::sync::atomic::AtomicUsize::new(0),
         port: actual_port,
         alias: alias.to_string(),
         ctx_size: launched_ctx,
@@ -5850,7 +6308,7 @@ pub(crate) async fn spawn_server_with_args_and_provenance_with_hardware(
         .build()?;
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     loop {
-        if let Some(status) = guard.child.try_wait()? {
+        if let Some(status) = guard.take_early_exit_after_group_kill()? {
             let stderr_tail = read_stderr_log_tail(&stderr_log_path, 15);
             bail!(
                 "{}",
@@ -6499,5 +6957,243 @@ mod finetuned_boot_model_tests {
         );
 
         srv.abort();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn terminate_and_reap_llama_child_kills_surviving_descendant_after_leader_exited_and_reports_outcome(
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let desc_pid_file = dir.path().join("orphan_descendant.pid");
+        let script = dir.path().join("leader_exits_early.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nsleep 60 </dev/null >/dev/null 2>&1 &\necho $! > '{}'\nexit 0\n",
+                desc_pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cmd = Command::new(&script);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let mut child = cmd.spawn().expect("spawn leader in process_group(0)");
+
+        // Wait until the leader has written `desc_pid` AND exited (so `child.try_wait()`
+        // is ALREADY `Ok(Some(_))` while the forked `sleep 60` descendant is still alive!).
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let desc_pid: i32 = loop {
+            if let Some(pid) = std::fs::read_to_string(&desc_pid_file)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+            {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    break pid;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "timed out waiting for leader to exit after spawning descendant"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            crate::tools::process_guard::tests::pid_is_running(desc_pid),
+            "descendant {desc_pid} must still be alive right after leader exited"
+        );
+
+        let outcome = terminate_and_reap_llama_child(&mut child, Duration::from_secs(3));
+        assert_eq!(outcome, LlamaShutdownOutcome::TerminatedCleanly);
+        assert!(outcome.is_clean());
+
+        let gone_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let desc_gone = loop {
+            if !crate::tools::process_guard::tests::pid_is_running(desc_pid) {
+                break true;
+            }
+            if std::time::Instant::now() >= gone_deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            desc_gone,
+            "terminate_and_reap_llama_child must kill surviving process-group descendant {desc_pid} even after leader exited"
+        );
+
+        // Also verify symlinked runtime marker, stderr log, and backup destination are refused without modifying targets.
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, "DO_NOT_TOUCH").unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let sym_marker = bin_dir.join(LLAMA_RUNTIME_MARKER_FILE);
+        std::os::unix::fs::symlink(&victim, &sym_marker).unwrap();
+        assert!(write_runtime_marker(&bin_dir, "deadbeef").is_err());
+
+        let sym_log = dir.path().join("llama-server.stderr.log");
+        std::os::unix::fs::symlink(&victim, &sym_log).unwrap();
+        assert!(open_nofollow_stderr_log(dir.path(), &sym_log).is_none());
+
+        let real_src = dir.path().join("model.gguf");
+        std::fs::write(&real_src, "weights").unwrap();
+        let sym_backup = dir.path().join("model.gguf.bak");
+        std::os::unix::fs::symlink(&victim, &sym_backup).unwrap();
+        assert!(backup_existing_regular_file(&real_src, &sym_backup).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "DO_NOT_TOUCH");
+
+        // And verify `probe_llama_binary_version_bounded` kills forked descendants on timeout.
+        let (hung_bin, leader_pf, sleep_pf) =
+            crate::tools::process_guard::tests::forking_stub(dir.path(), "hung_llama_ver");
+        assert_eq!(
+            probe_llama_binary_version_bounded(&hung_bin, Duration::from_millis(1500)),
+            None
+        );
+        let l_pid: i32 = std::fs::read_to_string(&leader_pf)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let s_pid: i32 = std::fs::read_to_string(&sleep_pf)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let probe_dead = {
+            let dl = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if !crate::tools::process_guard::tests::pid_is_running(l_pid)
+                    && !crate::tools::process_guard::tests::pid_is_running(s_pid)
+                {
+                    break true;
+                }
+                if std::time::Instant::now() >= dl {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        assert!(
+            probe_dead,
+            "hung --version probe descendants must be reaped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn llama_server_guard_kills_forked_grandchild_before_reaping_leader_and_never_signals_after_reap(
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let grandchild_pf = dir.path().join("grandchild.pid");
+        let script = dir.path().join("early_exit_leader.sh");
+        // Leader forks a SIGTERM-ignoring background sleeper in the same process group,
+        // records its PID, and immediately exits 0 (becoming an unreaped zombie).
+        let script_body = format!(
+            "#!/bin/sh\n(trap '' TERM; sleep 30) </dev/null >/dev/null 2>&1 &\necho $! > \"{}\"\nexit 0\n",
+            grandchild_pf.display()
+        );
+        std::fs::write(&script, script_body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cmd = Command::new(&script);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let child = cmd.spawn().expect("spawn early-exit leader");
+        let leader_pid = child.id();
+
+        let mut guard = LlamaServerGuard {
+            child,
+            terminated: false,
+            leader_reaped: false,
+            killpg_signals_sent: std::sync::atomic::AtomicUsize::new(0),
+            port: 18787,
+            alias: "pgid-safety-test".to_string(),
+            ctx_size: 4096,
+            model_path: None,
+        };
+
+        // Wait until the leader has exited into zombie state AND grandchild PID file is written,
+        // WITHOUT calling wait()/try_wait() on `guard.child`!
+        let wait_dl = std::time::Instant::now() + Duration::from_secs(3);
+        let grandchild_pid: i32 = loop {
+            if peek_child_exited_without_reap(leader_pid) {
+                if let Ok(raw) = std::fs::read_to_string(&grandchild_pf) {
+                    if let Ok(gp) = raw.trim().parse::<i32>() {
+                        if gp > 0 {
+                            break gp;
+                        }
+                    }
+                }
+            }
+            assert!(
+                std::time::Instant::now() < wait_dl,
+                "timed out waiting for early-exit leader zombie and grandchild pid"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        };
+
+        assert!(
+            !guard.is_leader_reaped(),
+            "leader zombie must remain unreaped (pinning pgid) prior to shutdown"
+        );
+        assert!(
+            crate::tools::process_guard::tests::pid_is_running(grandchild_pid),
+            "background grandchild should still be alive before LlamaServerGuard shutdown"
+        );
+
+        // (a) Shutdown kills the forked background grandchild BEFORE reaping the leader zombie.
+        let outcome = guard.shutdown_ref_with_timeout(Duration::from_secs(2));
+        assert!(
+            outcome.is_clean(),
+            "expected clean shutdown, got {outcome:?}"
+        );
+        assert!(
+            guard.is_leader_reaped(),
+            "leader_reaped must be latched after shutdown reaps the leader"
+        );
+        let signals_after_first_shutdown = guard.killpg_signal_count();
+        assert!(
+            signals_after_first_shutdown >= 1,
+            "first shutdown must signal process group while leader pins pgid"
+        );
+
+        let gc_dead = {
+            let dl = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if !crate::tools::process_guard::tests::pid_is_running(grandchild_pid) {
+                    break true;
+                }
+                if std::time::Instant::now() >= dl {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        };
+        assert!(
+            gc_dead,
+            "forked background grandchild must be killed before leader zombie is reaped"
+        );
+
+        // (b) Once `leader_reaped` is latched, subsequent `shutdown` and `Drop` calls
+        //     issue ZERO `killpg` signals (never risking signaling a recycled PGID).
+        let second_outcome = guard.shutdown_ref_with_timeout(Duration::from_secs(1));
+        assert!(second_outcome.is_clean());
+        assert_eq!(
+            guard.killpg_signal_count(),
+            signals_after_first_shutdown,
+            "subsequent shutdown after leader_reaped must issue zero killpg signals"
+        );
+        drop(guard);
     }
 }

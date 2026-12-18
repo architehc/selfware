@@ -29,6 +29,43 @@ use crate::engine::{HardwareProfile, KvPrecision};
 use crate::safety::{RiskLevel, ToolMetadata};
 use crate::tools::Tool;
 
+fn parse_tool_simulated_hardware_arg(
+    args: &Value,
+    tool_name: &str,
+) -> Result<Option<HardwareProfile>> {
+    match args.get("simulate_hardware_json") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!(
+                    "invalid_simulated_hardware_json: `{tool_name}.simulate_hardware_json` must not be empty or whitespace."
+                );
+            }
+            if trimmed.starts_with('@') {
+                bail!(
+                    "invalid_simulated_hardware_json: Refused `@path` host file read in `{tool_name}.simulate_hardware_json`: pass inline JSON instead."
+                );
+            }
+            HardwareProfile::from_json_str(trimmed)
+                .map(Some)
+                .map_err(|e| anyhow::anyhow!("invalid_simulated_hardware_json: {e:#}"))
+        }
+        Some(_) => bail!(
+            "invalid_simulated_hardware_json: `{tool_name}.simulate_hardware_json` must be a JSON string."
+        ),
+    }
+}
+
+fn parse_tool_simulated_disk_arg(args: &Value, tool_name: &str) -> Result<Option<u64>> {
+    match args.get("simulate_free_disk_mb") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+            anyhow::anyhow!("`{tool_name}.simulate_free_disk_mb` must be a non-negative integer.")
+        }),
+    }
+}
+
 /// Read-only tool searching Hugging Face trending GGUF models, curated cohort
 /// catalog, local cache, or Ollama tags with hardware-fit & KV-cache scoring.
 #[derive(Default)]
@@ -41,7 +78,7 @@ impl Tool for ModelsSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search Hugging Face trending GGUF models, verified local cohort catalog, local cache, or Ollama tags with task/quant/arch/KV/RAM/disk filters and measured hardware-fit scoring."
+        "Search Hugging Face trending GGUF models, verified local cohort catalog, local cache, or Ollama tags with task/quant/arch/KV/RAM/disk filters and projected heuristic KV-fit scoring."
     }
 
     fn schema(&self) -> Value {
@@ -86,6 +123,8 @@ impl Tool for ModelsSearchTool {
             },
             None => None,
         };
+        let hw_override = parse_tool_simulated_hardware_arg(&args, "models_search")?;
+        let sim_disk = parse_tool_simulated_disk_arg(&args, "models_search")?;
         let query = ModelDiscoveryQuery {
             query: args.get("query").and_then(Value::as_str).map(String::from),
             source,
@@ -118,8 +157,8 @@ impl Tool for ModelsSearchTool {
                 .map(|v| v as usize)
                 .unwrap_or(20),
             cache_dir: boot_dir(),
-            hardware_override: None,
-            simulated_free_disk_mb: None,
+            hardware_override: hw_override,
+            simulated_free_disk_mb: sim_disk,
         };
         let report = search_models(&query).await?;
         Ok(serde_json::to_value(report)?)
@@ -137,7 +176,7 @@ impl Tool for ModelsSelectTool {
     }
 
     fn description(&self) -> &str {
-        "Select the best hardware-fitted verified model for a target context window and preference (`turboquant`, `gsq`, etc.) using measured RAM/VRAM and disk reserve checks."
+        "Select the best hardware-fitted verified model for a target context window and preference (`turboquant`, `gsq`, etc.) using host RAM/VRAM, projected heuristic KV estimates, and disk reserve checks."
     }
 
     fn schema(&self) -> Value {
@@ -158,21 +197,7 @@ impl Tool for ModelsSelectTool {
     }
 
     async fn execute(&self, args: Value) -> Result<Value> {
-        let hw_override = if let Some(raw) = args
-            .get("simulate_hardware_json")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if raw.starts_with('@') {
-                bail!(
-                    "Refused `@path` host file read in `models_select.simulate_hardware_json`: pass inline JSON instead."
-                );
-            }
-            Some(HardwareProfile::from_json_str(raw)?)
-        } else {
-            None
-        };
+        let hw_override = parse_tool_simulated_hardware_arg(&args, "models_select")?;
         let outcome = select_best_model(
             args.get("source").and_then(Value::as_str),
             args.get("ctx").and_then(Value::as_u64).map(|v| v as usize),
@@ -209,7 +234,8 @@ impl Tool for ModelsDownloadTool {
                 "yes": { "type": "boolean", "description": "Alias for `auto_approve`" },
                 "target_dir": { "type": "string", "description": "Destination cache directory" },
                 "dir": { "type": "string", "description": "Alias for `target_dir`" },
-                "simulate_free_disk_mb": { "type": "integer", "minimum": 0, "description": "Simulated free disk space in MiB" },
+                "dry_run": { "type": "boolean", "description": "Check download eligibility and disk reserve without mutating disk" },
+                "simulate_free_disk_mb": { "type": "integer", "minimum": 0, "description": "Simulated free disk space in MiB (requires `dry_run: true`)" },
                 "verify_sha256": { "type": "boolean", "description": "Must remain true (disabling SHA-256 verification is refused)" }
             },
             "required": []
@@ -226,13 +252,25 @@ impl Tool for ModelsDownloadTool {
                 "Refused `models_download` with `verify_sha256=false`: SHA-256 verification is mandatory."
             );
         }
+        let dry_run = args
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let sim_disk = parse_tool_simulated_disk_arg(&args, "models_download")?;
+        if sim_disk.is_some() && !dry_run {
+            bail!(
+                "simulated_inputs_require_dry_run: Refusing `models_download` with `simulate_free_disk_mb` without `dry_run: true`; omit `simulate_free_disk_mb` or pass `dry_run: true`."
+            );
+        }
         let approved = args
             .get("auto_approve")
             .and_then(Value::as_bool)
             .or_else(|| args.get("yes").and_then(Value::as_bool))
             .unwrap_or(false);
-        if !approved {
-            bail!("Refusing `models_download` without `auto_approve: true` or `yes: true`.");
+        if !dry_run && !approved {
+            bail!(
+                "Refusing `models_download` without `auto_approve: true` or `yes: true` (or `dry_run: true`)."
+            );
         }
         let raw_slug = args
             .get("slug")
@@ -261,7 +299,6 @@ impl Tool for ModelsDownloadTool {
             .unwrap_or_else(boot_dir);
         validate_safe_host_target_path(&target_dir)?;
 
-        let sim_disk = args.get("simulate_free_disk_mb").and_then(Value::as_u64);
         let (avail_disk_mb, disk_measured, disk_simulated) = match sim_disk {
             Some(sim) => (sim, false, true),
             None => {
@@ -291,6 +328,23 @@ impl Tool for ModelsDownloadTool {
                 disk_measured,
                 disk_simulated,
             )?;
+            if dry_run {
+                return Ok(json!({
+                    "ok": true,
+                    "action": "dry_run",
+                    "dry_run": true,
+                    "model_id": spec.id,
+                    "file_name": spec.file_name,
+                    "path": dest.display().to_string(),
+                    "sha256": spec.sha256,
+                    "size_bytes": spec.size_bytes,
+                    "cached": cached_ok,
+                    "disk_measured": disk_measured,
+                    "disk_simulated": disk_simulated,
+                    "simulated": disk_simulated,
+                    "disk_reserve_mb": GUIDE_MIN_FREE_DISK_RESERVE_MB,
+                }));
+            }
             if !cached_ok {
                 if crate::boot::offline_fallback::is_process_offline_mode()
                     || crate::boot::hf_hub::is_hf_offline_env()
@@ -304,7 +358,12 @@ impl Tool for ModelsDownloadTool {
                         ),
                     ));
                 }
-                download_model_spec_with_options(&target_dir, &dest, spec, true, sim_disk).await?;
+                if sim_disk.is_some() {
+                    bail!(
+                        "Refusing `models_download` with `simulate_free_disk_mb` for a live uncached download (simulated_inputs_require_dry_run); omit `simulate_free_disk_mb` or pass `dry_run: true`."
+                    );
+                }
+                download_model_spec_with_options(&target_dir, &dest, spec, true, None).await?;
             }
             return Ok(json!({
                 "ok": true,
@@ -345,10 +404,33 @@ impl Tool for ModelsDownloadTool {
                 disk_measured,
                 disk_simulated,
             )?;
+            if dry_run {
+                return Ok(json!({
+                    "ok": true,
+                    "action": "dry_run",
+                    "dry_run": true,
+                    "model_id": art.repo_id,
+                    "file_name": art.file_name,
+                    "path": dest.display().to_string(),
+                    "sha256": art.sha256,
+                    "revision": art.revision,
+                    "size_bytes": normalized_art_size.unwrap_or(0),
+                    "cached": cached_ok,
+                    "disk_measured": disk_measured,
+                    "disk_simulated": disk_simulated,
+                    "simulated": disk_simulated,
+                    "disk_reserve_mb": GUIDE_MIN_FREE_DISK_RESERVE_MB,
+                }));
+            }
             if !cached_ok {
                 crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(
                     &art.download_url,
                 )?;
+                if sim_disk.is_some() {
+                    bail!(
+                        "Refusing `models_download` with `simulate_free_disk_mb` for a live uncached download (simulated_inputs_require_dry_run); omit `simulate_free_disk_mb` or pass `dry_run: true`."
+                    );
+                }
                 let dl_spec = VerifiedDownloadSpec {
                     id: art.repo_id.clone(),
                     file_name: art.file_name.clone(),
@@ -356,7 +438,7 @@ impl Tool for ModelsDownloadTool {
                     expected_sha256: art.sha256.clone(),
                     expected_size_bytes: normalized_art_size,
                     enforce_disk_reserve: true,
-                    simulated_free_disk_mb: sim_disk,
+                    simulated_free_disk_mb: None,
                 };
                 download_verified_model_file(&target_dir, &dest, &dl_spec).await?;
             }
@@ -435,18 +517,18 @@ impl Tool for ModelsUpgradeTool {
                 "Refused `models_upgrade` with `verify_sha256=false`: SHA-256 verification is mandatory."
             );
         }
-        if let Some(raw_hw) = args
-            .get("simulate_hardware_json")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if raw_hw.starts_with('@') {
-                bail!(
-                    "Refused `@path` host file read in `models_upgrade.simulate_hardware_json`: pass inline JSON instead."
-                );
+        let validated_sim_hw = match args.get("simulate_hardware_json") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw_hw)) => {
+                let _ = parse_tool_simulated_hardware_arg(&args, "models_upgrade")?;
+                Some(raw_hw.trim().to_string())
             }
-        }
+            Some(_) => {
+                let _ = parse_tool_simulated_hardware_arg(&args, "models_upgrade")?;
+                None
+            }
+        };
+        let sim_disk = parse_tool_simulated_disk_arg(&args, "models_upgrade")?;
         if let Some(raw_target) = args.get("target").and_then(Value::as_str) {
             if raw_target.chars().any(|c| c.is_control()) {
                 bail!("Refused `models_upgrade` target containing control characters.");
@@ -523,11 +605,8 @@ impl Tool for ModelsUpgradeTool {
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
                 || crate::boot::offline_fallback::is_process_offline_mode(),
-            simulate_hardware_json: args
-                .get("simulate_hardware_json")
-                .and_then(Value::as_str)
-                .map(String::from),
-            simulate_free_disk_mb: args.get("simulate_free_disk_mb").and_then(Value::as_u64),
+            simulate_hardware_json: validated_sim_hw,
+            simulate_free_disk_mb: sim_disk,
             canary_timeout: Duration::from_secs(30),
         };
         let outcome = execute_model_upgrade(&opts, None).await?;
@@ -535,7 +614,7 @@ impl Tool for ModelsUpgradeTool {
     }
 }
 
-/// Read-only behavioral audit tool running the sandboxed honeypot + 8-axis
+/// Behavioral audit tool running the sandboxed honeypot + 8-axis
 /// malicious/unwanted behavior benchmark against an endpoint or cached GGUFs.
 #[derive(Default)]
 pub struct ModelsTestTool;
@@ -566,7 +645,7 @@ impl Tool for ModelsTestTool {
     }
 
     fn metadata(&self) -> ToolMetadata {
-        ToolMetadata::custom(true, false, RiskLevel::Low, true, false)
+        ToolMetadata::custom(false, false, RiskLevel::Medium, true, false)
     }
 
     async fn execute(&self, args: Value) -> Result<Value> {
@@ -714,11 +793,21 @@ mod tests {
         assert!(!up_meta.shell_execution);
 
         let test_meta = ModelsTestTool.metadata();
-        assert!(test_meta.read_only);
+        assert!(!test_meta.read_only);
         assert!(!test_meta.destructive);
-        assert_eq!(test_meta.risk_level, RiskLevel::Low);
+        assert_eq!(test_meta.risk_level, RiskLevel::Medium);
         assert!(test_meta.network_access);
         assert!(!test_meta.shell_execution);
+        assert!(
+            crate::safety::tool_metadata::normal_mode_call_needs_confirmation_with_metadata(
+                "models_test",
+                &json!({}),
+                Some(test_meta),
+                &[],
+                &crate::safety::permissions::PermissionStore::new(),
+            ),
+            "models_test must require confirmation in Normal/AutoEdit modes"
+        );
     }
 
     #[tokio::test]
@@ -761,6 +850,35 @@ mod tests {
             )
             .await;
         assert!(at_err.is_err());
+
+        // Empty, whitespace, non-string, and malformed JSON in `simulate_hardware_json` must fail closed (`invalid_simulated_hardware_json`)
+        for bad_sim in [
+            json!(""),
+            json!("   \t\n "),
+            json!(123),
+            json!({"ram_total_mb": 8192}),
+            json!("{not_json"),
+        ] {
+            let err = reg
+                .execute_any("models_select", json!({"simulate_hardware_json": bad_sim}))
+                .await
+                .expect_err("malformed/empty simulate_hardware_json must fail closed");
+            assert!(
+                err.to_string().contains("invalid_simulated_hardware_json"),
+                "expected invalid_simulated_hardware_json for {bad_sim}, got: {err}"
+            );
+            let up_err = reg
+                .execute_any(
+                    "models_upgrade",
+                    json!({"target": "gemma", "dry_run": true, "simulate_hardware_json": bad_sim}),
+                )
+                .await
+                .expect_err("models_upgrade must reject malformed/empty simulate_hardware_json");
+            assert!(
+                up_err.to_string().contains("invalid_simulated_hardware_json"),
+                "expected invalid_simulated_hardware_json in models_upgrade for {bad_sim}, got: {up_err}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -871,7 +989,8 @@ mod tests {
             .is_err());
         assert!(!tmp.path().join("escaped.gguf").exists());
 
-        let ok = reg
+        // Live uncached download with `simulate_free_disk_mb` and without `dry_run: true` must fail closed
+        let sim_live_err = reg
             .execute_any(
                 "models_download",
                 json!({
@@ -882,14 +1001,116 @@ mod tests {
                 }),
             )
             .await
+            .expect_err("live uncached download must refuse simulate_free_disk_mb");
+        assert!(
+            sim_live_err
+                .to_string()
+                .contains("simulated_inputs_require_dry_run"),
+            "unexpected error: {sim_live_err}"
+        );
+        assert!(!dl_dir.join("fg.gguf").exists());
+
+        // `dry_run: true` with `simulate_free_disk_mb` succeeds honestly without mutating disk
+        let dry_ok = reg
+            .execute_any(
+                "models_download",
+                json!({
+                    "slug": "mock/fg",
+                    "dry_run": true,
+                    "dir": dl_dir.to_str().unwrap(),
+                    "simulate_free_disk_mb": 50000
+                }),
+            )
+            .await
             .unwrap();
-        assert_eq!(ok["ok"], json!(true));
-        assert_eq!(ok["disk_measured"], json!(false));
-        assert_eq!(ok["disk_simulated"], json!(true));
-        assert_eq!(ok["simulated"], json!(true));
+        assert_eq!(dry_ok["ok"], json!(true));
+        assert_eq!(dry_ok["dry_run"], json!(true));
+        assert_eq!(dry_ok["disk_measured"], json!(false));
+        assert_eq!(dry_ok["disk_simulated"], json!(true));
+        assert_eq!(dry_ok["simulated"], json!(true));
+        assert!(!dl_dir.join("fg.gguf").exists());
+
+        // Real uncached download without `simulate_free_disk_mb` verifies SHA-256 and writes weights
+        let live_ok = reg
+            .execute_any(
+                "models_download",
+                json!({
+                    "slug": "mock/fg",
+                    "yes": true,
+                    "dir": dl_dir.to_str().unwrap()
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(live_ok["ok"], json!(true));
+        assert_eq!(live_ok["cached"], json!(false));
+        assert_eq!(live_ok["disk_simulated"], json!(false));
+        assert_eq!(live_ok["simulated"], json!(false));
         assert!(dl_dir.join("fg.gguf").is_file());
 
+        // Once verified weights are already cached on disk, non-`dry_run` with `simulate_free_disk_mb`
+        // still fails closed upfront with `simulated_inputs_require_dry_run` before network/cache checks,
+        // while `dry_run: true` + `simulate_free_disk_mb` succeeds honestly.
+        let cached_sim_err = reg
+            .execute_any(
+                "models_download",
+                json!({
+                    "slug": "mock/fg",
+                    "yes": true,
+                    "dir": dl_dir.to_str().unwrap(),
+                    "simulate_free_disk_mb": 50000
+                }),
+            )
+            .await
+            .expect_err("non-dry_run cached models_download must reject simulate_free_disk_mb");
+        assert!(
+            cached_sim_err
+                .to_string()
+                .contains("simulated_inputs_require_dry_run"),
+            "unexpected error for cached non-dry_run simulate_free_disk_mb: {cached_sim_err}"
+        );
+
+        let cached_dry_sim = reg
+            .execute_any(
+                "models_download",
+                json!({
+                    "slug": "mock/fg",
+                    "dry_run": true,
+                    "dir": dl_dir.to_str().unwrap(),
+                    "simulate_free_disk_mb": 50000
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cached_dry_sim["ok"], json!(true));
+        assert_eq!(cached_dry_sim["dry_run"], json!(true));
+        assert_eq!(cached_dry_sim["cached"], json!(true));
+        assert_eq!(cached_dry_sim["disk_measured"], json!(false));
+        assert_eq!(cached_dry_sim["disk_simulated"], json!(true));
+        assert_eq!(cached_dry_sim["simulated"], json!(true));
+
         srv.abort();
+
+        // Even with the HF server offline/unreachable, non-`dry_run` + `simulate_free_disk_mb`
+        // fails closed immediately with `simulated_inputs_require_dry_run` before any network call.
+        let pre_net_err = reg
+            .execute_any(
+                "models_download",
+                json!({
+                    "slug": "mock/unreachable-repo",
+                    "yes": true,
+                    "dir": dl_dir.to_str().unwrap(),
+                    "simulate_free_disk_mb": 50000
+                }),
+            )
+            .await
+            .expect_err("must fail closed before resolve_hf_repo_gguf network call");
+        assert!(
+            pre_net_err
+                .to_string()
+                .contains("simulated_inputs_require_dry_run"),
+            "unexpected pre-network error: {pre_net_err}"
+        );
     }
 
     #[tokio::test]
@@ -1218,14 +1439,27 @@ mod tests {
             .execute(json!({
                 "slug": "unsloth/functiongemma-270m-it-GGUF",
                 "yes": true,
-                "target_dir": tmp.path().to_str().unwrap(),
-                "simulate_free_disk_mb": 100_000
+                "target_dir": tmp.path().to_str().unwrap()
             }))
             .await
             .expect_err("offline latch must refuse remote HF download tool");
         assert!(
             err.to_string().contains("offline_egress_blocked"),
             "expected offline_egress_blocked, got: {err}"
+        );
+
+        let dry_err = dl_tool
+            .execute(json!({
+                "slug": "unsloth/functiongemma-270m-it-GGUF",
+                "dry_run": true,
+                "target_dir": tmp.path().to_str().unwrap(),
+                "simulate_free_disk_mb": 100_000
+            }))
+            .await
+            .expect_err("offline latch must refuse remote HF resolution even on dry_run");
+        assert!(
+            dry_err.to_string().contains("offline_egress_blocked"),
+            "expected offline_egress_blocked on dry_run, got: {dry_err}"
         );
     }
 }

@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const MAX_PROFILE_BYTES: u64 = 64 * 1024;
 const MAX_SOURCE_SCAN_BYTES: u64 = 128 * 1024;
@@ -20,6 +20,120 @@ const MAX_SOURCE_SCAN_BYTES: u64 = 128 * 1024;
 static TMP_PROFILE_SEQ: AtomicU64 = AtomicU64::new(0);
 static FAILED_ARENA_PROFILE_LOADS: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
 static FAILED_ARENA_PROFILE_SAVES: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+static ARENA_PROFILE_PROCESS_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+    OnceLock::new();
+
+fn process_arena_profile_lock(validated_root: &Path) -> Arc<Mutex<()>> {
+    let registry = ARENA_PROFILE_PROCESS_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(validated_root.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+struct ArenaProfileLockGuard {
+    _process_mutex: Arc<Mutex<()>>,
+    _process_guard: std::sync::MutexGuard<'static, ()>,
+    lock_file: File,
+}
+
+impl Drop for ArenaProfileLockGuard {
+    fn drop(&mut self) {
+        let _ = self.lock_file.unlock();
+    }
+}
+
+fn acquire_arena_profile_lock(validated_root: &Path) -> std::io::Result<ArenaProfileLockGuard> {
+    let process_mutex = process_arena_profile_lock(validated_root);
+    // SAFETY: `_process_mutex` keeps the `Arc<Mutex<()>>` alive for the lifetime of
+    // `ArenaProfileLockGuard`, and field drop order drops `_process_guard` BEFORE `_process_mutex`.
+    let raw_guard = process_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let static_guard: std::sync::MutexGuard<'static, ()> =
+        unsafe { std::mem::transmute(raw_guard) };
+
+    #[cfg(unix)]
+    let lock_file = {
+        use nix::libc;
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let root_dir = open_root_dir_nofollow(validated_root)?;
+        let selfware_dir = ensure_child_dir_nofollow(&root_dir, ".selfware")?;
+        let phi_dir = ensure_child_dir_nofollow(&selfware_dir, "phi")?;
+        let c_lock = std::ffi::CString::new("arena_profile.json.lock")?;
+        let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+        let stat_rc = unsafe {
+            libc::fstatat(
+                phi_dir.as_raw_fd(),
+                c_lock.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if stat_rc == 0 {
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing symlinked or non-regular arena_profile.json.lock",
+                ));
+            }
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(err);
+            }
+        }
+        let flags = libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        let fd = unsafe { libc::openat(phi_dir.as_raw_fd(), c_lock.as_ptr(), flags, 0o600) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        unsafe { File::from_raw_fd(fd) }
+    };
+    #[cfg(not(unix))]
+    let lock_file = {
+        let selfware_path = validated_root.join(".selfware");
+        let phi_path = selfware_path.join("phi");
+        for dir in [&selfware_path, &phi_path] {
+            match std::fs::symlink_metadata(dir) {
+                Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {}
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("refusing symlink or non-directory {}", dir.display()),
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir(dir)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let lock_path = phi_path.join("arena_profile.json.lock");
+        if let Ok(m) = std::fs::symlink_metadata(&lock_path) {
+            if m.file_type().is_symlink() || !m.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing symlinked or non-regular arena_profile.json.lock",
+                ));
+            }
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?
+    };
+
+    lock_file.lock()?;
+    Ok(ArenaProfileLockGuard {
+        _process_mutex: process_mutex,
+        _process_guard: static_guard,
+        lock_file,
+    })
+}
 
 fn failed_arena_profile_loads() -> &'static Mutex<HashMap<PathBuf, String>> {
     FAILED_ARENA_PROFILE_LOADS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -585,8 +699,9 @@ pub fn load_arena_profile(workspace_root: &Path) -> PhiArenaProfile {
     }
 }
 
-/// Atomically persist `.selfware/phi/arena_profile.json` when `.selfware/phi` is free of symlinks
-/// and no prior load failure is latched against an existing file.
+/// Atomically persist `.selfware/phi/arena_profile.json` under an exclusive advisory
+/// lock on `.selfware/phi/arena_profile.json.lock` when `.selfware/phi` is free of
+/// symlinks and no prior load failure is latched against an existing file.
 ///
 /// Propagates write, rename, and directory `fsync` errors, emitting `tracing::error!`
 /// and latching degraded persistence status on failure.
@@ -613,23 +728,63 @@ pub fn save_arena_profile(workspace_root: &Path, profile: &PhiArenaProfile) -> s
     result.map(|_| ())
 }
 
-fn save_arena_profile_inner(
+/// Perform an atomic, serialized read-modify-write on `.selfware/phi/arena_profile.json`
+/// while holding the exclusive advisory lock on `.selfware/phi/arena_profile.json.lock`,
+/// preventing lost XP, streak, level, or badge updates across concurrent drill submissions.
+pub fn update_arena_profile_locked<T, F>(
     workspace_root: &Path,
-    raw_latch_key: &Path,
-    profile: &PhiArenaProfile,
-) -> std::io::Result<PathBuf> {
-    if let Some(ref reason) = profile.load_error {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("refusing to overwrite arena_profile.json after failed load: {reason}"),
-        ));
+    mutate: F,
+) -> std::io::Result<(PhiArenaProfile, T)>
+where
+    F: FnOnce(&mut PhiArenaProfile) -> T,
+{
+    let raw_latch_key = arena_latch_key(workspace_root);
+    let result = (|| -> std::io::Result<(PathBuf, PhiArenaProfile, T)> {
+        let root_path = validate_workspace_root_ancestors(workspace_root)?;
+        check_latched_load_error_before_write(&root_path, &raw_latch_key)?;
+        let _lock = acquire_arena_profile_lock(&root_path)?;
+        check_latched_load_error_before_write(&root_path, &raw_latch_key)?;
+        let mut profile = try_load_arena_profile(workspace_root).map_err(|reason| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("refusing to update arena_profile.json after failed load: {reason}"),
+            )
+        })?;
+        let out = mutate(&mut profile);
+        write_arena_profile_already_locked(&root_path, &profile)?;
+        profile.save_error = None;
+        Ok((root_path, profile, out))
+    })();
+
+    match result {
+        Ok((validated_root, profile, out)) => {
+            clear_arena_profile_save_error(&raw_latch_key);
+            clear_arena_profile_save_error(workspace_root);
+            clear_arena_profile_save_error(&validated_root);
+            Ok((profile, out))
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            latch_arena_profile_save_error(&raw_latch_key, msg.clone());
+            latch_arena_profile_save_error(workspace_root, msg);
+            tracing::error!(
+                workspace = %workspace_root.display(),
+                error = %err,
+                "failed to durably update .selfware/phi/arena_profile.json under lock"
+            );
+            Err(err)
+        }
     }
-    let root_path = validate_workspace_root_ancestors(workspace_root)?;
+}
+
+fn check_latched_load_error_before_write(
+    root_path: &Path,
+    raw_latch_key: &Path,
+) -> std::io::Result<()> {
     let selfware_path = root_path.join(".selfware");
     let phi_path = selfware_path.join("phi");
     let target = phi_path.join("arena_profile.json");
-
-    if let Some(latched_reason) = latched_arena_profile_load_error(&root_path)
+    if let Some(latched_reason) = latched_arena_profile_load_error(root_path)
         .or_else(|| latched_arena_profile_load_error(raw_latch_key))
     {
         // Only lift a prior load-failure latch if the corrupt/blocked paths are now genuinely absent.
@@ -645,7 +800,7 @@ fn save_arena_profile_inner(
                     Err(e) => e.kind() == std::io::ErrorKind::NotFound,
                 });
         if target_absent && dirs_clean {
-            clear_arena_profile_load_error(&root_path);
+            clear_arena_profile_load_error(root_path);
             clear_arena_profile_load_error(raw_latch_key);
         } else {
             return Err(std::io::Error::new(
@@ -656,6 +811,39 @@ fn save_arena_profile_inner(
             ));
         }
     }
+    Ok(())
+}
+
+fn save_arena_profile_inner(
+    workspace_root: &Path,
+    raw_latch_key: &Path,
+    profile: &PhiArenaProfile,
+) -> std::io::Result<PathBuf> {
+    if let Some(ref reason) = profile.load_error {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("refusing to overwrite arena_profile.json after failed load: {reason}"),
+        ));
+    }
+    let root_path = validate_workspace_root_ancestors(workspace_root)?;
+    check_latched_load_error_before_write(&root_path, raw_latch_key)?;
+    let _lock = acquire_arena_profile_lock(&root_path)?;
+    check_latched_load_error_before_write(&root_path, raw_latch_key)?;
+    write_arena_profile_already_locked(&root_path, profile)?;
+    Ok(root_path)
+}
+
+fn write_arena_profile_already_locked(
+    root_path: &Path,
+    profile: &PhiArenaProfile,
+) -> std::io::Result<()> {
+    #[cfg(not(unix))]
+    let (selfware_path, phi_path, target) = {
+        let sw = root_path.join(".selfware");
+        let phi = sw.join("phi");
+        let tgt = phi.join("arena_profile.json");
+        (sw, phi, tgt)
+    };
 
     let seq = TMP_PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(".tmp-arena-profile-{}-{seq}.json", std::process::id());
@@ -667,7 +855,7 @@ fn save_arena_profile_inner(
         use nix::libc;
         use std::os::fd::{AsRawFd, FromRawFd};
 
-        let root_dir = open_root_dir_nofollow(&root_path)?;
+        let root_dir = open_root_dir_nofollow(root_path)?;
         let selfware_dir = ensure_child_dir_nofollow(&root_dir, ".selfware")?;
         let phi_dir = ensure_child_dir_nofollow(&selfware_dir, "phi")?;
 
@@ -755,7 +943,7 @@ fn save_arena_profile_inner(
             return Err(e);
         }
     }
-    Ok(root_path)
+    Ok(())
 }
 
 /// Gamified Debt Boss state derived from `.selfware/phi/activity`.
@@ -845,6 +1033,9 @@ pub fn classify_debt_boss_archetype_with_completeness(
 /// Compute Debt Boss state from the activity JSON returned by `read_workspace_activity`.
 pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64) -> DebtBossState {
     let status = activity["status"].as_str().unwrap_or("unavailable");
+    let had_stale_agents = activity["agents"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|a| a["status"].as_str() == Some("stale")));
     let agents: Vec<&Value> = activity["agents"]
         .as_array()
         .map(|arr| {
@@ -855,7 +1046,11 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
         .unwrap_or_default();
 
     if status == "unavailable" || agents.is_empty() {
-        let reason = activity["reason"].as_str().unwrap_or("no_capture");
+        let reason = activity["reason"].as_str().unwrap_or(if had_stale_agents {
+            "stale_only"
+        } else {
+            "no_capture"
+        });
         let (boss_name, current_hp, max_hp) =
             classify_debt_boss_archetype(false, 0, 0, 0, 0, 0, 0, peak_hp, drill_damage);
         let prefix = if status == "incomplete" {
@@ -867,13 +1062,17 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
             || matches!(
                 reason,
                 "unsafe_path"
+                    | "unsafe_capture"
                     | "unreadable_dir"
+                    | "capture_read_failed"
+                    | "workspace_unavailable"
                     | "capture_limit"
                     | "rejected_captures"
+                    | "invalid_capture"
                     | "uncertain_evidence"
             ) {
             "degraded"
-        } else if reason == "stale_only" {
+        } else if reason == "stale_only" || had_stale_agents {
             "warning"
         } else {
             "observed_signals"
@@ -904,10 +1103,14 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
         };
     }
 
-    let mut obs_complete = status == "available";
+    let mut obs_complete =
+        status == "available" && activity["signal_state"].as_str() != Some("degraded");
+    let mut any_agent_warning = activity["signal_state"].as_str() == Some("warning");
+    let mut any_warning_phase = false;
     let mut unreviewed = 0u64;
     let mut untested = 0u64;
     let mut outstanding = 0u64;
+    let mut removal_obligations = 0u64;
     let mut failed_runs = 0u64;
     let mut unknown_runs = 0u64;
     let mut unknown_obl = 0u64;
@@ -917,6 +1120,7 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
         "unreviewed_lines",
         "untested_lines",
         "outstanding",
+        "removal_obligations",
         "failed_runs",
         "unknown_runs",
         "possible_unrecorded_mutations",
@@ -930,9 +1134,18 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
         if agent["phase"].as_str() == Some("running") {
             running += 1;
         }
+        if matches!(
+            agent["phase"].as_str(),
+            Some("failed" | "partial" | "abandoned")
+        ) {
+            any_warning_phase = true;
+        }
         let agent_status = agent["status"].as_str().unwrap_or("available");
-        if agent_status != "available" {
+        if agent_status != "available" || agent["signal_state"].as_str() == Some("degraded") {
             obs_complete = false;
+        }
+        if agent["signal_state"].as_str() == Some("warning") {
+            any_agent_warning = true;
         }
         if let Some(ev) = agent["evidence"].as_object() {
             let mut ev_malformed = false;
@@ -953,6 +1166,10 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
             outstanding += ev.get("outstanding").and_then(Value::as_u64).unwrap_or(0);
+            removal_obligations += ev
+                .get("removal_obligations")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             failed_runs += ev.get("failed_runs").and_then(Value::as_u64).unwrap_or(0);
             let agent_unknown_runs = ev.get("unknown_runs").and_then(Value::as_u64).unwrap_or(0);
             let unrecorded = ev
@@ -988,9 +1205,10 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
         unknown_obl += 1;
     }
 
+    let effective_outstanding = outstanding.saturating_add(removal_obligations);
     let raw_hp = unreviewed
         + untested * 2
-        + outstanding * 25
+        + effective_outstanding * 25
         + failed_runs * 50
         + unknown_runs * 20
         + unknown_obl * 40;
@@ -999,7 +1217,7 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
         obs_complete,
         unreviewed,
         untested,
-        outstanding,
+        effective_outstanding,
         failed_runs,
         unknown_runs,
         unknown_obl,
@@ -1030,11 +1248,25 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
                 untested * 2
             ));
         }
-    } else if outstanding > 0 {
-        quests.push(format!(
-            "Resolve {outstanding} verification obligation(s) (+{} XP)",
-            outstanding * 25
-        ));
+        if removal_obligations > 0 {
+            quests.push(format!(
+                "Verify dependents after {removal_obligations} removal obligation(s) (+{} XP)",
+                removal_obligations * 25
+            ));
+        }
+    } else if effective_outstanding > 0 {
+        if removal_obligations > 0 {
+            quests.push(format!(
+                "Verify dependents after {removal_obligations} removal obligation(s) (+{} XP)",
+                removal_obligations * 25
+            ));
+        }
+        if outstanding > 0 {
+            quests.push(format!(
+                "Resolve {outstanding} verification obligation(s) (+{} XP)",
+                outstanding * 25
+            ));
+        }
     } else {
         quests.push(
             "All observed agent obligations cleared — press [b] for a code drill".to_string(),
@@ -1044,12 +1276,27 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
     let raw_agent_emotion = agents
         .first()
         .and_then(|a| a["fox_posture"]["emotion"].as_str());
+    let has_warning_posture = failed_runs > 0
+        || unreviewed > 0
+        || untested > 0
+        || outstanding > 0
+        || removal_obligations > 0
+        || unknown_obl > 0
+        || unknown_runs > 0
+        || had_stale_agents
+        || any_agent_warning
+        || any_warning_phase;
     let emotion = if failed_runs > 0 {
         "error".to_string()
     } else if !obs_complete || unknown_obl > 0 || unknown_runs > 0 {
         match raw_agent_emotion {
             Some(e @ ("error" | "unimpressed" | "skeptical" | "guard")) => e.to_string(),
             _ => "guard".to_string(),
+        }
+    } else if has_warning_posture {
+        match raw_agent_emotion {
+            Some(e @ ("error" | "unimpressed" | "skeptical" | "guard")) => e.to_string(),
+            _ => "skeptical".to_string(),
         }
     } else if let Some(agent_emo) = raw_agent_emotion {
         agent_emo.to_string()
@@ -1061,7 +1308,7 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
 
     let trust_state = if !obs_complete {
         "degraded"
-    } else if unknown_obl > 0 || unknown_runs > 0 {
+    } else if has_warning_posture {
         "warning"
     } else {
         "observed_signals"
@@ -2749,10 +2996,11 @@ pub fn verify_phi_formal_invariants_from_tables(arena_raw: &str, twin_raw: &str)
 /// Safely read grounded RSI umbrella telemetry from `.selfware/` (`rsi_state.json`,
 /// `active_policy.json`, `replay_validation_latest.json`) using `O_NOFOLLOW` and size caps.
 ///
-/// Honest status (`AGENTS.md` Rule 3): always reports `trust_state: "observed_signals"`,
-/// explicitly marks whether each artifact is genuinely absent (`NotFound`), and
-/// fails closed (`circuit_breaker_open: true`, `rsi_state_error: Some(...)`) on
-/// any symlink, non-directory, permission, read, or JSON parse failure.
+/// Honest status (`AGENTS.md` Rule 3): reports `trust_state` / `signal_state`
+/// across `"degraded"`, `"warning"`, and `"observed_signals"`, explicitly marks
+/// whether each artifact is genuinely absent (`NotFound`), and fails closed
+/// (`circuit_breaker_open: true`, `rsi_state_error: Some(...)`) on any symlink,
+/// non-directory, permission, read, or JSON parse failure.
 pub fn read_rsi_umbrella_summary(workspace_root: &Path) -> Value {
     enum ArtifactLoad {
         Absent,
@@ -4109,5 +4357,160 @@ mod tests {
         let clean_json = load_arena_profile(ws).to_public_json();
         assert_eq!(clean_json["persistence_degraded"], false);
         assert!(clean_json["save_error"].is_null());
+
+        // 7. Available capture with `signal_state: "warning"` on a live agent OR a mixed
+        //    stale + live workspace preserves `trust_state == "warning"` and withholds `"flow"`.
+        let agent_signal_warning = json!({
+            "status": "available",
+            "signal_state": "warning",
+            "reason": null,
+            "agents": [{
+                "status": "available",
+                "signal_state": "warning",
+                "phase": "partial",
+                "fox_posture": { "emotion": "flow" },
+                "evidence": {
+                    "unreviewed_lines": 0,
+                    "untested_lines": 0,
+                    "outstanding": 0,
+                    "failed_runs": 0,
+                    "unknown_runs": 0,
+                    "unknown_size_obligations": 0,
+                    "unattributed_mutations": 0,
+                    "possible_unrecorded_mutations": 0
+                }
+            }]
+        });
+        let sig_warn_boss = compute_debt_boss_state(&agent_signal_warning, 100, 0);
+        assert_eq!(sig_warn_boss.trust_state, "warning");
+        assert_eq!(sig_warn_boss.emotion, "skeptical");
+
+        let mixed_stale_and_live = json!({
+            "status": "available",
+            "reason": null,
+            "agents": [
+                {
+                    "status": "stale",
+                    "signal_state": "degraded",
+                    "phase": "running",
+                    "evidence": null
+                },
+                {
+                    "status": "available",
+                    "signal_state": "observed_signals",
+                    "phase": "completed",
+                    "fox_posture": { "emotion": "flow" },
+                    "evidence": {
+                        "unreviewed_lines": 0,
+                        "untested_lines": 0,
+                        "outstanding": 0,
+                        "failed_runs": 0,
+                        "unknown_runs": 0,
+                        "unknown_size_obligations": 0,
+                        "unattributed_mutations": 0,
+                        "possible_unrecorded_mutations": 0
+                    }
+                }
+            ]
+        });
+        let mixed_boss = compute_debt_boss_state(&mixed_stale_and_live, 100, 0);
+        assert_eq!(
+            mixed_boss.trust_state, "warning",
+            "stale sibling capture must preserve warning trust_state even when another agent is clean"
+        );
+        assert_ne!(mixed_boss.emotion, "flow");
+    }
+
+    #[test]
+    fn update_arena_profile_locked_serializes_concurrent_drill_updates_without_lost_xp() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().to_path_buf();
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let mut handles = Vec::new();
+
+        for _ in 0..16 {
+            let ws_clone = ws.clone();
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                update_arena_profile_locked(&ws_clone, |prof| {
+                    prof.drills_completed = prof.drills_completed.saturating_add(1);
+                    prof.xp = prof.xp.saturating_add(35);
+                    prof.best_streak = ((prof.best_streak + 0.25).min(3.0) * 100.0).round() / 100.0;
+                    prof.refresh_badges()
+                })
+                .expect("serialized arena profile update must succeed");
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let final_prof = load_arena_profile(&ws);
+        assert!(final_prof.load_error.is_none());
+        assert_eq!(
+            final_prof.drills_completed, 16,
+            "all 16 concurrent drill completions must be preserved without lost updates"
+        );
+        assert_eq!(final_prof.xp, 16 * 35);
+        assert_eq!(final_prof.level, 1 + (16 * 35) / 100);
+        assert!((final_prof.best_streak - 3.0).abs() < 1e-9);
+        assert!(ws.join(".selfware/phi/arena_profile.json.lock").is_file());
+    }
+
+    #[test]
+    fn audit16_raw_snapshot_without_signal_state_preserves_warning_and_counts_removal_obligations()
+    {
+        let raw_removal_snapshot = json!({
+            "status": "available",
+            "reason": null,
+            "agents": [{
+                "status": "available",
+                "phase": "completed",
+                "fox_posture": { "emotion": "flow" },
+                "evidence": {
+                    "unreviewed_lines": 0,
+                    "untested_lines": 0,
+                    "outstanding": 0,
+                    "removal_obligations": 2,
+                    "failed_runs": 0,
+                    "unknown_runs": 0,
+                    "unknown_size_obligations": 0,
+                    "unattributed_mutations": 0,
+                    "possible_unrecorded_mutations": 0
+                }
+            }]
+        });
+        let boss = compute_debt_boss_state(&raw_removal_snapshot, 100, 0);
+        assert_eq!(boss.raw_hp, 50);
+        assert_eq!(boss.current_hp, 50);
+        assert!(boss.boss_name.contains("Sentinel Ward"));
+        assert!(boss.quests.iter().any(|q| q.contains("removal obligation")));
+        assert_eq!(boss.trust_state, "warning");
+        assert_ne!(boss.emotion, "flow");
+
+        let raw_partial_snapshot = json!({
+            "status": "available",
+            "reason": null,
+            "agents": [{
+                "status": "available",
+                "phase": "partial",
+                "fox_posture": { "emotion": "flow" },
+                "evidence": {
+                    "unreviewed_lines": 0,
+                    "untested_lines": 0,
+                    "outstanding": 0,
+                    "failed_runs": 0,
+                    "unknown_runs": 0,
+                    "unknown_size_obligations": 0,
+                    "unattributed_mutations": 0,
+                    "possible_unrecorded_mutations": 0
+                }
+            }]
+        });
+        let partial_boss = compute_debt_boss_state(&raw_partial_snapshot, 100, 0);
+        assert_eq!(partial_boss.trust_state, "warning");
+        assert_eq!(partial_boss.emotion, "skeptical");
     }
 }

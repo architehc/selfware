@@ -59,7 +59,7 @@ An **agentic coding harness** for LLMs that's **local-first, cloud-compatible** 
 │ ┌─ Agent Status ─────────┐  ┌─ Token Usage ──────────────────┐   │
 │ │ State: WORKING         │  │ ████████████░░░░ 75% (37k/50k) │   │
 │ │ Tool:  file_edit       │  │ Budget remaining: 13,000 tokens │   │
-│ │ Step:  7 / 100         │  └─────────────────────────────────┘   │
+│ │ Step:  7 / 400         │  └─────────────────────────────────┘   │
 │ │ Time:  2m 34s          │                                        │
 │ └────────────────────────┘  ┌─ Digital Garden ───────────────┐   │
 │ ┌─ Message Stream ───────┐  │ src/                           │   │
@@ -252,15 +252,19 @@ a coding task verified. Secure artifact traversal is currently Unix-only. See
 
 **Option A: Verified prebuilt binary installer (recommended)**
 
-The official installers verify both the `SHA256SUMS` digest and the Sigstore `cosign` keyless OIDC certificate (`release.yml`) before extracting any archive:
+The official installers verify both the `SHA256SUMS` digest and the Sigstore `cosign` keyless OIDC certificate (`release.yml`) before extracting any archive.
+
+> **Installer prerequisites (`scripts/install.sh` — Linux & macOS):** `curl`, `tar` (or `unzip` on macOS `.zip` archives), `sha256sum` or `shasum`, and [Sigstore `cosign`](https://docs.sigstore.dev/cosign/system_config/installation/) **v2+** (`cosign verify-blob` keyless OIDC signature verification). On minimal hosts without `cosign`, pass an explicit caller-pinned `--sha256 <64-hex-sha256>` together with `--allow-unverified-cosign`.
+>
+> **Installer prerequisites (`scripts/install.ps1` — Windows x86_64):** Windows 10/11 or Windows Server 2019+ (`x86_64`), Windows PowerShell 5.1+ (`powershell.exe`) or PowerShell 7+ (`pwsh`), TLS 1.2 outbound HTTPS to GitHub Releases (`api.github.com` / `github.com`), built-in `Get-FileHash` (`Microsoft.PowerShell.Utility`) and `Expand-Archive` (`Microsoft.PowerShell.Archive`), and `cosign.exe` **v2+** on `PATH` for Sigstore OIDC signature verification (or pass an explicit `-Sha256 <64-hex>` with `-AllowUnverifiedCosign`; for air-gapped `-FromArchive <zip>` installs without reachable checksum/signature manifests, pair `-Sha256 <64-hex>` + `-AllowUnverifiedCosign` or explicit `-AllowUnverified`).
 
 ```bash
-# Linux & macOS (verifies SHA-256 + cosign OIDC signature before extraction)
+# Linux & macOS (verifies SHA-256 + cosign v2+ keyless OIDC signature before extraction)
 curl -fsSL https://raw.githubusercontent.com/architehc/selfware/main/scripts/install.sh | bash
 
-# Pin an explicit version and SHA-256 digest:
+# Pin an explicit version and SHA-256 digest (add --allow-unverified-cosign if cosign v2+ is not installed):
 curl -fsSL https://raw.githubusercontent.com/architehc/selfware/main/scripts/install.sh | bash -s -- \
-  --version v0.9.20 \
+  --version v0.9.21 \
   --sha256 <64-hex-sha256>
 ```
 
@@ -413,7 +417,7 @@ denied_paths = ["**/.env", "**/secrets/**"]
 protected_branches = ["main"]
 
 [agent]
-max_iterations = 100
+max_iterations = 400
 step_timeout_secs = 600         # 10 min per step
 # Hard run budgets — all UNSET by default (see "Run bounds" below):
 # max_wall_secs = 3600          # stop after 1 h wall clock   (--max-wall-secs)
@@ -1663,7 +1667,7 @@ bash system_tests/projecte2e/run_full_sab.sh
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `SELFWARE_ENDPOINT` | LLM API endpoint | `http://localhost:8000/v1` (or configured endpoint) |
+| `SELFWARE_ENDPOINT` | LLM API endpoint | `https://llm.selfware.design/v1` (or configured endpoint) |
 | `SELFWARE_MODEL` | Model name | `deepseek-v4.1-flash` |
 | `SELFWARE_API_KEY` | API key (if required) | None |
 | `SELFWARE_MAX_TOKENS` | Max tokens per response | `65536` |
@@ -1815,9 +1819,9 @@ Full guides are available in the [`docs/`](docs/) directory:
 
 ## Privacy & Network Guarantees
 
-- **Local-first by default**: Selfware defaults to local loopback inference (`127.0.0.1`), collects **zero** background telemetry or analytics, and never phones home for updates.
-- **Opt-in external connections only**: Network traffic leaves your machine only when you explicitly configure a remote LLM `endpoint`, configure an OpenTelemetry OTLP collector (`OTEL_EXPORTER_OTLP_ENDPOINT`), run an explicit model/runtime download (`selfware boot`, `selfware guide --use`, `selfware models pull`), or invoke a configured MCP server / network tool. Untrusted repository `selfware.toml` files cannot redirect conversations or API keys to remote endpoints without `selfware trust`.
-- **Loopback-only `--offline` mode**: Passing `--offline` (or `SELFWARE_OFFLINE=1`) enforces zero internet egress — blocking all non-loopback LLM, Hugging Face, and OTLP connections before DNS or socket connect while keeping local `127.0.0.1` / `::1` / `localhost` inference available. See [PRIVACY.md](PRIVACY.md) for full details.
+- **Zero telemetry & transparent default endpoint**: Selfware collects **zero** background telemetry or analytics and never phones home for updates. When no config file, `SELFWARE_ENDPOINT`, or local bootstrap card is set, `Config::default()` compiles in `endpoint = "https://llm.selfware.design/v1"` (`model = "deepseek-v4.1-flash"`); run `selfware boot`, `selfware init`, or configure `selfware.toml` / `~/.config/selfware/config.toml` to bind a local loopback server (`http://127.0.0.1:8000/v1`, `http://127.0.0.1:8787/v1`, `http://127.0.0.1:11434/v1`).
+- **Explicitly configured connections & repository trust**: Network traffic leaves your machine only when connecting to your active non-loopback LLM `endpoint`, an explicitly configured OpenTelemetry OTLP collector (`OTEL_EXPORTER_OTLP_ENDPOINT`), an explicit model/runtime download (`selfware boot`, `selfware guide --use`, `selfware models download`), or an invoked MCP server / network tool. Untrusted repository `selfware.toml` files cannot redirect conversations or API keys to remote endpoints without `selfware trust`.
+- **Loopback-only `--offline` mode**: Passing `--offline` (or `SELFWARE_OFFLINE=1` / `[agent] offline_mode = true`) enforces strict zero internet egress — blocking all non-loopback LLM, Hugging Face, and OTLP connections (`offline_egress_blocked`, including `Config::default()`'s remote endpoint) before DNS lookup or socket connect while keeping local `127.0.0.1` / `::1` / `localhost` inference available. See [PRIVACY.md](PRIVACY.md) for full details.
 
 ---
 

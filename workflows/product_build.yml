@@ -24,13 +24,11 @@ inputs:
     required: false
     default: "Existing repository"
   - name: verification_command
-    description: Optional implementation verification command
-    required: false
-    default: ""
+    description: 'Project verification command executed during delivery (e.g. "cargo test --lib" or "pytest -q"; fails closed if empty or non-zero)'
+    required: true
   - name: smoke_test_command
-    description: Optional smoke test command
-    required: false
-    default: ""
+    description: 'Release smoke-test command executed during release (e.g. "cargo test --lib" or "pytest -q"; fails closed if empty or non-zero)'
+    required: true
 outputs:
   - name: discovery_brief
     description: Product discovery brief

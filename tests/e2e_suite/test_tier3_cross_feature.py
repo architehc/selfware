@@ -241,12 +241,30 @@ class TestTier3CrossFeature(unittest.TestCase):
 
             dl_dir = env.workdir / "dl"
             dl_dir.mkdir(parents=True, exist_ok=True)
+            live_sim = run_cli(
+                [
+                    "models",
+                    "download",
+                    "gemma",
+                    "--yes",
+                    "--dir",
+                    str(dl_dir),
+                    "--simulate-free-disk-mb",
+                    "50000",
+                    "--json",
+                ],
+                env=env,
+            )
+            self.assertNotEqual(live_sim.returncode, 0, live_sim.stdout + live_sim.stderr)
+            self.assertIn("simulated_inputs_require_dry_run", live_sim.stdout + live_sim.stderr)
+
             low_disk = run_cli(
                 [
                     "models",
                     "download",
                     "gemma",
                     "--yes",
+                    "--dry-run",
                     "--dir",
                     str(dl_dir),
                     "--simulate-free-disk-mb",

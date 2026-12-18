@@ -92,6 +92,89 @@ impl fmt::Display for VulkanVendorFamily {
     }
 }
 
+const fn default_max_compute_workgroup_count() -> [u32; 3] {
+    [65_535, 65_535, 65_535]
+}
+
+/// Typed error returned when a compute dispatch violates `VkPhysicalDeviceLimits::maxComputeWorkGroupCount`
+/// or requests a zero-sized workgroup grid dimension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VulkanDispatchBoundsError {
+    /// One or more dispatch grid dimensions (`groupCountX/Y/Z`) was `0`.
+    ZeroWorkGroupDimension { op: String, groups: [u32; 3] },
+    /// A dispatch grid dimension exceeded `limits.maxComputeWorkGroupCount[i]`.
+    ExceedsMaxComputeWorkGroupCount {
+        op: String,
+        axis: &'static str,
+        requested: u32,
+        limit: u32,
+        groups: [u32; 3],
+        max_counts: [u32; 3],
+    },
+}
+
+impl fmt::Display for VulkanDispatchBoundsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroWorkGroupDimension { op, groups } => write!(
+                f,
+                "{op}: Vulkan compute dispatch workgroup counts must all be > 0 (got [{}, {}, {}])",
+                groups[0], groups[1], groups[2]
+            ),
+            Self::ExceedsMaxComputeWorkGroupCount {
+                op,
+                axis,
+                requested,
+                limit,
+                groups,
+                max_counts,
+            } => write!(
+                f,
+                "{op}: Vulkan compute dispatch groupCount{axis}={requested} (grid [{}, {}, {}]) exceeds device maxComputeWorkGroupCount [{}, {}, {}] (limit {limit})",
+                groups[0],
+                groups[1],
+                groups[2],
+                max_counts[0],
+                max_counts[1],
+                max_counts[2]
+            ),
+        }
+    }
+}
+
+impl std::error::Error for VulkanDispatchBoundsError {}
+
+/// Validate `(group_x, group_y, group_z)` against non-zero bounds and
+/// `VkPhysicalDeviceLimits::maxComputeWorkGroupCount` before recording a command buffer.
+pub(crate) fn validate_workgroup_dispatch_counts(
+    op: &str,
+    groups: [u32; 3],
+    max_counts: [u32; 3],
+) -> Result<()> {
+    if groups[0] == 0 || groups[1] == 0 || groups[2] == 0 {
+        return Err(VulkanDispatchBoundsError::ZeroWorkGroupDimension {
+            op: op.to_string(),
+            groups,
+        }
+        .into());
+    }
+    const AXES: [&str; 3] = ["X", "Y", "Z"];
+    for i in 0..3 {
+        if groups[i] > max_counts[i] {
+            return Err(VulkanDispatchBoundsError::ExceedsMaxComputeWorkGroupCount {
+                op: op.to_string(),
+                axis: AXES[i],
+                requested: groups[i],
+                limit: max_counts[i],
+                groups,
+                max_counts,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
 /// Measured Vulkan physical device capabilities reported by [`VulkanComputeBackend::probe`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VulkanDeviceInfo {
@@ -121,6 +204,9 @@ pub struct VulkanDeviceInfo {
     pub max_storage_buffer_range: u32,
     /// Maximum compute workgroup invocations (`limits.maxComputeWorkGroupInvocations`).
     pub max_compute_workgroup_invocations: u32,
+    /// Maximum compute dispatch grid counts (`limits.maxComputeWorkGroupCount`).
+    #[serde(default = "default_max_compute_workgroup_count")]
+    pub max_compute_workgroup_count: [u32; 3],
     /// Maximum compute shared memory size in bytes (`limits.maxComputeSharedMemorySize`).
     pub max_compute_shared_memory_size: u32,
     /// Queue family index supporting `VK_QUEUE_COMPUTE_BIT`.
@@ -9146,14 +9232,38 @@ mod vk_ffi {
     }
 }
 
+/// Monotonic generation counter assigned to every allocated Vulkan storage buffer so
+/// recycled `VkBuffer` handles from `vkDestroyBuffer` + `vkCreateBuffer` can never
+/// collide (ABA) in [`VulkanDispatchState::desc_cache`].
+#[cfg(any(unix, windows))]
+static NEXT_VULKAN_BUF_GEN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(any(unix, windows))]
+#[inline]
+fn next_buf_gen_id() -> u64 {
+    NEXT_VULKAN_BUF_GEN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(any(unix, windows))]
+type VulkanDescBufKey = (vk_ffi::VkBuffer, u64);
+
 /// Host-visible Vulkan storage buffer (zero-copy UMA on Android mobile GPUs).
 #[cfg(any(unix, windows))]
 struct VulkanStorageBuffer {
     buffer: vk_ffi::VkBuffer,
+    gen_id: u64,
     memory: vk_ffi::VkDeviceMemory,
     mapped: *mut std::ffi::c_void,
     size_bytes: u64,
     coherent: bool,
+}
+
+#[cfg(any(unix, windows))]
+impl VulkanStorageBuffer {
+    #[inline]
+    const fn desc_key(&self) -> VulkanDescBufKey {
+        (self.buffer, self.gen_id)
+    }
 }
 
 /// Persistent GPU-resident GGUF weight slab split into `<= maxStorageBufferRange`
@@ -9364,6 +9474,19 @@ impl VulkanBuffer {
         self.logical_bytes
     }
 
+    /// Monotonic generation ID distinguishing this allocation from recycled `VkBuffer` handles.
+    #[inline]
+    pub fn gen_id(&self) -> u64 {
+        #[cfg(any(unix, windows))]
+        {
+            self.raw.gen_id
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            0
+        }
+    }
+
     /// Raw Vulkan `VkBuffer` handle (`0` on non-Unix stubs).
     #[inline]
     pub fn raw_handle(&self) -> u64 {
@@ -9400,7 +9523,11 @@ impl VulkanBuffer {
                     offset: 0,
                     size: vk_ffi::VK_WHOLE_SIZE,
                 };
-                let _ = (self.flush_mem)(self.device, 1, &range);
+                let res = (self.flush_mem)(self.device, 1, &range);
+                ensure!(
+                    res == vk_ffi::VK_SUCCESS,
+                    "VulkanBuffer::write_f32: vkFlushMappedMemoryRanges failed (VkResult={res})"
+                );
             }
         }
         Ok(())
@@ -9424,7 +9551,11 @@ impl VulkanBuffer {
                     offset: 0,
                     size: vk_ffi::VK_WHOLE_SIZE,
                 };
-                let _ = (self.invalidate_mem)(self.device, 1, &range);
+                let res = (self.invalidate_mem)(self.device, 1, &range);
+                ensure!(
+                    res == vk_ffi::VK_SUCCESS,
+                    "VulkanBuffer::read_f32: vkInvalidateMappedMemoryRanges failed (VkResult={res})"
+                );
             }
             std::ptr::copy_nonoverlapping(
                 self.raw.mapped.cast::<u8>(),
@@ -9453,7 +9584,11 @@ impl VulkanBuffer {
                     offset: 0,
                     size: vk_ffi::VK_WHOLE_SIZE,
                 };
-                let _ = (self.invalidate_mem)(self.device, 1, &range);
+                let res = (self.invalidate_mem)(self.device, 1, &range);
+                ensure!(
+                    res == vk_ffi::VK_SUCCESS,
+                    "VulkanBuffer::read_u32: vkInvalidateMappedMemoryRanges failed (VkResult={res})"
+                );
             }
             std::ptr::copy_nonoverlapping(
                 self.raw.mapped.cast::<u8>(),
@@ -9483,7 +9618,11 @@ impl VulkanBuffer {
                     offset: 0,
                     size: vk_ffi::VK_WHOLE_SIZE,
                 };
-                let _ = (self.flush_mem)(self.device, 1, &range);
+                let res = (self.flush_mem)(self.device, 1, &range);
+                ensure!(
+                    res == vk_ffi::VK_SUCCESS,
+                    "VulkanBuffer::write_bytes: vkFlushMappedMemoryRanges failed (VkResult={res})"
+                );
             }
         }
         Ok(())
@@ -9507,7 +9646,11 @@ impl VulkanBuffer {
                     offset: 0,
                     size: vk_ffi::VK_WHOLE_SIZE,
                 };
-                let _ = (self.invalidate_mem)(self.device, 1, &range);
+                let res = (self.invalidate_mem)(self.device, 1, &range);
+                ensure!(
+                    res == vk_ffi::VK_SUCCESS,
+                    "VulkanBuffer::read_bytes: vkInvalidateMappedMemoryRanges failed (VkResult={res})"
+                );
             }
             std::ptr::copy_nonoverlapping(
                 self.raw.mapped.cast::<u8>(),
@@ -9668,10 +9811,11 @@ struct VulkanDispatchState {
     queue: vk_ffi::VkQueue,
     desc_pool: vk_ffi::VkDescriptorPool,
     desc_sets: Vec<vk_ffi::VkDescriptorSet>,
-    /// Cached `(binding0, binding1, binding2)` buffers per descriptor set slot so steady-state
-    /// inference skips redundant `vkUpdateDescriptorSets` driver calls (99.9%+ cache hit rate).
+    /// Cached `((b0, gen0), (b1, gen1), (b2, gen2))` buffer identities per descriptor set slot
+    /// so steady-state inference skips redundant `vkUpdateDescriptorSets` driver calls while
+    /// preventing ABA false hits when destroyed `VkBuffer` handles are recycled by the driver.
     desc_cache:
-        [Option<(vk_ffi::VkBuffer, vk_ffi::VkBuffer, vk_ffi::VkBuffer)>; VULKAN_MAX_BATCH_SETS],
+        [Option<(VulkanDescBufKey, VulkanDescBufKey, VulkanDescBufKey)>; VULKAN_MAX_BATCH_SETS],
     cmd_pool: vk_ffi::VkCommandPool,
     cmd_buf: vk_ffi::VkCommandBuffer,
     fence: vk_ffi::VkFence,
@@ -9707,6 +9851,10 @@ struct VulkanInitGuard {
     destroy_shader_module: Option<vk_ffi::PfnDestroyShaderModule>,
     pipelines: Vec<(VulkanKernelKind, vk_ffi::VkPipeline)>,
     destroy_pipeline: Option<vk_ffi::PfnDestroyPipeline>,
+    iq3s_grid_buf: Option<VulkanStorageBuffer>,
+    unmap_memory: Option<vk_ffi::PfnUnmapMemory>,
+    destroy_buffer: Option<vk_ffi::PfnDestroyBuffer>,
+    free_memory: Option<vk_ffi::PfnFreeMemory>,
     disarmed: bool,
 }
 
@@ -9734,6 +9882,10 @@ impl VulkanInitGuard {
             destroy_shader_module: None,
             pipelines: Vec::with_capacity(7),
             destroy_pipeline: None,
+            iq3s_grid_buf: None,
+            unmap_memory: None,
+            destroy_buffer: None,
+            free_memory: None,
             disarmed: false,
         }
     }
@@ -9742,17 +9894,19 @@ impl VulkanInitGuard {
     /// handle ownership into [`VulkanRuntimeInner`].
     fn disarm(
         &mut self,
-    ) -> (
+    ) -> Result<(
         vk_ffi::VulkanLibHandle,
         std::collections::HashMap<VulkanKernelKind, vk_ffi::VkPipeline>,
-    ) {
-        self.disarmed = true;
+        Option<VulkanStorageBuffer>,
+    )> {
         let lib_handle = self
             .lib_handle
             .take()
-            .expect("VulkanInitGuard lib_handle must be present before disarm");
+            .ok_or_else(|| anyhow::anyhow!("VulkanInitGuard already disarmed"))?;
+        self.disarmed = true;
         let pipelines = self.pipelines.drain(..).collect();
-        (lib_handle, pipelines)
+        let grid_buf = self.iq3s_grid_buf.take();
+        Ok((lib_handle, pipelines, grid_buf))
     }
 }
 
@@ -9766,6 +9920,17 @@ impl Drop for VulkanInitGuard {
             if !self.device.is_null() {
                 if let Some(wait_idle) = self.device_wait_idle {
                     let _ = wait_idle(self.device);
+                }
+                if let Some(grid_buf) = self.iq3s_grid_buf.take() {
+                    if let Some(unmap) = self.unmap_memory {
+                        unmap(self.device, grid_buf.memory);
+                    }
+                    if let Some(destroy_buf) = self.destroy_buffer {
+                        destroy_buf(self.device, grid_buf.buffer, std::ptr::null());
+                    }
+                    if let Some(free_mem) = self.free_memory {
+                        free_mem(self.device, grid_buf.memory, std::ptr::null());
+                    }
                 }
                 if self.active_shader_module != 0 {
                     if let Some(destroy_sm) = self.destroy_shader_module {
@@ -10214,6 +10379,7 @@ impl VulkanComputeBackend {
 
             let create_buffer: PfnCreateBuffer = load_dev!(c"vkCreateBuffer", PfnCreateBuffer);
             let destroy_buffer: PfnDestroyBuffer = load_dev!(c"vkDestroyBuffer", PfnDestroyBuffer);
+            guard.destroy_buffer = Some(destroy_buffer);
             let get_buf_mem_reqs: PfnGetBufferMemoryRequirements = load_dev!(
                 c"vkGetBufferMemoryRequirements",
                 PfnGetBufferMemoryRequirements
@@ -10221,10 +10387,12 @@ impl VulkanComputeBackend {
             let allocate_memory: PfnAllocateMemory =
                 load_dev!(c"vkAllocateMemory", PfnAllocateMemory);
             let free_memory: PfnFreeMemory = load_dev!(c"vkFreeMemory", PfnFreeMemory);
+            guard.free_memory = Some(free_memory);
             let bind_buffer_memory: PfnBindBufferMemory =
                 load_dev!(c"vkBindBufferMemory", PfnBindBufferMemory);
             let map_memory: PfnMapMemory = load_dev!(c"vkMapMemory", PfnMapMemory);
             let unmap_memory: PfnUnmapMemory = load_dev!(c"vkUnmapMemory", PfnUnmapMemory);
+            guard.unmap_memory = Some(unmap_memory);
             let flush_mem: PfnFlushOrInvalidateMappedMemoryRanges = load_dev!(
                 c"vkFlushMappedMemoryRanges",
                 PfnFlushOrInvalidateMappedMemoryRanges
@@ -10475,6 +10643,8 @@ impl VulkanComputeBackend {
                 lut_words.push(f32::from(v).to_bits());
             }
             let grid_bytes = slice_as_bytes(&lut_words);
+            let grid_bytes_u64 = u64::try_from(grid_bytes.len())
+                .map_err(|_| anyhow::anyhow!("iq3s_grid_buf byte size overflows u64"))?;
             let iq3s_grid_buf = alloc_host_buffer_raw(
                 device,
                 &mem_props,
@@ -10487,25 +10657,33 @@ impl VulkanComputeBackend {
                 free_memory,
                 bind_buffer_memory,
                 map_memory,
-                grid_bytes.len() as u64,
+                grid_bytes_u64,
             )?;
+            let iq3s_coherent = iq3s_grid_buf.coherent;
+            let iq3s_memory = iq3s_grid_buf.memory;
             ptr::copy_nonoverlapping(
                 grid_bytes.as_ptr(),
                 iq3s_grid_buf.mapped.cast::<u8>(),
                 grid_bytes.len(),
             );
-            if !iq3s_grid_buf.coherent {
+            guard.iq3s_grid_buf = Some(iq3s_grid_buf);
+            if !iq3s_coherent {
                 let range = VkMappedMemoryRange {
                     sType: VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
                     pNext: ptr::null(),
-                    memory: iq3s_grid_buf.memory,
+                    memory: iq3s_memory,
                     offset: 0,
                     size: VK_WHOLE_SIZE,
                 };
-                let _ = flush_mem(device, 1, &range);
+                let flush_res = flush_mem(device, 1, &range);
+                if flush_res != VK_SUCCESS {
+                    bail!(
+                        "vkFlushMappedMemoryRanges (iq3s_grid_buf) failed (VkResult={flush_res})"
+                    );
+                }
             }
 
-            let (lib_handle, pipelines) = guard.disarm();
+            let (lib_handle, pipelines, iq3s_grid_buf) = guard.disarm()?;
 
             Ok(Self {
                 info,
@@ -10517,7 +10695,7 @@ impl VulkanComputeBackend {
                     non_coherent_atom,
                     desc_set_layout,
                     pipeline_layout,
-                    iq3s_grid_buf: Some(iq3s_grid_buf),
+                    iq3s_grid_buf,
                     pipelines,
                     dispatch: std::sync::Mutex::new(VulkanDispatchState {
                         queue,
@@ -10631,9 +10809,26 @@ impl VulkanComputeBackend {
             !raw_bytes.is_empty(),
             "Vulkan weight region must be non-empty"
         );
-        // Cap each chunk to <= 2 GiB - 4 KiB so in-shader u32 byte offsets can never overflow.
-        let max_range = (self.info.max_storage_buffer_range as usize).min(0x7FFF_F000);
-        let chunk_cap = (max_range & !4095).max(4096);
+        // Cap each chunk to <= 2 GiB - 4 KiB so in-shader u32 byte offsets can never overflow,
+        // and subtract the 16-byte zeroed R4 tail padding BEFORE aligning `chunk_cap` so
+        // `slice.len() + 16 <= maxStorageBufferRange` always holds on full and multi-chunk uploads.
+        let raw_limit = if self.info.max_storage_buffer_range > 0 {
+            (self.info.max_storage_buffer_range as usize).min(0x7FFF_F000)
+        } else {
+            0x7FFF_F000
+        };
+        let aligned_limit = raw_limit & !3;
+        let max_payload = aligned_limit.saturating_sub(16);
+        ensure!(
+            max_payload > 0,
+            "Vulkan device maxStorageBufferRange ({}) is too small for 16-byte tail-padded weight chunks",
+            self.info.max_storage_buffer_range
+        );
+        let chunk_cap = if max_payload >= 4096 {
+            max_payload & !4095
+        } else {
+            max_payload
+        };
         let mut chunks = Vec::with_capacity(raw_bytes.len().div_ceil(chunk_cap));
 
         let mut offset = 0usize;
@@ -10642,7 +10837,11 @@ impl VulkanComputeBackend {
             let slice = &raw_bytes[offset..end];
             // +16 zeroed tail bytes so 32-bit word-unpacked R4 shaders (`Q8_0R4`/`Q4_0R4`)
             // can read an aligned 32-bit tail word on the final 2-byte-offset block without OOB.
-            let buf = match self.alloc_host_buffer((slice.len() + 16) as u64) {
+            let alloc_len = u64::try_from(slice.len())
+                .ok()
+                .and_then(|n| n.checked_add(16))
+                .ok_or_else(|| anyhow::anyhow!("Vulkan weight chunk size overflows u64"))?;
+            let buf = match self.alloc_host_buffer(alloc_len) {
                 Ok(b) => b,
                 Err(err) => {
                     for prev in chunks {
@@ -10651,10 +10850,17 @@ impl VulkanComputeBackend {
                     return Err(err);
                 }
             };
-            unsafe {
+            let flush_res = unsafe {
                 std::ptr::copy_nonoverlapping(slice.as_ptr(), buf.mapped.cast::<u8>(), slice.len());
                 std::ptr::write_bytes(buf.mapped.cast::<u8>().add(slice.len()), 0, 16);
-                self.flush_if_needed(&buf);
+                self.flush_if_needed(&buf)
+            };
+            if let Err(err) = flush_res {
+                self.free_host_buffer(buf);
+                for prev in chunks {
+                    self.free_host_buffer(prev);
+                }
+                return Err(err);
             }
             chunks.push(buf);
             offset = end;
@@ -10746,10 +10952,24 @@ impl VulkanComputeBackend {
             out_rows > 0 && in_cols > 0 && batch_size > 0,
             "Vulkan matvec dimensions must be > 0"
         );
+        let expected_x_len = batch_size
+            .checked_mul(in_cols)
+            .ok_or_else(|| anyhow::anyhow!("Vulkan matvec batch_size * in_cols overflow"))?;
+        let expected_out_len = batch_size
+            .checked_mul(out_rows)
+            .ok_or_else(|| anyhow::anyhow!("Vulkan matvec batch_size * out_rows overflow"))?;
         ensure!(
-            x_batch.len() == batch_size * in_cols && out_batch.len() == batch_size * out_rows,
+            x_batch.len() == expected_x_len && out_batch.len() == expected_out_len,
             "Vulkan multi-token matvec length mismatch"
         );
+        let _ = u32::try_from(expected_x_len).map_err(|_| {
+            anyhow::anyhow!("matvec_quant_multi_token: x_batch len {expected_x_len} overflows u32")
+        })?;
+        let _ = u32::try_from(expected_out_len).map_err(|_| {
+            anyhow::anyhow!(
+                "matvec_quant_multi_token: out_batch len {expected_out_len} overflows u32"
+            )
+        })?;
         self.ensure_qtype_allowed_on_device(qtype)?;
         let use_t4 = batch_size >= 4;
         let kind = if use_t4 {
@@ -10758,45 +10978,84 @@ impl VulkanComputeBackend {
             VulkanKernelKind::matvec_for_ggml(qtype)
         }
         .ok_or_else(|| anyhow::anyhow!("Vulkan SPIR-V matvec unsupported for {}", qtype.name()))?;
+        let out_rows_u32 = u32::try_from(out_rows).map_err(|_| {
+            anyhow::anyhow!("matvec_quant_multi_token: out_rows {out_rows} overflows u32")
+        })?;
+        let in_cols_u32 = u32::try_from(in_cols).map_err(|_| {
+            anyhow::anyhow!("matvec_quant_multi_token: in_cols {in_cols} overflows u32")
+        })?;
+        let batch_u32 = u32::try_from(batch_size).map_err(|_| {
+            anyhow::anyhow!("matvec_quant_multi_token: batch_size {batch_size} overflows u32")
+        })?;
         let groups_y = if use_t4 {
-            (batch_size as u32).div_ceil(4)
+            batch_u32.div_ceil(4)
         } else {
-            batch_size as u32
+            batch_u32
         };
+        validate_workgroup_dispatch_counts(
+            "matvec_quant_multi_token",
+            [out_rows_u32, groups_y, 1],
+            self.info.max_compute_workgroup_count,
+        )?;
         let pipe = *self
             .rt
             .pipelines
             .get(&kind)
             .ok_or_else(|| anyhow::anyhow!("missing compiled Vulkan pipeline for {kind:?}"))?;
-        let byte_len = super::k_quants::row_byte_size(qtype, in_cols)?.saturating_mul(out_rows);
+        let byte_len = super::k_quants::row_byte_size(qtype, in_cols)?
+            .checked_mul(out_rows)
+            .ok_or_else(|| anyhow::anyhow!("matvec_quant_multi_token: weight byte_len overflow"))?;
         let (chunk_idx, w_off) = weights.resolve_chunk(qtype, byte_offset, byte_len)?;
-        let w_buf = weights.chunks[chunk_idx].buffer;
+        let w_key = weights.chunks[chunk_idx].desc_key();
 
-        let mut st = self.rt.dispatch.lock().unwrap_or_else(|p| p.into_inner());
-        let x_bytes = std::mem::size_of_val(x_batch) as u64;
-        let out_bytes = std::mem::size_of_val(out_batch) as u64;
+        let mut st = self.lock_healthy_dispatch()?;
+        let (_, x_bytes) = checked_vulkan_buffer_bytes(
+            expected_x_len,
+            std::mem::size_of::<f32>(),
+            "matvec_multi_token x",
+        )?;
+        let (_, out_bytes) = checked_vulkan_buffer_bytes(
+            expected_out_len,
+            std::mem::size_of::<f32>(),
+            "matvec_multi_token out",
+        )?;
         let x_grew = self.ensure_scratch_buf(&mut st.x_buf, x_bytes)?;
         let out_grew = self.ensure_scratch_buf(&mut st.out_buf, out_bytes)?;
         if x_grew || out_grew {
             st.desc_cache = [None; VULKAN_MAX_BATCH_SETS];
         }
-        let x_buf_h = st.x_buf.as_ref().expect("ensured x_buf").buffer;
-        let out_buf_h = st.out_buf.as_ref().expect("ensured out_buf").buffer;
+        let x_key = st
+            .x_buf
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing Vulkan scratch x_buf"))?
+            .desc_key();
+        let out_key = st
+            .out_buf
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing Vulkan scratch out_buf"))?
+            .desc_key();
 
         unsafe {
             {
-                let x_buf = st.x_buf.as_ref().expect("ensured x_buf");
+                let x_buf = st
+                    .x_buf
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("missing Vulkan scratch x_buf"))?;
                 ptr::copy_nonoverlapping(
                     x_batch.as_ptr().cast::<u8>(),
                     x_buf.mapped.cast::<u8>(),
                     x_bytes as usize,
                 );
-                self.flush_if_needed(x_buf);
+                self.flush_if_needed(x_buf)?;
             }
 
-            let ds = self.ensure_desc_set_4(&mut st, 0, w_buf, x_buf_h, out_buf_h);
+            let ds = self.ensure_desc_set_4(&mut st, 0, w_key, x_key, out_key);
 
-            let _ = (self.rt.reset_cmd)(st.cmd_buf, 0);
+            let reset_res = (self.rt.reset_cmd)(st.cmd_buf, 0);
+            ensure!(
+                reset_res == VK_SUCCESS,
+                "vkResetCommandBuffer failed (VkResult={reset_res})"
+            );
             let bi = VkCommandBufferBeginInfo {
                 sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                 pNext: ptr::null(),
@@ -10807,14 +11066,7 @@ impl VulkanComputeBackend {
                 (self.rt.begin_cmd)(st.cmd_buf, &bi) == VK_SUCCESS,
                 "vkBeginCommandBuffer failed"
             );
-            let pc = [
-                out_rows as u32,
-                in_cols as u32,
-                w_off,
-                batch_size as u32,
-                0u32,
-                0u32,
-            ];
+            let pc = [out_rows_u32, in_cols_u32, w_off, batch_u32, 0u32, 0u32];
             (self.rt.cmd_bind_pipeline)(st.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
             (self.rt.cmd_bind_desc_sets)(
                 st.cmd_buf,
@@ -10834,14 +11086,17 @@ impl VulkanComputeBackend {
                 24,
                 pc.as_ptr().cast(),
             );
-            (self.rt.cmd_dispatch)(st.cmd_buf, out_rows as u32, groups_y, 1);
+            (self.rt.cmd_dispatch)(st.cmd_buf, out_rows_u32, groups_y, 1);
             ensure!(
                 (self.rt.end_cmd)(st.cmd_buf) == VK_SUCCESS,
                 "vkEndCommandBuffer failed"
             );
-            self.submit_and_wait_locked(&st)?;
-            let out_buf = st.out_buf.as_ref().expect("ensured out_buf");
-            self.invalidate_if_needed(out_buf);
+            self.submit_and_wait_locked(&mut st)?;
+            let out_buf = st
+                .out_buf
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing Vulkan scratch out_buf"))?;
+            self.invalidate_if_needed(out_buf)?;
             ptr::copy_nonoverlapping(
                 out_buf.mapped.cast::<u8>(),
                 out_batch.as_mut_ptr().cast::<u8>(),
@@ -10931,8 +11186,9 @@ impl VulkanComputeBackend {
                 *self.rt.pipelines.get(&kind).ok_or_else(|| {
                     anyhow::anyhow!("missing compiled Vulkan pipeline for {kind:?}")
                 })?;
-            let byte_len =
-                super::k_quants::row_byte_size(j.qtype, j.in_cols)?.saturating_mul(j.out_rows);
+            let byte_len = super::k_quants::row_byte_size(j.qtype, j.in_cols)?
+                .checked_mul(j.out_rows)
+                .ok_or_else(|| anyhow::anyhow!("matvec_quant_batch: weight byte_len overflow"))?;
             let (chunk_idx, w_off) = weights.resolve_chunk(j.qtype, j.byte_offset, byte_len)?;
             let x_elem_off = if let Some(&(_, _, off)) = unique_xs
                 .iter()
@@ -10940,43 +11196,91 @@ impl VulkanComputeBackend {
             {
                 off
             } else {
-                let off = u32::try_from(total_x_elems)?;
+                let off = u32::try_from(total_x_elems).map_err(|_| {
+                    anyhow::anyhow!("matvec_quant_batch: x_elem_off {total_x_elems} overflows u32")
+                })?;
+                total_x_elems = total_x_elems
+                    .checked_add(j.in_cols)
+                    .ok_or_else(|| anyhow::anyhow!("matvec_quant_batch: total_x_elems overflow"))?;
+                let _ = u32::try_from(total_x_elems).map_err(|_| {
+                    anyhow::anyhow!(
+                        "matvec_quant_batch: total_x_elems {total_x_elems} overflows u32"
+                    )
+                })?;
                 unique_xs.push((j.x.as_ptr(), j.x.len(), off));
-                total_x_elems += j.in_cols;
                 off
             };
-            let out_elem_off = u32::try_from(total_out_elems)?;
-            total_out_elems += j.out_rows;
+            let out_rows_u32 = u32::try_from(j.out_rows).map_err(|_| {
+                anyhow::anyhow!("matvec_quant_batch: out_rows {} overflows u32", j.out_rows)
+            })?;
+            let in_cols_u32 = u32::try_from(j.in_cols).map_err(|_| {
+                anyhow::anyhow!("matvec_quant_batch: in_cols {} overflows u32", j.in_cols)
+            })?;
+            validate_workgroup_dispatch_counts(
+                "matvec_quant_batch",
+                [out_rows_u32, 1, 1],
+                self.info.max_compute_workgroup_count,
+            )?;
+            let out_elem_off = u32::try_from(total_out_elems).map_err(|_| {
+                anyhow::anyhow!("matvec_quant_batch: out_elem_off {total_out_elems} overflows u32")
+            })?;
+            total_out_elems = total_out_elems
+                .checked_add(j.out_rows)
+                .ok_or_else(|| anyhow::anyhow!("matvec_quant_batch: total_out_elems overflow"))?;
+            let _ = u32::try_from(total_out_elems).map_err(|_| {
+                anyhow::anyhow!(
+                    "matvec_quant_batch: total_out_elems {total_out_elems} overflows u32"
+                )
+            })?;
             planned.push(PlannedJob {
                 pipe,
                 chunk_idx,
                 w_off,
-                out_rows: j.out_rows as u32,
-                in_cols: j.in_cols as u32,
+                out_rows: out_rows_u32,
+                in_cols: in_cols_u32,
                 x_elem_off,
                 out_elem_off,
             });
         }
 
-        let mut st = self.rt.dispatch.lock().unwrap_or_else(|p| p.into_inner());
-        let x_bytes = (total_x_elems * std::mem::size_of::<f32>()) as u64;
-        let out_bytes = (total_out_elems * std::mem::size_of::<f32>()) as u64;
+        let mut st = self.lock_healthy_dispatch()?;
+        let (_, x_bytes) = checked_vulkan_buffer_bytes(
+            total_x_elems,
+            std::mem::size_of::<f32>(),
+            "matvec_batch x",
+        )?;
+        let (_, out_bytes) = checked_vulkan_buffer_bytes(
+            total_out_elems,
+            std::mem::size_of::<f32>(),
+            "matvec_batch out",
+        )?;
         let x_grew = self.ensure_scratch_buf(&mut st.x_buf, x_bytes)?;
         let out_grew = self.ensure_scratch_buf(&mut st.out_buf, out_bytes)?;
         if x_grew || out_grew {
             st.desc_cache = [None; VULKAN_MAX_BATCH_SETS];
         }
-        let x_buf_h = st.x_buf.as_ref().expect("ensured x_buf").buffer;
-        let out_buf_h = st.out_buf.as_ref().expect("ensured out_buf").buffer;
+        let x_key = st
+            .x_buf
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing Vulkan scratch x_buf"))?
+            .desc_key();
+        let out_key = st
+            .out_buf
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing Vulkan scratch out_buf"))?
+            .desc_key();
 
         unsafe {
             {
-                let x_buf = st.x_buf.as_ref().expect("ensured x_buf");
+                let x_buf = st
+                    .x_buf
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("missing Vulkan scratch x_buf"))?;
                 let x_dst = x_buf.mapped.cast::<f32>();
                 for &(src_ptr, len, elem_off) in &unique_xs {
                     ptr::copy_nonoverlapping(src_ptr, x_dst.add(elem_off as usize), len);
                 }
-                self.flush_if_needed(x_buf);
+                self.flush_if_needed(x_buf)?;
             }
 
             // Deduplicate descriptor sets by weight chunk index (slot 0 cached on single-chunk flagships!).
@@ -10987,15 +11291,19 @@ impl VulkanComputeBackend {
                     let ds = self.ensure_desc_set_4(
                         &mut st,
                         ds_idx,
-                        weights.chunks[p.chunk_idx].buffer,
-                        x_buf_h,
-                        out_buf_h,
+                        weights.chunks[p.chunk_idx].desc_key(),
+                        x_key,
+                        out_key,
                     );
                     chunk_to_ds.push((p.chunk_idx, ds));
                 }
             }
 
-            let _ = (self.rt.reset_cmd)(st.cmd_buf, 0);
+            let reset_res = (self.rt.reset_cmd)(st.cmd_buf, 0);
+            ensure!(
+                reset_res == VK_SUCCESS,
+                "vkResetCommandBuffer failed (VkResult={reset_res})"
+            );
             let bi = VkCommandBufferBeginInfo {
                 sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                 pNext: ptr::null(),
@@ -11012,7 +11320,7 @@ impl VulkanComputeBackend {
                 let ds = chunk_to_ds
                     .iter()
                     .find(|&&(c, _)| c == p.chunk_idx)
-                    .expect("chunk descriptor set")
+                    .ok_or_else(|| anyhow::anyhow!("missing chunk descriptor set"))?
                     .1;
                 if p.pipe != last_pipe {
                     (self.rt.cmd_bind_pipeline)(st.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipe);
@@ -11053,9 +11361,12 @@ impl VulkanComputeBackend {
                 (self.rt.end_cmd)(st.cmd_buf) == VK_SUCCESS,
                 "vkEndCommandBuffer failed"
             );
-            self.submit_and_wait_locked(&st)?;
-            let out_buf = st.out_buf.as_ref().expect("ensured out_buf");
-            self.invalidate_if_needed(out_buf);
+            self.submit_and_wait_locked(&mut st)?;
+            let out_buf = st
+                .out_buf
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing Vulkan scratch out_buf"))?;
+            self.invalidate_if_needed(out_buf)?;
             let out_src = out_buf.mapped.cast::<f32>();
             for (j, p) in jobs.iter_mut().zip(planned.iter()) {
                 ptr::copy_nonoverlapping(
@@ -11112,22 +11423,54 @@ impl VulkanComputeBackend {
             out_elem_off: u32,
         }
 
+        let batch_u32 = u32::try_from(batch_size).map_err(|_| {
+            anyhow::anyhow!("matvec_quant_multi_token_batch: batch_size {batch_size} overflows u32")
+        })?;
         let use_t4 = batch_size >= 4;
         let groups_y = if use_t4 {
-            (batch_size as u32).div_ceil(4)
+            batch_u32.div_ceil(4)
         } else {
-            batch_size as u32
+            batch_u32
         };
         let mut planned = Vec::with_capacity(jobs.len());
         let mut total_out_elems = 0usize;
         for j in jobs.iter() {
             ensure!(
-                j.out_rows > 0
-                    && j.in_cols > 0
-                    && x_batch.len() == batch_size * j.in_cols
-                    && j.out_batch.len() == batch_size * j.out_rows,
+                j.out_rows > 0 && j.in_cols > 0,
+                "Vulkan multi-token batch dimensions must be > 0"
+            );
+            let expected_x_len = batch_size.checked_mul(j.in_cols).ok_or_else(|| {
+                anyhow::anyhow!("matvec_quant_multi_token_batch: batch_size * in_cols overflow")
+            })?;
+            let job_out_elems = batch_size.checked_mul(j.out_rows).ok_or_else(|| {
+                anyhow::anyhow!("matvec_quant_multi_token_batch: batch_size * out_rows overflow")
+            })?;
+            ensure!(
+                x_batch.len() == expected_x_len && j.out_batch.len() == job_out_elems,
                 "Vulkan multi-token batch dimension mismatch"
             );
+            let _ = u32::try_from(expected_x_len).map_err(|_| {
+                anyhow::anyhow!(
+                    "matvec_quant_multi_token_batch: x_batch len {expected_x_len} overflows u32"
+                )
+            })?;
+            let out_rows_u32 = u32::try_from(j.out_rows).map_err(|_| {
+                anyhow::anyhow!(
+                    "matvec_quant_multi_token_batch: out_rows {} overflows u32",
+                    j.out_rows
+                )
+            })?;
+            let in_cols_u32 = u32::try_from(j.in_cols).map_err(|_| {
+                anyhow::anyhow!(
+                    "matvec_quant_multi_token_batch: in_cols {} overflows u32",
+                    j.in_cols
+                )
+            })?;
+            validate_workgroup_dispatch_counts(
+                "matvec_quant_multi_token_batch",
+                [out_rows_u32, groups_y, 1],
+                self.info.max_compute_workgroup_count,
+            )?;
             self.ensure_qtype_allowed_on_device(j.qtype)?;
             let kind = if use_t4 {
                 VulkanKernelKind::matvec_t4_for_ggml(j.qtype)
@@ -11141,41 +11484,74 @@ impl VulkanComputeBackend {
                 *self.rt.pipelines.get(&kind).ok_or_else(|| {
                     anyhow::anyhow!("missing compiled Vulkan pipeline for {kind:?}")
                 })?;
-            let byte_len =
-                super::k_quants::row_byte_size(j.qtype, j.in_cols)?.saturating_mul(j.out_rows);
+            let byte_len = super::k_quants::row_byte_size(j.qtype, j.in_cols)?
+                .checked_mul(j.out_rows)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("matvec_quant_multi_token_batch: weight byte_len overflow")
+                })?;
             let (chunk_idx, w_off) = weights.resolve_chunk(j.qtype, j.byte_offset, byte_len)?;
-            let out_elem_off = u32::try_from(total_out_elems)?;
-            total_out_elems += batch_size * j.out_rows;
+            let out_elem_off = u32::try_from(total_out_elems).map_err(|_| {
+                anyhow::anyhow!(
+                    "matvec_quant_multi_token_batch: out_elem_off {total_out_elems} overflows u32"
+                )
+            })?;
+            total_out_elems = total_out_elems.checked_add(job_out_elems).ok_or_else(|| {
+                anyhow::anyhow!("matvec_quant_multi_token_batch: total_out_elems overflow")
+            })?;
+            let _ = u32::try_from(total_out_elems).map_err(|_| {
+                anyhow::anyhow!(
+                    "matvec_quant_multi_token_batch: total_out_elems {total_out_elems} overflows u32"
+                )
+            })?;
             planned.push(PlannedMt {
                 pipe,
                 chunk_idx,
                 w_off,
-                out_rows: j.out_rows as u32,
-                in_cols: j.in_cols as u32,
+                out_rows: out_rows_u32,
+                in_cols: in_cols_u32,
                 out_elem_off,
             });
         }
 
-        let mut st = self.rt.dispatch.lock().unwrap_or_else(|p| p.into_inner());
-        let x_bytes = std::mem::size_of_val(x_batch) as u64;
-        let out_bytes = (total_out_elems * std::mem::size_of::<f32>()) as u64;
+        let mut st = self.lock_healthy_dispatch()?;
+        let (_, x_bytes) = checked_vulkan_buffer_bytes(
+            x_batch.len(),
+            std::mem::size_of::<f32>(),
+            "matvec_multi x",
+        )?;
+        let (_, out_bytes) = checked_vulkan_buffer_bytes(
+            total_out_elems,
+            std::mem::size_of::<f32>(),
+            "matvec_multi out",
+        )?;
         let x_grew = self.ensure_scratch_buf(&mut st.x_buf, x_bytes)?;
         let out_grew = self.ensure_scratch_buf(&mut st.out_buf, out_bytes)?;
         if x_grew || out_grew {
             st.desc_cache = [None; VULKAN_MAX_BATCH_SETS];
         }
-        let x_buf_h = st.x_buf.as_ref().expect("ensured x_buf").buffer;
-        let out_buf_h = st.out_buf.as_ref().expect("ensured out_buf").buffer;
+        let x_key = st
+            .x_buf
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing Vulkan scratch x_buf"))?
+            .desc_key();
+        let out_key = st
+            .out_buf
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing Vulkan scratch out_buf"))?
+            .desc_key();
 
         unsafe {
             {
-                let x_buf = st.x_buf.as_ref().expect("ensured x_buf");
+                let x_buf = st
+                    .x_buf
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("missing Vulkan scratch x_buf"))?;
                 ptr::copy_nonoverlapping(
                     x_batch.as_ptr().cast::<u8>(),
                     x_buf.mapped.cast::<u8>(),
                     x_bytes as usize,
                 );
-                self.flush_if_needed(x_buf);
+                self.flush_if_needed(x_buf)?;
             }
 
             let mut chunk_to_ds: Vec<(usize, VkDescriptorSet)> = Vec::new();
@@ -11185,15 +11561,19 @@ impl VulkanComputeBackend {
                     let ds = self.ensure_desc_set_4(
                         &mut st,
                         ds_idx,
-                        weights.chunks[p.chunk_idx].buffer,
-                        x_buf_h,
-                        out_buf_h,
+                        weights.chunks[p.chunk_idx].desc_key(),
+                        x_key,
+                        out_key,
                     );
                     chunk_to_ds.push((p.chunk_idx, ds));
                 }
             }
 
-            let _ = (self.rt.reset_cmd)(st.cmd_buf, 0);
+            let reset_res = (self.rt.reset_cmd)(st.cmd_buf, 0);
+            ensure!(
+                reset_res == VK_SUCCESS,
+                "vkResetCommandBuffer failed (VkResult={reset_res})"
+            );
             let bi = VkCommandBufferBeginInfo {
                 sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                 pNext: ptr::null(),
@@ -11210,7 +11590,7 @@ impl VulkanComputeBackend {
                 let ds = chunk_to_ds
                     .iter()
                     .find(|&&(c, _)| c == p.chunk_idx)
-                    .expect("chunk descriptor set")
+                    .ok_or_else(|| anyhow::anyhow!("missing chunk descriptor set"))?
                     .1;
                 if p.pipe != last_pipe {
                     (self.rt.cmd_bind_pipeline)(st.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipe);
@@ -11233,7 +11613,7 @@ impl VulkanComputeBackend {
                     p.out_rows,
                     p.in_cols,
                     p.w_off,
-                    batch_size as u32,
+                    batch_u32,
                     0u32,
                     p.out_elem_off,
                 ];
@@ -11251,9 +11631,12 @@ impl VulkanComputeBackend {
                 (self.rt.end_cmd)(st.cmd_buf) == VK_SUCCESS,
                 "vkEndCommandBuffer failed"
             );
-            self.submit_and_wait_locked(&st)?;
-            let out_buf = st.out_buf.as_ref().expect("ensured out_buf");
-            self.invalidate_if_needed(out_buf);
+            self.submit_and_wait_locked(&mut st)?;
+            let out_buf = st
+                .out_buf
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing Vulkan scratch out_buf"))?;
+            self.invalidate_if_needed(out_buf)?;
             let out_src = out_buf.mapped.cast::<f32>();
             for (j, p) in jobs.iter_mut().zip(planned.iter()) {
                 ptr::copy_nonoverlapping(
@@ -11309,20 +11692,65 @@ impl VulkanComputeBackend {
             batch_size > 0
                 && n_ff > 0
                 && n_embd > 0
+                && d_rows > 0
                 && u_rows == n_ff
                 && u_cols == n_embd
-                && d_cols == n_ff
-                && x_batch.len() == batch_size * n_embd
-                && out_batch.len() == batch_size * d_rows,
+                && d_cols == n_ff,
             "Vulkan fused_swiglu_ffn dimension mismatch"
         );
+        let expected_x_elems = batch_size.checked_mul(n_embd).ok_or_else(|| {
+            anyhow::anyhow!("fused_swiglu_ffn: batch_size * n_embd overflows usize")
+        })?;
+        let expected_out_elems = batch_size.checked_mul(d_rows).ok_or_else(|| {
+            anyhow::anyhow!("fused_swiglu_ffn: batch_size * d_rows overflows usize")
+        })?;
+        ensure!(
+            x_batch.len() == expected_x_elems && out_batch.len() == expected_out_elems,
+            "Vulkan fused_swiglu_ffn dimension mismatch"
+        );
+        let _ = u32::try_from(expected_x_elems).map_err(|_| {
+            anyhow::anyhow!("fused_swiglu_ffn: x_batch len {expected_x_elems} overflows u32")
+        })?;
+        let _ = u32::try_from(expected_out_elems).map_err(|_| {
+            anyhow::anyhow!("fused_swiglu_ffn: out_batch len {expected_out_elems} overflows u32")
+        })?;
 
+        let batch_u32 = u32::try_from(batch_size).map_err(|_| {
+            anyhow::anyhow!("fused_swiglu_ffn: batch_size {batch_size} overflows u32")
+        })?;
+        let n_ff_u32 = u32::try_from(n_ff)
+            .map_err(|_| anyhow::anyhow!("fused_swiglu_ffn: n_ff {n_ff} overflows u32"))?;
+        let n_embd_u32 = u32::try_from(n_embd)
+            .map_err(|_| anyhow::anyhow!("fused_swiglu_ffn: n_embd {n_embd} overflows u32"))?;
+        let d_rows_u32 = u32::try_from(d_rows)
+            .map_err(|_| anyhow::anyhow!("fused_swiglu_ffn: d_rows {d_rows} overflows u32"))?;
+        let ff_elems = batch_size.checked_mul(n_ff).ok_or_else(|| {
+            anyhow::anyhow!("fused_swiglu_ffn: batch_size * n_ff overflows usize")
+        })?;
+        let ff_elems_u32 = u32::try_from(ff_elems)
+            .map_err(|_| anyhow::anyhow!("fused_swiglu_ffn: ff_elems {ff_elems} overflows u32"))?;
+        let silu_groups = ff_elems_u32.div_ceil(spirv::LOCAL_SIZE_X);
         let use_t4 = batch_size >= 4;
         let groups_y = if use_t4 {
-            (batch_size as u32).div_ceil(4)
+            batch_u32.div_ceil(4)
         } else {
-            batch_size as u32
+            batch_u32
         };
+        validate_workgroup_dispatch_counts(
+            "fused_swiglu_ffn(gate_up)",
+            [n_ff_u32, groups_y, 1],
+            self.info.max_compute_workgroup_count,
+        )?;
+        validate_workgroup_dispatch_counts(
+            "fused_swiglu_ffn(silu_mul)",
+            [silu_groups, 1, 1],
+            self.info.max_compute_workgroup_count,
+        )?;
+        validate_workgroup_dispatch_counts(
+            "fused_swiglu_ffn(down)",
+            [d_rows_u32, groups_y, 1],
+            self.info.max_compute_workgroup_count,
+        )?;
         let pick_kind = |qt: GgmlType| {
             if use_t4 {
                 VulkanKernelKind::matvec_t4_for_ggml(qt)
@@ -11340,27 +11768,51 @@ impl VulkanComputeBackend {
         let d_kind = pick_kind(d_qtype)
             .ok_or_else(|| anyhow::anyhow!("unsupported Vulkan down qtype {}", d_qtype.name()))?;
 
-        let g_pipe = *self.rt.pipelines.get(&g_kind).expect("gate pipeline");
-        let u_pipe = *self.rt.pipelines.get(&u_kind).expect("up pipeline");
+        let g_pipe = *self.rt.pipelines.get(&g_kind).ok_or_else(|| {
+            anyhow::anyhow!("missing compiled Vulkan gate pipeline for {g_kind:?}")
+        })?;
+        let u_pipe =
+            *self.rt.pipelines.get(&u_kind).ok_or_else(|| {
+                anyhow::anyhow!("missing compiled Vulkan up pipeline for {u_kind:?}")
+            })?;
         let silu_pipe = *self
             .rt
             .pipelines
             .get(&VulkanKernelKind::SiluMulF32)
-            .expect("silu pipeline");
-        let d_pipe = *self.rt.pipelines.get(&d_kind).expect("down pipeline");
+            .ok_or_else(|| anyhow::anyhow!("missing compiled Vulkan SiluMulF32 pipeline"))?;
+        let d_pipe = *self.rt.pipelines.get(&d_kind).ok_or_else(|| {
+            anyhow::anyhow!("missing compiled Vulkan down pipeline for {d_kind:?}")
+        })?;
 
-        let g_bytes = super::k_quants::row_byte_size(g_qtype, n_embd)?.saturating_mul(n_ff);
-        let u_bytes = super::k_quants::row_byte_size(u_qtype, n_embd)?.saturating_mul(n_ff);
-        let d_bytes = super::k_quants::row_byte_size(d_qtype, n_ff)?.saturating_mul(d_rows);
+        let g_bytes = super::k_quants::row_byte_size(g_qtype, n_embd)?
+            .checked_mul(n_ff)
+            .ok_or_else(|| anyhow::anyhow!("fused_swiglu_ffn: gate byte_len overflow"))?;
+        let u_bytes = super::k_quants::row_byte_size(u_qtype, n_embd)?
+            .checked_mul(n_ff)
+            .ok_or_else(|| anyhow::anyhow!("fused_swiglu_ffn: up byte_len overflow"))?;
+        let d_bytes = super::k_quants::row_byte_size(d_qtype, n_ff)?
+            .checked_mul(d_rows)
+            .ok_or_else(|| anyhow::anyhow!("fused_swiglu_ffn: down byte_len overflow"))?;
         let (g_chunk, g_woff) = weights.resolve_chunk(g_qtype, g_off, g_bytes)?;
         let (u_chunk, u_woff) = weights.resolve_chunk(u_qtype, u_off, u_bytes)?;
         let (d_chunk, d_woff) = weights.resolve_chunk(d_qtype, d_off, d_bytes)?;
 
-        let mut st = self.rt.dispatch.lock().unwrap_or_else(|p| p.into_inner());
-        let x_bytes = std::mem::size_of_val(x_batch) as u64;
-        let ff_elems = batch_size * n_ff;
-        let ff_bytes = (ff_elems * std::mem::size_of::<f32>()) as u64;
-        let out_bytes = std::mem::size_of_val(out_batch) as u64;
+        let mut st = self.lock_healthy_dispatch()?;
+        let (_, x_bytes) = checked_vulkan_buffer_bytes(
+            expected_x_elems,
+            std::mem::size_of::<f32>(),
+            "fused_swiglu_ffn x",
+        )?;
+        let (_, ff_bytes) = checked_vulkan_buffer_bytes(
+            ff_elems,
+            std::mem::size_of::<f32>(),
+            "fused_swiglu_ffn ff",
+        )?;
+        let (_, out_bytes) = checked_vulkan_buffer_bytes(
+            expected_out_elems,
+            std::mem::size_of::<f32>(),
+            "fused_swiglu_ffn out",
+        )?;
 
         let grew = self.ensure_scratch_buf(&mut st.x_buf, x_bytes)?
             | self.ensure_scratch_buf(&mut st.gate_buf, ff_bytes)?
@@ -11371,48 +11823,75 @@ impl VulkanComputeBackend {
             st.desc_cache = [None; VULKAN_MAX_BATCH_SETS];
         }
 
-        let x_buf_h = st.x_buf.as_ref().expect("x_buf").buffer;
-        let gate_buf_h = st.gate_buf.as_ref().expect("gate_buf").buffer;
-        let up_buf_h = st.up_buf.as_ref().expect("up_buf").buffer;
-        let act_buf_h = st.act_buf.as_ref().expect("act_buf").buffer;
-        let out_buf_h = st.out_buf.as_ref().expect("out_buf").buffer;
+        let x_key = st
+            .x_buf
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing Vulkan scratch x_buf"))?
+            .desc_key();
+        let gate_key = st
+            .gate_buf
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing Vulkan scratch gate_buf"))?
+            .desc_key();
+        let up_key = st
+            .up_buf
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing Vulkan scratch up_buf"))?
+            .desc_key();
+        let act_key = st
+            .act_buf
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing Vulkan scratch act_buf"))?
+            .desc_key();
+        let out_key = st
+            .out_buf
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing Vulkan scratch out_buf"))?
+            .desc_key();
 
         unsafe {
             {
-                let x_buf = st.x_buf.as_ref().expect("x_buf");
+                let x_buf = st
+                    .x_buf
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("missing Vulkan scratch x_buf"))?;
                 ptr::copy_nonoverlapping(
                     x_batch.as_ptr().cast::<u8>(),
                     x_buf.mapped.cast::<u8>(),
                     x_bytes as usize,
                 );
-                self.flush_if_needed(x_buf);
+                self.flush_if_needed(x_buf)?;
             }
 
             // Dedicated non-colliding descriptor slots 4..8 so FFN never evicts matvec slot 0!
             let ds_gate = self.ensure_desc_set_4(
                 &mut st,
                 4,
-                weights.chunks[g_chunk].buffer,
-                x_buf_h,
-                gate_buf_h,
+                weights.chunks[g_chunk].desc_key(),
+                x_key,
+                gate_key,
             );
             let ds_up = self.ensure_desc_set_4(
                 &mut st,
                 5,
-                weights.chunks[u_chunk].buffer,
-                x_buf_h,
-                up_buf_h,
+                weights.chunks[u_chunk].desc_key(),
+                x_key,
+                up_key,
             );
-            let ds_silu = self.ensure_desc_set_4(&mut st, 6, gate_buf_h, up_buf_h, act_buf_h);
+            let ds_silu = self.ensure_desc_set_4(&mut st, 6, gate_key, up_key, act_key);
             let ds_down = self.ensure_desc_set_4(
                 &mut st,
                 7,
-                weights.chunks[d_chunk].buffer,
-                act_buf_h,
-                out_buf_h,
+                weights.chunks[d_chunk].desc_key(),
+                act_key,
+                out_key,
             );
 
-            let _ = (self.rt.reset_cmd)(st.cmd_buf, 0);
+            let reset_res = (self.rt.reset_cmd)(st.cmd_buf, 0);
+            ensure!(
+                reset_res == VK_SUCCESS,
+                "vkResetCommandBuffer failed (VkResult={reset_res})"
+            );
             let bi = VkCommandBufferBeginInfo {
                 sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                 pNext: ptr::null(),
@@ -11425,14 +11904,7 @@ impl VulkanComputeBackend {
             );
 
             // 1. gate = W_gate @ x (concurrent with up)
-            let pc_gate = [
-                n_ff as u32,
-                n_embd as u32,
-                g_woff,
-                batch_size as u32,
-                0u32,
-                0u32,
-            ];
+            let pc_gate = [n_ff_u32, n_embd_u32, g_woff, batch_u32, 0u32, 0u32];
             (self.rt.cmd_bind_pipeline)(st.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipe);
             (self.rt.cmd_bind_desc_sets)(
                 st.cmd_buf,
@@ -11452,17 +11924,10 @@ impl VulkanComputeBackend {
                 24,
                 pc_gate.as_ptr().cast(),
             );
-            (self.rt.cmd_dispatch)(st.cmd_buf, n_ff as u32, groups_y, 1);
+            (self.rt.cmd_dispatch)(st.cmd_buf, n_ff_u32, groups_y, 1);
 
             // 2. up = W_up @ x (concurrent with gate)
-            let pc_up = [
-                n_ff as u32,
-                n_embd as u32,
-                u_woff,
-                batch_size as u32,
-                0u32,
-                0u32,
-            ];
+            let pc_up = [n_ff_u32, n_embd_u32, u_woff, batch_u32, 0u32, 0u32];
             if u_pipe != g_pipe {
                 (self.rt.cmd_bind_pipeline)(st.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, u_pipe);
             }
@@ -11484,7 +11949,7 @@ impl VulkanComputeBackend {
                 24,
                 pc_up.as_ptr().cast(),
             );
-            (self.rt.cmd_dispatch)(st.cmd_buf, n_ff as u32, groups_y, 1);
+            (self.rt.cmd_dispatch)(st.cmd_buf, n_ff_u32, groups_y, 1);
 
             // Barrier: gate + up writes -> silu_mul reads
             let barrier = VkMemoryBarrier {
@@ -11507,7 +11972,7 @@ impl VulkanComputeBackend {
             );
 
             // 3. act = silu(gate) * up
-            let pc_silu = [ff_elems as u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+            let pc_silu = [ff_elems_u32, 0u32, 0u32, 0u32, 0u32, 0u32];
             (self.rt.cmd_bind_pipeline)(st.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, silu_pipe);
             (self.rt.cmd_bind_desc_sets)(
                 st.cmd_buf,
@@ -11527,7 +11992,6 @@ impl VulkanComputeBackend {
                 24,
                 pc_silu.as_ptr().cast(),
             );
-            let silu_groups = (ff_elems as u32).div_ceil(spirv::LOCAL_SIZE_X);
             (self.rt.cmd_dispatch)(st.cmd_buf, silu_groups, 1, 1);
 
             // Barrier: silu_mul writes -> down reads
@@ -11545,14 +12009,7 @@ impl VulkanComputeBackend {
             );
 
             // 4. out = W_down @ act
-            let pc_down = [
-                d_rows as u32,
-                n_ff as u32,
-                d_woff,
-                batch_size as u32,
-                0u32,
-                0u32,
-            ];
+            let pc_down = [d_rows_u32, n_ff_u32, d_woff, batch_u32, 0u32, 0u32];
             (self.rt.cmd_bind_pipeline)(st.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, d_pipe);
             (self.rt.cmd_bind_desc_sets)(
                 st.cmd_buf,
@@ -11572,15 +12029,18 @@ impl VulkanComputeBackend {
                 24,
                 pc_down.as_ptr().cast(),
             );
-            (self.rt.cmd_dispatch)(st.cmd_buf, d_rows as u32, groups_y, 1);
+            (self.rt.cmd_dispatch)(st.cmd_buf, d_rows_u32, groups_y, 1);
 
             ensure!(
                 (self.rt.end_cmd)(st.cmd_buf) == VK_SUCCESS,
                 "vkEndCommandBuffer failed"
             );
-            self.submit_and_wait_locked(&st)?;
-            let out_buf = st.out_buf.as_ref().expect("out_buf");
-            self.invalidate_if_needed(out_buf);
+            self.submit_and_wait_locked(&mut st)?;
+            let out_buf = st
+                .out_buf
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing Vulkan scratch out_buf"))?;
+            self.invalidate_if_needed(out_buf)?;
             ptr::copy_nonoverlapping(
                 out_buf.mapped.cast::<u8>(),
                 out_batch.as_mut_ptr().cast::<u8>(),
@@ -11741,10 +12201,11 @@ impl VulkanComputeBackend {
         use std::ptr;
         use vk_ffi::*;
 
-        ensure!(
-            groups_x > 0,
-            "Vulkan compute dispatch requires groups_x > 0"
-        );
+        validate_workgroup_dispatch_counts(
+            "dispatch_3buf_f32_out",
+            [groups_x, groups_y, 1],
+            self.info.max_compute_workgroup_count,
+        )?;
         let out_byte_len = out
             .len()
             .checked_mul(std::mem::size_of::<f32>())
@@ -11770,14 +12231,8 @@ impl VulkanComputeBackend {
 
         // Serialize the entire Vulkan buffer bind, descriptor update, command
         // buffer reset/record, queue submit, fence wait, readback, and buffer
-        // teardown under a single mutex; fail closed if a prior panic poisoned it.
-        let mut state = self.rt.dispatch.lock().map_err(|_| {
-            anyhow::anyhow!("Vulkan dispatch state mutex poisoned after prior panic")
-        })?;
-        ensure!(
-            !state.faulted,
-            "Vulkan dispatch queue is faulted after an unrecoverable device error"
-        );
+        // teardown under a single mutex; fail closed if poisoned or faulted.
+        let mut state = self.lock_healthy_dispatch()?;
 
         let pipe = *self
             .rt
@@ -11807,8 +12262,8 @@ impl VulkanComputeBackend {
             unsafe {
                 ptr::copy_nonoverlapping(b0_bytes.as_ptr(), b0.mapped.cast::<u8>(), b0_bytes.len());
                 ptr::copy_nonoverlapping(b1_bytes.as_ptr(), b1.mapped.cast::<u8>(), b1_bytes.len());
-                self.flush_if_needed(&b0);
-                self.flush_if_needed(&b1);
+                self.flush_if_needed(&b0)?;
+                self.flush_if_needed(&b1)?;
 
                 state.desc_cache[8] = None;
                 let ds = state.desc_sets[8];
@@ -11873,12 +12328,14 @@ impl VulkanComputeBackend {
                     "vkQueueSubmit failed"
                 );
                 submitted = true;
-                ensure!(
-                    (self.rt.wait_fences)(self.rt.device, 1, &state.fence, 1, 10_000_000_000)
-                        == VK_SUCCESS,
-                    "vkWaitForFences timed out or failed"
-                );
-                self.invalidate_if_needed(&b2);
+                let wait_res =
+                    (self.rt.wait_fences)(self.rt.device, 1, &state.fence, 1, 10_000_000_000);
+                if wait_res != VK_SUCCESS {
+                    let _ = (self.rt.device_wait_idle)(self.rt.device);
+                    state.faulted = true;
+                    bail!("vkWaitForFences timed out or failed (VkResult={wait_res})");
+                }
+                self.invalidate_if_needed(&b2)?;
                 ptr::copy_nonoverlapping(
                     b2.mapped.cast::<u8>(),
                     out.as_mut_ptr().cast::<u8>(),
@@ -11889,8 +12346,11 @@ impl VulkanComputeBackend {
         })();
 
         if run_res.is_err() && submitted {
-            // Never destroy/free buffers while an uncompleted queue submission may
-            // still be reading/writing them (`VUID-vkDestroyBuffer-buffer-00922`).
+            if state.faulted {
+                // Never destroy/free buffers while an uncompleted or timed-out queue submission
+                // may still be reading/writing them (`VUID-vkDestroyBuffer-buffer-00922`).
+                return run_res;
+            }
             let idle_res = unsafe { (self.rt.device_wait_idle)(self.rt.device) };
             if idle_res != VK_SUCCESS {
                 state.faulted = true;
@@ -11903,6 +12363,20 @@ impl VulkanComputeBackend {
         run_res
     }
 
+    /// Acquire the serialized Vulkan dispatch state mutex, failing closed if a prior panic
+    /// poisoned the mutex or an earlier submission faulted/timed out on `vkWaitForFences`.
+    #[cfg(any(unix, windows))]
+    fn lock_healthy_dispatch(&self) -> Result<std::sync::MutexGuard<'_, VulkanDispatchState>> {
+        let st = self.rt.dispatch.lock().map_err(|_| {
+            anyhow::anyhow!("Vulkan dispatch state mutex poisoned after prior panic")
+        })?;
+        ensure!(
+            !st.faulted,
+            "Vulkan dispatch queue is faulted after an unrecoverable device error"
+        );
+        Ok(st)
+    }
+
     /// Ensure a persistent scratch storage buffer has at least `needed_bytes`, returning `true`
     /// if the underlying `VkBuffer` was freshly allocated or grown (caller invalidates `desc_cache`).
     #[cfg(any(unix, windows))]
@@ -11911,14 +12385,29 @@ impl VulkanComputeBackend {
         slot: &mut Option<VulkanStorageBuffer>,
         needed_bytes: u64,
     ) -> Result<bool> {
-        let min_bytes = (needed_bytes.max(256) + 255) & !255;
+        let min_bytes = needed_bytes
+            .max(256)
+            .checked_add(255)
+            .ok_or_else(|| anyhow::anyhow!("Vulkan scratch buffer size overflows u64"))?
+            & !255;
+        let max_range = u64::from(self.info.max_storage_buffer_range);
+        if max_range > 0 {
+            ensure!(
+                min_bytes <= max_range,
+                "Vulkan scratch buffer ({min_bytes} B) exceeds device maxStorageBufferRange ({max_range} B)"
+            );
+        }
         if let Some(existing) = slot.as_ref() {
             if existing.size_bytes >= min_bytes {
                 return Ok(false);
             }
         }
-        // Grow with 1.5x headroom to avoid repeated reallocations across prompt sizes.
-        let alloc_target = min_bytes.max(min_bytes.saturating_add(min_bytes / 2));
+        // Grow with 1.5x headroom to avoid repeated reallocations across prompt sizes,
+        // clamped to `maxStorageBufferRange` so valid near-limit requests never fail speculatively.
+        let mut alloc_target = min_bytes.max(min_bytes.saturating_add(min_bytes / 2));
+        if max_range > 0 {
+            alloc_target = alloc_target.min(max_range & !3).max(min_bytes);
+        }
         let fresh = self.alloc_host_buffer(alloc_target)?;
         if let Some(old) = slot.replace(fresh) {
             self.free_host_buffer(old);
@@ -11927,20 +12416,21 @@ impl VulkanComputeBackend {
     }
 
     /// Bind `(b0, b1, b2, iq3s_grid_buf)` to descriptor set slot `ds_idx`, skipping the
-    /// `vkUpdateDescriptorSets` driver call whenever the slot already holds the exact same buffers.
+    /// `vkUpdateDescriptorSets` driver call whenever the slot already holds the exact same
+    /// `(VkBuffer, gen_id)` allocations.
     #[cfg(any(unix, windows))]
     unsafe fn ensure_desc_set_4(
         &self,
         st: &mut VulkanDispatchState,
         ds_idx: usize,
-        b0: vk_ffi::VkBuffer,
-        b1: vk_ffi::VkBuffer,
-        b2: vk_ffi::VkBuffer,
+        b0: VulkanDescBufKey,
+        b1: VulkanDescBufKey,
+        b2: VulkanDescBufKey,
     ) -> vk_ffi::VkDescriptorSet {
         let ds = st.desc_sets[ds_idx];
         let key = Some((b0, b1, b2));
         if st.desc_cache[ds_idx] != key {
-            self.update_desc_set_4(ds, b0, b1, b2);
+            self.update_desc_set_4(ds, b0.0, b1.0, b2.0);
             st.desc_cache[ds_idx] = key;
         }
         ds
@@ -11996,11 +12486,15 @@ impl VulkanComputeBackend {
     }
 
     #[cfg(any(unix, windows))]
-    unsafe fn submit_and_wait_locked(&self, st: &VulkanDispatchState) -> Result<()> {
+    unsafe fn submit_and_wait_locked(&self, st: &mut VulkanDispatchState) -> Result<()> {
         use std::ptr;
         use vk_ffi::*;
 
-        let _ = (self.rt.reset_fences)(self.rt.device, 1, &st.fence);
+        let reset_res = (self.rt.reset_fences)(self.rt.device, 1, &st.fence);
+        ensure!(
+            reset_res == VK_SUCCESS,
+            "vkResetFences failed (VkResult={reset_res})"
+        );
         let submit = VkSubmitInfo {
             sType: VK_STRUCTURE_TYPE_SUBMIT_INFO,
             pNext: ptr::null(),
@@ -12012,14 +12506,17 @@ impl VulkanComputeBackend {
             signalSemaphoreCount: 0,
             pSignalSemaphores: ptr::null(),
         };
+        let submit_res = (self.rt.queue_submit)(st.queue, 1, &submit, st.fence);
         ensure!(
-            (self.rt.queue_submit)(st.queue, 1, &submit, st.fence) == VK_SUCCESS,
-            "vkQueueSubmit failed"
+            submit_res == VK_SUCCESS,
+            "vkQueueSubmit failed (VkResult={submit_res})"
         );
-        ensure!(
-            (self.rt.wait_fences)(self.rt.device, 1, &st.fence, 1, 10_000_000_000) == VK_SUCCESS,
-            "vkWaitForFences timed out or failed"
-        );
+        let wait_res = (self.rt.wait_fences)(self.rt.device, 1, &st.fence, 1, 10_000_000_000);
+        if wait_res != VK_SUCCESS {
+            let _ = (self.rt.device_wait_idle)(self.rt.device);
+            st.faulted = true;
+            bail!("vkWaitForFences timed out or failed (VkResult={wait_res})");
+        }
         Ok(())
     }
 
@@ -12044,7 +12541,7 @@ impl VulkanComputeBackend {
     }
 
     #[cfg(any(unix, windows))]
-    unsafe fn flush_if_needed(&self, buf: &VulkanStorageBuffer) {
+    unsafe fn flush_if_needed(&self, buf: &VulkanStorageBuffer) -> Result<()> {
         if !buf.coherent {
             let range = vk_ffi::VkMappedMemoryRange {
                 sType: vk_ffi::VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
@@ -12053,12 +12550,17 @@ impl VulkanComputeBackend {
                 offset: 0,
                 size: vk_ffi::VK_WHOLE_SIZE,
             };
-            let _ = (self.rt.flush_mem)(self.rt.device, 1, &range);
+            let res = (self.rt.flush_mem)(self.rt.device, 1, &range);
+            ensure!(
+                res == vk_ffi::VK_SUCCESS,
+                "vkFlushMappedMemoryRanges failed (VkResult={res})"
+            );
         }
+        Ok(())
     }
 
     #[cfg(any(unix, windows))]
-    unsafe fn invalidate_if_needed(&self, buf: &VulkanStorageBuffer) {
+    unsafe fn invalidate_if_needed(&self, buf: &VulkanStorageBuffer) -> Result<()> {
         if !buf.coherent {
             let range = vk_ffi::VkMappedMemoryRange {
                 sType: vk_ffi::VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
@@ -12067,8 +12569,13 @@ impl VulkanComputeBackend {
                 offset: 0,
                 size: vk_ffi::VK_WHOLE_SIZE,
             };
-            let _ = (self.rt.invalidate_mem)(self.rt.device, 1, &range);
+            let res = (self.rt.invalidate_mem)(self.rt.device, 1, &range);
+            ensure!(
+                res == vk_ffi::VK_SUCCESS,
+                "vkInvalidateMappedMemoryRanges failed (VkResult={res})"
+            );
         }
+        Ok(())
     }
 
     #[cfg(any(unix, windows))]
@@ -12081,14 +12588,20 @@ impl VulkanComputeBackend {
     }
 
     /// Allocate a persistent host-visible/UMA GPU storage buffer holding `len` `f32` elements
-    /// (zero-initialized). Drop order invariant: must be dropped before this backend.
+    /// (zero-initialized). Rejects zero-sized allocations (`len == 0`) and arithmetic overflows.
+    /// Drop order invariant: must be dropped before this backend.
     #[cfg(any(unix, windows))]
     pub fn alloc_buffer_f32(&self, len: usize) -> Result<VulkanBuffer> {
-        let byte_len = len.max(1) * std::mem::size_of::<f32>();
-        let raw = self.alloc_host_buffer(byte_len as u64)?;
-        unsafe {
+        let (byte_len, byte_len_u64) =
+            checked_vulkan_buffer_bytes(len, std::mem::size_of::<f32>(), "alloc_buffer_f32")?;
+        let raw = self.alloc_host_buffer(byte_len_u64)?;
+        let flush_res = unsafe {
             std::ptr::write_bytes(raw.mapped.cast::<u8>(), 0, byte_len);
-            self.flush_if_needed(&raw);
+            self.flush_if_needed(&raw)
+        };
+        if let Err(err) = flush_res {
+            self.free_host_buffer(raw);
+            return Err(err);
         }
         Ok(VulkanBuffer {
             raw,
@@ -12103,14 +12616,20 @@ impl VulkanComputeBackend {
     }
 
     /// Allocate a persistent host-visible/UMA GPU storage buffer holding `len` `u32` elements
-    /// (zero-initialized). Drop order invariant: must be dropped before this backend.
+    /// (zero-initialized). Rejects zero-sized allocations (`len == 0`) and arithmetic overflows.
+    /// Drop order invariant: must be dropped before this backend.
     #[cfg(any(unix, windows))]
     pub fn alloc_buffer_u32(&self, len: usize) -> Result<VulkanBuffer> {
-        let byte_len = len.max(1) * std::mem::size_of::<u32>();
-        let raw = self.alloc_host_buffer(byte_len as u64)?;
-        unsafe {
+        let (byte_len, byte_len_u64) =
+            checked_vulkan_buffer_bytes(len, std::mem::size_of::<u32>(), "alloc_buffer_u32")?;
+        let raw = self.alloc_host_buffer(byte_len_u64)?;
+        let flush_res = unsafe {
             std::ptr::write_bytes(raw.mapped.cast::<u8>(), 0, byte_len);
-            self.flush_if_needed(&raw);
+            self.flush_if_needed(&raw)
+        };
+        if let Err(err) = flush_res {
+            self.free_host_buffer(raw);
+            return Err(err);
         }
         Ok(VulkanBuffer {
             raw,
@@ -12205,9 +12724,61 @@ impl VulkanComputeBackend {
         if ops.is_empty() {
             return Ok(());
         }
-        let st = self.rt.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+        for op in ops {
+            match *op {
+                VulkanSingleCbOp::Barrier => {}
+                VulkanSingleCbOp::CopyBuffer {
+                    src,
+                    dst,
+                    src_offset,
+                    dst_offset,
+                    size,
+                } => {
+                    ensure!(
+                        size > 0,
+                        "execute_single_cb CopyBuffer requires non-zero size"
+                    );
+                    ensure!(
+                        src != 0 && dst != 0,
+                        "execute_single_cb CopyBuffer requires non-null src and dst VkBuffer handles"
+                    );
+                    ensure!(
+                        src_offset.checked_add(size).is_some()
+                            && dst_offset.checked_add(size).is_some(),
+                        "execute_single_cb CopyBuffer offset + size overflows u64"
+                    );
+                }
+                VulkanSingleCbOp::Dispatch {
+                    kind,
+                    desc_set,
+                    groups_x,
+                    groups_y,
+                    groups_z,
+                    ..
+                } => {
+                    ensure!(
+                        desc_set != 0,
+                        "execute_single_cb Dispatch requires non-null VkDescriptorSet"
+                    );
+                    ensure!(
+                        self.rt.pipelines.contains_key(&kind),
+                        "missing Vulkan Single-CB pipeline for {kind:?}"
+                    );
+                    validate_workgroup_dispatch_counts(
+                        "execute_single_cb",
+                        [groups_x, groups_y, groups_z],
+                        self.info.max_compute_workgroup_count,
+                    )?;
+                }
+            }
+        }
+        let mut st = self.lock_healthy_dispatch()?;
         unsafe {
-            let _ = (self.rt.reset_cmd)(st.cmd_buf, 0);
+            let reset_res = (self.rt.reset_cmd)(st.cmd_buf, 0);
+            ensure!(
+                reset_res == VK_SUCCESS,
+                "vkResetCommandBuffer (Single-CB) failed (VkResult={reset_res})"
+            );
             let bi = VkCommandBufferBeginInfo {
                 sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                 pNext: ptr::null(),
@@ -12341,7 +12912,7 @@ impl VulkanComputeBackend {
                 (self.rt.end_cmd)(st.cmd_buf) == VK_SUCCESS,
                 "vkEndCommandBuffer (Single-CB) failed"
             );
-            self.submit_and_wait_locked(&st)?;
+            self.submit_and_wait_locked(&mut st)?;
         }
         Ok(())
     }
@@ -12475,6 +13046,41 @@ impl VulkanComputeBackend {
 }
 
 #[cfg(any(unix, windows))]
+fn checked_vulkan_buffer_bytes(
+    elem_count: usize,
+    elem_size: usize,
+    label: &str,
+) -> Result<(usize, u64)> {
+    ensure!(
+        elem_count > 0 && elem_size > 0,
+        "{label}: zero-sized Vulkan buffer allocation is not permitted (elem_count={elem_count}, elem_size={elem_size})"
+    );
+    let byte_len = elem_count.checked_mul(elem_size).ok_or_else(|| {
+        anyhow::anyhow!("{label}: Vulkan buffer byte size overflow ({elem_count} * {elem_size})")
+    })?;
+    let byte_len_u64 = u64::try_from(byte_len).map_err(|_| {
+        anyhow::anyhow!("{label}: Vulkan buffer byte size ({byte_len}) overflows u64")
+    })?;
+    Ok((byte_len, byte_len_u64))
+}
+
+#[cfg(any(unix, windows))]
+fn select_compute_queue_family(qfs: &[vk_ffi::VkQueueFamilyProperties]) -> Result<u32> {
+    ensure!(
+        !qfs.is_empty(),
+        "Vulkan physical device reported 0 queue families"
+    );
+    let idx = qfs
+        .iter()
+        .position(|q| q.queueCount > 0 && (q.queueFlags & vk_ffi::VK_QUEUE_COMPUTE_BIT) != 0)
+        .ok_or_else(|| {
+            anyhow::anyhow!("Vulkan physical device has no compute-capable queue family")
+        })?;
+    u32::try_from(idx)
+        .map_err(|_| anyhow::anyhow!("Vulkan compute queue family index {idx} overflows u32"))
+}
+
+#[cfg(any(unix, windows))]
 fn slice_as_bytes<T>(slice: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice)) }
 }
@@ -12569,9 +13175,8 @@ unsafe fn inspect_physical_device(
     }
     let mut qfs = vec![std::mem::zeroed::<VkQueueFamilyProperties>(); qf_count as usize];
     get_qf_props(phys, &mut qf_count, qfs.as_mut_ptr());
-    let compute_qf = qfs
-        .iter()
-        .position(|q| q.queueCount > 0 && (q.queueFlags & VK_QUEUE_COMPUTE_BIT) != 0)?;
+    qfs.truncate(qf_count as usize);
+    let compute_qf = select_compute_queue_family(&qfs).ok()?;
 
     let mut mem_props = std::mem::zeroed::<VkPhysicalDeviceMemoryProperties>();
     get_mem_props(phys, &mut mem_props);
@@ -12627,8 +13232,9 @@ unsafe fn inspect_physical_device(
         supports_subgroup_arithmetic,
         max_storage_buffer_range: props.limits.maxStorageBufferRange,
         max_compute_workgroup_invocations: props.limits.maxComputeWorkGroupInvocations,
+        max_compute_workgroup_count: props.limits.maxComputeWorkGroupCount,
         max_compute_shared_memory_size: props.limits.maxComputeSharedMemorySize,
-        compute_queue_family: compute_qf as u32,
+        compute_queue_family: compute_qf,
         supports_int8_dot_product,
         supports_cooperative_matrix,
     };
@@ -12681,11 +13287,15 @@ unsafe fn alloc_host_buffer_raw(
     };
     let mut buffer: VkBuffer = 0;
     ensure!(
-        create_buffer(device, &bci, ptr::null(), &mut buffer) == VK_SUCCESS,
+        create_buffer(device, &bci, ptr::null(), &mut buffer) == VK_SUCCESS && buffer != 0,
         "vkCreateBuffer failed"
     );
     let mut reqs = std::mem::zeroed::<VkMemoryRequirements>();
     get_buf_mem_reqs(device, buffer, &mut reqs);
+    if reqs.size == 0 {
+        destroy_buffer(device, buffer, ptr::null());
+        bail!("vkGetBufferMemoryRequirements returned zero allocation size");
+    }
 
     let (mem_type_idx, coherent) = select_host_visible_memory_type(mem_props, reqs.memoryTypeBits)
         .ok_or_else(|| {
@@ -12716,7 +13326,7 @@ unsafe fn alloc_host_buffer_raw(
         memoryTypeIndex: mem_type_idx,
     };
     let mut memory: VkDeviceMemory = 0;
-    if allocate_memory(device, &mai, ptr::null(), &mut memory) != VK_SUCCESS {
+    if allocate_memory(device, &mai, ptr::null(), &mut memory) != VK_SUCCESS || memory == 0 {
         destroy_buffer(device, buffer, ptr::null());
         bail!("vkAllocateMemory failed ({alloc_size} B)");
     }
@@ -12735,6 +13345,7 @@ unsafe fn alloc_host_buffer_raw(
     }
     Ok(VulkanStorageBuffer {
         buffer,
+        gen_id: next_buf_gen_id(),
         memory,
         mapped,
         // Track the actual `VkBuffer` logical capacity (`padded`), NOT the page-rounded
@@ -13250,6 +13861,7 @@ mod tests {
             supports_subgroup_arithmetic: true,
             max_storage_buffer_range: 128 * 1024 * 1024,
             max_compute_workgroup_invocations: 1024,
+            max_compute_workgroup_count: [65_535, 65_535, 65_535],
             max_compute_shared_memory_size: 16384,
             compute_queue_family: 0,
             supports_int8_dot_product: false,
@@ -13273,6 +13885,7 @@ mod tests {
             supports_subgroup_arithmetic: true,
             max_storage_buffer_range: 128 * 1024 * 1024,
             max_compute_workgroup_invocations: 1024,
+            max_compute_workgroup_count: [65_535, 65_535, 65_535],
             max_compute_shared_memory_size: 32768,
             compute_queue_family: 0,
             supports_int8_dot_product: true,
@@ -13899,6 +14512,7 @@ mod tests {
                 supports_subgroup_arithmetic: true,
                 max_storage_buffer_range,
                 max_compute_workgroup_invocations: 1024,
+                max_compute_workgroup_count: [65_535, 65_535, 65_535],
                 max_compute_shared_memory_size: 32768,
                 compute_queue_family: 0,
                 supports_int8_dot_product: false,
@@ -14193,8 +14807,13 @@ mod tests {
             guard.destroy_device = Some(mock_vk::mock_destroy_device);
             guard.pipelines.push((VulkanKernelKind::SiluMulF32, 0xCC));
             guard.destroy_pipeline = Some(mock_vk::mock_destroy_pipeline);
-            let (_lib, pipes) = guard.disarm();
+            let (_lib, pipes, grid_buf) = guard.disarm().expect("disarm VulkanInitGuard");
             assert_eq!(pipes.get(&VulkanKernelKind::SiluMulF32), Some(&0xCC));
+            assert!(grid_buf.is_none());
+            assert!(
+                guard.disarm().is_err(),
+                "double-disarm must return typed error instead of panicking"
+            );
         }
         assert!(
             log_disarmed.lock().unwrap().is_empty(),
@@ -14308,5 +14927,519 @@ mod tests {
             Some(("instance", 0xAA)),
             "Drop for VulkanRuntimeInner must destroy VkInstance last: {log:?}"
         );
+    }
+
+    #[test]
+    fn vulkan_workgroup_count_bounds_and_noncoherent_flush_invalidate_errors_propagate() {
+        let limits = [4u32, 2u32, 1u32];
+
+        // 1. Direct bounds helper checks non-zero and per-axis maxComputeWorkGroupCount.
+        assert!(validate_workgroup_dispatch_counts("test", [4, 2, 1], limits).is_ok());
+        for zero_grid in [[0, 1, 1], [1, 0, 1], [1, 1, 0]] {
+            let err = validate_workgroup_dispatch_counts("test", zero_grid, limits)
+                .expect_err("zero workgroup count must fail closed");
+            assert!(
+                matches!(
+                    err.downcast_ref::<VulkanDispatchBoundsError>(),
+                    Some(VulkanDispatchBoundsError::ZeroWorkGroupDimension { .. })
+                ),
+                "unexpected error type: {err:?}"
+            );
+        }
+        for (over_grid, expected_axis) in [([5, 1, 1], "X"), ([1, 3, 1], "Y"), ([1, 1, 2], "Z")] {
+            let err = validate_workgroup_dispatch_counts("test", over_grid, limits)
+                .expect_err("exceeding maxComputeWorkGroupCount must fail closed");
+            assert!(
+                matches!(
+                    err.downcast_ref::<VulkanDispatchBoundsError>(),
+                    Some(VulkanDispatchBoundsError::ExceedsMaxComputeWorkGroupCount { axis, .. })
+                        if *axis == expected_axis
+                ),
+                "unexpected error for axis {expected_axis}: {err:?}"
+            );
+        }
+
+        // 2. Live mock backend rejects oversized dispatches BEFORE touching command buffer / queue,
+        //    and propagates non-zero VkResult from vkFlushMappedMemoryRanges / vkInvalidateMappedMemoryRanges.
+        #[cfg(any(unix, windows))]
+        {
+            use std::sync::{Arc, Mutex};
+
+            unsafe extern "system" fn failing_flush(
+                _dev: vk_ffi::VkDevice,
+                _cnt: u32,
+                _ranges: *const vk_ffi::VkMappedMemoryRange,
+            ) -> vk_ffi::VkResult {
+                -2 // VK_ERROR_OUT_OF_DEVICE_MEMORY
+            }
+
+            unsafe extern "system" fn failing_invalidate(
+                _dev: vk_ffi::VkDevice,
+                _cnt: u32,
+                _ranges: *const vk_ffi::VkMappedMemoryRange,
+            ) -> vk_ffi::VkResult {
+                -5 // VK_ERROR_MEMORY_MAP_FAILED
+            }
+
+            let destroy_log = Arc::new(Mutex::new(Vec::new()));
+            let (mut vk, dev_ptr) = mock_vk::build_mock_backend(16 * 1024 * 1024, destroy_log);
+            vk.info.max_compute_workgroup_count = [2, 2, 1];
+
+            // 2a. `silu_mul_f32` with 192 elements (`groups_x = 3 > max 2`) fails before GPU touch.
+            let mut big_out = vec![0.0f32; 192];
+            let over_err = vk
+                .silu_mul_f32(&vec![1.0f32; 192], &vec![1.0f32; 192], &mut big_out)
+                .expect_err("groups_x=3 > max=2 must fail before command buffer recording");
+            assert!(over_err
+                .downcast_ref::<VulkanDispatchBoundsError>()
+                .is_some());
+
+            // 2b. `execute_single_cb` pre-validates all ops before vkBeginCommandBuffer.
+            let cb_over_err = vk
+                .execute_single_cb(&[VulkanSingleCbOp::Dispatch {
+                    kind: VulkanKernelKind::SiluMulF32,
+                    desc_set: 0x104,
+                    pc: [64, 0, 0, 0, 0, 0],
+                    groups_x: 1,
+                    groups_y: 1,
+                    groups_z: 2,
+                }])
+                .expect_err("groups_z=2 > max=1 must fail before Single-CB recording");
+            assert!(cb_over_err
+                .downcast_ref::<VulkanDispatchBoundsError>()
+                .is_some());
+
+            unsafe {
+                let st = mock_vk::MockVkDeviceState::from_dev(dev_ptr);
+                assert_eq!(
+                    st.gpu_touches.load(std::sync::atomic::Ordering::Acquire),
+                    0,
+                    "out-of-bounds workgroup dispatches must abort before touching Vulkan device"
+                );
+            }
+
+            // 2c. Switch mock heap to non-coherent (`HOST_VISIBLE` without `HOST_COHERENT`) and
+            //     verify flush / invalidate VkResult failures propagate as Err without leaking buffers.
+            vk.rt.mem_props.memoryTypes[0].propertyFlags =
+                vk_ffi::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+            let mut buf = vk.alloc_buffer_f32(4).expect("alloc non-coherent buffer");
+            buf.flush_mem = failing_flush;
+            buf.invalidate_mem = failing_invalidate;
+            assert!(buf
+                .write_f32(&[1.0, 2.0, 3.0, 4.0])
+                .expect_err("flush failure must propagate")
+                .to_string()
+                .contains("vkFlushMappedMemoryRanges failed"));
+            assert!(buf
+                .write_bytes(&[1, 2, 3, 4])
+                .expect_err("write_bytes flush failure must propagate")
+                .to_string()
+                .contains("vkFlushMappedMemoryRanges failed"));
+            let mut read_dst = [0.0f32; 4];
+            assert!(buf
+                .read_f32(&mut read_dst)
+                .expect_err("invalidate failure must propagate")
+                .to_string()
+                .contains("vkInvalidateMappedMemoryRanges failed"));
+            let mut read_u32_dst = [0u32; 1];
+            assert!(buf
+                .read_u32(&mut read_u32_dst)
+                .expect_err("read_u32 invalidate failure must propagate")
+                .to_string()
+                .contains("vkInvalidateMappedMemoryRanges failed"));
+            let mut read_byte_dst = [0u8; 4];
+            assert!(buf
+                .read_bytes(&mut read_byte_dst)
+                .expect_err("read_bytes invalidate failure must propagate")
+                .to_string()
+                .contains("vkInvalidateMappedMemoryRanges failed"));
+            drop(buf);
+
+            // Backend-level flush / invalidate failure propagation (`alloc_buffer_f32`, `silu_mul_f32`).
+            vk.rt.flush_mem = failing_flush;
+            assert!(vk
+                .alloc_buffer_f32(4)
+                .err()
+                .expect("alloc_buffer_f32 flush failure must propagate")
+                .to_string()
+                .contains("vkFlushMappedMemoryRanges failed"));
+            vk.rt.flush_mem = mock_vk::mock_flush_or_inv;
+            vk.rt.invalidate_mem = failing_invalidate;
+            let mut small_out = [0.0f32; 4];
+            assert!(vk
+                .silu_mul_f32(&[1.0; 4], &[1.0; 4], &mut small_out)
+                .expect_err("dispatch_3buf_f32_out invalidate failure must propagate")
+                .to_string()
+                .contains("vkInvalidateMappedMemoryRanges failed"));
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn vulkan_buffer_zero_size_overflow_queue_family_and_grid_raii_validation() {
+        use std::sync::{Arc, Mutex};
+
+        // 1. Zero-sized buffer allocations and checked_mul overflows return typed errors.
+        assert!(checked_vulkan_buffer_bytes(0, 4, "test").is_err());
+        assert!(checked_vulkan_buffer_bytes(4, 0, "test").is_err());
+        assert!(checked_vulkan_buffer_bytes(usize::MAX, 4, "test").is_err());
+        assert_eq!(
+            checked_vulkan_buffer_bytes(16, 4, "test").unwrap(),
+            (64, 64)
+        );
+
+        let destroy_log = Arc::new(Mutex::new(Vec::new()));
+        let (vk, _dev_ptr) =
+            mock_vk::build_mock_backend(16 * 1024 * 1024, Arc::clone(&destroy_log));
+        assert!(
+            vk.alloc_buffer_f32(0).is_err(),
+            "zero-sized alloc_buffer_f32(0) must return typed error"
+        );
+        assert!(
+            vk.alloc_buffer_u32(0).is_err(),
+            "zero-sized alloc_buffer_u32(0) must return typed error"
+        );
+        assert!(
+            vk.alloc_buffer_f32(usize::MAX).is_err(),
+            "overflowing alloc_buffer_f32(usize::MAX) must fail closed"
+        );
+        assert!(
+            vk.alloc_buffer_u32(usize::MAX).is_err(),
+            "overflowing alloc_buffer_u32(usize::MAX) must fail closed"
+        );
+        assert!(
+            vk.upload_weight_region(&[]).is_err(),
+            "empty Vulkan weight region must fail closed"
+        );
+        drop(vk);
+
+        // 2. Zero queue families or missing VK_QUEUE_COMPUTE_BIT / queueCount == 0 fail closed.
+        assert!(select_compute_queue_family(&[]).is_err());
+        let gran = vk_ffi::VkExtent3D {
+            width: 1,
+            height: 1,
+            depth: 1,
+        };
+        let graphics_only = [
+            vk_ffi::VkQueueFamilyProperties {
+                queueFlags: 0x0000_0001, // VK_QUEUE_GRAPHICS_BIT only
+                queueCount: 4,
+                timestampValidBits: 64,
+                minImageTransferGranularity: gran,
+            },
+            vk_ffi::VkQueueFamilyProperties {
+                queueFlags: vk_ffi::VK_QUEUE_COMPUTE_BIT,
+                queueCount: 0, // zero queues in family
+                timestampValidBits: 64,
+                minImageTransferGranularity: gran,
+            },
+        ];
+        assert!(select_compute_queue_family(&graphics_only).is_err());
+
+        let with_compute = [
+            graphics_only[0],
+            vk_ffi::VkQueueFamilyProperties {
+                queueFlags: vk_ffi::VK_QUEUE_COMPUTE_BIT,
+                queueCount: 1,
+                timestampValidBits: 64,
+                minImageTransferGranularity: gran,
+            },
+        ];
+        assert_eq!(select_compute_queue_family(&with_compute).unwrap(), 1);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn vulkan_audit12_fault_latch_aba_desc_cache_padding_headroom_and_single_cb_validation() {
+        use std::sync::atomic::Ordering;
+        use std::sync::{Arc, Mutex};
+
+        // 1. `upload_weight_region` +16 tail padding fits inside `maxStorageBufferRange`
+        //    on exact-boundary and multi-chunk uploads, and rejects tiny ranges (< 20 B).
+        {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let (tiny_vk, _) = mock_vk::build_mock_backend(16, Arc::clone(&log));
+            assert!(
+                tiny_vk.upload_weight_region(&[1, 2, 3, 4]).is_err(),
+                "maxStorageBufferRange=16 cannot fit 16-byte tail padding + payload"
+            );
+
+            let (vk, _) = mock_vk::build_mock_backend(4096, Arc::clone(&log));
+            // Exact 4096 B slab and 9000 B multi-chunk slab must both succeed (`chunk_cap = 4080`, `4080 + 16 == 4096`).
+            let reg_exact = vk
+                .upload_weight_region(&vec![0u8; 4096])
+                .expect("exact maxStorageBufferRange slab must split with +16 padding");
+            assert_eq!(reg_exact.chunk_cap(), 4080);
+            assert_eq!(reg_exact.chunk_count(), 2);
+            drop(reg_exact);
+
+            let reg_multi = vk
+                .upload_weight_region(&vec![0u8; 9000])
+                .expect("multi-chunk slab must fit inside maxStorageBufferRange");
+            assert_eq!(reg_multi.chunk_count(), 3);
+            drop(reg_multi);
+
+            // `ensure_scratch_buf` clamps speculative 1.5x headroom to `maxStorageBufferRange`
+            // (`needed = 3072 -> min_bytes = 3072, 1.5x = 4608 > 4096 -> clamped to 4096`).
+            let mut slot = None;
+            assert!(vk
+                .ensure_scratch_buf(&mut slot, 3072)
+                .expect("near-limit scratch buffer must clamp 1.5x headroom"));
+            assert_eq!(slot.as_ref().unwrap().size_bytes, 4096);
+            vk.free_host_buffer(slot.take().unwrap());
+            assert!(vk.ensure_scratch_buf(&mut slot, 4352).is_err());
+            assert!(vk.ensure_scratch_buf(&mut slot, u64::MAX).is_err());
+        }
+
+        // 2. `desc_cache` generation IDs prevent ABA false cache hits when a `VkBuffer` handle is recycled.
+        {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let (vk, dev_ptr) = mock_vk::build_mock_backend(16 * 1024 * 1024, Arc::clone(&log));
+
+            let w1 = vk
+                .upload_weight_region(&[0u8; 64])
+                .expect("upload weight region 1");
+            let w1_handle = w1.chunk_buffer_handle(0).unwrap();
+            let mut out = [0.0f32; 4];
+            vk.matvec_quant_at_offset(GgmlType::F32, &w1, 0, 4, 4, &[1.0; 4], &mut out)
+                .expect("dispatch w1");
+            drop(w1);
+
+            // Force mock allocator to recycle the exact same `VkBuffer` handle for `w2`.
+            unsafe {
+                mock_vk::MockVkDeviceState::from_dev(dev_ptr)
+                    .next_handle
+                    .store(w1_handle, Ordering::Release);
+            }
+            let w2 = vk
+                .upload_weight_region(&[0u8; 64])
+                .expect("upload weight region 2 with recycled handle");
+            assert_eq!(
+                w2.chunk_buffer_handle(0),
+                Some(w1_handle),
+                "test must exercise recycled VkBuffer handle"
+            );
+            let touches_before = unsafe {
+                mock_vk::MockVkDeviceState::from_dev(dev_ptr)
+                    .gpu_touches
+                    .load(Ordering::Acquire)
+            };
+            vk.matvec_quant_at_offset(GgmlType::F32, &w2, 0, 4, 4, &[1.0; 4], &mut out)
+                .expect("dispatch w2");
+            let touches_after = unsafe {
+                mock_vk::MockVkDeviceState::from_dev(dev_ptr)
+                    .gpu_touches
+                    .load(Ordering::Acquire)
+            };
+            assert!(
+                touches_after > touches_before,
+                "recycled VkBuffer handle with new gen_id must trigger vkUpdateDescriptorSets instead of false ABA hit"
+            );
+            drop(w2);
+        }
+
+        // 3. `execute_single_cb` CopyBuffer/Dispatch validation, checked overflow guards,
+        //    and `fused_swiglu_ffn` missing-pipeline graceful `Err`.
+        {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let (mut vk, _) = mock_vk::build_mock_backend(16 * 1024 * 1024, Arc::clone(&log));
+
+            assert!(vk
+                .execute_single_cb(&[VulkanSingleCbOp::Dispatch {
+                    kind: VulkanKernelKind::SiluMulF32,
+                    desc_set: 0,
+                    pc: [4, 0, 0, 0, 0, 0],
+                    groups_x: 1,
+                    groups_y: 1,
+                    groups_z: 1,
+                }])
+                .is_err());
+            for bad_copy in [
+                VulkanSingleCbOp::CopyBuffer {
+                    src: 1,
+                    dst: 2,
+                    src_offset: 0,
+                    dst_offset: 0,
+                    size: 0,
+                },
+                VulkanSingleCbOp::CopyBuffer {
+                    src: 0,
+                    dst: 2,
+                    src_offset: 0,
+                    dst_offset: 0,
+                    size: 16,
+                },
+                VulkanSingleCbOp::CopyBuffer {
+                    src: 1,
+                    dst: 0,
+                    src_offset: 0,
+                    dst_offset: 0,
+                    size: 16,
+                },
+                VulkanSingleCbOp::CopyBuffer {
+                    src: 1,
+                    dst: 2,
+                    src_offset: u64::MAX - 3,
+                    dst_offset: 0,
+                    size: 8,
+                },
+                VulkanSingleCbOp::CopyBuffer {
+                    src: 1,
+                    dst: 2,
+                    src_offset: 0,
+                    dst_offset: u64::MAX - 3,
+                    size: 8,
+                },
+            ] {
+                assert!(vk.execute_single_cb(&[bad_copy]).is_err());
+            }
+
+            let w = vk.upload_weight_region(&[0u8; 256]).unwrap();
+            let mut out_mt = [0.0f32; 4];
+            let mt_jobs = &mut [VulkanMultiTokenJob {
+                qtype: GgmlType::F32,
+                byte_offset: 0,
+                out_rows: usize::MAX,
+                in_cols: 4,
+                out_batch: &mut out_mt,
+            }];
+            assert!(
+                vk.matvec_quant_multi_token_batch(&w, 2, &[1.0; 8], mt_jobs)
+                    .is_err(),
+                "overflowing batch_size * out_rows must return Err without panic"
+            );
+            assert!(
+                vk.fused_swiglu_ffn(
+                    &w,
+                    2,
+                    &[1.0; 8],
+                    (GgmlType::F32, 0, usize::MAX, 4),
+                    (GgmlType::F32, 0, usize::MAX, 4),
+                    (GgmlType::F32, 0, 4, usize::MAX),
+                    &mut out_mt,
+                )
+                .is_err(),
+                "overflowing batch_size * n_ff must return Err without panic"
+            );
+
+            // Missing pipeline in `fused_swiglu_ffn` returns `Err` instead of panicking on `.expect`.
+            vk.rt.pipelines.remove(&VulkanKernelKind::SiluMulF32);
+            assert!(vk
+                .fused_swiglu_ffn(
+                    &w,
+                    1,
+                    &[1.0; 4],
+                    (GgmlType::F32, 0, 4, 4),
+                    (GgmlType::F32, 64, 4, 4),
+                    (GgmlType::F32, 128, 4, 4),
+                    &mut out_mt,
+                )
+                .is_err());
+            drop(w);
+        }
+
+        // 4. `wait_fences` failure in `submit_and_wait_locked` drains `device_wait_idle`,
+        //    latches `st.faulted = true`, and causes ALL 6 dispatch paths to fail closed!
+        {
+            unsafe extern "system" fn failing_wait_fences(
+                _dev: vk_ffi::VkDevice,
+                _cnt: u32,
+                _fences: *const vk_ffi::VkFence,
+                _wait_all: vk_ffi::VkBool32,
+                _timeout: u64,
+            ) -> vk_ffi::VkResult {
+                2 // VK_TIMEOUT
+            }
+
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let (mut vk, _) = mock_vk::build_mock_backend(16 * 1024 * 1024, Arc::clone(&log));
+            let w = vk.upload_weight_region(&[0u8; 256]).unwrap();
+            vk.rt.wait_fences = failing_wait_fences;
+
+            let mut out = [0.0f32; 4];
+            let err = vk
+                .matvec_quant_multi_token(GgmlType::F32, &w, 0, 4, 4, 1, &[1.0; 4], &mut out)
+                .expect_err("wait_fences timeout must fail closed");
+            assert!(err.to_string().contains("vkWaitForFences"));
+            assert_eq!(
+                log.lock().unwrap().as_slice(),
+                &[("device_wait_idle", 0xBB)],
+                "submit_and_wait_locked failure must call vkDeviceWaitIdle before returning"
+            );
+
+            // Restore wait_fences and verify `st.faulted` keeps ALL 6 dispatch paths fail-closed!
+            vk.rt.wait_fences = mock_vk::mock_wait_fences;
+            assert!(vk
+                .matvec_quant_multi_token(GgmlType::F32, &w, 0, 4, 4, 1, &[1.0; 4], &mut out)
+                .unwrap_err()
+                .to_string()
+                .contains("faulted"));
+            let mut out2 = [0.0f32; 4];
+            assert!(vk
+                .matvec_quant_batch(
+                    &w,
+                    &mut [
+                        VulkanMatvecJob {
+                            qtype: GgmlType::F32,
+                            byte_offset: 0,
+                            out_rows: 4,
+                            in_cols: 4,
+                            x: &[1.0; 4],
+                            out: &mut out,
+                        },
+                        VulkanMatvecJob {
+                            qtype: GgmlType::F32,
+                            byte_offset: 64,
+                            out_rows: 4,
+                            in_cols: 4,
+                            x: &[1.0; 4],
+                            out: &mut out2,
+                        },
+                    ],
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("faulted"));
+            assert!(vk
+                .matvec_quant_multi_token_batch(
+                    &w,
+                    1,
+                    &[1.0; 4],
+                    &mut [VulkanMultiTokenJob {
+                        qtype: GgmlType::F32,
+                        byte_offset: 0,
+                        out_rows: 4,
+                        in_cols: 4,
+                        out_batch: &mut out,
+                    }],
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("faulted"));
+            assert!(vk
+                .fused_swiglu_ffn(
+                    &w,
+                    1,
+                    &[1.0; 4],
+                    (GgmlType::F32, 0, 4, 4),
+                    (GgmlType::F32, 64, 4, 4),
+                    (GgmlType::F32, 128, 4, 4),
+                    &mut out,
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("faulted"));
+            assert!(vk
+                .silu_mul_f32(&[1.0; 4], &[1.0; 4], &mut out)
+                .unwrap_err()
+                .to_string()
+                .contains("faulted"));
+            assert!(vk
+                .execute_single_cb(&[VulkanSingleCbOp::Barrier])
+                .unwrap_err()
+                .to_string()
+                .contains("faulted"));
+            drop(w);
+        }
     }
 }

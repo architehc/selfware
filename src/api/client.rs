@@ -1116,6 +1116,11 @@ impl ApiClient {
         disable_environment_proxies: bool,
         single_physical_request: bool,
     ) -> Result<Self> {
+        // Validate programmatic cost-cap invariants (`None` / `0.0` = uncapped;
+        // negative or non-finite values fail closed at client construction).
+        crate::config::validate_cost_cap_usd(config.agent.max_cost_usd)
+            .map_err(anyhow::Error::new)?;
+
         // Initialize the global BPE rank tables once at client construction so
         // the first live `chat` / workflow wave call never absorbs ~1s of
         // one-time debug-build base64 initialization latency.
@@ -3100,8 +3105,14 @@ impl ApiClient {
                 );
             }
         }
-        if let Some(limit) = self.config.agent.max_cost_usd.filter(|&c| c > 0.0) {
-            if usage.cost.unwrap_or(0.0) >= limit {
+        match self.config.agent.max_cost_usd {
+            None | Some(0.0) => {}
+            Some(limit) if !limit.is_finite() || limit < 0.0 => {
+                return Some(
+                    UsageBudgetExceeded(format!("Invalid cost budget cap: {limit}")).into(),
+                );
+            }
+            Some(limit) if usage.cost.unwrap_or(0.0) >= limit => {
                 return Some(
                     UsageBudgetExceeded(format!(
                         "Cost budget exhausted: ${:.4} >= ${:.4}",
@@ -3111,6 +3122,7 @@ impl ApiClient {
                     .into(),
                 );
             }
+            Some(_) => {}
         }
         self.wall_budget_stop()
     }

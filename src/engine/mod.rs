@@ -124,9 +124,9 @@ pub use gpu_metal::{
 #[cfg(unix)]
 pub use gpu_vulkan::{verify_vulkan_backend_cpu_parity, verify_vulkan_backend_cpu_parity_detailed};
 pub use gpu_vulkan::{
-    VulkanBuffer, VulkanComputeBackend, VulkanDeviceInfo, VulkanKernelKind, VulkanMatvecJob,
-    VulkanMultiTokenJob, VulkanParityReport, VulkanProbeStatus, VulkanSingleCbOp,
-    VulkanSingleCbPool, VulkanVendorFamily, VulkanWeightRegion,
+    VulkanBuffer, VulkanComputeBackend, VulkanDeviceInfo, VulkanDispatchBoundsError,
+    VulkanKernelKind, VulkanMatvecJob, VulkanMultiTokenJob, VulkanParityReport, VulkanProbeStatus,
+    VulkanSingleCbOp, VulkanSingleCbPool, VulkanVendorFamily, VulkanWeightRegion,
 };
 pub use hardware_probe::{
     clamp_memory_to_cgroup, has_hardware_vulkan_icd_files, is_m5_metal_quirk_target,

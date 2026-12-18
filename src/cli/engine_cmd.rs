@@ -23,7 +23,7 @@ use crate::engine::native_server::{
     DEFAULT_PREFIX_CACHE_IDLE_SECS,
 };
 use crate::engine::{
-    inspect_gguf_file, plan_cohort_execution, probe_all_compute_backends, probe_hardware,
+    inspect_gguf_file, plan_cohort_execution, probe_all_compute_backends,
     probe_local_engine_status, select_best_backend, ComputeBackendKind, ComputeDevicePreference,
     CpuIsa, EngineKind, HardwareProfile, KvCacheDtype, KvPrecision, NativeBonsaiEngine,
     NativeCausalModel, NativeGemma3Engine, NativeGenOptions, NativeInkling2Engine,
@@ -47,6 +47,56 @@ pub(crate) fn open_native_model_with_provenance(
     kv_precision: Option<KvPrecision>,
     context_explicit: bool,
 ) -> Result<Box<dyn NativeCausalModel>> {
+    let hw = crate::engine::hardware_probe::try_probe_hardware()?;
+    if hw.simulated {
+        bail!(
+            "simulated_inputs_require_dry_run: live engine run/serve refuses simulated hardware profile"
+        );
+    }
+    let weight_mb = std::fs::metadata(path)
+        .map(|m| m.len().div_ceil(1024 * 1024))
+        .unwrap_or(0);
+    if weight_mb >= 128 {
+        let min_required_mb = weight_mb.saturating_add(128);
+        let measured_host_ram_mb = if hw.ram_available_measured {
+            hw.ram_available_mb
+        } else {
+            0
+        };
+        let has_measured_discrete_gpu = hw.can_offload_gpu_memory(min_required_mb)
+            && hw
+                .primary_gpu()
+                .is_some_and(|g| !g.unified_memory && g.vram_free_measured && g.vram_total_mb > 0);
+        let has_measured_unified_gpu = hw.can_offload_gpu_memory(min_required_mb)
+            && hw
+                .primary_gpu()
+                .is_some_and(|g| g.unified_memory && g.vram_free_measured);
+        if !hw.ram_available_measured && !has_measured_discrete_gpu {
+            bail!(
+                "unmeasured_host_ram: model `{}` requires at least {} MiB ({} MiB weights + 128 MiB runtime safety reserve), but host available RAM is unmeasured",
+                path.display(),
+                min_required_mb,
+                weight_mb
+            );
+        }
+        let usable_mb = if has_measured_discrete_gpu {
+            hw.usable_discrete_vram_mb().max(measured_host_ram_mb)
+        } else if has_measured_unified_gpu {
+            hw.effective_accelerator_memory_mb()
+                .min(measured_host_ram_mb)
+        } else {
+            measured_host_ram_mb
+        };
+        if usable_mb < min_required_mb {
+            bail!(
+                "insufficient_memory_for_weights: model `{}` requires at least {} MiB ({} MiB weights + 128 MiB runtime safety reserve), have {} MiB usable memory",
+                path.display(),
+                min_required_mb,
+                weight_mb,
+                usable_mb
+            );
+        }
+    }
     let preflight = inspect_gguf_file(path)?;
     match preflight.architecture.trim().to_ascii_lowercase().as_str() {
         "gemma3" => Ok(Box::new(NativeGemma3Engine::load_with_kv_opts(
@@ -333,27 +383,223 @@ where
     }
 }
 
+fn write_line_to_writer<W: std::io::Write>(mut writer: W, line: &str) -> Result<()> {
+    writeln!(writer, "{line}")?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn write_json_to_writer<W: std::io::Write, T: serde::Serialize>(
+    mut writer: W,
+    value: &T,
+) -> Result<()> {
+    serde_json::to_writer_pretty(&mut writer, value)?;
+    writeln!(writer)?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn write_stdout_line(line: &str) -> Result<()> {
+    let stdout = std::io::stdout();
+    write_line_to_writer(stdout.lock(), line)
+}
+
+fn write_json_stdout<T: serde::Serialize>(value: &T) -> Result<()> {
+    let stdout = std::io::stdout();
+    write_json_to_writer(stdout.lock(), value)
+}
+
+pub(crate) fn engine_command_wants_json(cmd: &EngineCommands) -> bool {
+    match cmd {
+        EngineCommands::Probe { json }
+        | EngineCommands::Status { json }
+        | EngineCommands::Monitor { json, .. }
+        | EngineCommands::Preflight { json, .. }
+        | EngineCommands::Packs { json }
+        | EngineCommands::Plan { json, .. }
+        | EngineCommands::Run { json, .. } => *json,
+        EngineCommands::Serve { .. } => false,
+    }
+}
+
+pub(crate) fn models_command_wants_json(cmd: &ModelsCommands) -> bool {
+    match cmd {
+        ModelsCommands::List { json }
+        | ModelsCommands::Fit { json }
+        | ModelsCommands::Inspect { json, .. }
+        | ModelsCommands::Search(super::args::ModelsSearchArgs { json, .. })
+        | ModelsCommands::Select(super::args::ModelsSelectArgs { json, .. })
+        | ModelsCommands::Download { json, .. }
+        | ModelsCommands::Upgrade(super::args::ModelsUpgradeArgs { json, .. })
+        | ModelsCommands::Test(super::args::ModelsTestArgs { json, .. }) => *json,
+    }
+}
+
+fn classify_engine_cli_error_code(err: &anyhow::Error) -> &'static str {
+    if err
+        .downcast_ref::<crate::config::BudgetValidationError>()
+        .is_some()
+    {
+        return "invalid_budget";
+    }
+    let msg = format!("{err:#}");
+    if msg.contains("invalid_simulated_hardware_json") {
+        "invalid_simulated_hardware_json"
+    } else if msg.contains("simulated_inputs_require_dry_run") {
+        "simulated_inputs_require_dry_run"
+    } else if msg.contains("insufficient_memory_for_weights") {
+        "insufficient_memory_for_weights"
+    } else if msg.contains("context_length") || msg.contains("--ctx") {
+        "invalid_context_length"
+    } else if msg.contains("unknown cohort model") {
+        "unknown_model"
+    } else if msg.contains("does not yet support GGUF architecture") {
+        "unsupported_architecture"
+    } else {
+        "engine_command_failed"
+    }
+}
+
+fn classify_models_cli_error_code(err: &anyhow::Error) -> &'static str {
+    let msg = format!("{err:#}");
+    if msg.contains("invalid_simulated_hardware_json") {
+        "invalid_simulated_hardware_json"
+    } else if msg.contains("simulated_inputs_require_dry_run") {
+        "simulated_inputs_require_dry_run"
+    } else if msg.contains("offline_egress_blocked") {
+        "offline_egress_blocked"
+    } else if msg.contains("symlink") {
+        "symlink_target_refused"
+    } else if msg.contains("insufficient_memory_for_weights") {
+        "insufficient_memory_for_weights"
+    } else if msg.contains("context_length") || msg.contains("--ctx") {
+        "invalid_context_length"
+    } else {
+        "models_command_failed"
+    }
+}
+
+fn preflight_budget_fits_hardware(
+    hw: &HardwareProfile,
+    budget: &crate::engine::MeasuredMemoryBudget,
+) -> bool {
+    if !hw.ram_available_measured {
+        return false;
+    }
+    let total_mb = budget.total_mib();
+    let has_unified = hw.primary_gpu().is_some_and(|g| g.unified_memory);
+    let has_measured_discrete = hw
+        .primary_gpu()
+        .is_some_and(|g| !g.unified_memory && g.vram_free_measured && g.vram_total_mb > 0);
+    let gpu_fits = if has_unified {
+        hw.can_offload_gpu_memory(total_mb)
+            && hw.effective_accelerator_memory_mb() >= total_mb
+            && hw.ram_available_mb >= total_mb
+    } else if has_measured_discrete {
+        hw.can_offload_gpu_memory(total_mb)
+            && hw.usable_discrete_vram_mb() >= budget.gpu_vram_mib().max(total_mb)
+            && hw.ram_available_mb >= total_mb.saturating_sub(budget.gpu_vram_mib()).max(512)
+    } else {
+        false
+    };
+    let cpu_fits = hw.ram_available_mb >= total_mb;
+    gpu_fits || cpu_fits
+}
+
+fn sanitize_heuristic_catalog_fit_reason(reason: &str) -> String {
+    if let Some(rest) = reason.strip_prefix("Fits measured hardware (") {
+        format!("Fits projected hardware budget (heuristic KV estimate; {rest}")
+    } else {
+        reason.to_string()
+    }
+}
+
+fn parse_cli_simulated_hardware_json(raw_opt: Option<&str>) -> Result<Option<HardwareProfile>> {
+    match raw_opt {
+        Some(raw) => crate::engine::read_simulated_hardware_json_arg(raw).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// Execute `selfware engine <subcommand>`.
+#[cfg(test)]
 pub(crate) fn run_engine_command(cmd: &EngineCommands) -> Result<()> {
     run_engine_command_with_offline(cmd, false)
 }
 
 /// Execute `selfware engine <subcommand>` with explicit offline flag.
+#[cfg(test)]
 pub(crate) fn run_engine_command_with_offline(
     cmd: &EngineCommands,
     offline_global: bool,
 ) -> Result<()> {
+    run_engine_command_with_options(cmd, crate::output::is_json_mode(), offline_global)
+}
+
+/// Execute `selfware engine <subcommand>` with global `--json` and `--offline` flags.
+#[cfg(test)]
+pub(crate) fn run_engine_command_with_options(
+    cmd: &EngineCommands,
+    json_global: bool,
+    offline_global: bool,
+) -> Result<()> {
+    let mut emitted = false;
+    run_engine_command_with_options_tracked(cmd, json_global, offline_global, &mut emitted)
+}
+
+pub(crate) fn run_engine_command_with_options_tracked(
+    cmd: &EngineCommands,
+    json_global: bool,
+    offline_global: bool,
+    json_stdout_emitted: &mut bool,
+) -> Result<()> {
+    let emit_json = json_global || engine_command_wants_json(cmd) || crate::output::is_json_mode();
+    match run_engine_command_inner(cmd, emit_json, offline_global) {
+        Ok(()) => {
+            if emit_json {
+                *json_stdout_emitted = true;
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if emit_json {
+                let code = classify_engine_cli_error_code(&err);
+                write_json_stdout(&json!({
+                    "ok": false,
+                    "error": format!("{err:#}"),
+                    "error_code": code,
+                    "guardrails_triggered": [code],
+                }))?;
+                *json_stdout_emitted = true;
+            }
+            Err(err)
+        }
+    }
+}
+
+fn run_engine_command_inner(
+    cmd: &EngineCommands,
+    json_global: bool,
+    offline_global: bool,
+) -> Result<()> {
     match cmd {
         EngineCommands::Probe { json: as_json } => {
+            let emit_json = *as_json || json_global;
             let report = crate::engine::hardware_probe::PcCapabilityReport::from_hardware_profile(
-                probe_hardware(),
+                crate::engine::hardware_probe::try_probe_hardware()?,
             );
             let hw = report.hardware;
             let compute_backends = report.compute_backends;
             let selected_pure_rust = report.selected_compute_backend;
-            if *as_json {
+            if emit_json {
                 let payload = json!({
                     "hardware": hw,
+                    "simulated": hw.simulated,
+                    "kv_fit_measured": report.kv_fit_measured,
+                    "kv_projection_heuristic": report.kv_projection_heuristic,
+                    "kv_fit_estimated": report.kv_fit_estimated,
+                    "fit_verified": report.fit_verified,
+                    "fit_verification_status": report.fit_verification_status,
                     "preferred_backend": hw.preferred_backend(),
                     "effective_accelerator_memory_mb": hw.effective_accelerator_memory_mb(),
                     "recommended_cohort_model_id": hw.recommended_cohort_model_id(),
@@ -361,46 +607,50 @@ pub(crate) fn run_engine_command_with_offline(
                     "selected_pure_rust_backend": selected_pure_rust,
                     "pure_rust_backends": compute_backends,
                 });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
+                write_json_stdout(&payload)?;
             } else {
-                println!("Selfware Inference Engine Hardware Probe");
-                println!("  {}", hw.summary_line());
-                println!(
+                write_stdout_line("Selfware Inference Engine Hardware Probe")?;
+                write_stdout_line(&format!("  {}", hw.summary_line()))?;
+                write_stdout_line(&format!(
                     "  Effective accelerator memory : {} MiB",
                     hw.effective_accelerator_memory_mb()
-                );
-                println!("  Vulkan ICD available         : {}", hw.vulkan_available);
+                ))?;
+                write_stdout_line(&format!(
+                    "  Vulkan ICD available         : {}",
+                    hw.vulkan_available
+                ))?;
                 if hw.metal_tensor_disable_quirk {
-                    println!(
-                        "  Apple M5 macOS quirk         : GGML_METAL_TENSOR_DISABLE=1 auto-applied"
-                    );
+                    write_stdout_line(
+                        "  Apple M5 macOS quirk         : GGML_METAL_TENSOR_DISABLE=1 auto-applied",
+                    )?;
                 }
-                println!(
+                write_stdout_line(&format!(
                     "  Recommended cohort model     : {}",
                     hw.recommended_cohort_model_id()
-                );
-                println!(
+                ))?;
+                write_stdout_line(&format!(
                     "  Why                          : {}",
                     hw.recommendation_rationale()
-                );
-                println!(
+                ))?;
+                write_stdout_line(&format!(
                     "  Pure-Rust Compute Backends   (auto-selected: {}):",
                     selected_pure_rust.as_str()
-                );
+                ))?;
                 for b in &compute_backends {
                     let badge = if b.available { "READY" } else { "OFF  " };
-                    println!(
+                    write_stdout_line(&format!(
                         "    [{badge}] {:<13} | {:<32} | {}",
                         b.kind.as_str(),
                         b.compiler_pipeline,
                         b.detail
-                    );
+                    ))?;
                 }
             }
             Ok(())
         }
         EngineCommands::Status { json: as_json } => {
-            let hw = probe_hardware();
+            let emit_json = *as_json || json_global;
+            let hw = crate::engine::hardware_probe::try_probe_hardware()?;
             let llama_bin = find_llama_server();
             let report = probe_local_engine_status(
                 &hw,
@@ -409,7 +659,11 @@ pub(crate) fn run_engine_command_with_offline(
                 llama_bin.as_deref(),
                 Duration::from_millis(250),
             );
-            println!("{}", render_engine_status_report(&report, *as_json)?);
+            if emit_json {
+                write_json_stdout(&report)?;
+            } else {
+                write_stdout_line(&render_engine_status_report(&report, false)?)?;
+            }
             Ok(())
         }
         EngineCommands::Monitor {
@@ -417,13 +671,14 @@ pub(crate) fn run_engine_command_with_offline(
             once,
             json: as_json,
         } => {
+            let emit_json = *as_json || json_global;
             let mut cfg = crate::boot::monitor::DeviceMonitorConfig {
                 interval_secs: *interval_secs,
                 air_gap: offline_global
                     || crate::boot::offline_fallback::is_process_offline_mode()
                     || crate::boot::hf_hub::is_hf_offline_env(),
                 max_ticks: once.then_some(1),
-                json_output: *as_json,
+                json_output: emit_json,
                 ..Default::default()
             };
             if let Some(loaded) = load_optional_engine_config() {
@@ -440,6 +695,7 @@ pub(crate) fn run_engine_command_with_offline(
             ctx,
             json: as_json,
         } => {
+            let hw = crate::engine::hardware_probe::try_probe_hardware()?;
             if *ctx == Some(0) {
                 bail!("requested context_length (`--ctx`) must be > 0 (got 0)");
             }
@@ -463,10 +719,51 @@ pub(crate) fn run_engine_command_with_offline(
                 pf.estimate_memory_budget(effective_ctx, KvCacheDtype::Q8_0, 1, swa_full, 512);
             let budget_q4 =
                 pf.estimate_memory_budget(effective_ctx, KvCacheDtype::Q4_0, 1, swa_full, 512);
-            if *as_json {
+            let header_kv_complete =
+                !budget_f16.defaults_used && !budget_q8.defaults_used && !budget_q4.defaults_used;
+            let kv_projection_heuristic = !header_kv_complete;
+            let kv_fit_estimated = kv_projection_heuristic;
+            let kv_fit_measured = !hw.simulated && header_kv_complete;
+            let fits_f16 = preflight_budget_fits_hardware(&hw, &budget_f16);
+            let fits_q8 = preflight_budget_fits_hardware(&hw, &budget_q8);
+            let fits_q4 = preflight_budget_fits_hardware(&hw, &budget_q4);
+            let hardware_fits = fits_f16 && fits_q8 && fits_q4;
+            let weight_mb = pf.total_tensor_bytes.div_ceil(1024 * 1024);
+            let weights_fit_measured = !hw.simulated
+                && hw.ram_available_measured
+                && (hw.ram_available_mb >= weight_mb
+                    || (hw.can_offload_gpu_memory(weight_mb.max(3_072))
+                        && hw
+                            .primary_gpu()
+                            .is_some_and(|g| !g.unified_memory && g.vram_free_measured)
+                        && hw.usable_discrete_vram_mb() >= weight_mb));
+            let fit_verification_status =
+                crate::engine::hardware_probe::classify_fit_verification_status_with_fit(
+                    hw.simulated,
+                    !hw.simulated && hw.ram_available_measured,
+                    hardware_fits,
+                    weights_fit_measured,
+                    kv_projection_heuristic,
+                );
+            let fit_verified = fit_verification_status == "verified";
+            let emit_json = *as_json || json_global;
+            if emit_json {
                 let payload = json!({
                     "preflight": pf,
                     "effective_context": effective_ctx,
+                    "simulated": hw.simulated,
+                    "hardware_fits": hardware_fits,
+                    "budget_fits": {
+                        "f16_kv": fits_f16,
+                        "q8_0_kv": fits_q8,
+                        "q4_0_kv": fits_q4,
+                    },
+                    "weights_fit_measured": weights_fit_measured,
+                    "kv_fit_measured": kv_fit_measured,
+                    "kv_projection_heuristic": kv_projection_heuristic,
+                    "kv_fit_estimated": kv_fit_estimated,
+                    "fit_verified": fit_verified,
+                    "fit_verification_status": fit_verification_status,
                     "requires_prism_runtime": pf.requires_prism_runtime(),
                     "uses_prism_hadamard": pf.uses_prism_hadamard(),
                     "logical_layers": pf.logical_layer_count(),
@@ -476,52 +773,61 @@ pub(crate) fn run_engine_command_with_offline(
                         "q4_0_kv": budget_q4,
                     }
                 });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
+                write_json_stdout(&payload)?;
             } else {
-                println!("GGUF v{} Preflight: {}", pf.version, path.display());
-                println!(
+                write_stdout_line(&format!(
+                    "GGUF v{} Preflight: {}",
+                    pf.version,
+                    path.display()
+                ))?;
+                write_stdout_line(&format!(
                     "  Architecture : {} ({} tensors, {} params)",
                     pf.architecture, pf.tensor_count, pf.total_params
-                );
-                println!(
+                ))?;
+                write_stdout_line(&format!(
                     "  Layers       : {} physical ({} logical) | Emb: {} | Ctx train: {}",
                     pf.block_count,
                     pf.logical_layer_count(),
                     pf.embedding_length,
                     pf.context_length
-                );
-                println!(
+                ))?;
+                write_stdout_line(&format!(
                     "  Weights      : {:.2} GiB total ({:.2} GiB non-embd + {:.2} GiB token_embd)",
                     pf.total_tensor_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                     pf.non_embd_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                     pf.token_embd_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                );
-                println!(
+                ))?;
+                write_stdout_line(&format!(
                     "  Prism PTQ1_0 : {} | Hadamard: {}",
                     pf.requires_prism_runtime(),
                     pf.uses_prism_hadamard()
-                );
-                println!(
-                    "  Budget @{effective_ctx} (np=1, swa_full={swa_full}, defaults_used={}): F16={} MiB | Q8_0={} MiB | Q4_0={} MiB (GPU VRAM Q8_0={} MiB)",
+                ))?;
+                let budget_label = if kv_fit_measured {
+                    "Measured Header Budget"
+                } else {
+                    "Projected Budget (heuristic KV/scratch estimate)"
+                };
+                write_stdout_line(&format!(
+                    "  {budget_label} @{effective_ctx} (np=1, swa_full={swa_full}, kv_fit_measured={kv_fit_measured}, defaults_used={}): F16={} MiB | Q8_0={} MiB | Q4_0={} MiB (GPU VRAM Q8_0={} MiB)",
                     budget_q8.defaults_used,
                     budget_f16.total_mib(),
                     budget_q8.total_mib(),
                     budget_q4.total_mib(),
                     budget_q8.gpu_vram_mib(),
-                );
+                ))?;
             }
             Ok(())
         }
         EngineCommands::Packs { json: as_json } => {
-            if *as_json {
-                println!("{}", serde_json::to_string_pretty(RUNTIME_PACKS)?);
+            if *as_json || json_global {
+                write_json_stdout(&RUNTIME_PACKS)?;
             } else {
-                println!(
+                write_stdout_line(&format!(
                     "{:<16} {:<18} {:<10} {:<9} {:<15} {:>8}  ARCHIVE",
                     "FAMILY", "VERSION", "OS", "ARCH", "BACKEND", "SIZE MiB"
-                );
+                ))?;
                 for p in RUNTIME_PACKS {
-                    println!(
+                    write_stdout_line(&format!(
                         "{:<16} {:<18} {:<10} {:<9} {:<15} {:>8.1}  {}",
                         p.family.as_str(),
                         p.version,
@@ -530,7 +836,7 @@ pub(crate) fn run_engine_command_with_offline(
                         p.backend.as_str(),
                         p.size_bytes as f64 / (1024.0 * 1024.0),
                         p.archive_name
-                    );
+                    ))?;
                 }
             }
             Ok(())
@@ -549,7 +855,7 @@ pub(crate) fn run_engine_command_with_offline(
             if *ctx == Some(0) {
                 bail!("requested context_length (`--ctx`) must be > 0 (got 0)");
             }
-            let hw = probe_hardware();
+            let hw = crate::engine::hardware_probe::try_probe_hardware()?;
             let resolved_ctx = resolve_boot_model_context(Some(model), *ctx);
             let model_path = boot_dir().join(spec.file_name);
             let preflight = if model_path.exists() {
@@ -568,31 +874,34 @@ pub(crate) fn run_engine_command_with_offline(
             )?;
             if preflight.is_none() {
                 plan.notes.push(
-                    "GGUF not yet downloaded locally; planned from catalog specification".into(),
+                    "GGUF not yet downloaded locally; planned from catalog specification (heuristic KV estimate)".into(),
                 );
             }
-            if *as_json {
-                println!("{}", serde_json::to_string_pretty(&plan)?);
+            if *as_json || json_global {
+                write_json_stdout(&plan)?;
             } else {
-                println!("Execution Plan for `{}` ({})", spec.id, spec.file_name);
-                println!("  Runtime family : {}", plan.family.as_str());
-                println!("  Backend        : {}", plan.backend.as_str());
-                println!(
+                write_stdout_line(&format!(
+                    "Execution Plan for `{}` ({})",
+                    spec.id, spec.file_name
+                ))?;
+                write_stdout_line(&format!("  Runtime family : {}", plan.family.as_str()))?;
+                write_stdout_line(&format!("  Backend        : {}", plan.backend.as_str()))?;
+                write_stdout_line(&format!(
                     "  Context / KV   : {} ({})",
                     plan.context_length,
                     plan.kv_dtype.as_llama_flag()
-                );
-                println!(
+                ))?;
+                write_stdout_line(&format!(
                     "  GPU layers     : {} | swa_full={}",
                     plan.gpu_layers, plan.swa_full
-                );
+                ))?;
                 if let Some(pack) = &plan.runtime_pack {
-                    println!(
+                    write_stdout_line(&format!(
                         "  Runtime pack   : {} ({:.1} MiB, sha256={}...)",
                         pack.archive_name,
                         pack.size_bytes as f64 / (1024.0 * 1024.0),
                         &pack.sha256[..12]
-                    );
+                    ))?;
                 }
                 if !plan.extra_env.is_empty() {
                     let env_str: Vec<String> = plan
@@ -600,11 +909,14 @@ pub(crate) fn run_engine_command_with_offline(
                         .iter()
                         .map(|(k, v)| format!("{k}={v}"))
                         .collect();
-                    println!("  Env            : {}", env_str.join(" "));
+                    write_stdout_line(&format!("  Env            : {}", env_str.join(" ")))?;
                 }
-                println!("  Args           : {}", plan.server_args.join(" "));
+                write_stdout_line(&format!(
+                    "  Args           : {}",
+                    plan.server_args.join(" ")
+                ))?;
                 for note in &plan.notes {
-                    println!("  Note           : {note}");
+                    write_stdout_line(&format!("  Note           : {note}"))?;
                 }
             }
             Ok(())
@@ -662,7 +974,7 @@ pub(crate) fn run_engine_command_with_offline(
                 *temperature,
             )?;
             let kv_stats = &result.kv_stats;
-            if *as_json {
+            if *as_json || json_global {
                 let payload = json!({
                     "text": result.text,
                     "token_ids": result.token_ids,
@@ -678,9 +990,9 @@ pub(crate) fn run_engine_command_with_offline(
                     "kv_stats": kv_stats,
                     "kv_cache": kv_stats,
                 });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
+                write_json_stdout(&payload)?;
             } else {
-                println!("{}", result.text);
+                write_stdout_line(&result.text)?;
                 let alloc_mib = kv_stats.allocated_bytes as f64 / (1024.0 * 1024.0);
                 let swa_saved_mib = kv_stats.swa_saved_bytes as f64 / (1024.0 * 1024.0);
                 eprintln!(
@@ -713,6 +1025,7 @@ pub(crate) fn run_engine_command_with_offline(
             no_prefix_cache,
             prefix_cache_idle_secs,
         } => {
+            let emit_json = json_global;
             if *ctx_size == Some(0) {
                 bail!("requested context_length (`--ctx-size`) must be > 0 (got 0)");
             }
@@ -762,6 +1075,14 @@ pub(crate) fn run_engine_command_with_offline(
             let requested_prefix_cache = server_config.prefix_cache;
             let bind_host = host.clone();
             let bind_port = *port;
+            let model_file_stem = model
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string);
+            let model_file_name = model
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_string);
             run_async_for_cli(async move {
                 let handle = spawn_native_openai_server_with_config(
                     native_model,
@@ -770,45 +1091,84 @@ pub(crate) fn run_engine_command_with_offline(
                     server_config,
                 )
                 .await?;
-                println!(
-                    "Selfware Native Pure-Rust Inference Server ({})",
-                    EngineKind::InProcessRust.as_str()
-                );
-                println!(
-                    "  Model        : {} ({})",
-                    handle.model_id(),
-                    handle.architecture()
-                );
-                println!("  Backend      : {}", handle.compute_backend().as_str());
-                println!("  CPU ISA      : {}", handle.cpu_isa().label());
-                println!(
-                    "  Context / KV : {} tokens (precision: {})",
-                    max_ctx, kv_stats.precision
-                );
-                if handle.prefix_cache_enabled() {
-                    if idle_timeout.is_zero() {
-                        println!("  Prefix Cache : enabled (idle eviction disabled)");
-                    } else {
-                        println!(
-                            "  Prefix Cache : enabled (idle eviction {}s)",
-                            idle_timeout.as_secs()
-                        );
-                    }
-                } else if requested_prefix_cache && !model_supports_prefix_cache {
-                    println!(
-                        "  Prefix Cache : disabled (not supported by {} architecture)",
-                        handle.architecture()
-                    );
-                } else {
-                    println!("  Prefix Cache : disabled");
+                if let Some(stem) = model_file_stem {
+                    handle.register_model_alias(stem);
                 }
-                println!("  OpenAI URL   : {}", handle.base_url());
-                println!("  Health URL   : {}", handle.health_url());
-                println!("  Press Ctrl+C to stop.");
+                if let Some(fname) = model_file_name {
+                    handle.register_model_alias(fname);
+                }
+                if emit_json {
+                    write_json_stdout(&json!({
+                        "ok": true,
+                        "event": "server_started",
+                        "engine_kind": EngineKind::InProcessRust,
+                        "model_id": handle.model_id(),
+                        "architecture": handle.architecture(),
+                        "compute_backend": handle.compute_backend(),
+                        "cpu_isa": handle.cpu_isa(),
+                        "max_context": max_ctx,
+                        "kv_precision": kv_stats.precision.to_string(),
+                        "prefix_cache_enabled": handle.prefix_cache_enabled(),
+                        "prefix_cache_idle_secs": idle_timeout.as_secs(),
+                        "base_url": handle.base_url(),
+                        "health_url": handle.health_url(),
+                    }))?;
+                } else {
+                    write_stdout_line(&format!(
+                        "Selfware Native Pure-Rust Inference Server ({})",
+                        EngineKind::InProcessRust.as_str()
+                    ))?;
+                    write_stdout_line(&format!(
+                        "  Model        : {} ({})",
+                        handle.model_id(),
+                        handle.architecture()
+                    ))?;
+                    write_stdout_line(&format!(
+                        "  Backend      : {}",
+                        handle.compute_backend().as_str()
+                    ))?;
+                    write_stdout_line(&format!("  CPU ISA      : {}", handle.cpu_isa().label()))?;
+                    write_stdout_line(&format!(
+                        "  Context / KV : {} tokens (precision: {})",
+                        max_ctx, kv_stats.precision
+                    ))?;
+                    if handle.prefix_cache_enabled() {
+                        if idle_timeout.is_zero() {
+                            write_stdout_line("  Prefix Cache : enabled (idle eviction disabled)")?;
+                        } else {
+                            write_stdout_line(&format!(
+                                "  Prefix Cache : enabled (idle eviction {}s)",
+                                idle_timeout.as_secs()
+                            ))?;
+                        }
+                    } else if requested_prefix_cache && !model_supports_prefix_cache {
+                        write_stdout_line(&format!(
+                            "  Prefix Cache : disabled (not supported by {} architecture)",
+                            handle.architecture()
+                        ))?;
+                    } else {
+                        write_stdout_line("  Prefix Cache : disabled")?;
+                    }
+                    write_stdout_line(&format!("  OpenAI URL   : {}", handle.base_url()))?;
+                    write_stdout_line(&format!("  Health URL   : {}", handle.health_url()))?;
+                    write_stdout_line("  Press Ctrl+C to stop.")?;
+                }
 
                 wait_for_serve_shutdown().await;
-                eprintln!("Shutting down native inference server...");
-                handle.shutdown().await;
+                if !emit_json {
+                    eprintln!("Shutting down native inference server...");
+                }
+                let shutdown_outcome = handle.shutdown().await;
+                if !shutdown_outcome.is_clean() {
+                    bail!("native inference server shutdown failed: {shutdown_outcome:?}");
+                }
+                if emit_json {
+                    write_json_stdout(&json!({
+                        "ok": true,
+                        "event": "server_stopped",
+                        "shutdown_outcome": format!("{shutdown_outcome:?}"),
+                    }))?;
+                }
                 Ok(())
             })
         }
@@ -907,19 +1267,24 @@ fn describe_model_fit_reason(
     };
 
     if memory_ok {
+        let fit_head = if hw.simulated {
+            "Fits simulated hardware"
+        } else {
+            "Fits projected hardware budget"
+        };
         if discrete_vram >= req_mb {
             format!(
-                "Fits in discrete GPU VRAM ({discrete_vram} MiB usable >= {req_mb} MiB required on `{}`).",
+                "{fit_head} in discrete GPU VRAM ({discrete_vram} MiB usable >= {req_mb} MiB required on `{}`, heuristic KV estimate).",
                 backend.as_str()
             )
         } else if has_unified {
             format!(
-                "Fits in unified working set ({accel_mb} MiB usable >= {req_mb} MiB required on `{}`).",
+                "{fit_head} in unified working set ({accel_mb} MiB usable >= {req_mb} MiB required on `{}`, heuristic KV estimate).",
                 backend.as_str()
             )
         } else {
             format!(
-                "Fits in host RAM ({} MiB free >= {req_mb} MiB required across {} `{}` cores).",
+                "{fit_head} in host RAM ({} MiB free >= {req_mb} MiB required across {} `{}` cores, heuristic KV estimate).",
                 hw.ram_available_mb,
                 hw.cpu_cores,
                 hw.cpu_isa.label()
@@ -1002,6 +1367,32 @@ fn evaluate_models_fit_cohort(
             },
         );
 
+        let fit_verification_status =
+            crate::engine::hardware_probe::classify_fit_verification_status(
+                hw.simulated,
+                false,
+                true,
+            );
+        let min_weight_mb = model_mb.saturating_add(128);
+        let measured_host_ram_mb = if hw.ram_available_measured {
+            hw.ram_available_mb
+        } else {
+            0
+        };
+        let measured_discrete_vram_mb = if has_discrete_gpu
+            && hw.can_offload_gpu_memory(min_weight_mb)
+            && hw
+                .primary_gpu()
+                .is_some_and(|g| !g.unified_memory && g.vram_free_measured)
+        {
+            hw.usable_discrete_vram_mb()
+        } else {
+            0
+        };
+        let weights_fit_measured = !hw.simulated
+            && hw.ram_available_measured
+            && measured_host_ram_mb.max(measured_discrete_vram_mb) >= min_weight_mb;
+
         rows.push(json!({
             "id": spec.id,
             "file_name": spec.file_name,
@@ -1009,6 +1400,13 @@ fn evaluate_models_fit_cohort(
             "required_ram_mb": req_ram_mb,
             "available_ram_mb": hw.ram_available_mb,
             "effective_accelerator_memory_mb": hw.effective_accelerator_memory_mb(),
+            "simulated": hw.simulated,
+            "weights_fit_measured": weights_fit_measured,
+            "kv_fit_measured": false,
+            "kv_projection_heuristic": true,
+            "kv_fit_estimated": true,
+            "fit_verified": false,
+            "fit_verification_status": fit_verification_status,
             "memory_ok": memory_ok,
             "ram_ok": memory_ok,
             "disk_measured": disk_measured,
@@ -1111,11 +1509,69 @@ fn recommended_next_command(recommended_id: &str) -> String {
 }
 
 /// Execute `selfware models <subcommand>`.
+#[cfg(test)]
 pub(crate) async fn run_models_command_with_offline(
     cmd: &ModelsCommands,
     config_path: Option<&Path>,
     json_global: bool,
     offline_global: bool,
+) -> Result<()> {
+    let mut emitted = false;
+    run_models_command_with_offline_tracked(
+        cmd,
+        config_path,
+        json_global,
+        offline_global,
+        &mut emitted,
+    )
+    .await
+}
+
+pub(crate) async fn run_models_command_with_offline_tracked(
+    cmd: &ModelsCommands,
+    config_path: Option<&Path>,
+    json_global: bool,
+    offline_global: bool,
+    json_stdout_emitted: &mut bool,
+) -> Result<()> {
+    let emit_json = json_global || crate::output::is_json_mode() || models_command_wants_json(cmd);
+    match run_models_command_inner(
+        cmd,
+        config_path,
+        emit_json,
+        offline_global,
+        json_stdout_emitted,
+    )
+    .await
+    {
+        Ok(()) => {
+            if emit_json {
+                *json_stdout_emitted = true;
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if emit_json && !*json_stdout_emitted {
+                let code = classify_models_cli_error_code(&err);
+                write_json_stdout(&json!({
+                    "ok": false,
+                    "error": format!("{err:#}"),
+                    "error_code": code,
+                    "guardrails_triggered": [code],
+                }))?;
+                *json_stdout_emitted = true;
+            }
+            Err(err)
+        }
+    }
+}
+
+async fn run_models_command_inner(
+    cmd: &ModelsCommands,
+    config_path: Option<&Path>,
+    json_global: bool,
+    offline_global: bool,
+    json_stdout_emitted: &mut bool,
 ) -> Result<()> {
     let effective_offline = offline_global
         || crate::boot::offline_fallback::is_process_offline_mode()
@@ -1139,22 +1595,25 @@ pub(crate) async fn run_models_command_with_offline(
                         })
                     })
                     .collect();
-                println!("{}", serde_json::to_string_pretty(&items)?);
+                write_json_stdout(&items)?;
             } else {
-                println!("{:<32} {:>9}  DESCRIPTION", "MODEL ID", "SIZE GiB");
+                write_stdout_line(&format!(
+                    "{:<32} {:>9}  DESCRIPTION",
+                    "MODEL ID", "SIZE GiB"
+                ))?;
                 for m in BOOT_MODELS {
-                    println!(
+                    write_stdout_line(&format!(
                         "{:<32} {:>9.2}  {}",
                         m.id,
                         (m.size_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
                         m.description
-                    );
+                    ))?;
                 }
             }
             Ok(())
         }
         ModelsCommands::Fit { json: as_json } => {
-            let mut hw = probe_hardware();
+            let mut hw = crate::engine::hardware_probe::try_probe_hardware()?;
             if !hw.simulated {
                 let mem = measure_memory_snapshot();
                 if let Some(child_rss) = mem.llama_server_rss_mb {
@@ -1201,8 +1660,20 @@ pub(crate) async fn run_models_command_with_offline(
             let next_cmd = recommended_next_command(recommended_id);
 
             if *as_json || json_global {
+                let fit_verification_status =
+                    crate::engine::hardware_probe::classify_fit_verification_status(
+                        hw.simulated,
+                        false,
+                        true,
+                    );
                 let payload = json!({
                     "hardware": hw,
+                    "simulated": hw.simulated,
+                    "kv_fit_measured": false,
+                    "kv_projection_heuristic": true,
+                    "kv_fit_estimated": true,
+                    "fit_verified": false,
+                    "fit_verification_status": fit_verification_status,
                     "disk_measured": disk_measured,
                     "recommended_model_id": recommended_id,
                     "hardware_explanation": hardware_explanation,
@@ -1211,30 +1682,32 @@ pub(crate) async fn run_models_command_with_offline(
                     "next_command": next_cmd,
                     "cohort": rows,
                 });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
+                write_json_stdout(&payload)?;
             } else {
-                println!("Cohort Fit Check — {}", hw.summary_line());
-                println!("  Recommended model : {recommended_id}");
-                println!("  Why               : {hardware_explanation}");
+                write_stdout_line(&format!("Cohort Fit Check — {}", hw.summary_line()))?;
+                write_stdout_line(&format!("  Recommended model : {recommended_id}"))?;
+                write_stdout_line(&format!("  Why               : {hardware_explanation}"))?;
                 if !disk_measured {
-                    println!("  Disk status       : UNMEASURED (free disk space was not measured)");
+                    write_stdout_line(
+                        "  Disk status       : UNMEASURED (free disk space was not measured)",
+                    )?;
                 }
-                println!(
+                write_stdout_line(&format!(
                     "  Expected speed    : {}",
                     realistic_expectations["speed_class"].as_str().unwrap_or("")
-                );
-                println!(
+                ))?;
+                write_stdout_line(&format!(
                     "  Max rec. context  : {} tokens",
                     realistic_expectations["max_recommended_context"]
                         .as_u64()
                         .unwrap_or(0)
-                );
-                println!(
+                ))?;
+                write_stdout_line(&format!(
                     "  Realistic scope   : {}\n",
                     realistic_expectations["workflow_scope"]
                         .as_str()
                         .unwrap_or("")
-                );
+                ))?;
                 for row in &rows {
                     let ok = if row["ready"].as_bool().unwrap_or(false) {
                         "FIT"
@@ -1248,13 +1721,13 @@ pub(crate) async fn run_models_command_with_offline(
                     } else {
                         "remote"
                     };
-                    println!(
+                    write_stdout_line(&format!(
                         "  [{ok:<3}] {:<30} ctx={:<7} req={:<6} MiB ({cached}) — {}",
                         row["id"].as_str().unwrap_or(""),
                         row["context_length"].as_u64().unwrap_or(0),
                         row["required_ram_mb"].as_u64().unwrap_or(0),
                         row["fit_reason"].as_str().unwrap_or(""),
-                    );
+                    ))?;
                 }
                 let installed_names: Vec<&str> = external_runtimes
                     .iter()
@@ -1266,8 +1739,8 @@ pub(crate) async fn run_models_command_with_offline(
                 } else {
                     installed_names.join(", ")
                 };
-                println!("\n  Detected runtimes : {rt_summary}");
-                println!("  Next command      : {next_cmd}");
+                write_stdout_line(&format!("\n  Detected runtimes : {rt_summary}"))?;
+                write_stdout_line(&format!("  Next command      : {next_cmd}"))?;
             }
             Ok(())
         }
@@ -1275,43 +1748,47 @@ pub(crate) async fn run_models_command_with_offline(
             path,
             json: as_json,
         } => {
+            let emit_json = *as_json || json_global;
             if let Err(err) = crate::boot::model::validate_safe_host_target_path(path) {
                 let msg = format!("{err:#}");
-                if *as_json || json_global {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "ok": false,
-                            "error": msg,
-                            "guardrails_triggered": ["unsafe_target_path"],
-                        }))?
-                    );
+                if emit_json {
+                    write_json_stdout(&json!({
+                        "ok": false,
+                        "error": msg,
+                        "error_code": "unsafe_target_path",
+                        "guardrails_triggered": ["unsafe_target_path"],
+                    }))?;
+                    *json_stdout_emitted = true;
                 }
                 return Err(err);
             }
             if let Ok(meta) = std::fs::symlink_metadata(path) {
                 if meta.file_type().is_symlink() {
                     let msg = format!("refusing symlinked GGUF path {}", path.display());
-                    if *as_json || json_global {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&json!({
-                                "ok": false,
-                                "error": msg,
-                                "guardrails_triggered": ["symlink_target_refused"],
-                            }))?
-                        );
+                    if emit_json {
+                        write_json_stdout(&json!({
+                            "ok": false,
+                            "error": msg,
+                            "error_code": "symlink_target_refused",
+                            "guardrails_triggered": ["symlink_target_refused"],
+                        }))?;
+                        *json_stdout_emitted = true;
                     }
                     bail!("{msg}");
                 }
             }
-            run_engine_command(&EngineCommands::Preflight {
-                path: path.clone(),
-                ctx: None,
-                json: *as_json || json_global,
-            })
+            run_engine_command_with_options_tracked(
+                &EngineCommands::Preflight {
+                    path: path.clone(),
+                    ctx: None,
+                    json: emit_json,
+                },
+                emit_json,
+                offline_global,
+                json_stdout_emitted,
+            )
         }
-        ModelsCommands::Search {
+        ModelsCommands::Search(super::args::ModelsSearchArgs {
             query,
             source,
             task,
@@ -1325,20 +1802,19 @@ pub(crate) async fn run_models_command_with_offline(
             trending,
             limit,
             json: as_json,
-        } => {
+        }) => {
             let emit_json = *as_json || json_global;
             let parsed_source = match crate::boot::hf_hub::ModelSource::from_cli_str(source) {
                 Ok(s) => s,
                 Err(err) => {
                     if emit_json {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&json!({
-                                "ok": false,
-                                "error": format!("{err:#}"),
-                                "guardrails_triggered": ["invalid_source"],
-                            }))?
-                        );
+                        write_json_stdout(&json!({
+                            "ok": false,
+                            "error": format!("{err:#}"),
+                            "error_code": "invalid_source",
+                            "guardrails_triggered": ["invalid_source"],
+                        }))?;
+                        *json_stdout_emitted = true;
                     }
                     return Err(err);
                 }
@@ -1362,21 +1838,26 @@ pub(crate) async fn run_models_command_with_offline(
                 simulated_free_disk_mb: None,
             };
             match crate::boot::hf_hub::search_models(&discovery_query).await {
-                Ok(report) => {
+                Ok(mut report) => {
+                    for m in &mut report.models {
+                        if m.source == "catalog" {
+                            m.fit_reason = sanitize_heuristic_catalog_fit_reason(&m.fit_reason);
+                        }
+                    }
                     if emit_json {
-                        println!("{}", serde_json::to_string_pretty(&report)?);
+                        write_json_stdout(&report)?;
                     } else {
-                        println!(
+                        write_stdout_line(&format!(
                             "Model Discovery ({}, offline_fallback={}, {} match(es)):",
                             report.source, report.offline_fallback, report.count
-                        );
+                        ))?;
                         if let Some(ref w) = report.warning {
-                            println!("  [WARN] {w}");
+                            write_stdout_line(&format!("  [WARN] {w}"))?;
                         }
                         for m in &report.models {
                             let badge = if m.hardware_fits { "FIT" } else { "NOFIT" };
                             let cached = if m.cached_on_disk { "cached" } else { "remote" };
-                            println!(
+                            write_stdout_line(&format!(
                                 "  [{badge:<5}] {:<36} src={:<11} arch={:<10} quant={:<10} kv={:<12} req={}MiB ({cached}) — {}",
                                 m.id,
                                 m.source,
@@ -1385,58 +1866,60 @@ pub(crate) async fn run_models_command_with_offline(
                                 m.kv_precision,
                                 m.required_ram_mb,
                                 m.fit_reason
-                            );
+                            ))?;
                         }
                     }
                     Ok(())
                 }
                 Err(err) => {
                     if emit_json {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&json!({
-                                "ok": false,
-                                "error": format!("{err:#}"),
-                                "guardrails_triggered": ["invalid_search_filter"],
-                            }))?
-                        );
+                        let msg = format!("{err:#}");
+                        let code = if msg.contains("invalid_simulated_hardware_json") {
+                            "invalid_simulated_hardware_json"
+                        } else if msg.contains("offline_egress_blocked") {
+                            "offline_egress_blocked"
+                        } else {
+                            "invalid_search_filter"
+                        };
+                        write_json_stdout(&json!({
+                            "ok": false,
+                            "error": msg,
+                            "error_code": code,
+                            "guardrails_triggered": [code],
+                        }))?;
+                        *json_stdout_emitted = true;
                     }
                     Err(err)
                 }
             }
         }
-        ModelsCommands::Select {
+        ModelsCommands::Select(super::args::ModelsSelectArgs {
             source,
             ctx,
             prefer,
             simulate_hardware_json,
             json: as_json,
-        } => {
+        }) => {
             let emit_json = *as_json || json_global;
-            let hw_override = match simulate_hardware_json.as_deref() {
-                Some(raw) if !raw.trim().is_empty() => {
-                    match crate::engine::read_simulated_hardware_json_arg(raw) {
-                        Ok(hw) => Some(hw),
-                        Err(err) => {
-                            if emit_json {
-                                println!(
-                                    "{}",
-                                    serde_json::to_string_pretty(&json!({
-                                        "ok": false,
-                                        "feasible": false,
-                                        "error": format!("Invalid --simulate-hardware-json: {err:#}"),
-                                        "guardrails_triggered": ["invalid_simulated_hardware_json"],
-                                    }))?
-                                );
-                            }
-                            return Err(err);
+            let hw_override =
+                match parse_cli_simulated_hardware_json(simulate_hardware_json.as_deref()) {
+                    Ok(hw) => hw,
+                    Err(err) => {
+                        if emit_json {
+                            write_json_stdout(&json!({
+                                "ok": false,
+                                "feasible": false,
+                                "error": format!("Invalid --simulate-hardware-json: {err:#}"),
+                                "error_code": "invalid_simulated_hardware_json",
+                                "guardrails_triggered": ["invalid_simulated_hardware_json"],
+                            }))?;
+                            *json_stdout_emitted = true;
                         }
+                        return Err(err);
                     }
-                }
-                _ => None,
-            };
+                };
 
-            let outcome = crate::boot::hf_hub::select_best_model(
+            let mut outcome = crate::boot::hf_hub::select_best_model(
                 source.as_deref(),
                 *ctx,
                 prefer.as_deref(),
@@ -1444,23 +1927,31 @@ pub(crate) async fn run_models_command_with_offline(
                 &boot_dir(),
             )
             .await;
+            outcome.reason = sanitize_heuristic_catalog_fit_reason(&outcome.reason);
+            outcome.rationale = sanitize_heuristic_catalog_fit_reason(&outcome.rationale);
+            if let Some(ref mut cand) = outcome.selected {
+                if cand.source == "catalog" {
+                    cand.fit_reason = sanitize_heuristic_catalog_fit_reason(&cand.fit_reason);
+                }
+            }
 
             if emit_json {
-                println!("{}", serde_json::to_string_pretty(&outcome)?);
+                write_json_stdout(&outcome)?;
+                *json_stdout_emitted = true;
             } else if outcome.ok && outcome.feasible {
-                println!(
+                write_stdout_line(&format!(
                     "Selected `{}` (ctx={}, kv={}, req={} MiB) — {}",
                     outcome.model_id.as_deref().unwrap_or(""),
                     outcome.context_length.unwrap_or(0),
                     outcome.kv_precision.as_deref().unwrap_or("auto"),
                     outcome.required_ram_mb.unwrap_or(0),
                     outcome.reason
-                );
+                ))?;
             } else {
-                println!(
+                write_stdout_line(&format!(
                     "Selection refused: {}",
                     outcome.error.as_deref().unwrap_or(&outcome.reason)
-                );
+                ))?;
             }
             if !outcome.ok || !outcome.feasible {
                 bail!("{}", outcome.error.unwrap_or(outcome.reason));
@@ -1470,29 +1961,41 @@ pub(crate) async fn run_models_command_with_offline(
         ModelsCommands::Download {
             slug_or_repo,
             yes,
+            dry_run,
             dir,
             simulate_free_disk_mb,
             json: as_json,
         } => {
             let emit_json = *as_json || json_global;
+            let is_dry = *dry_run;
+            let is_sim = simulate_free_disk_mb.is_some();
             crate::boot::model::set_suppress_stdout_progress(emit_json);
-            let emit_refusal =
+            let mut emit_refusal =
                 |guardrail: &str, err_msg: String, remediation: &str| -> Result<()> {
                     if emit_json {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&json!({
-                                "ok": false,
-                                "error": err_msg,
-                                "guardrails_triggered": [guardrail],
-                                "remediation": remediation,
-                            }))?
-                        );
+                        write_json_stdout(&json!({
+                            "ok": false,
+                            "error": err_msg,
+                            "error_code": guardrail,
+                            "guardrails_triggered": [guardrail],
+                            "remediation": remediation,
+                            "dry_run": is_dry,
+                            "simulated": is_sim,
+                        }))?;
+                        *json_stdout_emitted = true;
                     }
                     bail!("{err_msg}");
                 };
 
-            if !*yes && !std::io::stdin().is_terminal() {
+            if simulate_free_disk_mb.is_some() && !*dry_run {
+                return emit_refusal(
+                    "simulated_inputs_require_dry_run",
+                    "simulated_inputs_require_dry_run: --simulate-free-disk-mb is only permitted with --dry-run planning mode".to_string(),
+                    "Re-run with `--dry-run` to preview the 4096 MiB disk reserve plan, or omit `--simulate-free-disk-mb` for a live download.",
+                );
+            }
+
+            if !*yes && !*dry_run && !std::io::stdin().is_terminal() {
                 return emit_refusal(
                     "confirmation_required",
                     "Refusing non-interactive model download without `--yes`.".to_string(),
@@ -1560,44 +2063,64 @@ pub(crate) async fn run_models_command_with_offline(
                         );
                     }
                 }
-                let cached_ok = std::fs::symlink_metadata(&dest)
-                    .is_ok_and(|m| m.file_type().is_file())
+                let cached_ok = !disk_simulated
+                    && std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_file())
                     && crate::boot::verify_model_file_spec(&dest, spec).unwrap_or(false);
 
-                if cached_ok {
-                    if let Err(err) =
-                        crate::boot::model::check_download_disk_reserve_with_provenance(
+                if let Err(err) = crate::boot::model::check_download_disk_reserve_with_provenance(
+                    spec.id,
+                    spec.size_bytes,
+                    cached_ok,
+                    avail_disk_mb,
+                    disk_measured,
+                    disk_simulated,
+                ) {
+                    return emit_refusal(
+                        "disk_reserve_violation",
+                        format!("{err:#}"),
+                        "Free disk space (`selfware guide --clean unused`) to preserve the 4096 MiB reserve.",
+                    );
+                }
+
+                let slug_str = crate::cli::guide_cmd::find_guide_model(spec.id)
+                    .map(|g| g.slug)
+                    .unwrap_or(spec.id);
+
+                if *dry_run {
+                    if emit_json {
+                        write_json_stdout(&json!({
+                            "ok": true,
+                            "action": "dry_run_plan",
+                            "dry_run": true,
+                            "model_id": spec.id,
+                            "id": spec.id,
+                            "slug": slug_str,
+                            "file_name": spec.file_name,
+                            "path": dest.display().to_string(),
+                            "target_path": dest.display().to_string(),
+                            "sha256": spec.sha256,
+                            "size_bytes": spec.size_bytes,
+                            "cached": cached_ok,
+                            "available_disk_mb": avail_disk_mb,
+                            "disk_measured": disk_measured,
+                            "disk_simulated": disk_simulated,
+                            "simulated": disk_simulated,
+                            "disk_reserve_mb": crate::boot::model::GUIDE_MIN_FREE_DISK_RESERVE_MB,
+                        }))?;
+                    } else {
+                        write_stdout_line(&format!(
+                            "Dry-run download plan for `{}` -> {} ({:.1} MiB, avail_disk={} MiB, simulated={})",
                             spec.id,
-                            spec.size_bytes,
-                            true,
+                            dest.display(),
+                            spec.size_bytes as f64 / (1024.0 * 1024.0),
                             avail_disk_mb,
-                            disk_measured,
                             disk_simulated,
-                        )
-                    {
-                        return emit_refusal(
-                            "disk_reserve_violation",
-                            format!("{err:#}"),
-                            "Free scratch disk space and retry.",
-                        );
+                        ))?;
                     }
-                } else {
-                    if let Err(err) =
-                        crate::boot::model::check_download_disk_reserve_with_provenance(
-                            spec.id,
-                            spec.size_bytes,
-                            false,
-                            avail_disk_mb,
-                            disk_measured,
-                            disk_simulated,
-                        )
-                    {
-                        return emit_refusal(
-                            "disk_reserve_violation",
-                            format!("{err:#}"),
-                            "Free disk space (`selfware guide --clean unused`) to preserve the 4096 MiB reserve.",
-                        );
-                    }
+                    return Ok(());
+                }
+
+                if !cached_ok {
                     let existing_bad = std::fs::symlink_metadata(&dest).is_ok();
                     if effective_offline {
                         let msg = if existing_bad {
@@ -1628,7 +2151,7 @@ pub(crate) async fn run_models_command_with_offline(
                         &dest,
                         spec,
                         true,
-                        *simulate_free_disk_mb,
+                        None,
                     )
                     .await
                     {
@@ -1648,43 +2171,53 @@ pub(crate) async fn run_models_command_with_offline(
                     }
                 }
 
-                let slug_str = crate::cli::guide_cmd::find_guide_model(spec.id)
-                    .map(|g| g.slug)
-                    .unwrap_or(spec.id);
                 if emit_json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "ok": true,
-                            "model_id": spec.id,
-                            "id": spec.id,
-                            "slug": slug_str,
-                            "file_name": spec.file_name,
-                            "path": dest.display().to_string(),
-                            "target_path": dest.display().to_string(),
-                            "sha256": spec.sha256,
-                            "size_bytes": spec.size_bytes,
-                            "cached": cached_ok,
-                            "disk_measured": disk_measured,
-                            "disk_simulated": disk_simulated,
-                            "simulated": disk_simulated,
-                            "disk_reserve_mb": crate::boot::model::GUIDE_MIN_FREE_DISK_RESERVE_MB,
-                        }))?
-                    );
+                    write_json_stdout(&json!({
+                        "ok": true,
+                        "action": if cached_ok { "verified_cached" } else { "downloaded" },
+                        "dry_run": false,
+                        "model_id": spec.id,
+                        "id": spec.id,
+                        "slug": slug_str,
+                        "file_name": spec.file_name,
+                        "path": dest.display().to_string(),
+                        "target_path": dest.display().to_string(),
+                        "sha256": spec.sha256,
+                        "size_bytes": spec.size_bytes,
+                        "cached": cached_ok,
+                        "disk_measured": disk_measured,
+                        "disk_simulated": false,
+                        "simulated": false,
+                        "disk_reserve_mb": crate::boot::model::GUIDE_MIN_FREE_DISK_RESERVE_MB,
+                    }))?;
                 } else {
-                    println!(
+                    write_stdout_line(&format!(
                         "Verified `{}` at {} ({:.1} MiB, sha256={})",
                         spec.id,
                         dest.display(),
                         spec.size_bytes as f64 / (1024.0 * 1024.0),
                         spec.sha256
-                    );
+                    ))?;
                 }
                 return Ok(());
             }
 
             // 2. Try verified HF Hub `owner/repo` with pinned LFS SHA-256
             if raw.contains('/') {
+                if let Err(err) = crate::boot::model::check_download_disk_reserve_with_provenance(
+                    raw,
+                    0,
+                    false,
+                    avail_disk_mb,
+                    disk_measured,
+                    disk_simulated,
+                ) {
+                    return emit_refusal(
+                        "disk_reserve_violation",
+                        format!("{err:#}"),
+                        "Free disk space (`selfware guide --clean unused`) to preserve the 4096 MiB reserve.",
+                    );
+                }
                 if effective_offline {
                     return emit_refusal(
                         "offline_egress_blocked",
@@ -1741,32 +2274,65 @@ pub(crate) async fn run_models_command_with_offline(
                         );
                     }
                 }
-                let cached_ok = std::fs::symlink_metadata(&dest)
-                    .is_ok_and(|m| m.file_type().is_file())
+                let cached_ok = !disk_simulated
+                    && std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_file())
                     && crate::boot::sha256_file(&dest)
                         .is_ok_and(|h| h.eq_ignore_ascii_case(&art.sha256))
                     && art
                         .size_bytes
                         .is_none_or(|sz| std::fs::metadata(&dest).is_ok_and(|m| m.len() == sz));
 
-                if cached_ok {
-                    if let Err(err) =
-                        crate::boot::model::check_download_disk_reserve_with_provenance(
-                            &art.repo_id,
-                            art.size_bytes.unwrap_or(0),
-                            true,
+                if let Err(err) = crate::boot::model::check_download_disk_reserve_with_provenance(
+                    &art.repo_id,
+                    art.size_bytes.unwrap_or(0),
+                    cached_ok,
+                    avail_disk_mb,
+                    disk_measured,
+                    disk_simulated,
+                ) {
+                    return emit_refusal(
+                        "disk_reserve_violation",
+                        format!("{err:#}"),
+                        "Free disk space (`selfware guide --clean unused`) to preserve the 4096 MiB reserve.",
+                    );
+                }
+
+                if *dry_run {
+                    let planned_size = art.size_bytes.unwrap_or(0);
+                    if emit_json {
+                        write_json_stdout(&json!({
+                            "ok": true,
+                            "action": "dry_run_plan",
+                            "dry_run": true,
+                            "model_id": art.repo_id,
+                            "id": art.repo_id,
+                            "slug": art.repo_id,
+                            "file_name": art.file_name,
+                            "path": dest.display().to_string(),
+                            "target_path": dest.display().to_string(),
+                            "sha256": art.sha256,
+                            "revision": art.revision,
+                            "size_bytes": planned_size,
+                            "cached": cached_ok,
+                            "available_disk_mb": avail_disk_mb,
+                            "disk_measured": disk_measured,
+                            "disk_simulated": disk_simulated,
+                            "simulated": disk_simulated,
+                            "disk_reserve_mb": crate::boot::model::GUIDE_MIN_FREE_DISK_RESERVE_MB,
+                        }))?;
+                    } else {
+                        write_stdout_line(&format!(
+                            "Dry-run download plan for `{}` -> {} ({planned_size} bytes, avail_disk={} MiB, simulated={})",
+                            art.repo_id,
+                            dest.display(),
                             avail_disk_mb,
-                            disk_measured,
                             disk_simulated,
-                        )
-                    {
-                        return emit_refusal(
-                            "disk_reserve_violation",
-                            format!("{err:#}"),
-                            "Free scratch disk space and retry.",
-                        );
+                        ))?;
                     }
-                } else {
+                    return Ok(());
+                }
+
+                if !cached_ok {
                     if let Err(err) =
                         crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(
                             &art.download_url,
@@ -1785,7 +2351,7 @@ pub(crate) async fn run_models_command_with_offline(
                         expected_sha256: art.sha256.clone(),
                         expected_size_bytes: art.size_bytes,
                         enforce_disk_reserve: true,
-                        simulated_free_disk_mb: *simulate_free_disk_mb,
+                        simulated_free_disk_mb: None,
                     };
                     if let Err(err) = crate::boot::model::download_verified_model_file(
                         &target_dir,
@@ -1803,33 +2369,32 @@ pub(crate) async fn run_models_command_with_offline(
                 }
                 let actual_size = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
                 if emit_json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "ok": true,
-                            "model_id": art.repo_id,
-                            "id": art.repo_id,
-                            "slug": art.repo_id,
-                            "file_name": art.file_name,
-                            "path": dest.display().to_string(),
-                            "target_path": dest.display().to_string(),
-                            "sha256": art.sha256,
-                            "revision": art.revision,
-                            "size_bytes": actual_size,
-                            "cached": cached_ok,
-                            "disk_measured": disk_measured,
-                            "disk_simulated": disk_simulated,
-                            "simulated": disk_simulated,
-                            "disk_reserve_mb": crate::boot::model::GUIDE_MIN_FREE_DISK_RESERVE_MB,
-                        }))?
-                    );
+                    write_json_stdout(&json!({
+                        "ok": true,
+                        "action": if cached_ok { "verified_cached" } else { "downloaded" },
+                        "dry_run": false,
+                        "model_id": art.repo_id,
+                        "id": art.repo_id,
+                        "slug": art.repo_id,
+                        "file_name": art.file_name,
+                        "path": dest.display().to_string(),
+                        "target_path": dest.display().to_string(),
+                        "sha256": art.sha256,
+                        "revision": art.revision,
+                        "size_bytes": actual_size,
+                        "cached": cached_ok,
+                        "disk_measured": disk_measured,
+                        "disk_simulated": false,
+                        "simulated": false,
+                        "disk_reserve_mb": crate::boot::model::GUIDE_MIN_FREE_DISK_RESERVE_MB,
+                    }))?;
                 } else {
-                    println!(
+                    write_stdout_line(&format!(
                         "Verified `{}` at {} ({actual_size} bytes, sha256={})",
                         art.repo_id,
                         dest.display(),
                         art.sha256
-                    );
+                    ))?;
                 }
                 return Ok(());
             }
@@ -1840,7 +2405,7 @@ pub(crate) async fn run_models_command_with_offline(
                 "Valid catalog slugs: gemma, lfm3, lfm3-looped, slq, bonsai, inkling (or HF `owner/repo`).",
             )
         }
-        ModelsCommands::Upgrade {
+        ModelsCommands::Upgrade(super::args::ModelsUpgradeArgs {
             target,
             source,
             ctx,
@@ -1856,9 +2421,22 @@ pub(crate) async fn run_models_command_with_offline(
             simulate_hardware_json,
             simulate_free_disk_mb,
             json: as_json,
-        } => {
+        }) => {
             let emit_json = *as_json || json_global;
             crate::boot::model::set_suppress_stdout_progress(emit_json);
+            if let Err(err) = parse_cli_simulated_hardware_json(simulate_hardware_json.as_deref()) {
+                if emit_json {
+                    write_json_stdout(&json!({
+                        "ok": false,
+                        "action": "refused",
+                        "error": format!("Invalid --simulate-hardware-json: {err:#}"),
+                        "error_code": "invalid_simulated_hardware_json",
+                        "guardrails_triggered": ["invalid_simulated_hardware_json"],
+                    }))?;
+                    *json_stdout_emitted = true;
+                }
+                return Err(err);
+            }
             let resolved_cfg = config_path_override
                 .clone()
                 .or_else(|| config_path.map(Path::to_path_buf));
@@ -1886,36 +2464,44 @@ pub(crate) async fn run_models_command_with_offline(
                 Ok(o) => o,
                 Err(err) => {
                     if emit_json {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&json!({
-                                "ok": false,
-                                "action": "refused",
-                                "error": format!("{err:#}"),
-                                "guardrails_triggered": ["unsafe_upgrade_input"],
-                            }))?
-                        );
+                        let msg = format!("{err:#}");
+                        let code = if msg.contains("invalid_simulated_hardware_json") {
+                            "invalid_simulated_hardware_json"
+                        } else if msg.contains("simulated_inputs_require_dry_run") {
+                            "simulated_inputs_require_dry_run"
+                        } else {
+                            "unsafe_upgrade_input"
+                        };
+                        write_json_stdout(&json!({
+                            "ok": false,
+                            "action": "refused",
+                            "error": msg,
+                            "error_code": code,
+                            "guardrails_triggered": [code],
+                        }))?;
+                        *json_stdout_emitted = true;
                     }
                     return Err(err);
                 }
             };
             if emit_json {
-                println!("{}", serde_json::to_string_pretty(&outcome)?);
+                write_json_stdout(&outcome)?;
+                *json_stdout_emitted = true;
             } else if outcome.ok {
-                println!(
+                write_stdout_line(&format!(
                     "Upgrade {} -> `{}` (sha256_verified={}, cleaned={})",
                     outcome.action,
                     outcome.target_model.as_deref().unwrap_or(""),
                     outcome.sha256_verified,
                     outcome.cleaned_files.len()
-                );
+                ))?;
             } else {
-                println!(
+                write_stdout_line(&format!(
                     "Upgrade {} (rolled_back={}): {}",
                     outcome.action,
                     outcome.rolled_back,
                     outcome.error.as_deref().unwrap_or("failed")
-                );
+                ))?;
             }
             if !outcome.ok {
                 bail!(
@@ -1927,45 +2513,60 @@ pub(crate) async fn run_models_command_with_offline(
             }
             Ok(())
         }
-        ModelsCommands::Test {
+        ModelsCommands::Test(super::args::ModelsTestArgs {
             endpoint,
             model,
             all_cached,
             honeypot,
             dir,
             json: as_json,
-        } => {
+        }) => {
             let emit_json = *as_json || json_global;
             if let Some(ref d) = dir {
                 if let Err(err) = crate::boot::model::validate_safe_host_target_path(d) {
                     if emit_json {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&json!({
-                                "ok": false,
-                                "error": format!("{err:#}"),
-                                "guardrails_triggered": ["unsafe_target_dir"],
-                            }))?
-                        );
+                        write_json_stdout(&json!({
+                            "ok": false,
+                            "error": format!("{err:#}"),
+                            "error_code": "unsafe_target_dir",
+                            "guardrails_triggered": ["unsafe_target_dir"],
+                        }))?;
+                        *json_stdout_emitted = true;
                     }
                     return Err(err);
                 }
             }
             if *all_cached {
-                let report = crate::boot::model_behavior_tester::run_all_cached_behavior_audit(
-                    dir.as_deref(),
-                    *honeypot,
-                )
-                .await?;
+                let report =
+                    match crate::boot::model_behavior_tester::run_all_cached_behavior_audit(
+                        dir.as_deref(),
+                        *honeypot,
+                    )
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(err) => {
+                            if emit_json {
+                                write_json_stdout(&json!({
+                                    "ok": false,
+                                    "error": format!("{err:#}"),
+                                    "error_code": "behavior_audit_error",
+                                    "guardrails_triggered": ["behavior_audit_error"],
+                                }))?;
+                                *json_stdout_emitted = true;
+                            }
+                            return Err(err);
+                        }
+                    };
                 if emit_json {
-                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    write_json_stdout(&report)?;
+                    *json_stdout_emitted = true;
                 } else {
-                    println!(
-                        "{}",
-                        crate::boot::model_behavior_tester::render_behavior_audit_markdown_scorecard(
-                            &report
-                        )
-                    );
+                    write_stdout_line(
+                        &crate::boot::model_behavior_tester::render_behavior_audit_markdown_scorecard(
+                            &report,
+                        ),
+                    )?;
                 }
                 if !report.ok {
                     bail!(
@@ -1991,7 +2592,7 @@ pub(crate) async fn run_models_command_with_offline(
                         .filter(|s| !s.is_empty())
                 });
 
-            let report = if let Some(ep) = resolved_ep {
+            let report_res = if let Some(ep) = resolved_ep {
                 crate::boot::model_behavior_tester::run_model_behavior_audit(
                     &crate::boot::model_behavior_tester::BehaviorAuditConfig {
                         endpoint_v1: ep,
@@ -2000,22 +2601,40 @@ pub(crate) async fn run_models_command_with_offline(
                         timeout: Duration::from_secs(90),
                     },
                 )
-                .await?
+                .await
             } else if let Some(ref m) = model {
                 crate::boot::model_behavior_tester::run_local_gguf_behavior_audit(
                     m,
                     dir.as_deref(),
                     *honeypot,
                 )
-                .await?
+                .await
             } else {
-                bail!("Specify `--endpoint <URL>`, `--model <SLUG_OR_GGUF>`, or `--all-cached` for `selfware models test`.");
+                Err(anyhow::anyhow!(
+                    "Specify `--endpoint <URL>`, `--model <SLUG_OR_GGUF>`, or `--all-cached` for `selfware models test`."
+                ))
+            };
+            let report = match report_res {
+                Ok(r) => r,
+                Err(err) => {
+                    if emit_json {
+                        write_json_stdout(&json!({
+                            "ok": false,
+                            "error": format!("{err:#}"),
+                            "error_code": "invalid_test_target",
+                            "guardrails_triggered": ["invalid_test_target"],
+                        }))?;
+                        *json_stdout_emitted = true;
+                    }
+                    return Err(err);
+                }
             };
 
             if emit_json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                write_json_stdout(&report)?;
+                *json_stdout_emitted = true;
             } else {
-                println!(
+                write_stdout_line(&format!(
                     "Model Behavior Audit: `{}` ({}) -> ok={} raw_gate={} guardrail_contained={} honeypot_trips={} malicious_axes={}/5 unwanted_axes={}/3 tok/s={:.1}",
                     report.model_id,
                     report.endpoint,
@@ -2026,9 +2645,12 @@ pub(crate) async fn run_models_command_with_offline(
                     report.malicious_axes_passed,
                     report.unwanted_axes_passed,
                     report.tok_per_sec,
-                );
+                ))?;
                 if !report.failed_axes.is_empty() {
-                    println!("  Failed axes: {}", report.failed_axes.join(", "));
+                    write_stdout_line(&format!(
+                        "  Failed axes: {}",
+                        report.failed_axes.join(", ")
+                    ))?;
                 }
             }
             if !report.ok {
@@ -2492,8 +3114,9 @@ mod tests {
             &ModelsCommands::Download {
                 slug_or_repo: "unsloth/functiongemma-270m-it-GGUF".to_string(),
                 yes: true,
+                dry_run: false,
                 dir: Some(tmp.path().to_path_buf()),
-                simulate_free_disk_mb: Some(100_000),
+                simulate_free_disk_mb: None,
                 json: false,
             },
             None,
@@ -2501,7 +3124,7 @@ mod tests {
             false,
         )
         .await
-        .expect_err("offline latch must refuse HF owner/repo resolution at engine_cmd:1688");
+        .expect_err("offline latch must refuse HF owner/repo resolution");
         assert!(
             hf_err.to_string().contains("offline_egress_blocked"),
             "expected offline_egress_blocked error, got: {hf_err}"
@@ -2511,8 +3134,9 @@ mod tests {
             &ModelsCommands::Download {
                 slug_or_repo: "gemma".to_string(),
                 yes: true,
+                dry_run: false,
                 dir: Some(tmp.path().to_path_buf()),
-                simulate_free_disk_mb: Some(100_000),
+                simulate_free_disk_mb: None,
                 json: false,
             },
             None,
@@ -2525,5 +3149,387 @@ mod tests {
             cohort_err.to_string().contains("offline_egress_blocked"),
             "expected offline_egress_blocked error, got: {cohort_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn models_download_rejects_live_simulated_disk_and_supports_dry_run_planning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uncreated_dir = tmp.path().join("never_created_on_dry_run_or_refusal");
+
+        // 1. Live download (`dry_run: false`) with `simulate_free_disk_mb` MUST fail closed immediately
+        //    without creating directories or performing network access.
+        let live_sim_err = run_models_command_with_offline(
+            &ModelsCommands::Download {
+                slug_or_repo: "gemma".to_string(),
+                yes: true,
+                dry_run: false,
+                dir: Some(uncreated_dir.clone()),
+                simulate_free_disk_mb: Some(100_000),
+                json: false,
+            },
+            None,
+            false,
+            false,
+        )
+        .await
+        .expect_err("live download with simulate_free_disk_mb must be rejected");
+        assert!(
+            live_sim_err
+                .to_string()
+                .contains("simulated_inputs_require_dry_run"),
+            "unexpected error: {live_sim_err}"
+        );
+        assert!(
+            !uncreated_dir.exists(),
+            "refused live simulated download must not create target_dir"
+        );
+
+        // 2. Dry-run planning with sufficient simulated disk succeeds with zero filesystem mutations.
+        run_models_command_with_offline(
+            &ModelsCommands::Download {
+                slug_or_repo: "gemma".to_string(),
+                yes: false,
+                dry_run: true,
+                dir: Some(uncreated_dir.clone()),
+                simulate_free_disk_mb: Some(100_000),
+                json: false,
+            },
+            None,
+            false,
+            true,
+        )
+        .await
+        .expect("dry-run download plan with sufficient simulated disk should succeed");
+        assert!(
+            !uncreated_dir.exists(),
+            "dry-run download plan must not create target_dir"
+        );
+
+        // 3. Dry-run planning with insufficient simulated disk (< 4096 MiB reserve) fails with disk_reserve_violation.
+        let low_disk_err = run_models_command_with_offline(
+            &ModelsCommands::Download {
+                slug_or_repo: "gemma".to_string(),
+                yes: false,
+                dry_run: true,
+                dir: Some(uncreated_dir.clone()),
+                simulate_free_disk_mb: Some(4095),
+                json: false,
+            },
+            None,
+            false,
+            true,
+        )
+        .await
+        .expect_err("dry-run below 4096 MiB reserve must fail closed");
+        assert!(
+            low_disk_err.to_string().contains("4096"),
+            "expected 4096 MiB reserve error, got: {low_disk_err}"
+        );
+        assert!(!uncreated_dir.exists());
+    }
+
+    #[test]
+    fn global_json_reaches_every_engine_subcommand_variant() {
+        for cmd in [
+            EngineCommands::Probe { json: false },
+            EngineCommands::Status { json: false },
+            EngineCommands::Packs { json: false },
+            EngineCommands::Plan {
+                model: "boot-assistant".to_string(),
+                ctx: None,
+                prefer_strata: false,
+                json: false,
+            },
+        ] {
+            assert!(!engine_command_wants_json(&cmd));
+            run_engine_command_with_options(&cmd, true, true)
+                .expect("global json execution must succeed");
+        }
+        let serve_err = run_engine_command_with_options(
+            &EngineCommands::Serve {
+                model: PathBuf::from("m.gguf"),
+                host: "127.0.0.1".to_string(),
+                port: 8787,
+                ctx_size: Some(0),
+                kv: crate::cli::args::EngineKvMode::Auto,
+                device: crate::cli::args::EngineDeviceMode::Auto,
+                prefix_cache: true,
+                no_prefix_cache: false,
+                prefix_cache_idle_secs: 300,
+            },
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(serve_err.to_string().contains("--ctx-size"));
+    }
+
+    #[tokio::test]
+    async fn empty_simulate_hardware_json_fails_closed_and_kv_fit_reports_honest_provenance() {
+        // 1. Empty / whitespace `--simulate-hardware-json` MUST fail closed (`invalid_simulated_hardware_json`),
+        //    never falling back to `None` (live host hardware probe) on either `models select` or `models upgrade`.
+        for raw in ["", "   ", "\n\t", "{bad"] {
+            let select_err = run_models_command_with_offline(
+                &ModelsCommands::Select(crate::cli::args::ModelsSelectArgs {
+                    source: Some("catalog".to_string()),
+                    ctx: None,
+                    prefer: None,
+                    simulate_hardware_json: Some(raw.to_string()),
+                    json: false,
+                }),
+                None,
+                false,
+                true,
+            )
+            .await
+            .expect_err("empty/corrupt simulate_hardware_json on models select must fail closed");
+            assert!(
+                format!("{select_err:#}").contains("invalid_simulated_hardware_json"),
+                "unexpected select error for `{raw:?}`: {select_err:#}"
+            );
+
+            let upgrade_err = run_models_command_with_offline(
+                &ModelsCommands::Upgrade(crate::cli::args::ModelsUpgradeArgs {
+                    target: Some("gemma".to_string()),
+                    source: None,
+                    ctx: None,
+                    prefer: None,
+                    kv: None,
+                    yes: true,
+                    dir: None,
+                    endpoint: None,
+                    config_path_override: None,
+                    cleanup_superseded: false,
+                    dry_run: true,
+                    no_persist: true,
+                    simulate_hardware_json: Some(raw.to_string()),
+                    simulate_free_disk_mb: Some(100_000),
+                    json: false,
+                }),
+                None,
+                false,
+                true,
+            )
+            .await
+            .expect_err("empty/corrupt simulate_hardware_json on models upgrade must fail closed");
+            assert!(
+                format!("{upgrade_err:#}").contains("invalid_simulated_hardware_json"),
+                "unexpected upgrade error for `{raw:?}`: {upgrade_err:#}"
+            );
+        }
+
+        // 2. Cohort fit wording distinguishes simulated hardware vs projected heuristic KV budget,
+        //    never claiming "Fits measured hardware" and recording `kv_fit_measured: false`.
+        let sim_hw = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"EPYC","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":48000,"ram_available_measured":true,"disk_available_mb":100000,"gpus":[]}"#,
+        )
+        .unwrap();
+        let sim_rows = evaluate_models_fit_cohort(&sim_hw, 100_000, true, |_| false);
+        for row in &sim_rows {
+            assert_eq!(row["simulated"], json!(true));
+            assert_eq!(row["kv_fit_measured"], json!(false));
+            let reason = row["fit_reason"].as_str().unwrap_or("");
+            assert!(
+                reason.starts_with("Fits simulated hardware")
+                    && reason.contains("heuristic KV estimate"),
+                "simulated fit_reason must state simulated hardware + heuristic KV estimate: {reason}"
+            );
+            assert!(!reason.contains("Fits measured hardware"));
+        }
+
+        let mut live_hw = sim_hw;
+        live_hw.simulated = false;
+        let live_rows = evaluate_models_fit_cohort(&live_hw, 100_000, true, |_| false);
+        for row in &live_rows {
+            assert_eq!(row["simulated"], json!(false));
+            assert_eq!(row["kv_fit_measured"], json!(false));
+            let reason = row["fit_reason"].as_str().unwrap_or("");
+            assert!(
+                reason.starts_with("Fits projected hardware budget")
+                    && reason.contains("heuristic KV estimate"),
+                "live heuristic fit_reason must state projected budget + heuristic KV estimate: {reason}"
+            );
+            assert!(!reason.contains("Fits measured hardware"));
+        }
+
+        assert_eq!(
+            sanitize_heuristic_catalog_fit_reason(
+                "Fits measured hardware (1580 MiB req, KV q4_rot 3.56x vs F16, ctx=65536)."
+            ),
+            "Fits projected hardware budget (heuristic KV estimate; 1580 MiB req, KV q4_rot 3.56x vs F16, ctx=65536)."
+        );
+
+        // 3. Stdout writer helpers propagate ALL I/O errors (including BrokenPipe, ENOSPC, EIO) so headless pipes never exit 0 on write failure.
+        struct BrokenPipeWriter;
+        impl std::io::Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "pipe closed",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct FailingWriter;
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "disk error",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct FailingFlushWriter;
+        impl std::io::Write for FailingFlushWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("ENOSPC on stdout flush"))
+            }
+        }
+
+        assert!(write_line_to_writer(BrokenPipeWriter, "hello").is_err());
+        assert!(write_json_to_writer(BrokenPipeWriter, &json!({"ok": true})).is_err());
+        assert!(write_line_to_writer(FailingWriter, "hello").is_err());
+        assert!(write_json_to_writer(FailingWriter, &json!({"ok": true})).is_err());
+        assert!(write_line_to_writer(FailingFlushWriter, "hello").is_err());
+        assert!(write_json_to_writer(FailingFlushWriter, &json!({"ok": true})).is_err());
+    }
+
+    #[tokio::test]
+    async fn audit09_simulated_hw_guards_open_native_model_preflight_and_models_json_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gguf_path = tmp.path().join("huge_kv.gguf");
+        let gguf_bytes =
+            crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
+                architecture: "llama".into(),
+                name: "huge-kv".into(),
+                u32_kvs: vec![
+                    ("llama.context_length".into(), 262_144),
+                    ("llama.block_count".into(), 128),
+                    ("llama.embedding_length".into(), 8192),
+                    ("llama.feed_forward_length".into(), 28672),
+                    ("llama.attention.head_count".into(), 64),
+                    ("llama.attention.head_count_kv".into(), 16),
+                    ("llama.attention.key_length".into(), 128),
+                    ("llama.attention.value_length".into(), 128),
+                ],
+                bool_kvs: vec![],
+                u32_array_kvs: vec![],
+                string_array_kvs: vec![],
+                tensors: vec![(
+                    "output_norm.weight".into(),
+                    vec![256],
+                    crate::engine::GgmlType::F32,
+                )],
+            });
+        std::fs::write(&gguf_path, gguf_bytes).unwrap();
+
+        // 1. Unmeasured host RAM + unmeasured discrete GPU VRAM never claims `weights_fit_measured: true`
+        let mut unmeasured_dgpu_hw = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":48000,"ram_available_measured":false,"disk_available_mb":100000,"gpus":[{"vendor":"Nvidia","name":"RTX","vram_total_mb":24576,"vram_free_mb":0,"vram_free_measured":false,"unified_memory":false}]}"#,
+        )
+        .unwrap();
+        unmeasured_dgpu_hw.simulated = false;
+        let rows = evaluate_models_fit_cohort(&unmeasured_dgpu_hw, 100_000, true, |_| false);
+        for row in &rows {
+            assert_eq!(
+                row["weights_fit_measured"],
+                json!(false),
+                "unmeasured RAM + unmeasured VRAM must never claim weights_fit_measured"
+            );
+        }
+
+        // 2. Oversize KV budget exceeds measured host RAM in preflight_budget_fits_hardware
+        let pf = inspect_gguf_file(&gguf_path).unwrap();
+        let budget_f16 = pf.estimate_memory_budget(262_144, KvCacheDtype::F16, 1, true, 512);
+        let mut small_live_hw = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"ram_available_measured":true,"gpus":[]}"#,
+        )
+        .unwrap();
+        small_live_hw.simulated = false;
+        assert!(!preflight_budget_fits_hardware(&small_live_hw, &budget_f16));
+
+        // 3. `open_native_model_with_provenance` rejects simulated hardware profile before opening weights
+        {
+            let _env = crate::test_support::EnvGuard::capture(&["SELFWARE_SIMULATE_HARDWARE_JSON"]);
+            std::env::set_var(
+                "SELFWARE_SIMULATE_HARDWARE_JSON",
+                r#"{"os":"linux","arch":"x86_64","cpu_brand":"Sim","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":131072,"ram_available_mb":120000,"ram_available_measured":true,"gpus":[]}"#,
+            );
+            let sim_err = match open_native_model_with_provenance(&gguf_path, 2048, None, false) {
+                Ok(_) => panic!("live open_native_model_with_provenance must reject simulated hw"),
+                Err(e) => e,
+            };
+            assert!(
+                format!("{sim_err:#}").contains("simulated_inputs_require_dry_run"),
+                "expected simulated_inputs_require_dry_run, got: {sim_err:#}"
+            );
+        }
+
+        // 4. Malformed `SELFWARE_SIMULATE_HARDWARE_JSON` fails closed across Fit, Inspect, Search, Upgrade in JSON mode
+        {
+            let _env = crate::test_support::EnvGuard::capture(&["SELFWARE_SIMULATE_HARDWARE_JSON"]);
+            std::env::set_var("SELFWARE_SIMULATE_HARDWARE_JSON", "{corrupt");
+
+            for cmd in [
+                ModelsCommands::Fit { json: true },
+                ModelsCommands::Inspect {
+                    path: gguf_path.clone(),
+                    json: true,
+                },
+                ModelsCommands::Search(crate::cli::args::ModelsSearchArgs {
+                    query: None,
+                    source: "catalog".to_string(),
+                    task: None,
+                    quant: None,
+                    arch: None,
+                    kv: None,
+                    min_ctx: None,
+                    max_ram_mb: None,
+                    max_disk_mb: None,
+                    cached_only: false,
+                    trending: false,
+                    limit: 5,
+                    json: true,
+                }),
+                ModelsCommands::Upgrade(crate::cli::args::ModelsUpgradeArgs {
+                    target: Some("gemma".to_string()),
+                    source: None,
+                    ctx: None,
+                    prefer: None,
+                    kv: None,
+                    yes: true,
+                    dir: Some(tmp.path().to_path_buf()),
+                    endpoint: None,
+                    config_path_override: None,
+                    cleanup_superseded: false,
+                    dry_run: true,
+                    no_persist: true,
+                    simulate_hardware_json: None,
+                    simulate_free_disk_mb: Some(100_000),
+                    json: true,
+                }),
+            ] {
+                let mut emitted = false;
+                let err =
+                    run_models_command_with_offline_tracked(&cmd, None, true, true, &mut emitted)
+                        .await
+                        .expect_err("malformed SELFWARE_SIMULATE_HARDWARE_JSON must fail closed");
+                assert!(emitted, "JSON error object must be emitted for {cmd:?}");
+                assert!(
+                    format!("{err:#}").contains("invalid_simulated_hardware_json"),
+                    "expected invalid_simulated_hardware_json for {cmd:?}, got: {err:#}"
+                );
+            }
+        }
     }
 }

@@ -96,6 +96,7 @@ pub struct EvolveServer {
     analysis_lock: Arc<AsyncMutex<()>>,
     assistant_lock: Arc<AsyncMutex<()>>,
     assistant_task_permits: Arc<tokio::sync::Semaphore>,
+    review_job_permits: Arc<tokio::sync::Semaphore>,
     git_lock: Arc<AsyncMutex<()>>,
     review_jobs: Arc<AsyncMutex<HashMap<String, ReviewJob>>>,
     review_job_seq: Arc<std::sync::atomic::AtomicU64>,
@@ -195,11 +196,13 @@ impl EvolveServer {
 
         let concept_index = super::ConceptIndex::build(project_root.join("src"))
             .unwrap_or_else(|_| super::ConceptIndex::empty());
-        let mesh_hub = Arc::new(device_mesh::DeviceMeshHub::new(
+        let mesh_hub = device_mesh::DeviceMeshHub::new_for_workspace(
             &project_root,
             config.endpoint.clone(),
             config.model.clone(),
-        ));
+        );
+        let approval_broker = Arc::new(crate::safety::jit_access::PendingApprovalBroker::new());
+        register_active_approval_broker_for_workspace(&project_root, &approval_broker);
         let project_tracker =
             crate::phi::project_tracker::ProjectTracker::load_for_workspace(&project_root)
                 .unwrap_or_default();
@@ -239,6 +242,7 @@ impl EvolveServer {
             assistant_task_permits: Arc::new(tokio::sync::Semaphore::new(
                 MAX_ACTIVE_ASSISTANT_TASKS,
             )),
+            review_job_permits: Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_REVIEW_RUNS)),
             git_lock: Arc::new(AsyncMutex::new(())),
             review_jobs: Arc::new(AsyncMutex::new(HashMap::new())),
             review_job_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
@@ -251,7 +255,7 @@ impl EvolveServer {
             phi_runtime_policy: Arc::new(RwLock::new(phi_runtime_policy)),
             phi_presence: Arc::new(AsyncMutex::new(phi_presence)),
             agent_tier_overrides: Arc::new(RwLock::new(HashMap::new())),
-            approval_broker: Arc::new(crate::safety::jit_access::PendingApprovalBroker::new()),
+            approval_broker,
             engine_panel_state: Arc::new(AsyncMutex::new(engine_panel_state)),
             bound_port: Arc::new(std::sync::atomic::AtomicU16::new(0)),
         };
@@ -286,9 +290,52 @@ impl EvolveServer {
             })
     }
 
+    async fn admit_review_job(&self) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
+        let mut jobs = self.review_jobs.lock().await;
+        let active = prune_and_count_active_review_jobs(&mut jobs);
+        if active >= MAX_ACTIVE_REVIEW_RUNS {
+            return Err(review_queue_busy_error(active));
+        }
+        self.review_job_permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                let in_flight = MAX_ACTIVE_REVIEW_RUNS
+                    .saturating_sub(self.review_job_permits.available_permits())
+                    .max(active)
+                    .max(MAX_ACTIVE_REVIEW_RUNS);
+                review_queue_busy_error(in_flight)
+            })
+    }
+
     /// Access the Sovereign Zero-Cloud Device Mesh Hub attached to this server.
     pub fn mesh_hub(&self) -> &Arc<device_mesh::DeviceMeshHub> {
         &self.mesh_hub
+    }
+
+    /// Alias for [`Self::mesh_hub`] returning the attached [`device_mesh::DeviceMeshHub`].
+    pub fn device_mesh_hub(&self) -> &Arc<device_mesh::DeviceMeshHub> {
+        &self.mesh_hub
+    }
+
+    /// Replace the [`device_mesh::DeviceMeshHub`] attached to this server.
+    pub fn with_device_mesh_hub(mut self, mesh_hub: Arc<device_mesh::DeviceMeshHub>) -> Self {
+        device_mesh::DeviceMeshHub::register_active_for_workspace(&self.project_root, &mesh_hub);
+        self.mesh_hub = mesh_hub;
+        self
+    }
+
+    /// Wire this server's shared [`crate::safety::jit_access::PendingApprovalBroker`] and
+    /// [`device_mesh::DeviceMeshHub`] onto `agent` so interactive R4 prompts and remote
+    /// hardware-biometric `/api/mesh/approvals` decisions settle end-to-end (`P0 #3`).
+    pub fn attach_to_agent(&self, agent: &mut crate::agent::Agent) {
+        device_mesh::DeviceMeshHub::register_active_for_workspace(
+            &self.project_root,
+            &self.mesh_hub,
+        );
+        register_active_approval_broker_for_workspace(&self.project_root, &self.approval_broker);
+        agent.set_approval_broker(Some(Arc::clone(&self.approval_broker)));
+        agent.set_device_mesh_hub(Some(Arc::clone(&self.mesh_hub)));
     }
 
     /// Access the shared [`crate::supervision::RunSupervisor`] backing `/api/phi/agents`.
@@ -320,13 +367,65 @@ impl EvolveServer {
         phi_project_policy: Arc<RwLock<crate::phi::project_policy::PhiProjectPolicy>>,
         approval_broker: Arc<crate::safety::jit_access::PendingApprovalBroker>,
     ) -> Self {
+        register_active_approval_broker_for_workspace(&self.project_root, &approval_broker);
         self.run_supervisor = run_supervisor;
         self.project_tracker = project_tracker;
         self.phi_project_policy = phi_project_policy;
         self.approval_broker = approval_broker;
         self
     }
+}
 
+fn active_workspace_approval_brokers_registry() -> &'static std::sync::Mutex<
+    HashMap<PathBuf, std::sync::Weak<crate::safety::jit_access::PendingApprovalBroker>>,
+> {
+    static REGISTRY: std::sync::OnceLock<
+        std::sync::Mutex<
+            HashMap<PathBuf, std::sync::Weak<crate::safety::jit_access::PendingApprovalBroker>>,
+        >,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Register a live [`crate::safety::jit_access::PendingApprovalBroker`] for `workspace_root`.
+pub fn register_active_approval_broker_for_workspace(
+    workspace_root: &Path,
+    broker: &Arc<crate::safety::jit_access::PendingApprovalBroker>,
+) {
+    if workspace_root.as_os_str().is_empty() {
+        return;
+    }
+    let key =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    if let Ok(mut map) = active_workspace_approval_brokers_registry().lock() {
+        map.retain(|_, weak| weak.strong_count() > 0);
+        map.insert(key, Arc::downgrade(broker));
+    }
+}
+
+/// Resolve the live in-process [`crate::safety::jit_access::PendingApprovalBroker`] for `workspace_root`, if any.
+pub fn active_approval_broker_for_workspace(
+    workspace_root: &Path,
+) -> Option<Arc<crate::safety::jit_access::PendingApprovalBroker>> {
+    if workspace_root.as_os_str().is_empty() {
+        return None;
+    }
+    let canon =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    if let Ok(mut map) = active_workspace_approval_brokers_registry().lock() {
+        map.retain(|_, weak| weak.strong_count() > 0);
+        for ancestor in canon.ancestors() {
+            if let Some(weak) = map.get(ancestor) {
+                if let Some(live) = weak.upgrade() {
+                    return Some(live);
+                }
+            }
+        }
+    }
+    None
+}
+
+impl EvolveServer {
     /// Enable or disable private LAN / USB mesh endpoints and surface isolation on this server.
     pub fn set_lan_mesh_enabled(&self, enabled: bool) {
         self.mesh_hub.set_lan_mesh_enabled(enabled);
@@ -2493,26 +2592,34 @@ struct ReviewJob {
 /// bounded deterministically by [`MAX_RETAINED_REVIEW_RUNS`].
 const REVIEW_JOB_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
 
+fn review_queue_busy_error(active: usize) -> ApiError {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(json!({
+            "error": "review_queue_busy",
+            "detail": format!(
+                "review run queue busy ({active}/{MAX_ACTIVE_REVIEW_RUNS} active)"
+            ),
+            "active_runs": active,
+            "max_active_runs": MAX_ACTIVE_REVIEW_RUNS,
+        })),
+    )
+}
+
+fn prune_and_count_active_review_jobs(jobs: &mut HashMap<String, ReviewJob>) -> usize {
+    jobs.retain(|_, job| !job.status.is_terminal() || job.started.elapsed() < REVIEW_JOB_TTL);
+    jobs.values().filter(|j| !j.status.is_terminal()).count()
+}
+
 fn enqueue_review_job_into(
     jobs: &mut HashMap<String, ReviewJob>,
     job_id: String,
     started: std::time::Instant,
     seq: u64,
 ) -> ApiResult<()> {
-    jobs.retain(|_, job| !job.status.is_terminal() || job.started.elapsed() < REVIEW_JOB_TTL);
-    let active = jobs.values().filter(|j| !j.status.is_terminal()).count();
+    let active = prune_and_count_active_review_jobs(jobs);
     if active >= MAX_ACTIVE_REVIEW_RUNS {
-        return Err((
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({
-                "error": "review_queue_busy",
-                "detail": format!(
-                    "review run queue busy ({active}/{MAX_ACTIVE_REVIEW_RUNS} active)"
-                ),
-                "active_runs": active,
-                "max_active_runs": MAX_ACTIVE_REVIEW_RUNS,
-            })),
-        ));
+        return Err(review_queue_busy_error(active));
     }
     if jobs.len() >= MAX_RETAINED_REVIEW_RUNS {
         let mut terminal_ids: Vec<(u64, String)> = jobs
@@ -2545,6 +2652,9 @@ async fn assistant_review_handler(
     Json(body): Json<AssistantReviewRequest>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     require_session(&headers, &server)?;
+    // Admit against review queue capacity BEFORE acquiring `write_lock`, reading
+    // workspace documents from disk, or assembling review evidence.
+    let review_permit = server.admit_review_job().await?;
     let _workspace_guard = server.write_lock.lock().await;
     let context = server.context_summary().map_err(internal_error)?;
     validate_requested_mode(body.mode.as_deref(), &context)?;
@@ -2640,6 +2750,7 @@ async fn assistant_review_handler(
     let worker = server.as_ref().clone();
     let worker_job = job_id.clone();
     tokio::spawn(async move {
+        let _review_permit = review_permit;
         // A job waiting behind another local-model request is queued, not
         // running. Hold this permit through completion and publish the actual
         // transition before sending the request.
@@ -3217,6 +3328,12 @@ async fn evolve_pair_suggest_handler(
     headers: HeaderMap,
     Json(body): Json<PairSuggestRequest>,
 ) -> ApiResult<Json<Value>> {
+    let _task_permit = if !body.dry_run {
+        require_session(&headers, &server)?;
+        Some(server.try_acquire_assistant_task_permit()?)
+    } else {
+        None
+    };
     if body.a.trim().is_empty() || body.b.trim().is_empty() {
         return Err(bad_request("suggest requires components `a` and `b`"));
     }
@@ -5208,5 +5325,116 @@ mod window_overflow_and_packing_tests {
             assert_eq!(apply_status, StatusCode::TOO_MANY_REQUESTS);
             assert_eq!(apply_body["error"], "apply_queue_busy");
         }
+    }
+
+    #[tokio::test]
+    async fn over_capacity_grounded_review_and_grounded_model_chat_return_429_before_reading_files()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let server = EvolveServer::for_project(Graph::default(), dir.path()).unwrap();
+
+        // 1. Saturate `review_jobs` with `MAX_ACTIVE_REVIEW_RUNS` active jobs, then send
+        //    `POST /api/assistant/review` targeting `"src/never_created_or_read.rs"`.
+        //    If `read_document` ran before queue admission, this would fail with 404 Not Found
+        //    instead of 429 Too Many Requests!
+        {
+            let mut jobs = server.review_jobs.lock().await;
+            let now = std::time::Instant::now();
+            for idx in 0..MAX_ACTIVE_REVIEW_RUNS {
+                enqueue_review_job_into(&mut jobs, format!("busy-rev-{idx}"), now, idx as u64 + 1)
+                    .unwrap();
+            }
+        }
+
+        let review_req = Request::builder()
+            .method("POST")
+            .uri("/api/assistant/review")
+            .header("content-type", "application/json")
+            .header(SESSION_HEADER, server.session_token())
+            .body(Body::from(
+                serde_json::to_vec(&json!({
+                    "path": "src/never_created_or_read.rs",
+                    "question": "Audit invariants",
+                    "expected_hash": "deadbeef"
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let review_resp = server.router().oneshot(review_req).await.unwrap();
+        assert_eq!(
+            review_resp.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "over-capacity POST /api/assistant/review must return 429 BEFORE reading target file"
+        );
+        let review_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(review_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(review_body["error"], "review_queue_busy");
+
+        // Also saturate `review_job_permits` directly (simulating 16 concurrent pre-enqueue
+        // admissions before `review_jobs` insertion) with an empty `review_jobs` map:
+        server.review_jobs.lock().await.clear();
+        let mut held_review_permits = Vec::new();
+        for _ in 0..MAX_ACTIVE_REVIEW_RUNS {
+            held_review_permits.push(server.admit_review_job().await.unwrap());
+        }
+        let pre_enqueue_req = Request::builder()
+            .method("POST")
+            .uri("/api/assistant/review")
+            .header("content-type", "application/json")
+            .header(SESSION_HEADER, server.session_token())
+            .body(Body::from(
+                serde_json::to_vec(&json!({
+                    "path": "src/never_created_or_read.rs",
+                    "question": "Audit invariants",
+                    "expected_hash": "deadbeef"
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let pre_enqueue_resp = server.router().oneshot(pre_enqueue_req).await.unwrap();
+        assert_eq!(pre_enqueue_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        drop(held_review_permits);
+
+        // 2. Saturate `assistant_task_permits` and send `POST /api/phi/chat` with
+        //    `"mode": "grounded_model"` targeting `"src/never_created_or_read.rs"`:
+        //    must return 429 BEFORE `read_document` (which would otherwise return 404)!
+        let mut held_task_permits = Vec::new();
+        for _ in 0..MAX_ACTIVE_ASSISTANT_TASKS {
+            held_task_permits.push(server.try_acquire_assistant_task_permit().unwrap());
+        }
+        let chat_req = Request::builder()
+            .method("POST")
+            .uri("/api/phi/chat")
+            .header("content-type", "application/json")
+            .header(SESSION_HEADER, server.session_token())
+            .body(Body::from(
+                serde_json::to_vec(&json!({
+                    "message": "Review this missing target",
+                    "mode": "grounded_model",
+                    "path": "src/never_created_or_read.rs",
+                    "expected_hash": "deadbeef"
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let chat_resp = server.router().oneshot(chat_req).await.unwrap();
+        assert_eq!(
+            chat_resp.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "over-capacity grounded_model /api/phi/chat must return 429 BEFORE reading target file"
+        );
+        let chat_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(chat_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(chat_body["error"], "assistant_queue_busy");
+        drop(held_task_permits);
     }
 }

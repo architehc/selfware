@@ -46,9 +46,10 @@ use super::Agent;
 use crate::errors::{AgentError, RunEnd};
 use crate::lifecycle::control::{LiveTask, TaskConstraints, TaskControl, TaskEdit, MAIN_AGENT};
 use crate::lifecycle::{
-    AgentEvent, AgentMachine, AgentState, Effect, Entity, RecordedUsage, TaskEvent, TaskMachine,
-    TaskState, Tracked,
+    AgentEvent, AgentMachine, AgentState, ApplyError, Effect, Entity, Label, RecordedUsage,
+    TaskEvent, TaskMachine, TaskState, Tracked,
 };
+use anyhow::Context as _;
 use tracing::warn;
 
 /// The terminal task event for a finished run, and its cause.
@@ -144,35 +145,80 @@ fn is_deadline_stop(result: &anyhow::Result<()>, shutdown: Option<crate::Shutdow
 }
 
 impl Agent {
-    /// Apply `event` to the current task, logging (never failing on) a
-    /// refusal.
-    fn lifecycle_apply(&mut self, event: TaskEvent, cause: &str) -> Vec<Effect> {
+    /// Apply `event` to the current task, propagating any enabled [`EventLog`]
+    /// durability write failure ([`ApplyError::Log`]) while logging FSM
+    /// transition refusals ([`ApplyError::Invalid`]).
+    fn try_lifecycle_apply(
+        &mut self,
+        event: TaskEvent,
+        cause: &str,
+    ) -> anyhow::Result<Vec<Effect>> {
         let Some(task) = self.task_lifecycle.as_mut() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
+        let task_id = task.id().to_string();
         match task.apply(event, cause) {
-            Ok(effects) => effects,
-            Err(e) => {
-                warn!("task lifecycle ({}): {e}", task.id());
-                Vec::new()
+            Ok(effects) => Ok(effects),
+            Err(ApplyError::Invalid(inv)) => {
+                warn!("task lifecycle ({task_id}): {inv}");
+                Ok(Vec::new())
             }
+            Err(err @ ApplyError::Log(_)) => Err(anyhow::Error::new(err).context(format!(
+                "task lifecycle ({task_id}) failed to persist `{}`",
+                event.label()
+            ))),
         }
     }
 
-    /// Apply `event` to this agent, logging (never failing on) a refusal.
-    fn agent_apply(&mut self, event: AgentEvent, cause: &str) {
-        let Some(agent) = self.agent_lifecycle.as_mut() else {
-            return;
+    /// Apply `event` strictly to the current task, propagating both invalid
+    /// transitions and [`EventLog`] persistence failures.
+    fn try_lifecycle_apply_strict(
+        &mut self,
+        event: TaskEvent,
+        cause: &str,
+    ) -> anyhow::Result<Vec<Effect>> {
+        let Some(task) = self.task_lifecycle.as_mut() else {
+            return Ok(Vec::new());
         };
-        if let Err(e) = agent.apply(event, cause) {
-            warn!("agent lifecycle ({}): {e}", agent.id());
+        let task_id = task.id().to_string();
+        let label = event.label();
+        task.apply(event, cause).with_context(|| {
+            format!("task lifecycle ({task_id}) failed on required transition `{label}`")
+        })
+    }
+
+    /// Apply `event` to this agent, propagating any enabled [`EventLog`]
+    /// durability write failure ([`ApplyError::Log`]) while logging FSM refusals.
+    fn try_agent_apply(&mut self, event: AgentEvent, cause: &str) -> anyhow::Result<()> {
+        let Some(agent) = self.agent_lifecycle.as_mut() else {
+            return Ok(());
+        };
+        let agent_id = agent.id().to_string();
+        let label = event.label();
+        match agent.apply(event, cause) {
+            Ok(_) => Ok(()),
+            Err(ApplyError::Invalid(inv)) => {
+                warn!("agent lifecycle ({agent_id}): {inv}");
+                Ok(())
+            }
+            Err(err @ ApplyError::Log(_)) => Err(anyhow::Error::new(err).context(format!(
+                "agent lifecycle ({agent_id}) failed to persist `{label}`"
+            ))),
+        }
+    }
+
+    /// Apply `event` to this agent where the caller signature is infallible.
+    fn agent_apply(&mut self, event: AgentEvent, cause: &str) {
+        if let Err(e) = self.try_agent_apply(event, cause) {
+            warn!("{e:#}");
         }
     }
 
     /// The agent takes `task_id`: recorded idle on its first task, then
     /// `assign`. A task it still holds that never reported an outcome is
-    /// closed with `done` first, in those words.
-    fn lifecycle_agent_assign(&mut self, task_id: &str) {
+    /// closed with `done` first, in those words. Propagates any [`EventLog`]
+    /// write failure.
+    fn try_lifecycle_agent_assign(&mut self, task_id: &str) -> anyhow::Result<()> {
         if self.agent_lifecycle.is_none() {
             let tracked: Tracked<AgentMachine> = Tracked::new(
                 self.agent_id.clone(),
@@ -180,7 +226,14 @@ impl Agent {
                 self.event_log.clone(),
             )
             .with_agent_type(MAIN_AGENT);
-            tracked.record_created("agent started");
+            tracked
+                .try_record_created("agent started")
+                .with_context(|| {
+                    format!(
+                        "agent lifecycle ({}) failed to persist initial creation record",
+                        self.agent_id
+                    )
+                })?;
             self.agent_lifecycle = Some(tracked);
         }
         let held = self
@@ -189,19 +242,19 @@ impl Agent {
             .and_then(|a| a.state().task().map(str::to_string));
         if let Some(prev) = held {
             if prev == task_id {
-                return;
+                return Ok(());
             }
-            self.agent_apply(
+            self.try_agent_apply(
                 AgentEvent::Done,
                 &format!("task {prev} ended without reporting an outcome"),
-            );
+            )?;
         }
-        self.agent_apply(
+        self.try_agent_apply(
             AgentEvent::Assign {
                 task: task_id.to_string(),
             },
             &format!("assigned task {task_id}"),
-        );
+        )
     }
 
     /// The agent is going away (dropped at session / process end).
@@ -223,21 +276,26 @@ impl Agent {
     /// A tracker still live when a new one takes over belongs to a run whose
     /// future was dropped before it reported an outcome. Record that as an
     /// interruption, in those words, instead of leaving it live forever.
-    fn lifecycle_supersede(&mut self, next_id: &str) {
+    fn try_lifecycle_supersede(&mut self, next_id: &str) -> anyhow::Result<()> {
         if let Some(prev) = self.task_lifecycle.as_ref() {
             if !prev.is_terminal() && prev.id() != next_id {
-                self.lifecycle_apply(
+                self.try_lifecycle_apply(
                     TaskEvent::Interrupt,
                     "run ended without reporting an outcome (superseded by a new task)",
-                );
+                )?;
             }
         }
+        Ok(())
     }
 
     /// `run_task`: the new task (its checkpoint `task_id`) is created queued
-    /// and started.
-    pub(super) fn lifecycle_begin_task(&mut self, task_id: &str, task: &str) {
-        self.lifecycle_supersede(task_id);
+    /// and started, propagating any [`EventLog`] durability write failure.
+    pub(super) fn try_lifecycle_begin_task(
+        &mut self,
+        task_id: &str,
+        task: &str,
+    ) -> anyhow::Result<()> {
+        self.try_lifecycle_supersede(task_id)?;
         let preserve_pre_cancel = self.task_lifecycle.is_none()
             && self.cancelled.load(std::sync::atomic::Ordering::Relaxed);
         self.task_control.begin_task();
@@ -258,11 +316,23 @@ impl Agent {
             }
             None => "task created".to_string(),
         };
-        tracked.record_created(&cause);
+        tracked.try_record_created(&cause).with_context(|| {
+            format!("task lifecycle ({task_id}) failed to persist task creation record")
+        })?;
         self.task_lifecycle = Some(tracked);
-        self.lifecycle_apply(TaskEvent::Start, "run started");
-        self.lifecycle_agent_assign(task_id);
+        self.try_lifecycle_apply_strict(TaskEvent::Start, "run started")?;
+        self.try_lifecycle_agent_assign(task_id)?;
         self.publish_live_task();
+        Ok(())
+    }
+
+    /// Infallible convenience wrapper around [`Self::try_lifecycle_begin_task`]
+    /// for callers/tests that do not return `Result`.
+    #[cfg(test)]
+    pub(super) fn lifecycle_begin_task(&mut self, task_id: &str, task: &str) {
+        if let Err(err) = self.try_lifecycle_begin_task(task_id, task) {
+            warn!(error = %err, "task lifecycle begin failed");
+        }
     }
 
     /// `continue_execution`: an interrupted task resumes as a new segment
@@ -272,15 +342,6 @@ impl Agent {
     /// says why — the model never lets a terminal state other than
     /// `interrupted` be left. Inside an auto-continue chain the task is
     /// still live and nothing is recorded.
-    pub(super) fn lifecycle_begin_resume(&mut self) {
-        if let Err(err) = self.try_lifecycle_begin_resume() {
-            warn!(
-                error = %err,
-                "Refusing to open resumed lifecycle segment over unreadable or corrupt event log"
-            );
-        }
-    }
-
     pub(super) fn try_lifecycle_begin_resume(&mut self) -> Result<(), String> {
         let Some((task_id, task)) = self
             .current_checkpoint
@@ -304,7 +365,8 @@ impl Agent {
                 .last_state(Entity::Task, &task_id)?
                 .and_then(|s| TaskState::from_label(&s)),
         };
-        self.lifecycle_supersede(&task_id);
+        self.try_lifecycle_supersede(&task_id)
+            .map_err(|e| format!("{e:#}"))?;
         let preserve_pre_cancel = self.task_lifecycle.is_none()
             && self.cancelled.load(std::sync::atomic::Ordering::Relaxed);
         self.task_control.begin_task();
@@ -320,50 +382,90 @@ impl Agent {
         let agent = self.agent_id.clone();
         let assigned = task_id.clone();
         if last == Some(TaskState::Interrupted) {
-            self.task_lifecycle = Some(
+            let mut tracked: Tracked<TaskMachine> =
                 Tracked::new(task_id, TaskState::Interrupted, log)
                     .with_task_type(task_type)
-                    .with_owner(agent),
-            );
-            self.lifecycle_apply(TaskEvent::Resume, "resumed");
+                    .with_owner(agent);
+            tracked
+                .apply(TaskEvent::Resume, "resumed")
+                .map_err(|e| format!("failed to persist resumed lifecycle transition: {e}"))?;
+            self.task_lifecycle = Some(tracked);
         } else {
             let tracked: Tracked<TaskMachine> = Tracked::new(task_id, TaskState::Queued, log)
                 .with_task_type(task_type)
                 .with_owner(agent);
-            tracked.record_created(&match last {
+            let cause = match last {
                 Some(s) => format!("new segment: resumed after last recorded state `{s}`"),
                 None => "new segment: resumed with no earlier record".to_string(),
-            });
+            };
+            tracked
+                .try_record_created(&cause)
+                .map_err(|e| format!("failed to persist resumed lifecycle segment record: {e}"))?;
             self.task_lifecycle = Some(tracked);
         }
-        self.lifecycle_apply(TaskEvent::Start, "run resumed");
-        self.lifecycle_agent_assign(&assigned);
+        self.try_lifecycle_apply_strict(TaskEvent::Start, "run resumed")
+            .map_err(|e| format!("{e:#}"))?;
+        self.try_lifecycle_agent_assign(&assigned)
+            .map_err(|e| format!("{e:#}"))?;
         self.publish_live_task();
         Ok(())
     }
 
     /// Mirror the loop's `AgentState` into the task: entering `Executing`
-    /// from planning is `planned`. Idempotent; cheap enough for every
-    /// iteration.
-    pub(super) fn lifecycle_note_loop_state(&mut self) {
+    /// from planning is `planned`. Propagates any enabled [`EventLog`] write
+    /// failure.
+    pub(super) fn try_lifecycle_note_loop_state(&mut self) -> anyhow::Result<()> {
         let planning = self
             .task_lifecycle
             .as_ref()
             .is_some_and(|t| *t.state() == TaskState::Planning);
         if planning && self.loop_control.current_state_label() == "executing" {
-            self.lifecycle_apply(TaskEvent::Planned, "executing");
+            self.try_lifecycle_apply(TaskEvent::Planned, "executing")?;
         }
+        Ok(())
     }
 
     /// The run ended with `result`: record the terminal transition (once).
-    /// Returns the effects of entering the terminal state, for the resource
-    /// registry to carry out.
-    pub(super) fn lifecycle_finish(&mut self, result: &anyhow::Result<()>) -> Vec<Effect> {
+    /// Always returns the terminal [`Effect`]s (including
+    /// [`Effect::TeardownOwned`] fallback when persisting the terminal record
+    /// failed) alongside any durability error so callers drain owned resources
+    /// first and then surface the persistence failure instead of claiming `Ok(())`.
+    pub(super) fn try_lifecycle_finish(
+        &mut self,
+        result: &anyhow::Result<()>,
+    ) -> (Vec<Effect>, Option<anyhow::Error>) {
         let Some(state) = self.task_lifecycle.as_ref().map(|t| *t.state()) else {
-            return Vec::new();
+            let degraded = self.event_log.is_persistence_degraded().then(|| {
+                anyhow::anyhow!("task lifecycle terminal persistence is degraded on EventLog")
+            });
+            return (Vec::new(), degraded);
         };
         if state.is_terminal() {
-            return Vec::new();
+            let mut persistence_err: Option<anyhow::Error> = None;
+            if let Some((id, end)) = self
+                .task_lifecycle
+                .as_ref()
+                .map(|t| (t.id().to_string(), *t.state()))
+            {
+                let still_assigned = self
+                    .agent_lifecycle
+                    .as_ref()
+                    .and_then(|a| a.state().task())
+                    .is_some_and(|held| held == id);
+                if still_assigned {
+                    if let Err(err) =
+                        self.try_agent_apply(AgentEvent::Done, &format!("task {id} {end}"))
+                    {
+                        persistence_err = Some(err);
+                    }
+                }
+                if persistence_err.is_none() && self.event_log.is_persistence_degraded() {
+                    persistence_err = Some(anyhow::anyhow!(
+                        "task lifecycle ({id}) terminal persistence is degraded on EventLog"
+                    ));
+                }
+            }
+            return (Vec::new(), persistence_err);
         }
         let (mut event, mut cause) = terminal_event_for_run(
             result,
@@ -389,24 +491,64 @@ impl Agent {
                 ));
             }
         }
+        let mut persistence_err: Option<anyhow::Error> = None;
         if event == TaskEvent::Succeed && state == TaskState::Planning {
             // The planning turn itself produced the accepted answer.
-            self.lifecycle_apply(TaskEvent::Planned, "answered in the planning turn");
+            if let Err(err) =
+                self.try_lifecycle_apply(TaskEvent::Planned, "answered in the planning turn")
+            {
+                persistence_err = Some(err);
+            }
         }
         let usage = self.measured_task_usage();
         if let Some(task) = self.task_lifecycle.as_mut() {
             task.attach_usage(usage);
         }
-        let effects = self.lifecycle_apply(event, &cause);
+        let mut effects = match self.try_lifecycle_apply(event, &cause) {
+            Ok(eff) => eff,
+            Err(err) => {
+                if persistence_err.is_none() {
+                    persistence_err = Some(err);
+                }
+                vec![Effect::TeardownOwned]
+            }
+        };
+        if !effects.contains(&Effect::TeardownOwned) && persistence_err.is_some() {
+            effects.push(Effect::TeardownOwned);
+        }
         if let Some((id, end)) = self
             .task_lifecycle
             .as_ref()
             .filter(|t| t.is_terminal())
             .map(|t| (t.id().to_string(), *t.state()))
         {
-            self.agent_apply(AgentEvent::Done, &format!("task {id} {end}"));
+            if let Err(err) = self.try_agent_apply(AgentEvent::Done, &format!("task {id} {end}")) {
+                if persistence_err.is_none() {
+                    persistence_err = Some(err);
+                }
+            }
+        }
+        if persistence_err.is_none() && self.event_log.is_persistence_degraded() {
+            let id = self
+                .task_lifecycle
+                .as_ref()
+                .map(|t| t.id().to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            persistence_err = Some(anyhow::anyhow!(
+                "task lifecycle ({id}) terminal persistence is degraded on EventLog"
+            ));
         }
         self.publish_live_task();
+        (effects, persistence_err)
+    }
+
+    /// Test-only infallible convenience wrapper around [`Self::try_lifecycle_finish`].
+    #[cfg(test)]
+    pub(super) fn lifecycle_finish(&mut self, result: &anyhow::Result<()>) -> Vec<Effect> {
+        let (effects, err) = self.try_lifecycle_finish(result);
+        if let Some(err) = err {
+            warn!(error = %err, "terminal task lifecycle persistence failed");
+        }
         effects
     }
 
@@ -504,7 +646,7 @@ impl Agent {
     /// run is held to (`max_wall_secs` on both the agent and the API client
     /// side, and the deadline-based lifecycle `timeout` that follows from
     /// them); see `Agent::exclude_paused_time`.
-    pub(super) async fn task_control_safe_point(&mut self) {
+    pub(super) async fn try_task_control_safe_point(&mut self) -> anyhow::Result<()> {
         let queued = self.task_control.take_queued_messages();
         if !queued.is_empty() {
             let count = queued.len();
@@ -518,7 +660,7 @@ impl Agent {
         }
         self.publish_live_task();
         if !self.task_control.pause_requested() {
-            return;
+            return Ok(());
         }
         let pausable = self
             .task_lifecycle
@@ -526,15 +668,15 @@ impl Agent {
             .is_some_and(|t| !t.is_terminal() && *t.state() != TaskState::Paused);
         if !pausable {
             self.task_control.clear_pause();
-            return;
+            return Ok(());
         }
-        self.lifecycle_apply(TaskEvent::Pause, "paused by the user between steps");
-        self.agent_apply(
+        self.try_lifecycle_apply(TaskEvent::Pause, "paused by the user between steps")?;
+        self.try_agent_apply(
             AgentEvent::Block {
                 reason: "task paused".to_string(),
             },
             "its task was paused",
-        );
+        )?;
         let paused_at = std::time::Instant::now();
         self.publish_live_task();
         self.emit_event(super::AgentEvent::Status {
@@ -546,13 +688,17 @@ impl Agent {
             if self.is_cancelled() {
                 self.exclude_paused_time(paused_at.elapsed());
                 // The loop-top cancellation check ends the run next.
-                return;
+                return Ok(());
             }
             if let Some(edit) = self.task_control.take_edit() {
-                self.apply_task_edit(edit);
-                edited = true;
+                let edit_res = self.try_apply_task_edit(edit);
                 // Pause → edit → resume.
                 self.task_control.clear_pause();
+                if let Err(err) = edit_res {
+                    self.exclude_paused_time(paused_at.elapsed());
+                    return Err(err);
+                }
+                edited = true;
                 break;
             }
             if self.task_control.take_resume() {
@@ -567,12 +713,20 @@ impl Agent {
         } else {
             "resumed by the user"
         };
-        self.lifecycle_apply(TaskEvent::Resume, cause);
-        self.agent_apply(AgentEvent::Unblock, cause);
+        self.try_lifecycle_apply(TaskEvent::Resume, cause)?;
+        self.try_agent_apply(AgentEvent::Unblock, cause)?;
         self.publish_live_task();
         self.emit_event(super::AgentEvent::Status {
             message: format!("Task {cause}"),
         });
+        Ok(())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) async fn task_control_safe_point(&mut self) {
+        if let Err(err) = self.try_task_control_safe_point().await {
+            warn!("{err:#}");
+        }
     }
 
     /// Apply a user edit to the paused task: new constraints take effect
@@ -581,15 +735,15 @@ impl Agent {
     /// as a user message, so the conversation says what changed. An edit
     /// that changes nothing records nothing; one that no longer validates
     /// (progress moved on since it was submitted) is reported, not applied.
-    fn apply_task_edit(&mut self, mut edit: TaskEdit) {
+    fn try_apply_task_edit(&mut self, mut edit: TaskEdit) -> anyhow::Result<()> {
         let Some(before) = self.live_task_snapshot() else {
-            return;
+            return Ok(());
         };
         if let Err(reason) = edit.validate(&before) {
             self.emit_event(super::AgentEvent::Status {
                 message: format!("Edit not applied: {reason}"),
             });
-            return;
+            return Ok(());
         }
         if edit.token_budget != before.constraints.token_budget {
             let mut config = self.config.clone();
@@ -604,7 +758,7 @@ impl Agent {
             }
         }
         let Some(changes) = edit.changes(&before) else {
-            return;
+            return Ok(());
         };
         if edit.max_turns != before.constraints.max_turns {
             self.loop_control.set_max_iterations(edit.max_turns);
@@ -627,7 +781,7 @@ impl Agent {
         if let Some(task) = self.task_lifecycle.as_mut() {
             task.attach_usage(usage);
         }
-        self.lifecycle_apply(TaskEvent::Edit, &format!("edited: {changes}"));
+        self.try_lifecycle_apply(TaskEvent::Edit, &format!("edited: {changes}"))?;
         if description_changed && self.checkpoint_manager.is_some() {
             // The journal must not keep showing the old description until the
             // next cadence save (a crash before it would lose the edit).
@@ -636,6 +790,7 @@ impl Agent {
                 warn!("task edit: checkpoint not saved: {e}");
             }
         }
+        Ok(())
     }
 
     /// The current task's description as edited mid-run, with the original
@@ -708,6 +863,212 @@ mod resume_log_error_tests {
         assert!(
             agent2.task_lifecycle.is_none(),
             "stale rotated state must not be resumed when current generation failed to read"
+        );
+    }
+
+    #[tokio::test]
+    async fn try_lifecycle_begin_task_fails_closed_when_event_log_unwritable() {
+        let _state = crate::test_support::ExecGuard::hold();
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("regular_file_blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let unwritable_log = EventLog::at(blocker.join("events.jsonl"));
+
+        let mut cfg = Config {
+            endpoint: "http://127.0.0.1:9/v1".to_string(),
+            ..Config::default()
+        };
+        cfg.safety.allowed_paths = vec!["./**".to_string()];
+        let mut agent = Agent::new(cfg).await.unwrap();
+        agent.event_log = unwritable_log.clone();
+
+        let err = agent
+            .try_lifecycle_begin_task("t-begin-unwritable", "Test task creation write failure")
+            .expect_err("unwritable EventLog must fail try_lifecycle_begin_task");
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("failed to persist task creation record"),
+            "{rendered}"
+        );
+        assert!(
+            agent.task_lifecycle.is_none(),
+            "failed creation persistence must not leave an unrecorded task tracker active"
+        );
+        assert!(unwritable_log.is_persistence_degraded());
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn try_lifecycle_begin_resume_fails_closed_when_event_log_write_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _state = crate::test_support::ExecGuard::hold();
+        let dir = tempfile::tempdir().unwrap();
+        let ro_dir = dir.path().join("ro_state");
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        let log_path = ro_dir.join("events.jsonl");
+
+        // Seed an Interrupted record, then make `events.jsonl` read-only (`0o444`) and
+        // `ro_dir` read-only (`0o555`) so `last_state` reads cleanly while appending
+        // `Resume` / `record_created` fails with EACCES.
+        let seed_log = EventLog::at(&log_path);
+        let tracked: Tracked<TaskMachine> =
+            Tracked::new("t-ro-resume", TaskState::Interrupted, seed_log);
+        tracked.try_record_created("seed interrupted").unwrap();
+
+        std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let can_write_as_root = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .is_ok();
+
+        let mut cfg = Config {
+            endpoint: "http://127.0.0.1:9/v1".to_string(),
+            ..Config::default()
+        };
+        cfg.safety.allowed_paths = vec!["./**".to_string()];
+
+        if !can_write_as_root {
+            // 1. Resuming from Interrupted -> fails on `TaskEvent::Resume` append.
+            let mut agent = Agent::new(cfg.clone()).await.unwrap();
+            agent.event_log = EventLog::at(&log_path);
+            agent.current_checkpoint = Some(crate::checkpoint::TaskCheckpoint::new(
+                "t-ro-resume".to_string(),
+                "Resume interrupted over read-only log".to_string(),
+            ));
+            let err = agent
+                .try_lifecycle_begin_resume()
+                .expect_err("unwritable log must fail try_lifecycle_begin_resume on Resume");
+            assert!(err.contains("failed to persist resumed lifecycle"), "{err}");
+            assert!(agent.task_lifecycle.is_none());
+
+            // 2. Resuming a task with no earlier record -> fails on `try_record_created`.
+            let mut agent_new_seg = Agent::new(cfg).await.unwrap();
+            agent_new_seg.event_log = EventLog::at(&log_path);
+            agent_new_seg.current_checkpoint = Some(crate::checkpoint::TaskCheckpoint::new(
+                "t-ro-no-record".to_string(),
+                "Resume unrecorded task over read-only log".to_string(),
+            ));
+            let err2 = agent_new_seg.try_lifecycle_begin_resume().expect_err(
+                "unwritable log must fail try_lifecycle_begin_resume on record_created",
+            );
+            assert!(
+                err2.contains("failed to persist resumed lifecycle segment record"),
+                "{err2}"
+            );
+            assert!(agent_new_seg.task_lifecycle.is_none());
+        }
+
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn try_lifecycle_finish_returns_persistence_error_while_preserving_teardown_effect() {
+        let _state = crate::test_support::ExecGuard::hold();
+        let dir = tempfile::tempdir().unwrap();
+        let log_dir = dir.path().join("state");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let log_path = log_dir.join("events.jsonl");
+
+        let mut cfg = Config {
+            endpoint: "http://127.0.0.1:9/v1".to_string(),
+            ..Config::default()
+        };
+        cfg.safety.allowed_paths = vec!["./**".to_string()];
+        let mut agent = Agent::new(cfg).await.unwrap();
+        agent.event_log = EventLog::at(&log_path);
+        agent.last_run_failure_mode = Some(crate::agent::failure_mode::FailureMode {
+            kind: crate::agent::failure_mode::FailureKind::Success,
+            evidence: "1 file modified; verification passed".to_string(),
+            advice: "done".to_string(),
+            restored_files: Vec::new(),
+        });
+
+        agent
+            .try_lifecycle_begin_task("t-finish-io-fail", "Complete then fail terminal log write")
+            .expect("initial creation and start succeed");
+        assert_eq!(agent.task_lifecycle_state(), Some(TaskState::Planning));
+
+        // Replace `events.jsonl` with a directory before terminal persistence so
+        // writing the terminal transition fails deterministically even as root.
+        std::fs::remove_file(&log_path).unwrap();
+        std::fs::create_dir(&log_path).unwrap();
+
+        let (effects, finish_err) = agent.try_lifecycle_finish(&Ok(()));
+        assert!(
+            effects.contains(&Effect::TeardownOwned),
+            "Effect::TeardownOwned must still be returned so owned resources drain: {effects:?}"
+        );
+        let err = finish_err.expect("terminal EventLog write failure must return Some(err)");
+        assert!(format!("{err:#}").contains("failed to persist"), "{err:#}");
+        assert!(agent.event_log.is_persistence_degraded());
+
+        // Also verify `finish_forced_cancel` surfaces terminal EventLog failure even on a
+        // second call when `task_lifecycle` already transitioned to terminal before `AgentEvent::Done`
+        // or while `event_log.is_persistence_degraded()` is latched.
+        let forced_err = agent
+            .finish_forced_cancel(&Ok(()))
+            .await
+            .expect("finish_forced_cancel must propagate terminal EventLog failure");
+        assert!(
+            format!("{forced_err:#}").contains("failed to persist")
+                || format!("{forced_err:#}").contains("degraded"),
+            "{forced_err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_forced_cancel_propagates_degraded_event_log_even_after_terminal_state() {
+        let _state = crate::test_support::ExecGuard::hold();
+        let dir = tempfile::tempdir().unwrap();
+        let log_dir = dir.path().join("state2");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let log_path = log_dir.join("events.jsonl");
+
+        let mut cfg = Config {
+            endpoint: "http://127.0.0.1:9/v1".to_string(),
+            ..Config::default()
+        };
+        cfg.safety.allowed_paths = vec!["./**".to_string()];
+        let mut agent = Agent::new(cfg).await.unwrap();
+        agent.event_log = EventLog::at(&log_path);
+        agent.last_run_failure_mode = Some(crate::agent::failure_mode::FailureMode {
+            kind: crate::agent::failure_mode::FailureKind::Success,
+            evidence: "verified".to_string(),
+            advice: "ok".to_string(),
+            restored_files: Vec::new(),
+        });
+
+        agent
+            .try_lifecycle_begin_task("t-second-call", "Terminal then degraded repeat call")
+            .unwrap();
+        let (_eff1, err1) = agent.try_lifecycle_finish(&Ok(()));
+        assert!(err1.is_none());
+        assert!(agent.task_lifecycle_state().unwrap().is_terminal());
+
+        // Now degrade `agent.event_log` (simulating `AgentEvent::Done` or prior log write failure
+        // that latched `is_persistence_degraded` before `finish_forced_cancel` ran).
+        std::fs::remove_file(&log_path).unwrap();
+        std::fs::create_dir(&log_path).unwrap();
+        let probe: Tracked<TaskMachine> = Tracked::new(
+            "t-degrade-probe",
+            TaskState::Queued,
+            agent.event_log.clone(),
+        );
+        let _ = probe.try_record_created("trigger degrade");
+        assert!(agent.event_log.is_persistence_degraded());
+
+        let (_eff2, err2) = agent.try_lifecycle_finish(&Ok(()));
+        assert!(
+            err2.is_some(),
+            "repeat try_lifecycle_finish must surface degraded EventLog instead of returning None"
+        );
+        let forced = agent.finish_forced_cancel(&Ok(())).await;
+        assert!(
+            forced.is_some(),
+            "finish_forced_cancel(&Ok(())) must return Some(err) when EventLog persistence is degraded"
         );
     }
 }

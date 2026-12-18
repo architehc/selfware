@@ -20,9 +20,8 @@ inputs:
     description: Review packet
     required: true
   - name: smoke_test_command
-    description: Optional smoke test command
-    required: false
-    default: ""
+    description: 'Release smoke-test command executed before release sign-off (e.g. "cargo test --lib" or "pytest -q"; fails closed if empty or non-zero)'
+    required: true
 outputs:
   - name: release_checklist
     description: Final release readiness checklist
@@ -61,19 +60,12 @@ steps:
       4. Rollback signals
       5. Ownership and comms
     timeout_secs: 240
-  - id: maybe_smoke_test
-    name: Maybe Run Smoke Tests
-    description: Run smoke tests if configured
-    type: condition
-    depends_on:
-      - release_checklist
-    if: "non_empty(smoke_test_command)"
-    then:
-      - smoke_tests
   - id: smoke_tests
     name: Smoke Tests
-    description: Execute configured smoke tests
+    description: Execute configured smoke tests (fails closed when empty or non-zero)
     type: shell
+    depends_on:
+      - release_checklist
     command: "${smoke_test_command}"
     required: true
     timeout_secs: 600
@@ -83,7 +75,7 @@ steps:
     type: llm
     depends_on:
       - release_checklist
-      - maybe_smoke_test
+      - smoke_tests
     prompt: |
       Based on this release checklist:
 

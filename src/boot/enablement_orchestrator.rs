@@ -1184,7 +1184,13 @@ async fn probe_single_candidate(
                         .is_some_and(|id| id.eq_ignore_ascii_case(pref))
                 })
             })
-            .or_else(|| valid_models.first().copied())?
+            .or_else(|| {
+                valid_models.iter().copied().find(|m| {
+                    m.get("id").and_then(|v| v.as_str()).is_some_and(|id| {
+                        !crate::config::unpack::is_non_chat_model_entry(id, Some(m))
+                    })
+                })
+            })?
     };
 
     let model_id = chosen_entry.get("id")?.as_str()?.trim().to_string();

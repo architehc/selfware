@@ -15,9 +15,8 @@ inputs:
     required: false
     default: "Existing repository"
   - name: verification_command
-    description: Optional verification command to run
-    required: false
-    default: ""
+    description: 'Project verification command executed before the review gate (e.g. "cargo test --lib" or "pytest -q"; fails closed if empty or non-zero)'
+    required: true
 outputs:
   - name: architecture_plan
     description: Execution architecture with interfaces and failure modes
@@ -72,19 +71,12 @@ steps:
       5. Risks, dependencies, and rollback points
       6. Capacity note with explicit slack
     timeout_secs: 240
-  - id: maybe_verify
-    name: Maybe Verify
-    description: Run repository verification if a command is provided
-    type: condition
-    depends_on:
-      - implementation_sprint
-    if: "non_empty(verification_command)"
-    then:
-      - verify_repo
   - id: verify_repo
     name: Repository Verification
-    description: Run the configured verification command
+    description: Run the configured verification command (fails closed when empty or non-zero)
     type: shell
+    depends_on:
+      - implementation_sprint
     command: "${verification_command}"
     required: true
     timeout_secs: 600
@@ -94,7 +86,7 @@ steps:
     type: llm
     depends_on:
       - implementation_sprint
-      - maybe_verify
+      - verify_repo
     prompt: |
       Build a release-readiness review packet using:
 

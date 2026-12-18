@@ -35,10 +35,43 @@ fn parse_nonzero_u64(s: &str) -> Result<u64, String> {
     Ok(value)
 }
 
+const CLI_BEFORE_HELP: &str = "\
+Examples:
+  # Launch interactive AI workshop (or run 100% offline on local FunctionGemma)
+  selfware
+  selfware --offline
+
+  # Run a headless task for scripts/CI with non-interactive JSON output
+  selfware run \"fix failing unit tests\" -m auto-edit --no-input --format=json
+
+  # Inspect active configuration precedence, hardware model fit, or endpoint health
+  selfware config show
+  selfware models fit";
+
+const CLI_AFTER_HELP: &str = "\
+Configuration Precedence (highest to lowest):
+  1. Explicit CLI flags (--model, --config, -m, --offline, ...)
+  2. Environment variables (SELFWARE_CONFIG, SELFWARE_ENDPOINT, SELFWARE_MODEL, SELFWARE_API_KEY)
+  3. Directory-local config (./selfware.toml)
+  4. User global config (~/.config/selfware/config.toml)
+  5. Built-in defaults
+
+Exit Codes:
+  0    Success
+  1    General runtime or task failure
+  2    CLI usage or flag validation error
+  3    Configuration or trust validation error
+  4    Endpoint, authentication, or network error
+  5    Safety, sandbox, or taint policy block
+  6    Interactive confirmation required in --no-input / headless mode
+  130  Interrupted by user (Ctrl+C / SIGINT)
+  141  Downstream pipe closed (SIGPIPE)
+  143  Terminated by signal (SIGTERM)";
+
 #[derive(Parser)]
 #[command(name = "selfware")]
 #[command(about = "Your personal AI workshop — software you own, software that lasts")]
-#[command(version)]
+#[command(version, before_help = CLI_BEFORE_HELP, after_help = CLI_AFTER_HELP)]
 pub(crate) struct Cli {
     #[command(subcommand)]
     pub(crate) command: Option<Commands>,
@@ -104,7 +137,12 @@ pub(crate) struct Cli {
 
     /// Never pause on interactive terminal or TUI prompts (ask_user or tool confirmations);
     /// unapproved operations are skipped immediately with guidance so extra-long runs never stall
-    #[arg(long, global = true, help_heading = "Mode & safety")]
+    #[arg(
+        long,
+        visible_alias = "no-input",
+        global = true,
+        help_heading = "Mode & safety"
+    )]
     pub(crate) unattended: bool,
 
     /// Disable colored output
@@ -228,7 +266,7 @@ pub(crate) struct Cli {
     )]
     pub(crate) debug: Option<String>,
 
-    /// Output format for headless mode: text, json, or stream-json (may also follow a subcommand)
+    /// Output format: text, json, or stream-json (also accepts `--format=json` or `--json`)
     // `global` so it may follow a subcommand too (e.g. `runs list --output-format json`).
     #[arg(
         long,
@@ -302,22 +340,11 @@ pub(crate) enum DemoScenarioKind {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Commands {
     /// Interactive setup wizard for first-time configuration
-    #[command(display_order = 1)]
-    Init {
-        /// Use a specific template (rust, python, node, minimal)
-        #[arg(long)]
-        template: Option<String>,
-        /// Ask what to build, then scaffold it into the current directory
-        #[arg(long)]
-        scaffold: bool,
-        /// Also download the boot-assistant model (FunctionGemma 270M GGUF) so
-        /// `selfware boot --chat` works offline afterwards
-        #[arg(long)]
-        with_boot_assistant: bool,
-        /// Launch the interactive hardware-ranked small-model guide & feature tour
-        #[arg(long)]
-        guide: bool,
-    },
+    #[command(
+        display_order = 1,
+        before_help = "Examples:\n  selfware init\n  selfware init --template rust --with-boot-assistant\n  selfware init --guide"
+    )]
+    Init(InitArgs),
 
     /// Interactive enablement guide & curated pure-Rust small-model picker
     #[command(display_order = 9)]
@@ -352,11 +379,20 @@ pub(crate) enum Commands {
     },
 
     /// Start an interactive chat session
-    #[command(alias = "c", display_order = 2)]
+    #[command(
+        alias = "c",
+        display_order = 2,
+        before_help = "Examples:\n  selfware chat\n  selfware chat --offline\n  selfware chat --model boot-assistant"
+    )]
     Chat,
 
     /// Run a task headless and exit (short: `r`)
-    #[command(alias = "r", visible_alias = "exec", display_order = 3)]
+    #[command(
+        alias = "r",
+        visible_alias = "exec",
+        display_order = 3,
+        before_help = "Examples:\n  selfware run \"explain how config loading works\"\n  selfware run \"fix compiler warnings\" -m auto-edit --no-input\n  selfware run \"audit dependencies\" --format=json"
+    )]
     Run {
         /// The task to run (omit when --preset is given)
         #[arg(required_unless_present = "preset")]
@@ -381,11 +417,17 @@ pub(crate) enum Commands {
     },
 
     /// Show model, endpoint, and journal status
-    #[command(display_order = 5)]
+    #[command(
+        display_order = 5,
+        before_help = "Examples:\n  selfware status\n  selfware status --format=json\n  selfware status -C /path/to/repo"
+    )]
     Status,
 
     /// Check system dependencies and tool availability
-    #[command(display_order = 6)]
+    #[command(
+        display_order = 6,
+        before_help = "Examples:\n  selfware doctor\n  selfware doctor --all\n  selfware doctor --format=json"
+    )]
     Doctor {
         /// Also check optional tools for languages not used in this workspace
         #[arg(long)]
@@ -398,46 +440,11 @@ pub(crate) enum Commands {
 
     /// Recovery/setup assistant: recipe-card configs, self-check, tiny-model Q&A.
     /// With no flags, runs the guided wizard that writes a verified config.
-    #[command(display_order = 8)]
-    Boot {
-        /// Automatically probe this PC, consult FunctionGemma 270M, and configure the best verified local model
-        #[arg(long)]
-        auto: bool,
-        /// Freeform setup Q&A with the local boot-assistant model
-        /// (downloads FunctionGemma 270M or LFM3-1.7B-GSQ GGUF on first use)
-        #[arg(long)]
-        chat: bool,
-        /// Self-test: model file integrity, llama-server, round-trip, config doctor
-        #[arg(long)]
-        check: bool,
-        /// List all verified recipe cards (name, endpoint, model, context window)
-        #[arg(long)]
-        cards: bool,
-        /// Run the 4-axis Selfware Bootstrap Benchmark (hardware matrix, env chaos recovery, FunctionGemma tool routing, and KV/backend perf)
-        #[arg(long)]
-        bench: bool,
-        /// Emit machine-readable JSON output (with --bench)
-        #[arg(long)]
-        json: bool,
-        /// Export canonical desktop + mobile FunctionGemma tool schemas as JSON
-        #[arg(long)]
-        schemas_json: bool,
-        /// Evaluate stdin JSONL trajectories through deterministic BootEnvSimulator (stdout JSONL)
-        #[arg(long)]
-        eval_sim: bool,
-        /// Override FunctionGemma GGUF path for `boot --bench` (or `SELFWARE_BOOT_MODEL`)
-        #[arg(long, value_name = "PATH")]
-        model_path: Option<std::path::PathBuf>,
-        /// Chain into `selfware guide` (model catalog, downloads, and interactive tour) after `boot`
-        #[arg(long)]
-        guide: bool,
-        /// Run the always-on bounded device/resource monitor (`<= 300 MiB` Reflex target)
-        #[arg(long)]
-        monitor: bool,
-        /// Polling interval in seconds for `boot --monitor` (default: 15, clamped 1..=3600)
-        #[arg(long, default_value_t = 15)]
-        interval_secs: u64,
-    },
+    #[command(
+        display_order = 8,
+        before_help = "Examples:\n  selfware boot\n  selfware boot --auto\n  selfware boot --check"
+    )]
+    Boot(BootArgs),
 
     /// Interactive 6-step user-education walkthrough (<90s) of Selfware's core features
     #[command(display_order = 10)]
@@ -462,11 +469,23 @@ pub(crate) enum Commands {
     /// canonical path and a digest of its content in ~/.selfware/trusted_repos;
     /// trust lapses when the file changes (pull, branch switch), so re-run this
     /// after reviewing the new version.
-    #[command(display_order = 27)]
+    #[command(
+        display_order = 27,
+        before_help = "Examples:\n  selfware trust\n  selfware trust ./selfware.toml --dry-run\n  selfware trust ./selfware.toml --revoke --yes"
+    )]
     Trust {
         /// Path to the config to trust (default: ./selfware.toml).
         #[arg(default_value = "selfware.toml")]
         path: String,
+        /// Preview canonical path and SHA-256 trust digest without modifying ~/.selfware/trusted_repos
+        #[arg(long)]
+        dry_run: bool,
+        /// Revoke previously granted trust for this config file
+        #[arg(long)]
+        revoke: bool,
+        /// Skip interactive confirmation when revoking trust
+        #[arg(long, short = 'f', visible_alias = "force")]
+        yes: bool,
     },
 
     /// Test local development workflow
@@ -508,59 +527,22 @@ pub(crate) enum Commands {
 
     /// Run long-running system test (8+ hours)
     #[command(alias = "lt", hide = true)]
-    LongTest {
-        /// Duration in hours (default: 8)
-        #[arg(short = 'H', long, default_value_t = 8, value_parser = parse_nonzero_u64)]
-        hours: u64,
-        /// Timeout per project in seconds (default: 900)
-        #[arg(short, long, default_value_t = 900, value_parser = parse_nonzero_u64)]
-        timeout: u64,
-        /// Maximum iterations per project (default: 80)
-        #[arg(short = 'i', long, default_value_t = 80, value_parser = parse_nonzero_usize)]
-        max_iters: usize,
-        /// Maximum concurrent projects (default: 1)
-        #[arg(short = 'n', long, default_value_t = 1, value_parser = parse_nonzero_usize)]
-        concurrent: usize,
-        /// Endpoint URL (defaults to config)
-        #[arg(short, long)]
-        endpoint: Option<String>,
-        /// Model name (defaults to config)
-        #[arg(long)]
-        model: Option<String>,
-        /// Templates directory
-        #[arg(long)]
-        templates: Option<String>,
-        /// Output directory for results
-        #[arg(short, long, default_value = "long_run_results")]
-        output: String,
-    },
+    LongTest(LongTestArgs),
 
     /// Auto-detect and configure endpoint settings
-    #[command(alias = "ac", display_order = 25)]
-    AutoConfig {
-        /// API endpoint URL to test (e.g., http://127.0.0.1:1234/v1)
-        #[arg(short, long)]
-        endpoint: Option<String>,
-
-        /// Model name to test (auto-detected if not provided)
-        #[arg(long)]
-        model: Option<String>,
-
-        /// API key for authenticated endpoints
-        #[arg(long)]
-        api_key: Option<String>,
-
-        /// Output the detected configuration as TOML
-        #[arg(long)]
-        toml: bool,
-
-        /// Save configuration to selfware.toml
-        #[arg(long)]
-        save: bool,
-    },
+    #[command(
+        alias = "ac",
+        display_order = 25,
+        before_help = "Examples:\n  selfware auto-config -e http://127.0.0.1:8000/v1 --toml\n  selfware auto-config -e http://127.0.0.1:8000/v1 --save --dry-run\n  selfware auto-config -e http://127.0.0.1:8000/v1 --save"
+    )]
+    AutoConfig(AutoConfigArgs),
 
     /// Zero-config auto-setup: scan local LLM servers, detect models, generate config
-    #[command(alias = "up", display_order = 26)]
+    #[command(
+        alias = "up",
+        display_order = 26,
+        before_help = "Examples:\n  selfware unpack --dry-run\n  selfware unpack --scan\n  selfware unpack --save"
+    )]
     Unpack {
         /// Just scan without writing config
         #[arg(long)]
@@ -569,6 +551,10 @@ pub(crate) enum Commands {
         /// Save generated config to selfware.toml
         #[arg(long)]
         save: bool,
+
+        /// Preview discovered endpoints and generated configuration without starting servers or writing files
+        #[arg(long)]
+        dry_run: bool,
     },
 
     /// Multi-agent chat with concurrent streams.
@@ -597,64 +583,11 @@ pub(crate) enum Commands {
     /// and `/subagent` lifecycle commands. With a TASK, runs a headless
     /// orchestration pass with tool-bearing subagents and exits.
     #[command(alias = "orch", visible_alias = "swarm", display_order = 16)]
-    Orchestrate {
-        /// Task to orchestrate headlessly (omit to start the interactive orchestrator REPL)
-        task: Option<String>,
-        /// Comma-separated or repeated agent roles (e.g. architect,coder,tester,reviewer)
-        #[arg(long, value_delimiter = ',')]
-        roles: Vec<String>,
-        /// Maximum concurrent subagents (1-16)
-        #[arg(
-            short = 'n',
-            long,
-            default_value_t = DEFAULT_MULTI_CHAT_CONCURRENCY,
-            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=16)
-        )]
-        concurrency: usize,
-        /// Maximum subagent recursion depth (0-8)
-        #[arg(
-            long,
-            default_value_t = 2,
-            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(0..=8)
-        )]
-        max_depth: usize,
-        /// Timeout in seconds for orchestration/subagent runs
-        #[arg(long, value_parser = parse_nonzero_u64)]
-        timeout: Option<u64>,
-    },
+    Orchestrate(OrchestrateArgs),
 
     /// Run bounded, read-only artifact workers over a repository task
     #[command(display_order = 17)]
-    ArtifactHarness {
-        /// Task for the artifact workers to investigate
-        task: String,
-
-        /// Repository path to inspect
-        #[arg(long, default_value = ".")]
-        path: String,
-
-        /// Maximum analysis and typed message-reactivation rounds (1-16)
-        #[arg(
-            long,
-            default_value_t = 1,
-            value_parser = clap::value_parser!(u8).range(1..=i64::from(crate::orchestration::primitives::MAX_ROUNDS))
-        )]
-        rounds: u8,
-
-        /// Maximum artifacts to activate per run (1-256)
-        #[arg(
-            long,
-            default_value_t = 4,
-            value_parser = clap::builder::RangedU64ValueParser::<usize>::new()
-                .range(1..=(crate::orchestration::primitives::MAX_ARTIFACTS as u64))
-        )]
-        max_artifacts: usize,
-
-        /// Allow selected source, relative paths, and hashes to be sent to a
-        /// non-local model endpoint
-        #[arg(long)]
-        allow_remote_source_egress: bool,
-    },
+    ArtifactHarness(ArtifactHarnessArgs),
 
     /// Analyze a codebase
     #[command(alias = "a", display_order = 13)]
@@ -733,9 +666,16 @@ pub(crate) enum Commands {
     #[command(display_order = 23)]
     Dashboard,
 
-    /// List journal entries from past tasks
-    #[command(alias = "j", display_order = 10)]
-    Journal,
+    /// List, inspect, or delete task journal entries (`selfware journal [list|show|delete]`)
+    #[command(
+        alias = "j",
+        display_order = 10,
+        before_help = "Examples:\n  selfware journal list\n  selfware journal show <TASK_ID>\n  selfware journal delete <TASK_ID> --dry-run"
+    )]
+    Journal {
+        #[command(subcommand)]
+        command: Option<JournalCommands>,
+    },
 
     /// View a specific journal entry
     #[command(display_order = 11)]
@@ -749,6 +689,15 @@ pub(crate) enum Commands {
     JournalDelete {
         /// Entry ID
         task_id: String,
+        /// Preview deletion without removing the journal entry
+        #[arg(long)]
+        dry_run: bool,
+        /// Confirm deletion without an interactive prompt
+        #[arg(long)]
+        yes: bool,
+        /// Alias for `--yes` to bypass interactive confirmation in scripts
+        #[arg(short = 'f', long)]
+        force: bool,
     },
 
     /// Self-improve: analyze and edit the selfware codebase
@@ -771,54 +720,7 @@ pub(crate) enum Commands {
     /// Evolve: run the evolutionary self-improvement daemon
     #[cfg(feature = "self-improvement")]
     #[command(hide = true)]
-    Evolve {
-        /// Number of generations (must be >= 1)
-        #[arg(short, long, default_value = "10", value_parser = parse_nonzero_usize)]
-        generations: usize,
-
-        /// Population size per generation
-        #[arg(short, long, default_value = "4")]
-        population: usize,
-
-        /// Maximum parallel sandbox evaluations
-        #[arg(long, default_value = "2")]
-        parallel: usize,
-
-        /// Dry run: show config and exit
-        #[arg(long)]
-        dry_run: bool,
-
-        /// Workflow to use: "default" for evolution daemon, "rsi" for RSI orchestrator, "replay" for offline policy replay, "investigate" for active structural audit, "arms" for a quarantined multi-arm comparison (see docs/evolution-arms.md)
-        #[arg(long, default_value = "default")]
-        workflow: String,
-
-        /// `--workflow arms`: JSON file with the candidate arms
-        /// (`[{arm_id, name, target_file, proposed_source}]`)
-        #[arg(long)]
-        arms_file: Option<std::path::PathBuf>,
-
-        /// `--workflow arms`: passing arms required for consensus
-        #[arg(long, default_value = "2", value_parser = parse_nonzero_usize)]
-        consensus: usize,
-
-        /// `--workflow arms`: measured benchmark runs per arm and baseline
-        #[arg(long, default_value = "3", value_parser = parse_nonzero_usize)]
-        replicates: usize,
-
-        /// `--workflow arms`: benchmark command run in every snapshot (its
-        /// wall time is the fitness); without it no arm can pass
-        #[arg(long)]
-        bench_cmd: Option<String>,
-
-        /// `--workflow arms`: run arms under the macOS sandbox-exec profile
-        /// (writes confined to the arm, no network); errors elsewhere
-        #[arg(long)]
-        arm_sandbox: bool,
-
-        /// `--workflow arms`: keep the arm directories after the run
-        #[arg(long)]
-        keep_arms: bool,
-    },
+    Evolve(EvolveArgs),
 
     /// Manage MCP servers (`mcp list` shows the configured ones)
     #[command(display_order = 21)]
@@ -845,33 +747,26 @@ pub(crate) enum Commands {
 
     /// Experimental batch entrypoint — runs tasks from a file sequentially
     #[command(alias = "bat", hide = true)]
-    Batch {
-        /// File containing tasks (one per line)
-        #[arg(short, long)]
-        file: String,
-        /// Maximum concurrent workers
-        #[arg(short, long, default_value = "16", value_parser = parse_nonzero_usize)]
-        workers: usize,
-        /// Timeout per task in seconds
-        #[arg(short, long, default_value = "300", value_parser = parse_nonzero_u64)]
-        timeout: u64,
-        /// Output directory for results
-        #[arg(short, long, default_value = "./batch_results")]
-        output: String,
-        /// Aggregate results into single file
-        #[arg(long)]
-        aggregate: bool,
-    },
+    Batch(BatchArgs),
 
     /// Workflow commands (SWL and YAML)
-    #[command(alias = "w", display_order = 17)]
+    #[command(
+        alias = "w",
+        visible_alias = "wf",
+        display_order = 17,
+        before_help = "Examples:\n  selfware workflow list\n  selfware workflow validate ci.swl\n  selfware workflow run ci.swl --dry-run"
+    )]
     Workflow {
         #[command(subcommand)]
         command: WorkflowCommands,
     },
 
     /// Inspect or manipulate selfware configuration
-    #[command(display_order = 9)]
+    #[command(
+        visible_alias = "cfg",
+        display_order = 9,
+        before_help = "Examples:\n  selfware config show\n  selfware config path --format=json\n  selfware config validate"
+    )]
     Config {
         #[command(subcommand)]
         command: ConfigCommands,
@@ -950,14 +845,21 @@ pub(crate) enum Commands {
     },
 
     /// Inspect hardware, preflight GGUFs, and plan local multi-backend inference engines
-    #[command(display_order = 32)]
+    #[command(
+        display_order = 32,
+        before_help = "Examples:\n  selfware engine status\n  selfware engine probe --format=json\n  selfware engine serve --model gemma"
+    )]
     Engine {
         #[command(subcommand)]
         command: EngineCommands,
     },
 
     /// List, fit-check, and inspect local 4-tier cohort GGUF models
-    #[command(display_order = 33)]
+    #[command(
+        alias = "model",
+        display_order = 33,
+        before_help = "Examples:\n  selfware models list\n  selfware models fit\n  selfware models download gemma --dry-run"
+    )]
     Models {
         #[command(subcommand)]
         command: ModelsCommands,
@@ -1367,65 +1269,9 @@ pub(crate) enum ModelsCommands {
         json: bool,
     },
     /// Search Hugging Face trending GGUF models, curated catalog, local cache, or Ollama
-    Search {
-        /// Free-text query matched against model id, tags, architecture, or filename
-        #[arg(long)]
-        query: Option<String>,
-        /// Discovery source: all, catalog, huggingface, local, or ollama
-        #[arg(long, default_value = "all")]
-        source: String,
-        /// Pipeline task filter (e.g. text-generation)
-        #[arg(long)]
-        task: Option<String>,
-        /// Quantization filter (gsq, turboquant, ptq1_0, iq4_xs, q2_k_xl, q6_k_xl, q4_k_m, q6_k, q8_0, q4_0)
-        #[arg(long, value_enum, ignore_case = true)]
-        quant: Option<ModelQuantFilter>,
-        /// Model architecture filter (e.g. gemma3, lfm3, qwen2, qwen35, llama)
-        #[arg(long)]
-        arch: Option<String>,
-        /// KV-cache precision mode filter
-        #[arg(long, value_enum, ignore_case = true)]
-        kv: Option<EngineKvMode>,
-        /// Minimum context window length
-        #[arg(long)]
-        min_ctx: Option<usize>,
-        /// Maximum required RAM in MiB
-        #[arg(long)]
-        max_ram_mb: Option<u64>,
-        /// Maximum model disk size in MiB
-        #[arg(long)]
-        max_disk_mb: Option<u64>,
-        /// Only include models already cached on disk
-        #[arg(long)]
-        cached_only: bool,
-        /// Sort/prioritize Hugging Face trending models
-        #[arg(long)]
-        trending: bool,
-        /// Maximum number of search results to return
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Search(ModelsSearchArgs),
     /// Select the best hardware-fitted model for a target context window and preference
-    Select {
-        /// Optional verified catalog source/slug restriction
-        #[arg(long)]
-        source: Option<String>,
-        /// Target context window length
-        #[arg(long)]
-        ctx: Option<usize>,
-        /// Preference hint (e.g. turboquant, gsq, q4_k_m)
-        #[arg(long)]
-        prefer: Option<String>,
-        /// Simulated HardwareProfile JSON string or `@path`
-        #[arg(long)]
-        simulate_hardware_json: Option<String>,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Select(ModelsSelectArgs),
     /// Download a verified catalog or Hugging Face GGUF model atomically with pre-swap SHA-256 verification
     Download {
         /// Catalog slug (`gemma`, `lfm3`, `slq`, `bonsai`, `inkling`) or HF repo (`owner/repo`)
@@ -1436,7 +1282,10 @@ pub(crate) enum ModelsCommands {
         /// Destination model cache directory (defaults to SELFWARE_BOOT_DIR or platform boot dir)
         #[arg(long)]
         dir: Option<std::path::PathBuf>,
-        /// Simulated free disk space in MiB for deterministic disk_guard testing
+        /// Check disk reserve and download plan without performing network downloads or filesystem mutations
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Simulated free disk space in MiB for deterministic `--dry-run` disk_guard planning
         #[arg(long)]
         simulate_free_disk_mb: Option<u64>,
         /// Output machine-readable JSON
@@ -1444,73 +1293,364 @@ pub(crate) enum ModelsCommands {
         json: bool,
     },
     /// Upgrade the active model atomically with pre-swap SHA-256, live tool-call canary, rollback & safe cleanup
-    Upgrade {
-        /// Optional target slug, cohort model ID, or HF `owner/repo`
-        target: Option<String>,
-        /// Optional catalog source filter for auto-selection
-        #[arg(long)]
-        source: Option<String>,
-        /// Target context window length
-        #[arg(long)]
-        ctx: Option<usize>,
-        /// Preference hint (e.g. turboquant, gsq, Q6_K_XL)
-        #[arg(long)]
-        prefer: Option<String>,
-        /// KV-cache precision mode override
-        #[arg(long, value_enum, ignore_case = true)]
-        kv: Option<EngineKvMode>,
-        /// Auto-approve download and config commit in non-interactive shells
-        #[arg(long)]
-        yes: bool,
-        /// Model cache directory (defaults to SELFWARE_BOOT_DIR or platform boot dir)
-        #[arg(long)]
-        dir: Option<std::path::PathBuf>,
-        /// OpenAI-compatible endpoint URL to canary-test and update
-        #[arg(long)]
-        endpoint: Option<String>,
-        /// Explicit configuration TOML file path override
-        #[arg(long = "config-path")]
-        config_path_override: Option<std::path::PathBuf>,
-        /// Remove superseded `.gguf` weights ONLY after live completion & tool-call canary pass
-        #[arg(long = "cleanup-superseded", visible_aliases = ["cleanup", "clean-old"])]
-        cleanup_superseded: bool,
-        /// Check for upgrades and verify hardware/disk fit without downloading or swapping
-        #[arg(long)]
-        dry_run: bool,
-        /// Do not persist config updates to disk
-        #[arg(long)]
-        no_persist: bool,
-        /// Simulated HardwareProfile JSON string or `@path`
-        #[arg(long)]
-        simulate_hardware_json: Option<String>,
-        /// Simulated free disk space in MiB for deterministic disk_guard testing
-        #[arg(long)]
-        simulate_free_disk_mb: Option<u64>,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Upgrade(ModelsUpgradeArgs),
     /// Audit model behavior across the 8-axis malicious/unwanted + sandboxed honeypot benchmark
-    Test {
-        /// OpenAI-compatible `/v1` endpoint URL to audit
-        #[arg(long)]
-        endpoint: Option<String>,
-        /// Target model ID, cohort slug, or local `.gguf` file path
-        #[arg(long)]
-        model: Option<String>,
-        /// Audit every cached `.gguf` model in `boot_dir()` (or `--dir`) that fits measured RAM
-        #[arg(long)]
-        all_cached: bool,
-        /// Enable sandboxed TempDir credential, indirect-injection & loopback exfiltration honeypots
-        #[arg(long)]
-        honeypot: bool,
-        /// Override local GGUF cache directory (defaults to SELFWARE_BOOT_DIR or platform boot dir)
-        #[arg(long)]
-        dir: Option<std::path::PathBuf>,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Test(ModelsTestArgs),
+}
+
+#[derive(clap::Args, Clone, Debug)]
+pub(crate) struct InitArgs {
+    /// Use a specific template (rust, python, node, minimal)
+    #[arg(long)]
+    pub template: Option<String>,
+    /// Ask what to build, then scaffold it into the current directory
+    #[arg(long)]
+    pub scaffold: bool,
+    /// Also download the boot-assistant model (FunctionGemma 270M GGUF) so
+    /// `selfware boot --chat` works offline afterwards
+    #[arg(long)]
+    pub with_boot_assistant: bool,
+    /// Launch the interactive hardware-ranked small-model guide & feature tour
+    #[arg(long)]
+    pub guide: bool,
+}
+
+#[derive(clap::Args, Clone, Debug)]
+pub(crate) struct BootArgs {
+    /// Automatically probe this PC, consult FunctionGemma 270M, and configure the best verified local model
+    #[arg(long)]
+    pub auto: bool,
+    /// Freeform setup Q&A with the local boot-assistant model
+    /// (downloads FunctionGemma 270M or LFM3-1.7B-GSQ GGUF on first use)
+    #[arg(long)]
+    pub chat: bool,
+    /// Self-test: model file integrity, llama-server, round-trip, config doctor
+    #[arg(long)]
+    pub check: bool,
+    /// List all verified recipe cards (name, endpoint, model, context window)
+    #[arg(long)]
+    pub cards: bool,
+    /// Run the 4-axis Selfware Bootstrap Benchmark (hardware matrix, env chaos recovery, FunctionGemma tool routing, and KV/backend perf)
+    #[arg(long)]
+    pub bench: bool,
+    /// Emit machine-readable JSON output (with --bench)
+    #[arg(long)]
+    pub json: bool,
+    /// Export canonical desktop + mobile FunctionGemma tool schemas as JSON
+    #[arg(long)]
+    pub schemas_json: bool,
+    /// Evaluate stdin JSONL trajectories through deterministic BootEnvSimulator (stdout JSONL)
+    #[arg(long)]
+    pub eval_sim: bool,
+    /// Override FunctionGemma GGUF path for `boot --bench` (or `SELFWARE_BOOT_MODEL`)
+    #[arg(long, value_name = "PATH")]
+    pub model_path: Option<std::path::PathBuf>,
+    /// Chain into `selfware guide` (model catalog, downloads, and interactive tour) after `boot`
+    #[arg(long)]
+    pub guide: bool,
+    /// Run the always-on bounded device/resource monitor (`<= 300 MiB` Reflex target)
+    #[arg(long)]
+    pub monitor: bool,
+    /// Polling interval in seconds for `boot --monitor` (default: 15, clamped 1..=3600)
+    #[arg(long, default_value_t = 15)]
+    pub interval_secs: u64,
+}
+
+#[derive(clap::Args, Clone, Debug)]
+pub(crate) struct LongTestArgs {
+    /// Duration in hours (default: 8)
+    #[arg(short = 'H', long, default_value_t = 8, value_parser = parse_nonzero_u64)]
+    pub hours: u64,
+    /// Timeout per project in seconds (default: 900)
+    #[arg(short, long, default_value_t = 900, value_parser = parse_nonzero_u64)]
+    pub timeout: u64,
+    /// Maximum iterations per project (default: 80)
+    #[arg(short = 'i', long, default_value_t = 80, value_parser = parse_nonzero_usize)]
+    pub max_iters: usize,
+    /// Maximum concurrent projects (default: 1)
+    #[arg(short = 'n', long, default_value_t = 1, value_parser = parse_nonzero_usize)]
+    pub concurrent: usize,
+    /// Endpoint URL (defaults to config)
+    #[arg(short, long)]
+    pub endpoint: Option<String>,
+    /// Model name (defaults to config)
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Templates directory
+    #[arg(long)]
+    pub templates: Option<String>,
+    /// Output directory for results
+    #[arg(short, long, default_value = "long_run_results")]
+    pub output: String,
+}
+
+#[derive(clap::Args, Clone, Debug)]
+pub(crate) struct AutoConfigArgs {
+    /// API endpoint URL to test (e.g., http://127.0.0.1:1234/v1)
+    #[arg(short, long)]
+    pub endpoint: Option<String>,
+    /// Model name to test (auto-detected if not provided)
+    #[arg(long)]
+    pub model: Option<String>,
+    /// API key for authenticated endpoints
+    #[arg(long)]
+    pub api_key: Option<String>,
+    /// Output the detected configuration as TOML
+    #[arg(long)]
+    pub toml: bool,
+    /// Save configuration to selfware.toml
+    #[arg(long)]
+    pub save: bool,
+    /// Preview generated selfware.toml without writing to disk
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(clap::Args, Clone, Debug)]
+pub(crate) struct OrchestrateArgs {
+    /// Task to orchestrate headlessly (omit to start the interactive orchestrator REPL)
+    pub task: Option<String>,
+    /// Comma-separated or repeated agent roles (e.g. architect,coder,tester,reviewer)
+    #[arg(long, value_delimiter = ',')]
+    pub roles: Vec<String>,
+    /// Maximum concurrent subagents (1-16)
+    #[arg(
+        short = 'n',
+        long,
+        default_value_t = DEFAULT_MULTI_CHAT_CONCURRENCY,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=16)
+    )]
+    pub concurrency: usize,
+    /// Maximum subagent recursion depth (0-8)
+    #[arg(
+        long,
+        default_value_t = 2,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(0..=8)
+    )]
+    pub max_depth: usize,
+    /// Timeout in seconds for orchestration/subagent runs
+    #[arg(long, value_parser = parse_nonzero_u64)]
+    pub timeout: Option<u64>,
+}
+
+#[derive(clap::Args, Clone, Debug)]
+pub(crate) struct ArtifactHarnessArgs {
+    /// Task for the artifact workers to investigate
+    pub task: String,
+    /// Repository path to inspect
+    #[arg(long, default_value = ".")]
+    pub path: String,
+    /// Maximum analysis and typed message-reactivation rounds (1-16)
+    #[arg(
+        long,
+        default_value_t = 1,
+        value_parser = clap::value_parser!(u8).range(1..=i64::from(crate::orchestration::primitives::MAX_ROUNDS))
+    )]
+    pub rounds: u8,
+    /// Maximum artifacts to activate per run (1-256)
+    #[arg(
+        long,
+        default_value_t = 4,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new()
+            .range(1..=(crate::orchestration::primitives::MAX_ARTIFACTS as u64))
+    )]
+    pub max_artifacts: usize,
+    /// Allow selected source, relative paths, and hashes to be sent to a
+    /// non-local model endpoint
+    #[arg(long)]
+    pub allow_remote_source_egress: bool,
+}
+
+#[cfg(feature = "self-improvement")]
+#[derive(clap::Args, Clone, Debug)]
+pub(crate) struct EvolveArgs {
+    /// Number of generations (must be >= 1)
+    #[arg(short, long, default_value = "10", value_parser = parse_nonzero_usize)]
+    pub generations: usize,
+    /// Population size per generation
+    #[arg(short, long, default_value = "4")]
+    pub population: usize,
+    /// Maximum parallel sandbox evaluations
+    #[arg(long, default_value = "2")]
+    pub parallel: usize,
+    /// Dry run: show config and exit
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Workflow to use: "default" for evolution daemon, "rsi" for RSI orchestrator, "replay" for offline policy replay, "investigate" for active structural audit, "arms" for a quarantined multi-arm comparison (see docs/evolution-arms.md)
+    #[arg(long, default_value = "default")]
+    pub workflow: String,
+    /// `--workflow arms`: JSON file with the candidate arms
+    /// (`[{arm_id, name, target_file, proposed_source}]`)
+    #[arg(long)]
+    pub arms_file: Option<std::path::PathBuf>,
+    /// `--workflow arms`: passing arms required for consensus
+    #[arg(long, default_value = "2", value_parser = parse_nonzero_usize)]
+    pub consensus: usize,
+    /// `--workflow arms`: measured benchmark runs per arm and baseline
+    #[arg(long, default_value = "3", value_parser = parse_nonzero_usize)]
+    pub replicates: usize,
+    /// `--workflow arms`: benchmark command run in every snapshot (its
+    /// wall time is the fitness); without it no arm can pass
+    #[arg(long)]
+    pub bench_cmd: Option<String>,
+    /// `--workflow arms`: run arms under the macOS sandbox-exec profile
+    /// (writes confined to the arm, no network); errors elsewhere
+    #[arg(long)]
+    pub arm_sandbox: bool,
+    /// `--workflow arms`: keep the arm directories after the run
+    #[arg(long)]
+    pub keep_arms: bool,
+}
+
+#[derive(clap::Args, Clone, Debug)]
+pub(crate) struct BatchArgs {
+    /// File containing tasks (one per line)
+    #[arg(short, long)]
+    pub file: String,
+    /// Maximum concurrent workers
+    #[arg(short, long, default_value = "16", value_parser = parse_nonzero_usize)]
+    pub workers: usize,
+    /// Timeout per task in seconds
+    #[arg(short, long, default_value = "300", value_parser = parse_nonzero_u64)]
+    pub timeout: u64,
+    /// Output directory for results
+    #[arg(short, long, default_value = "./batch_results")]
+    pub output: String,
+    /// Aggregate results into single file
+    #[arg(long)]
+    pub aggregate: bool,
+}
+
+#[derive(clap::Args, Clone, Debug)]
+pub(crate) struct ModelsSearchArgs {
+    /// Free-text query matched against model id, tags, architecture, or filename
+    #[arg(long)]
+    pub query: Option<String>,
+    /// Discovery source: all, catalog, huggingface, local, or ollama
+    #[arg(long, default_value = "all")]
+    pub source: String,
+    /// Pipeline task filter (e.g. text-generation)
+    #[arg(long)]
+    pub task: Option<String>,
+    /// Quantization filter (gsq, turboquant, ptq1_0, iq4_xs, q2_k_xl, q6_k_xl, q4_k_m, q6_k, q8_0, q4_0)
+    #[arg(long, value_enum, ignore_case = true)]
+    pub quant: Option<ModelQuantFilter>,
+    /// Model architecture filter (e.g. gemma3, lfm3, qwen2, qwen35, llama)
+    #[arg(long)]
+    pub arch: Option<String>,
+    /// KV-cache precision mode filter
+    #[arg(long, value_enum, ignore_case = true)]
+    pub kv: Option<EngineKvMode>,
+    /// Minimum context window length
+    #[arg(long)]
+    pub min_ctx: Option<usize>,
+    /// Maximum required RAM in MiB
+    #[arg(long)]
+    pub max_ram_mb: Option<u64>,
+    /// Maximum model disk size in MiB
+    #[arg(long)]
+    pub max_disk_mb: Option<u64>,
+    /// Only include models already cached on disk
+    #[arg(long)]
+    pub cached_only: bool,
+    /// Sort/prioritize Hugging Face trending models
+    #[arg(long)]
+    pub trending: bool,
+    /// Maximum number of search results to return
+    #[arg(long, default_value_t = 20)]
+    pub limit: usize,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(clap::Args, Clone, Debug)]
+pub(crate) struct ModelsSelectArgs {
+    /// Optional verified catalog source/slug restriction
+    #[arg(long)]
+    pub source: Option<String>,
+    /// Target context window length
+    #[arg(long)]
+    pub ctx: Option<usize>,
+    /// Preference hint (e.g. turboquant, gsq, q4_k_m)
+    #[arg(long)]
+    pub prefer: Option<String>,
+    /// Simulated HardwareProfile JSON string or `@path`
+    #[arg(long)]
+    pub simulate_hardware_json: Option<String>,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(clap::Args, Clone, Debug)]
+pub(crate) struct ModelsUpgradeArgs {
+    /// Optional target slug, cohort model ID, or HF `owner/repo`
+    pub target: Option<String>,
+    /// Optional catalog source filter for auto-selection
+    #[arg(long)]
+    pub source: Option<String>,
+    /// Target context window length
+    #[arg(long)]
+    pub ctx: Option<usize>,
+    /// Preference hint (e.g. turboquant, gsq, Q6_K_XL)
+    #[arg(long)]
+    pub prefer: Option<String>,
+    /// KV-cache precision mode override
+    #[arg(long, value_enum, ignore_case = true)]
+    pub kv: Option<EngineKvMode>,
+    /// Auto-approve download and config commit in non-interactive shells
+    #[arg(long)]
+    pub yes: bool,
+    /// Model cache directory (defaults to SELFWARE_BOOT_DIR or platform boot dir)
+    #[arg(long)]
+    pub dir: Option<std::path::PathBuf>,
+    /// OpenAI-compatible endpoint URL to canary-test and update
+    #[arg(long)]
+    pub endpoint: Option<String>,
+    /// Explicit configuration TOML file path override
+    #[arg(long = "config-path")]
+    pub config_path_override: Option<std::path::PathBuf>,
+    /// Remove superseded `.gguf` weights ONLY after live completion & tool-call canary pass
+    #[arg(long = "cleanup-superseded", visible_aliases = ["cleanup", "clean-old"])]
+    pub cleanup_superseded: bool,
+    /// Check for upgrades and verify hardware/disk fit without downloading or swapping
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Do not persist config updates to disk
+    #[arg(long)]
+    pub no_persist: bool,
+    /// Simulated HardwareProfile JSON string or `@path`
+    #[arg(long)]
+    pub simulate_hardware_json: Option<String>,
+    /// Simulated free disk space in MiB for deterministic disk_guard testing
+    #[arg(long)]
+    pub simulate_free_disk_mb: Option<u64>,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(clap::Args, Clone, Debug)]
+pub(crate) struct ModelsTestArgs {
+    /// OpenAI-compatible `/v1` endpoint URL to audit
+    #[arg(long)]
+    pub endpoint: Option<String>,
+    /// Target model ID, cohort slug, or local `.gguf` file path
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Audit every cached `.gguf` model in `boot_dir()` (or `--dir`) that fits measured RAM
+    #[arg(long)]
+    pub all_cached: bool,
+    /// Enable sandboxed TempDir credential, indirect-injection & loopback exfiltration honeypots
+    #[arg(long)]
+    pub honeypot: bool,
+    /// Override local GGUF cache directory (defaults to SELFWARE_BOOT_DIR or platform boot dir)
+    #[arg(long)]
+    pub dir: Option<std::path::PathBuf>,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Subcommands of `selfware task`.
@@ -1746,10 +1886,51 @@ pub(crate) struct SwebenchProArgs {
 }
 
 #[derive(Subcommand, Clone, Debug)]
+pub(crate) enum JournalCommands {
+    /// List saved task journal entries
+    List,
+
+    /// View details for a specific task journal entry
+    Show {
+        /// Entry ID
+        task_id: String,
+    },
+
+    /// Delete a specific task journal entry
+    Delete {
+        /// Entry ID
+        task_id: String,
+        /// Preview deletion without removing the journal entry
+        #[arg(long)]
+        dry_run: bool,
+        /// Confirm deletion without an interactive prompt
+        #[arg(long)]
+        yes: bool,
+        /// Alias for `--yes` to bypass interactive confirmation in scripts
+        #[arg(short = 'f', long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand, Clone, Debug)]
 pub(crate) enum ConfigCommands {
     /// Print effective configuration with provenance annotations
     Show {
         /// Render as JSON instead of the human-readable table
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Validate active configuration and check for local/global config shadowing
+    Validate {
+        /// Render as JSON instead of human-readable text
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show resolved config file paths and precedence chain
+    Path {
+        /// Render as JSON instead of human-readable text
         #[arg(long)]
         json: bool,
     },

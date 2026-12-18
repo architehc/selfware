@@ -22,10 +22,10 @@ and executed simulator/emulator/device receipts (`formal/MobileSubstrateP0P1Safe
      - Inspects `mobile/ios/SelfwareSubstrate/Package.swift` (`.iOS(.vN)`), reporting the
        exact `Package.swift` major version honestly and enforcing `N >= 17` whenever
        `require_package_swift_ios17=True` (`--require-package-swift-ios17`).
-  3. Release Version Alignment (`0.9.20`):
-     - Verifies `version = "0.9.20"` in root `Cargo.toml`, `MARKETING_VERSION: "0.9.20"` in
-       `mobile/ios/SelfwareSubstrateApp/project.yml`, `versionName = "0.9.20"` in
-       `mobile/android/SelfwareSubstrate/app/build.gradle.kts`, and `v0.9.20` in `mobile/README.md`.
+  3. Release Version Alignment (`0.9.21`):
+     - Verifies `version = "0.9.21"` in root `Cargo.toml`, `MARKETING_VERSION: "0.9.21"` in
+       `mobile/ios/SelfwareSubstrateApp/project.yml`, `versionName = "0.9.21"` in
+       `mobile/android/SelfwareSubstrate/app/build.gradle.kts`, and `v0.9.21` in `mobile/README.md`.
   4. `MS8` Artifact-Bound Receipt Verification (`verify_receipt_bound_to_artifacts`):
      - Fails closed if any required `.apk`, `androidTest.apk`, `.ipa`, or `.xcframework`
        digest is missing, zero/placeholder, symlinked, empty on disk, or drifted from
@@ -50,7 +50,7 @@ SCHEMA_VERSION = "selfware.mobile_artifact_bound_evidence.v1"
 
 EXPECTED_C99_SYMBOL_COUNT = 146
 EXPECTED_JNI_SYMBOL_COUNT = 110
-EXPECTED_RELEASE_VERSION = "0.9.20"
+EXPECTED_RELEASE_VERSION = "0.9.21"
 MIN_IOS_MAJOR_VERSION = 17
 
 CANONICAL_FOUR_ARTIFACTS: Tuple[str, ...] = (
@@ -562,27 +562,56 @@ def _extract_cargo_root_version(cargo_toml_text: str) -> Optional[str]:
     return None
 
 
+def _expected_android_version_code(version_str: str) -> Optional[int]:
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$", version_str.strip())
+    if not m:
+        return None
+    major = int(m.group(1))
+    minor = int(m.group(2))
+    patch = int(m.group(3))
+    return major * 10000 + minor * 100 + patch
+
+
 def verify_version_alignment(
     repo_root: pathlib.Path,
     *,
     expected_version: str = EXPECTED_RELEASE_VERSION,
 ) -> Dict[str, Any]:
-    """Verify `0.9.20` release version alignment across `Cargo.toml`, `project.yml`, `build.gradle.kts`, and `mobile/README.md`."""
+    """Verify `0.9.21` release version alignment across `Cargo.toml`, `crates/selfware-mobile/Cargo.toml`, `project.yml`, `build.gradle.kts`, and `mobile/README.md`."""
     cargo_path = repo_root / "Cargo.toml"
+    mobile_cargo_path = repo_root / "crates" / "selfware-mobile" / "Cargo.toml"
+    web_cargo_path = repo_root / "crates" / "selfware-web" / "Cargo.toml"
     project_yml_path = repo_root / "mobile" / "ios" / "SelfwareSubstrateApp" / "project.yml"
     gradle_path = repo_root / "mobile" / "android" / "SelfwareSubstrate" / "app" / "build.gradle.kts"
     readme_path = repo_root / "mobile" / "README.md"
 
     errors: List[str] = []
-    for req in (cargo_path, project_yml_path, readme_path):
+    for req in (cargo_path, mobile_cargo_path, project_yml_path, gradle_path, readme_path):
         if not req.is_file():
             errors.append(f"missing_required_file:{req}")
     if errors:
         return {"ok": False, "errors": errors}
 
+    expected_code = _expected_android_version_code(expected_version)
+    if expected_code is None:
+        errors.append(f"invalid_expected_semver:{expected_version}")
+
     cargo_ver = _extract_cargo_root_version(cargo_path.read_text(encoding="utf-8"))
     if cargo_ver != expected_version:
         errors.append(f"cargo_toml_version_mismatch:got={cargo_ver},expected={expected_version}")
+
+    mobile_cargo_ver = _extract_cargo_root_version(mobile_cargo_path.read_text(encoding="utf-8"))
+    if mobile_cargo_ver != expected_version:
+        errors.append(
+            f"mobile_cargo_toml_version_mismatch:got={mobile_cargo_ver},expected={expected_version}"
+        )
+
+    if web_cargo_path.is_file():
+        web_cargo_ver = _extract_cargo_root_version(web_cargo_path.read_text(encoding="utf-8"))
+        if web_cargo_ver != expected_version:
+            errors.append(
+                f"web_cargo_toml_version_mismatch:got={web_cargo_ver},expected={expected_version}"
+            )
 
     yml_text = project_yml_path.read_text(encoding="utf-8")
     mkt_versions = re.findall(r'^\s*MARKETING_VERSION:\s*"?([^"\s]+)"?\s*$', yml_text, re.MULTILINE)
@@ -591,16 +620,28 @@ def verify_version_alignment(
     elif any(v != expected_version for v in mkt_versions):
         errors.append(f"project_yml_MARKETING_VERSION_mismatch:got={mkt_versions},expected={expected_version}")
 
+    g_text = gradle_path.read_text(encoding="utf-8")
     gradle_ver: Optional[str] = None
-    if gradle_path.is_file():
-        g_text = gradle_path.read_text(encoding="utf-8")
-        gm = re.search(r'^\s*versionName\s*=\s*"([^"]+)"\s*$', g_text, re.MULTILINE)
-        if gm:
-            gradle_ver = gm.group(1)
-            if gradle_ver != expected_version:
-                errors.append(
-                    f"android_gradle_versionName_mismatch:got={gradle_ver},expected={expected_version}"
-                )
+    gm = re.search(r'^\s*versionName\s*=\s*"([^"]+)"\s*$', g_text, re.MULTILINE)
+    if not gm:
+        errors.append("android_gradle_missing_versionName")
+    else:
+        gradle_ver = gm.group(1)
+        if gradle_ver != expected_version:
+            errors.append(
+                f"android_gradle_versionName_mismatch:got={gradle_ver},expected={expected_version}"
+            )
+
+    gradle_code: Optional[int] = None
+    cm = re.search(r"^\s*versionCode\s*=\s*(\d+)\s*$", g_text, re.MULTILINE)
+    if not cm:
+        errors.append("android_gradle_missing_versionCode")
+    else:
+        gradle_code = int(cm.group(1))
+        if expected_code is not None and gradle_code != expected_code:
+            errors.append(
+                f"android_gradle_versionCode_mismatch:got={gradle_code},expected={expected_code}"
+            )
 
     readme_text = readme_path.read_text(encoding="utf-8")
     readme_meta = extract_readme_documented_counts(readme_text)
@@ -615,9 +656,12 @@ def verify_version_alignment(
     return {
         "ok": len(errors) == 0,
         "expected_version": expected_version,
+        "expected_version_code": expected_code,
         "cargo_toml_version": cargo_ver,
+        "mobile_cargo_toml_version": mobile_cargo_ver,
         "project_yml_marketing_versions": mkt_versions,
         "android_gradle_version_name": gradle_ver,
+        "android_gradle_version_code": gradle_code,
         "mobile_readme_versions": readme_meta["versions_found"],
         "errors": errors,
     }
@@ -1281,7 +1325,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--check-repo-contracts",
         action="store_true",
-        help="Verify C99/Rust/JNI/README export parity, iOS 17.0+ targets, and v0.9.20 version alignment.",
+        help="Verify C99/Rust/JNI/README export parity, iOS 17.0+ targets, and v0.9.21 version alignment.",
     )
     ap.add_argument(
         "--require-package-swift-ios17",

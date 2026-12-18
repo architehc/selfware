@@ -173,7 +173,7 @@ fn openrouter_savings_computes_input_prefix_and_output_with_speed() {
             100_000,
             unreported_cached,
             2_000,
-            None,
+            CostProvenance::ProviderReported(0.0),
             tok_per_sec,
         ),
         None,
@@ -198,14 +198,21 @@ fn openrouter_savings_computes_input_prefix_and_output_with_speed() {
     for unknown_model in ["", "unknown", "custom-local-gguf-7b", "llama-3.3-70b-local"] {
         assert_eq!(OpenRouterReferencePricing::for_model(unknown_model), None);
         assert_eq!(
-            OpenRouterSavings::compute(unknown_model, 100_000, 40_000, 2_000, None, tok_per_sec),
+            OpenRouterSavings::compute(
+                unknown_model,
+                100_000,
+                40_000,
+                2_000,
+                CostProvenance::ProviderReported(0.0),
+                tok_per_sec,
+            ),
             None,
             "unknown model `{unknown_model}` must return None instead of fabricating USD savings"
         );
     }
 
     // (b) Known model + real provider-reported cached_tokens on completed wire attempts
-    // computes exact input, prefix-cache, output, and total USD savings.
+    // + explicit provider-reported $0.00 cost provenance computes exact USD savings.
     let attempts = vec![
         completed_attempt_with_cache("deepseek-v4.1-flash", 40_000, Some(0), 1_000),
         completed_attempt_with_cache("deepseek-v4.1-flash", 60_000, Some(40_000), 1_000),
@@ -219,10 +226,10 @@ fn openrouter_savings_computes_input_prefix_and_output_with_speed() {
         100_000,
         cached,
         2_000,
-        None,
+        CostProvenance::ProviderReported(0.0),
         tok_per_sec,
     )
-    .expect("known model with positive provider-reported cached_tokens computes savings");
+    .expect("known model with positive provider-reported cached_tokens and explicit $0.00 provider cost computes savings");
     assert_eq!(savings.uncached_input_tokens, 60_000);
     assert_eq!(savings.cached_input_tokens, 40_000);
     assert_eq!(savings.output_tokens, 2_000);
@@ -240,4 +247,174 @@ fn openrouter_savings_computes_input_prefix_and_output_with_speed() {
         "{summary_line}"
     );
     assert_eq!(savings.status_bar_badge(), "saved ~$0.02 OR · 50.0 tok/s");
+}
+
+#[test]
+fn openrouter_savings_suppresses_unmeasured_remote_and_tracks_provenance() {
+    // 1. Strict local loopback verification rejects remote, LAN, userinfo-spoofed,
+    //    unspecified, and port-0 sentinel endpoints.
+    for valid_local in [
+        "http://127.0.0.1:8000/v1",
+        "http://localhost:8787/v1",
+        "http://[::1]:11434/v1",
+        "https://localhost:8443/v1",
+    ] {
+        assert!(
+            is_verified_local_loopback_endpoint(valid_local),
+            "expected `{valid_local}` to be verified local loopback"
+        );
+    }
+    for rejected in [
+        "https://openrouter.ai/api/v1",
+        "https://api.deepseek.com/v1",
+        "http://192.168.1.42:8000/v1",
+        "http://localhost@evil.example/v1",
+        "http://user:pass@127.0.0.1:8000/v1",
+        "http://0.0.0.0:8000/v1",
+        "http://[::]:8000/v1",
+        "http://127.0.0.1:0/v1",
+        "ftp://127.0.0.1:8000/v1",
+        "not-a-url",
+    ] {
+        assert!(
+            !is_verified_local_loopback_endpoint(rejected),
+            "expected `{rejected}` NOT to qualify as verified local loopback"
+        );
+    }
+
+    // 2. Neither remote NOR loopback endpoints (`127.0.0.1`, `localhost`, `[::1]`)
+    //    may infer `$0.00` billing or `cost_complete == true` when provider omits `cost_usd`.
+    for endpoint in [
+        "https://openrouter.ai/api/v1",
+        "http://127.0.0.1:8000/v1",
+        "http://localhost:4000/v1",
+        "http://[::1]:11434/v1",
+    ] {
+        let unreported_prov = CostProvenance::from_endpoint_and_usage(endpoint, None, false);
+        assert_eq!(
+            unreported_prov,
+            CostProvenance::Unreported,
+            "endpoint `{endpoint}` without explicit provider cost must remain Unreported"
+        );
+        // Even if cost_complete were mistakenly true while cost_usd is None, provenance stays Unreported.
+        assert_eq!(
+            CostProvenance::from_endpoint_and_usage(endpoint, None, true),
+            CostProvenance::Unreported
+        );
+        assert_eq!(
+            OpenRouterSavings::compute(
+                "deepseek-v4.1-flash",
+                100_000,
+                40_000,
+                2_000,
+                unreported_prov,
+                Some(50.0),
+            ),
+            None,
+            "unreported cost on `{endpoint}` must suppress OpenRouter dollar savings claim"
+        );
+    }
+
+    // Incomplete billing (`cost_complete == false` even with partial `cost_usd`) is also `Unreported`.
+    assert_eq!(
+        CostProvenance::from_endpoint_and_usage("http://127.0.0.1:8000/v1", Some(0.0), false),
+        CostProvenance::Unreported
+    );
+    assert_eq!(
+        CostProvenance::from_endpoint_and_usage("https://openrouter.ai/api/v1", Some(0.005), false),
+        CostProvenance::Unreported
+    );
+
+    // 3. Explicit provider-reported cost (`Some(0.0)` or `Some(0.0100)` with `cost_complete == true`)
+    //    records `ProviderReported` and computes net savings when below reference.
+    let explicit_zero_prov =
+        CostProvenance::from_endpoint_and_usage("http://127.0.0.1:8000/v1", Some(0.0), true);
+    assert_eq!(explicit_zero_prov, CostProvenance::ProviderReported(0.0));
+
+    let measured_prov = CostProvenance::from_endpoint_and_usage(
+        "https://llm.provider.example/v1",
+        Some(0.0100),
+        true,
+    );
+    assert_eq!(measured_prov, CostProvenance::ProviderReported(0.0100));
+    let net_savings = OpenRouterSavings::compute(
+        "deepseek-v4.1-flash",
+        100_000,
+        40_000,
+        2_000,
+        measured_prov,
+        Some(40.0),
+    )
+    .expect("complete measured provider cost below OpenRouter reference computes net savings");
+    assert!((net_savings.total_saved_usd - 0.0112).abs() < 1e-6);
+
+    for non_saving_cost in [0.0212, 0.0500, -0.01, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            OpenRouterSavings::compute(
+                "deepseek-v4.1-flash",
+                100_000,
+                40_000,
+                2_000,
+                CostProvenance::ProviderReported(non_saving_cost),
+                Some(40.0),
+            ),
+            None,
+            "cost {non_saving_cost} must not claim positive OpenRouter savings"
+        );
+    }
+
+    // 4. Session folding: a loopback task WITHOUT explicit provider cost metadata
+    //    must NOT infer `$0.00` or `cost_complete == true`, whereas explicit
+    //    provider cost (`Some(0.0)` or `Some(0.042)`) preserves `cost_complete == true`.
+    let unbilled_loopback_task = TaskUsage {
+        cost_usd: None,
+        cost_complete: false,
+        ..task(50_000, 1_000)
+    };
+    let loopback_without_cost = SessionUsage::default().with_task_and_endpoint(
+        &unbilled_loopback_task,
+        false,
+        "http://127.0.0.1:8000/v1",
+    );
+    assert!(!loopback_without_cost.cost_complete);
+    assert_eq!(loopback_without_cost.cost_usd, None);
+    assert_eq!(
+        loopback_without_cost.cost_provenance(),
+        CostProvenance::Unreported,
+        "http://127.0.0.1:8000/v1 without explicit provider cost must not infer $0.00"
+    );
+
+    let explicit_zero_task = TaskUsage {
+        cost_usd: Some(0.0),
+        cost_complete: true,
+        unmetered_attempts: 0,
+        ..task(50_000, 1_000)
+    };
+    let explicit_paid_task = TaskUsage {
+        cost_usd: Some(0.042),
+        cost_complete: true,
+        unmetered_attempts: 0,
+        ..task(50_000, 1_000)
+    };
+    let verified_session = SessionUsage::default()
+        .with_task_and_endpoint(&explicit_zero_task, false, "http://127.0.0.1:8000/v1")
+        .with_task_and_endpoint(&explicit_paid_task, false, "http://127.0.0.1:4000/v1");
+    assert!(verified_session.cost_complete);
+    assert_eq!(verified_session.cost_usd, Some(0.042));
+    assert_eq!(
+        verified_session.cost_provenance(),
+        CostProvenance::ProviderReported(0.042)
+    );
+
+    let mixed_explicit_and_unbilled_loopback = verified_session.with_task_and_endpoint(
+        &unbilled_loopback_task,
+        false,
+        "http://127.0.0.1:8000/v1",
+    );
+    assert!(!mixed_explicit_and_unbilled_loopback.cost_complete);
+    assert_eq!(
+        mixed_explicit_and_unbilled_loopback.cost_provenance(),
+        CostProvenance::Unreported,
+        "any task without explicit provider cost must downgrade session provenance to Unreported"
+    );
 }

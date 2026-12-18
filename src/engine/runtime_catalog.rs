@@ -1483,7 +1483,16 @@ pub(crate) fn write_verified_pack_marker(
     expected_pack_sha256: &str,
     bin_path: &Path,
 ) -> Result<VerifiedPackMarker> {
-    use crate::boot::model::sha256_file;
+    use crate::boot::model::{sha256_file, validate_safe_host_target_path};
+
+    validate_safe_host_target_path(bin_dir)?;
+    let dir_meta = std::fs::symlink_metadata(bin_dir)
+        .with_context(|| format!("stat runtime pack dir {}", bin_dir.display()))?;
+    ensure!(
+        !dir_meta.file_type().is_symlink() && dir_meta.file_type().is_dir(),
+        "runtime pack directory {} must be a regular non-symlink directory",
+        bin_dir.display()
+    );
 
     let meta = std::fs::symlink_metadata(bin_path)
         .with_context(|| format!("stat extracted runtime binary {}", bin_path.display()))?;
@@ -1506,8 +1515,24 @@ pub(crate) fn write_verified_pack_marker(
         binary_size,
         binary_rel_path,
     };
+    let marker_path = bin_dir.join(PACK_SHA256_MARKER_FILE);
+    validate_safe_host_target_path(&marker_path)?;
+    match std::fs::symlink_metadata(&marker_path) {
+        Ok(m) if m.file_type().is_symlink() || !m.file_type().is_file() => {
+            bail!(
+                "refusing symlinked or non-regular .pack-sha256 marker at {}",
+                marker_path.display()
+            );
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("inspecting .pack-sha256 in {}", bin_dir.display()));
+        }
+    }
     let serialized = format!("{}\n", serde_json::to_string_pretty(&marker)?);
-    std::fs::write(bin_dir.join(PACK_SHA256_MARKER_FILE), serialized)
+    crate::session::checkpoint::write_bytes_atomically(&marker_path, serialized.as_bytes(), 0o600)
         .with_context(|| format!("writing .pack-sha256 marker in {}", bin_dir.display()))?;
     Ok(marker)
 }
@@ -1520,9 +1545,36 @@ pub(crate) fn verify_cached_runtime_pack(
     bin_dir: &Path,
     pack: &RuntimePackSpec,
 ) -> Option<PathBuf> {
-    use crate::boot::model::sha256_file;
+    use std::io::Read;
 
-    let raw = std::fs::read_to_string(bin_dir.join(PACK_SHA256_MARKER_FILE)).ok()?;
+    use crate::boot::model::{sha256_file, validate_safe_host_target_path};
+
+    validate_safe_host_target_path(bin_dir).ok()?;
+    let dir_meta = std::fs::symlink_metadata(bin_dir).ok()?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return None;
+    }
+    let marker_path = bin_dir.join(PACK_SHA256_MARKER_FILE);
+    let marker_meta = std::fs::symlink_metadata(&marker_path).ok()?;
+    if marker_meta.file_type().is_symlink()
+        || !marker_meta.file_type().is_file()
+        || marker_meta.len() > 64 * 1024
+    {
+        return None;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = opts.open(&marker_path).ok()?;
+    if !file.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    let mut raw = String::new();
+    file.take(64 * 1024).read_to_string(&mut raw).ok()?;
     let marker: VerifiedPackMarker = serde_json::from_str(&raw).ok()?;
     if !marker
         .pack_sha256
@@ -1592,6 +1644,15 @@ fn reject_symlink_path(path: &Path, label: &str) -> Result<()> {
 }
 
 fn validate_runtime_pack_dir_tree(boot_dir: &Path, bin_dir: &Path) -> Result<()> {
+    if crate::config::trust::has_user_symlink_ancestor(boot_dir, true)
+        .with_context(|| format!("inspecting ancestors of {}", boot_dir.display()))?
+    {
+        bail!(
+            "refusing symlinked or traversal ancestor for boot_dir ({})",
+            boot_dir.display()
+        );
+    }
+    crate::boot::model::validate_safe_host_target_path(boot_dir)?;
     reject_symlink_path(boot_dir, "boot_dir")?;
     if let Ok(rel) = bin_dir.strip_prefix(boot_dir) {
         let mut cur = boot_dir.to_path_buf();
@@ -1964,12 +2025,13 @@ pub(crate) fn extract_runtime_archive(
 
     let tar_bin = preferred_tar_executable();
     if archive_name.ends_with(".tar.gz") || archive_name.ends_with(".tgz") {
-        let should_strip = match Command::new(&tar_bin)
-            .sanitized_env()
-            .arg("-tzf")
-            .arg(archive_path)
-            .output()
-        {
+        let mut list_cmd = Command::new(&tar_bin);
+        list_cmd.sanitized_env().arg("-tzf").arg(archive_path);
+        let should_strip = match crate::tools::process_guard::std_output_bounded_in_process_group(
+            &mut list_cmd,
+            Duration::from_secs(30),
+            2 * 1024 * 1024,
+        ) {
             Ok(out) if out.status.success() => {
                 tar_listing_has_single_top_dir(&String::from_utf8_lossy(&out.stdout))
             }
@@ -2457,52 +2519,13 @@ pub fn parse_llama_version_build_number(text: &str) -> Option<u32> {
     None
 }
 
-/// Quickly run `<bin> --version` in a sanitized environment with a 400ms timeout
-/// to inspect its build number without risking hangs, symlink traversal, or credential leaks.
+/// Quickly run `<bin> --version` in a sanitized process group with a bounded 2s
+/// timeout and 64 KiB output cap via [`crate::boot::model::probe_llama_binary_version_bounded`]
+/// so forked descendants can never leak or deadlock (`P1 #6.5`).
 pub fn inspect_llama_binary_build(bin: &Path) -> Option<u32> {
-    use std::process::{Command, Stdio};
-
-    use crate::safety::process_env::SanitizedEnvExt;
-
-    let meta = std::fs::symlink_metadata(bin).ok()?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return None;
-    }
-    let mut child = Command::new(bin)
-        .sanitized_gpu_env()
-        .arg("--version")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
-
-    let deadline = std::time::Instant::now() + Duration::from_millis(400);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                let out = child.wait_with_output().ok()?;
-                let combined = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                return parse_llama_version_build_number(&combined);
-            }
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
+    let combined =
+        crate::boot::model::probe_llama_binary_version_bounded(bin, Duration::from_millis(2_000))?;
+    parse_llama_version_build_number(&combined)
 }
 
 fn archive_backs_binary_digest(
@@ -3762,5 +3785,73 @@ mod tests {
         );
         assert_eq!(std::fs::read(&installed).unwrap(), v1_bin_bytes);
         assert!(verify_cached_runtime_pack(&bin_dir, &pack_v1).is_some());
+
+        // 4. Symlinked `.pack-sha256` marker is refused on write and read, and
+        //    `inspect_llama_binary_build` uses bounded process-group probing that kills forked descendants.
+        #[cfg(unix)]
+        {
+            let victim = tmp.path().join("marker_victim.txt");
+            std::fs::write(&victim, "KEEP_INTACT").unwrap();
+            let marker_path = bin_dir.join(PACK_SHA256_MARKER_FILE);
+            std::fs::remove_file(&marker_path).unwrap();
+            std::os::unix::fs::symlink(&victim, &marker_path).unwrap();
+            assert!(
+                write_verified_pack_marker(&bin_dir, pack_v1.sha256, &installed).is_err(),
+                "symlinked .pack-sha256 target must be refused"
+            );
+            assert!(
+                verify_cached_runtime_pack(&bin_dir, &pack_v1).is_none(),
+                "symlinked .pack-sha256 must never validate as cached runtime pack"
+            );
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "KEEP_INTACT");
+
+            let (hung_bin, leader_pf, sleep_pf) =
+                crate::tools::process_guard::tests::forking_stub(tmp.path(), "hung_rt_catalog_ver");
+            assert_eq!(inspect_llama_binary_build(&hung_bin), None);
+            let l_pid: Option<i32> = std::fs::read_to_string(&leader_pf)
+                .ok()
+                .and_then(|s| s.trim().parse().ok());
+            let s_pid: Option<i32> = std::fs::read_to_string(&sleep_pf)
+                .ok()
+                .and_then(|s| s.trim().parse().ok());
+            let dl = std::time::Instant::now() + Duration::from_secs(2);
+            let reaped = loop {
+                let leader_dead = l_pid
+                    .map(|p| !crate::tools::process_guard::tests::pid_is_running(p))
+                    .unwrap_or(true);
+                let sleeper_dead = s_pid
+                    .map(|p| !crate::tools::process_guard::tests::pid_is_running(p))
+                    .unwrap_or(true);
+                if leader_dead && sleeper_dead {
+                    break true;
+                }
+                if std::time::Instant::now() >= dl {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert!(
+                reaped,
+                "inspect_llama_binary_build must kill forked descendants"
+            );
+
+            // Symlinked ancestor above `boot_dir` must be refused by `ensure_runtime_pack`
+            // BEFORE `create_dir_all`, archive download, or extraction.
+            let outside = tempfile::tempdir().unwrap();
+            let sym_parent = tmp.path().join("sym_boot_parent");
+            std::os::unix::fs::symlink(outside.path(), &sym_parent).unwrap();
+            let escaped_boot_dir = sym_parent.join("boot_sub");
+            let err = ensure_runtime_pack(&escaped_boot_dir, &RUNTIME_PACKS[0])
+                .await
+                .expect_err("ensure_runtime_pack must reject symlinked ancestor of boot_dir");
+            assert!(
+                format!("{err:#}").to_ascii_lowercase().contains("symlink"),
+                "expected symlink ancestor refusal, got: {err:#}"
+            );
+            assert!(
+                !outside.path().join("boot_sub").exists(),
+                "create_dir_all must not follow symlinked boot_dir ancestor"
+            );
+        }
     }
 }

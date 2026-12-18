@@ -112,33 +112,31 @@ async fn detect_browser() -> Result<BrowserType> {
         return Ok(BrowserType::Playwright);
     }
 
-    // Try Chrome/Chromium/Edge first
-    for browser in chrome_candidates() {
-        if Command::new(browser)
-            .sanitized_env()
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await
-            .map(|s| s.success())
+    async fn probe_version_ok(bin: &'static str) -> bool {
+        tokio::task::spawn_blocking(move || {
+            let mut cmd = std::process::Command::new(bin);
+            cmd.sanitized_env().arg("--version");
+            crate::tools::process_guard::std_output_bounded_in_process_group(
+                &mut cmd,
+                std::time::Duration::from_secs(5),
+                64 * 1024,
+            )
+            .map(|o| o.status.success())
             .unwrap_or(false)
-        {
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    // Try Chrome/Chromium/Edge first
+    for &browser in chrome_candidates() {
+        if probe_version_ok(browser).await {
             return Ok(BrowserType::Chrome(browser.to_string()));
         }
     }
 
     // Fallback to curl when available
-    if Command::new("curl")
-        .sanitized_env()
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        .map(|s| s.success())
-        .unwrap_or(false)
-    {
+    if probe_version_ok("curl").await {
         return Ok(BrowserType::Curl);
     }
 
@@ -210,14 +208,16 @@ async fn playwright_runtime_available() -> bool {
     cmd.args([
         "-e",
         "try { require('playwright'); console.log('playwright-ok'); } catch (_) { try { require('playwright-core'); console.log('playwright-core-ok'); } catch (err) { process.exit(1); } }",
-    ])
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
+    ]);
 
-    cmd.status()
-        .await
-        .map(|status| status.success())
-        .unwrap_or(false)
+    crate::tools::process_guard::run_command_bounded(
+        cmd,
+        std::time::Duration::from_secs(5),
+        64 * 1024,
+    )
+    .await
+    .map(|out| out.success())
+    .unwrap_or(false)
 }
 
 /// Chromium switches that keep every transport of a page behind the guarded

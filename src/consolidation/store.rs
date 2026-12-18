@@ -18,6 +18,8 @@ const STORE_MANIFEST_FILENAME: &str = ".store_manifest.v1";
 struct StoreManifest {
     schema_version: u32,
     generation: u64,
+    #[serde(default)]
+    incomplete: bool,
 }
 
 /// Typed error returned when an independent [`LongTermStore`] instance attempts
@@ -41,10 +43,14 @@ struct CommitState {
     synced_disk_generation: Option<u64>,
 }
 
-fn read_on_disk_generation_unlocked(storage_dir: &std::path::Path) -> Result<u64> {
+fn read_on_disk_manifest_unlocked(storage_dir: &std::path::Path) -> Result<StoreManifest> {
     let manifest_path = storage_dir.join(STORE_MANIFEST_FILENAME);
     match std::fs::symlink_metadata(&manifest_path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(StoreManifest {
+            schema_version: 1,
+            generation: 0,
+            incomplete: false,
+        }),
         Err(e) => Err(anyhow!(
             "Failed to inspect consolidation generation manifest {}: {e}",
             manifest_path.display()
@@ -69,12 +75,23 @@ fn read_on_disk_generation_unlocked(storage_dir: &std::path::Path) -> Result<u64
                     manifest_path.display()
                 )
             })?;
-            Ok(parsed.generation)
+            if parsed.schema_version != 1 {
+                return Err(anyhow!(
+                    "Unsupported consolidation generation manifest {} schema_version {}",
+                    manifest_path.display(),
+                    parsed.schema_version
+                ));
+            }
+            Ok(parsed)
         }
     }
 }
 
-fn write_on_disk_generation_unlocked(storage_dir: &std::path::Path, generation: u64) -> Result<()> {
+fn write_on_disk_manifest_unlocked(
+    storage_dir: &std::path::Path,
+    generation: u64,
+    incomplete: bool,
+) -> Result<()> {
     let manifest_path = storage_dir.join(STORE_MANIFEST_FILENAME);
     match std::fs::symlink_metadata(&manifest_path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -95,6 +112,7 @@ fn write_on_disk_generation_unlocked(storage_dir: &std::path::Path, generation: 
     let payload = serde_json::to_vec_pretty(&StoreManifest {
         schema_version: 1,
         generation,
+        incomplete,
     })
     .map_err(|e| anyhow!("Failed to serialize consolidation generation manifest: {e}"))?;
     crate::session::checkpoint::write_bytes_atomically(&manifest_path, &payload, 0o600).map_err(
@@ -175,8 +193,11 @@ pub struct LongTermStore {
     /// In-memory cache: record_id -> TemporalRecord.
     records: RwLock<HashMap<String, TemporalRecord>>,
     /// True only when the in-memory `embeddings` and `records` maps cover
-    /// every persisted record in `storage_dir` without partial/failed embeds.
+    /// every persisted record in `storage_dir` without partial/failed embeds
+    /// or uncommitted/broken manifest state.
     index_complete: AtomicBool,
+    #[cfg(test)]
+    after_pre_mutation_hook: StdMutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 fn process_consolidation_dir_lock(storage_dir: &std::path::Path) -> Arc<StdMutex<()>> {
@@ -274,6 +295,54 @@ impl LongTermStore {
             embeddings: RwLock::new(HashMap::new()),
             records: RwLock::new(HashMap::new()),
             index_complete: AtomicBool::new(false),
+            #[cfg(test)]
+            after_pre_mutation_hook: StdMutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    fn fire_after_pre_mutation_hook(&self) {
+        if let Some(ref hook) = *self
+            .after_pre_mutation_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            hook();
+        }
+    }
+
+    /// True when the in-memory index is incomplete or a mutation/manifest error latched incomplete state.
+    pub fn is_incomplete(&self) -> bool {
+        !self.index_complete.load(Ordering::Acquire)
+    }
+
+    /// Inspect whether the persisted `.store_manifest.v1` on disk is currently marked `incomplete = true`.
+    /// Any directory, flock, read, or parse failure latches in-memory `incomplete = true` and propagates `Err`.
+    pub fn on_disk_manifest_incomplete(&self) -> Result<bool> {
+        let _proc_guard = self
+            .process_dir_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _commit_guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let res = (|| -> Result<bool> {
+            if !self.validate_storage_dir()? {
+                return Ok(false);
+            }
+            #[cfg(unix)]
+            let _dir_flock = acquire_storage_dir_flock(&self.storage_dir, false)?;
+            let manifest = read_on_disk_manifest_unlocked(&self.storage_dir)?;
+            Ok(manifest.incomplete)
+        })();
+        match res {
+            Ok(true) => {
+                self.index_complete.store(false, Ordering::Release);
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            Err(err) => {
+                self.index_complete.store(false, Ordering::Release);
+                Err(err)
+            }
         }
     }
 
@@ -311,7 +380,12 @@ impl LongTermStore {
         }
         #[cfg(unix)]
         let _dir_flock = acquire_storage_dir_flock(storage_dir, false).ok()?;
-        read_on_disk_generation_unlocked(storage_dir).ok()
+        let manifest = read_on_disk_manifest_unlocked(storage_dir).ok()?;
+        if manifest.incomplete {
+            None
+        } else {
+            Some(manifest.generation)
+        }
     }
 
     /// Read the current monotonic generation persisted in the on-disk manifest
@@ -322,12 +396,30 @@ impl LongTermStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let _commit_guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.validate_storage_dir()? {
-            return Ok(0);
+        let res = (|| -> Result<StoreManifest> {
+            if !self.validate_storage_dir()? {
+                return Ok(StoreManifest {
+                    schema_version: 1,
+                    generation: 0,
+                    incomplete: false,
+                });
+            }
+            #[cfg(unix)]
+            let _dir_flock = acquire_storage_dir_flock(&self.storage_dir, false)?;
+            read_on_disk_manifest_unlocked(&self.storage_dir)
+        })();
+        match res {
+            Ok(manifest) => {
+                if manifest.incomplete {
+                    self.index_complete.store(false, Ordering::Release);
+                }
+                Ok(manifest.generation)
+            }
+            Err(err) => {
+                self.index_complete.store(false, Ordering::Release);
+                Err(err)
+            }
         }
-        #[cfg(unix)]
-        let _dir_flock = acquire_storage_dir_flock(&self.storage_dir, false)?;
-        read_on_disk_generation_unlocked(&self.storage_dir)
     }
 
     /// Return the on-disk generation currently synchronized with this instance's
@@ -351,15 +443,28 @@ impl LongTermStore {
         if !self.index_complete.load(Ordering::Acquire) {
             return Ok(true);
         }
-        let dir_exists = self.validate_storage_dir()?;
-        let disk_gen = if dir_exists {
-            #[cfg(unix)]
-            let _dir_flock = acquire_storage_dir_flock(&self.storage_dir, false)?;
-            read_on_disk_generation_unlocked(&self.storage_dir)?
-        } else {
-            0
+        let res = (|| -> Result<StoreManifest> {
+            let dir_exists = self.validate_storage_dir()?;
+            if dir_exists {
+                #[cfg(unix)]
+                let _dir_flock = acquire_storage_dir_flock(&self.storage_dir, false)?;
+                read_on_disk_manifest_unlocked(&self.storage_dir)
+            } else {
+                Ok(StoreManifest {
+                    schema_version: 1,
+                    generation: 0,
+                    incomplete: false,
+                })
+            }
+        })();
+        let manifest = match res {
+            Ok(m) => m,
+            Err(err) => {
+                self.index_complete.store(false, Ordering::Release);
+                return Err(err);
+            }
         };
-        if state.synced_disk_generation != Some(disk_gen) {
+        if manifest.incomplete || state.synced_disk_generation != Some(manifest.generation) {
             self.index_complete.store(false, Ordering::Release);
             return Ok(true);
         }
@@ -504,7 +609,11 @@ impl LongTermStore {
     ///    the in-memory vector index ONLY when persistence and embedding succeed.
     pub async fn store(&self, records: &[TemporalRecord]) -> Result<StoreResult> {
         let _async_guard = self.async_op_lock.lock().await;
-        self.store_locked(records).await
+        let res = self.store_locked(records).await;
+        if res.is_err() {
+            self.index_complete.store(false, Ordering::Release);
+        }
+        res
     }
 
     async fn store_locked(&self, records: &[TemporalRecord]) -> Result<StoreResult> {
@@ -539,8 +648,10 @@ impl LongTermStore {
             #[cfg(unix)]
             let _dir_flock = acquire_storage_dir_flock(&self.storage_dir, true)?;
 
-            let disk_gen_before = read_on_disk_generation_unlocked(&self.storage_dir)?;
-            let was_complete = self.index_complete.load(Ordering::Acquire);
+            let manifest_before = read_on_disk_manifest_unlocked(&self.storage_dir)?;
+            let disk_gen_before = manifest_before.generation;
+            let was_complete =
+                self.index_complete.load(Ordering::Acquire) && !manifest_before.incomplete;
             let matched_disk =
                 was_complete && gen_guard.synced_disk_generation == Some(disk_gen_before);
             let had_existing = if matched_disk {
@@ -554,6 +665,20 @@ impl LongTermStore {
                     Err(_) => true,
                 }
             };
+
+            // Mark in-memory AND on-disk manifest `incomplete = true` with a bumped
+            // working generation BEFORE mutating any record file on disk so a partial
+            // write, crash, or manifest commit error advances generation past any
+            // concurrent reader's snapshot and never leaves `incomplete == false`.
+            let mut working_gen = disk_gen_before;
+            if !records.is_empty() {
+                gen_guard.local_seq = gen_guard.local_seq.wrapping_add(1);
+                self.index_complete.store(false, Ordering::Release);
+                working_gen = disk_gen_before.saturating_add(1);
+                write_on_disk_manifest_unlocked(&self.storage_dir, working_gen, true)?;
+                #[cfg(test)]
+                self.fire_after_pre_mutation_hook();
+            }
 
             for record in records {
                 let path = match self.resolve_record_path(&record.id) {
@@ -590,20 +715,23 @@ impl LongTermStore {
                 }
             }
 
-            let mut target_disk_gen = disk_gen_before;
+            let mut target_disk_gen = working_gen;
+            let batch_has_errors = !errors.is_empty();
             if !persisted_by_id.is_empty() {
-                let next_gen = disk_gen_before
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow!("Consolidation store generation overflow"))?;
-                write_on_disk_generation_unlocked(&self.storage_dir, next_gen)?;
+                let next_gen = working_gen.saturating_add(1);
+                write_on_disk_manifest_unlocked(&self.storage_dir, next_gen, batch_has_errors)?;
                 target_disk_gen = next_gen;
-                gen_guard.opened_disk_generation = Some(next_gen);
-                gen_guard.synced_disk_generation = Some(next_gen);
+                if batch_has_errors {
+                    gen_guard.synced_disk_generation = None;
+                } else {
+                    gen_guard.opened_disk_generation = Some(next_gen);
+                    gen_guard.synced_disk_generation = Some(next_gen);
+                }
+            } else if batch_has_errors {
+                gen_guard.synced_disk_generation = None;
             }
-            if !persisted_by_id.is_empty() || !errors.is_empty() {
+            if !persisted_by_id.is_empty() || batch_has_errors {
                 gen_guard.local_seq = gen_guard.local_seq.wrapping_add(1);
-                // Mark index incomplete while awaiting embeddings so concurrent readers never observe
-                // on-disk records absent from the in-memory index as "complete".
                 self.index_complete.store(false, Ordering::Release);
             }
             (
@@ -646,9 +774,11 @@ impl LongTermStore {
             let mut gen_guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
             #[cfg(unix)]
             let _dir_flock = acquire_storage_dir_flock(&self.storage_dir, false)?;
-            let current_disk_gen = read_on_disk_generation_unlocked(&self.storage_dir)?;
+            let current_manifest = read_on_disk_manifest_unlocked(&self.storage_dir)?;
+            let current_disk_gen = current_manifest.generation;
             if errors.is_empty()
                 && !embed_failed
+                && !current_manifest.incomplete
                 && gen_guard.local_seq == write_seq
                 && current_disk_gen == written_disk_gen
             {
@@ -712,6 +842,20 @@ impl LongTermStore {
         replacement_records: &[TemporalRecord],
     ) -> Result<StoreResult> {
         let _async_guard = self.async_op_lock.lock().await;
+        let res = self
+            .compact_records_locked(superseded_ids, replacement_records)
+            .await;
+        if res.is_err() {
+            self.index_complete.store(false, Ordering::Release);
+        }
+        res
+    }
+
+    async fn compact_records_locked(
+        &self,
+        superseded_ids: &[String],
+        replacement_records: &[TemporalRecord],
+    ) -> Result<StoreResult> {
         self.validate_storage_dir()?;
 
         // 1. Pre-compute embeddings for replacement records BEFORE touching disk so an
@@ -755,11 +899,16 @@ impl LongTermStore {
         // GenerationConflictError if another instance advanced the on-disk generation
         // past the generation this instance observed/indexed, so a stale instance can
         // NEVER clobber a newer generation.
-        let on_disk_gen = if dir_exists {
-            read_on_disk_generation_unlocked(&self.storage_dir)?
+        let manifest_before = if dir_exists {
+            read_on_disk_manifest_unlocked(&self.storage_dir)?
         } else {
-            0
+            StoreManifest {
+                schema_version: 1,
+                generation: 0,
+                incomplete: false,
+            }
         };
+        let on_disk_gen = manifest_before.generation;
         if let Some(expected_gen) = gen_guard
             .synced_disk_generation
             .or(gen_guard.opened_disk_generation)
@@ -772,6 +921,13 @@ impl LongTermStore {
                     on_disk_generation: on_disk_gen,
                 }));
             }
+        } else if on_disk_gen > 0 {
+            self.index_complete.store(false, Ordering::Release);
+            return Err(anyhow::Error::new(GenerationConflictError {
+                storage_dir: self.storage_dir.clone(),
+                expected_generation: 0,
+                on_disk_generation: on_disk_gen,
+            }));
         }
 
         let ids_to_unlink: Vec<String> = superseded_ids
@@ -804,6 +960,7 @@ impl LongTermStore {
         }
 
         let was_index_complete = self.index_complete.load(Ordering::Acquire)
+            && !manifest_before.incomplete
             && gen_guard.synced_disk_generation == Some(on_disk_gen);
         let had_existing_json = if was_index_complete || !dir_exists {
             false
@@ -817,11 +974,25 @@ impl LongTermStore {
             }
         };
 
+        // Mark in-memory AND on-disk manifest `incomplete = true` with a bumped
+        // working generation BEFORE mutating replacement or superseded record files on disk.
+        self.index_complete.store(false, Ordering::Release);
+        let mut working_gen = on_disk_gen;
+        let will_attempt_disk_io =
+            dir_exists && (!write_targets.is_empty() || !unlink_plan.is_empty());
+        if will_attempt_disk_io {
+            working_gen = on_disk_gen.saturating_add(1);
+            write_on_disk_manifest_unlocked(&self.storage_dir, working_gen, true)?;
+            #[cfg(test)]
+            self.fire_after_pre_mutation_hook();
+        }
+
         // 3. Persist replacement files first so disk never has a window with neither old nor new records.
         let mut written_paths: Vec<std::path::PathBuf> = Vec::with_capacity(write_targets.len());
         for (path, bytes, id) in &write_targets {
             if let Err(err) = crate::session::checkpoint::write_bytes_atomically(path, bytes, 0o600)
             {
+                gen_guard.synced_disk_generation = None;
                 self.index_complete.store(false, Ordering::Release);
                 return Err(anyhow!(
                     "LongTermStore::compact_records failed writing '{id}' ({}): {err}",
@@ -842,6 +1013,7 @@ impl LongTermStore {
                     Ok(()) => unlinked_any = true,
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                     Err(err) => {
+                        gen_guard.synced_disk_generation = None;
                         self.index_complete.store(false, Ordering::Release);
                         return Err(anyhow!(
                             "LongTermStore::compact_records failed unlinking superseded {}: {err}",
@@ -852,13 +1024,19 @@ impl LongTermStore {
             }
         }
 
-        // 5. Advance persisted manifest generation under LOCK_EX whenever disk mutated.
-        let mut next_disk_gen = on_disk_gen;
+        // 5. Advance persisted manifest generation and clear `incomplete = false` under LOCK_EX
+        //    ONLY after all replacement writes and superseded unlinks succeed.
+        let mut next_disk_gen = working_gen;
         if dir_exists && (!written_paths.is_empty() || unlinked_any) {
-            next_disk_gen = on_disk_gen
-                .checked_add(1)
-                .ok_or_else(|| anyhow!("Consolidation store generation overflow"))?;
-            write_on_disk_generation_unlocked(&self.storage_dir, next_disk_gen)?;
+            next_disk_gen = working_gen.saturating_add(1);
+            write_on_disk_manifest_unlocked(&self.storage_dir, next_disk_gen, false)?;
+        } else if will_attempt_disk_io {
+            next_disk_gen = working_gen.saturating_add(1);
+            write_on_disk_manifest_unlocked(
+                &self.storage_dir,
+                next_disk_gen,
+                manifest_before.incomplete,
+            )?;
         }
 
         // 6. Commit in-memory index + cache atomically.
@@ -879,7 +1057,7 @@ impl LongTermStore {
             gen_guard.local_seq = gen_guard.local_seq.wrapping_add(1);
             gen_guard.opened_disk_generation = Some(next_disk_gen);
             gen_guard.synced_disk_generation = Some(next_disk_gen);
-            if !was_index_complete && had_existing_json {
+            if (manifest_before.incomplete || had_existing_json) && !was_index_complete {
                 self.index_complete.store(false, Ordering::Release);
             } else {
                 self.index_complete.store(true, Ordering::Release);
@@ -915,7 +1093,9 @@ impl LongTermStore {
         let mut skipped_errors = 0usize;
         let mut truncated = false;
 
-        if !self.validate_storage_dir()? {
+        if !self.validate_storage_dir().inspect_err(|_| {
+            self.index_complete.store(false, Ordering::Release);
+        })? {
             return Ok(LoadAllReport {
                 records,
                 skipped_errors,
@@ -924,10 +1104,20 @@ impl LongTermStore {
         }
 
         #[cfg(unix)]
-        let _dir_flock = acquire_storage_dir_flock(&self.storage_dir, false)?;
+        let _dir_flock = acquire_storage_dir_flock(&self.storage_dir, false).inspect_err(|_| {
+            self.index_complete.store(false, Ordering::Release);
+        })?;
+        let manifest = read_on_disk_manifest_unlocked(&self.storage_dir).inspect_err(|_| {
+            self.index_complete.store(false, Ordering::Release);
+        })?;
+        if manifest.incomplete {
+            self.index_complete.store(false, Ordering::Release);
+        }
 
         let mut json_entries: Vec<(std::path::PathBuf, std::time::SystemTime)> = Vec::new();
-        for entry_res in std::fs::read_dir(&self.storage_dir)? {
+        for entry_res in std::fs::read_dir(&self.storage_dir).inspect_err(|_| {
+            self.index_complete.store(false, Ordering::Release);
+        })? {
             let entry = match entry_res {
                 Ok(entry) => entry,
                 Err(e) => {
@@ -997,6 +1187,9 @@ impl LongTermStore {
                 .then_with(|| a.id.cmp(&b.id))
         });
 
+        if skipped_errors > 0 {
+            self.index_complete.store(false, Ordering::Release);
+        }
         info!("Loaded {} consolidated records", records.len());
         Ok(LoadAllReport {
             records,
@@ -1147,15 +1340,27 @@ impl LongTermStore {
             }
         };
 
-        let disk_gen_before = match read_on_disk_generation_unlocked(&self.storage_dir) {
-            Ok(g) => g,
+        let manifest_before = match read_on_disk_manifest_unlocked(&self.storage_dir) {
+            Ok(m) => m,
             Err(e) => {
                 self.index_complete.store(false, Ordering::Release);
                 return Err(e);
             }
         };
+        let disk_gen_before = manifest_before.generation;
         let was_index_complete = self.index_complete.swap(false, Ordering::AcqRel)
+            && !manifest_before.incomplete
             && gen_guard.synced_disk_generation == Some(disk_gen_before);
+
+        // Persist bumped working generation with `incomplete = true` BEFORE unlinking any record file on disk.
+        let working_gen = disk_gen_before.saturating_add(1);
+        if let Err(e) = write_on_disk_manifest_unlocked(&self.storage_dir, working_gen, true) {
+            self.index_complete.store(false, Ordering::Release);
+            return Err(e);
+        }
+        #[cfg(test)]
+        self.fire_after_pre_mutation_hook();
+
         let mut unlinked_ids = Vec::with_capacity(ids.len());
         let mut errors = Vec::new();
         let mut removed_count = 0usize;
@@ -1193,23 +1398,43 @@ impl LongTermStore {
             }
         }
 
-        let mut next_disk_gen = disk_gen_before;
+        let mut next_disk_gen = working_gen;
+        let has_errors = !errors.is_empty();
         if removed_count > 0 {
-            match disk_gen_before
-                .checked_add(1)
-                .ok_or_else(|| anyhow!("Consolidation store generation overflow"))
-                .and_then(|g| {
-                    write_on_disk_generation_unlocked(&self.storage_dir, g)?;
-                    Ok(g)
-                }) {
-                Ok(g) => {
+            let g = working_gen.saturating_add(1);
+            match write_on_disk_manifest_unlocked(&self.storage_dir, g, has_errors) {
+                Ok(()) => {
                     next_disk_gen = g;
-                    gen_guard.opened_disk_generation = Some(g);
+                    if !has_errors {
+                        gen_guard.opened_disk_generation = Some(g);
+                    } else {
+                        gen_guard.synced_disk_generation = None;
+                    }
                 }
                 Err(err) => {
+                    gen_guard.synced_disk_generation = None;
                     errors.push(err.to_string());
                 }
             }
+        } else if !has_errors {
+            let g = working_gen.saturating_add(1);
+            match write_on_disk_manifest_unlocked(&self.storage_dir, g, manifest_before.incomplete)
+            {
+                Ok(()) => {
+                    next_disk_gen = g;
+                    if !manifest_before.incomplete {
+                        gen_guard.opened_disk_generation = Some(g);
+                    } else {
+                        gen_guard.synced_disk_generation = None;
+                    }
+                }
+                Err(err) => {
+                    gen_guard.synced_disk_generation = None;
+                    errors.push(err.to_string());
+                }
+            }
+        } else {
+            gen_guard.synced_disk_generation = None;
         }
 
         if !unlinked_ids.is_empty() {
@@ -1260,56 +1485,69 @@ impl LongTermStore {
     /// omission, failing closed if any `.json` file is unreadable, symlinked, or
     /// fails deserialization.
     fn load_all_strict(&self) -> Result<Vec<TemporalRecord>> {
-        let (records, _, _) = self.load_all_strict_with_generation()?;
+        let (records, _, _, _) = self.load_all_strict_with_generation()?;
         Ok(records)
     }
 
-    fn load_all_strict_with_generation(&self) -> Result<(Vec<TemporalRecord>, u64, u64)> {
-        let _proc_guard = self
-            .process_dir_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let gen_guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let snapshot_local_seq = gen_guard.local_seq;
-        let mut records = Vec::new();
-        if !self.validate_storage_dir()? {
-            return Ok((records, snapshot_local_seq, 0));
-        }
-
-        #[cfg(unix)]
-        let _dir_flock = acquire_storage_dir_flock(&self.storage_dir, false)?;
-        let snapshot_disk_gen = read_on_disk_generation_unlocked(&self.storage_dir)?;
-
-        for entry in std::fs::read_dir(&self.storage_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
+    fn load_all_strict_with_generation(&self) -> Result<(Vec<TemporalRecord>, u64, u64, bool)> {
+        let res = (|| -> Result<(Vec<TemporalRecord>, u64, u64, bool)> {
+            let _proc_guard = self
+                .process_dir_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let gen_guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let snapshot_local_seq = gen_guard.local_seq;
+            let mut records = Vec::new();
+            if !self.validate_storage_dir()? {
+                return Ok((records, snapshot_local_seq, 0, false));
             }
-            let meta = std::fs::symlink_metadata(&path)?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(anyhow!(
-                    "Refusing non-regular record file during index_existing: {}",
-                    path.display()
-                ));
-            }
-            let content = crate::tools::file::read_to_string_capped(
-                &path,
-                crate::tools::file::MAX_SOURCE_READ_SIZE,
-            )
-            .map_err(|e| anyhow!("Failed to read persisted record {}: {e}", path.display()))?;
-            let record = serde_json::from_str::<TemporalRecord>(&content)
-                .map_err(|e| anyhow!("Failed to parse persisted record {}: {e}", path.display()))?;
-            records.push(record);
-        }
 
-        records.sort_by(|a, b| {
-            a.sequence_order
-                .cmp(&b.sequence_order)
-                .then_with(|| a.created_at.cmp(&b.created_at))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        Ok((records, snapshot_local_seq, snapshot_disk_gen))
+            #[cfg(unix)]
+            let _dir_flock = acquire_storage_dir_flock(&self.storage_dir, false)?;
+            let snapshot_manifest = read_on_disk_manifest_unlocked(&self.storage_dir)?;
+            let snapshot_disk_gen = snapshot_manifest.generation;
+
+            for entry in std::fs::read_dir(&self.storage_dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let meta = std::fs::symlink_metadata(&path)?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(anyhow!(
+                        "Refusing non-regular record file during index_existing: {}",
+                        path.display()
+                    ));
+                }
+                let content = crate::tools::file::read_to_string_capped(
+                    &path,
+                    crate::tools::file::MAX_SOURCE_READ_SIZE,
+                )
+                .map_err(|e| anyhow!("Failed to read persisted record {}: {e}", path.display()))?;
+                let record = serde_json::from_str::<TemporalRecord>(&content).map_err(|e| {
+                    anyhow!("Failed to parse persisted record {}: {e}", path.display())
+                })?;
+                records.push(record);
+            }
+
+            records.sort_by(|a, b| {
+                a.sequence_order
+                    .cmp(&b.sequence_order)
+                    .then_with(|| a.created_at.cmp(&b.created_at))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            Ok((
+                records,
+                snapshot_local_seq,
+                snapshot_disk_gen,
+                snapshot_manifest.incomplete,
+            ))
+        })();
+        if res.is_err() {
+            self.index_complete.store(false, Ordering::Release);
+        }
+        res
     }
 
     /// Index all persisted records from disk into the in-memory vector index.
@@ -1321,7 +1559,11 @@ impl LongTermStore {
     /// publishing a partial index if any file is corrupt, unreadable, or symlinked).
     pub async fn index_existing(&self) -> Result<usize> {
         let _async_guard = self.async_op_lock.lock().await;
-        self.index_existing_locked().await
+        let res = self.index_existing_locked().await;
+        if res.is_err() {
+            self.index_complete.store(false, Ordering::Release);
+        }
+        res
     }
 
     async fn index_existing_locked(&self) -> Result<usize> {
@@ -1329,7 +1571,7 @@ impl LongTermStore {
         self.index_complete.store(false, Ordering::Release);
 
         for attempt in 0..=MAX_GENERATION_RETRIES {
-            let (records, snapshot_local_seq, snapshot_disk_gen) =
+            let (records, snapshot_local_seq, snapshot_disk_gen, snapshot_manifest_incomplete) =
                 self.load_all_strict_with_generation()?;
             let mut new_embeddings = HashMap::with_capacity(records.len());
             let mut new_records = HashMap::with_capacity(records.len());
@@ -1355,15 +1597,34 @@ impl LongTermStore {
                     .unwrap_or_else(|e| e.into_inner());
                 let mut gen_guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
                 let dir_exists = self.validate_storage_dir()?;
-                let current_disk_gen = if dir_exists {
+                let current_manifest = if dir_exists {
                     #[cfg(unix)]
-                    let _dir_flock = acquire_storage_dir_flock(&self.storage_dir, false)?;
-                    read_on_disk_generation_unlocked(&self.storage_dir)?
+                    let _dir_flock =
+                        acquire_storage_dir_flock(&self.storage_dir, snapshot_manifest_incomplete)?;
+                    let mut m = read_on_disk_manifest_unlocked(&self.storage_dir)?;
+                    if snapshot_manifest_incomplete
+                        && gen_guard.local_seq == snapshot_local_seq
+                        && m.generation == snapshot_disk_gen
+                        && m.incomplete
+                    {
+                        write_on_disk_manifest_unlocked(
+                            &self.storage_dir,
+                            snapshot_disk_gen,
+                            false,
+                        )?;
+                        m.incomplete = false;
+                    }
+                    m
                 } else {
-                    0
+                    StoreManifest {
+                        schema_version: 1,
+                        generation: 0,
+                        incomplete: false,
+                    }
                 };
                 if gen_guard.local_seq != snapshot_local_seq
-                    || current_disk_gen != snapshot_disk_gen
+                    || current_manifest.generation != snapshot_disk_gen
+                    || current_manifest.incomplete
                 {
                     false
                 } else {
@@ -1769,27 +2030,27 @@ mod shard_b4_remove_records_tests {
         let store_a = LongTermStore::new(dir.path().to_path_buf());
         let store_b = LongTermStore::new(dir.path().to_path_buf());
 
-        // 1. Instance A seeds two records -> generation 1.
+        // 1. Instance A seeds two records -> generation 2 (working_gen=1 pre-mutation, gen=2 on commit).
         let mut r1 = sample_record("alpha-1");
         r1.content.summary = "initial alpha architecture notes".to_string();
         let mut r2 = sample_record("alpha-2");
         r2.content.summary = "secondary alpha subsystem design".to_string();
         store_a.store(&[r1, r2]).await.unwrap();
-        assert_eq!(store_a.on_disk_generation().unwrap(), 1);
-        assert_eq!(store_a.synced_generation(), Some(1));
+        assert_eq!(store_a.on_disk_generation().unwrap(), 2);
+        assert_eq!(store_a.synced_generation(), Some(2));
 
-        // Instance B indexes generation 1 so both instances hold live in-memory indexes at gen 1.
+        // Instance B indexes generation 2 so both instances hold live in-memory indexes at gen 2.
         assert_eq!(store_b.index_existing().await.unwrap(), 2);
-        assert_eq!(store_b.synced_generation(), Some(1));
+        assert_eq!(store_b.synced_generation(), Some(2));
 
-        // 2. Instance A appends `alpha-3` -> advances on-disk generation to 2 while Instance B is stale at 1.
+        // 2. Instance A appends `alpha-3` -> advances on-disk generation to 4 while Instance B is stale at 2.
         let mut r3 = sample_record("alpha-3");
         r3.content.summary = "unique_sapphire_beacon added by instance A".to_string();
         store_a.append(&r3).await.unwrap();
-        assert_eq!(store_a.on_disk_generation().unwrap(), 2);
-        assert_eq!(store_b.synced_generation(), Some(1));
+        assert_eq!(store_a.on_disk_generation().unwrap(), 4);
+        assert_eq!(store_b.synced_generation(), Some(2));
 
-        // 3. Stale compaction from Instance B (still at generation 1) MUST fail closed with typed
+        // 3. Stale compaction from Instance B (still at generation 2) MUST fail closed with typed
         //    `GenerationConflictError` without clobbering `alpha-3` or deleting `alpha-1`/`alpha-2`!
         let mut stale_compacted = sample_record("stale-compacted");
         stale_compacted.content.summary = "stale compaction that must be rejected".to_string();
@@ -1803,23 +2064,23 @@ mod shard_b4_remove_records_tests {
         let typed_conflict = conflict_err
             .downcast_ref::<GenerationConflictError>()
             .expect("expected typed GenerationConflictError");
-        assert_eq!(typed_conflict.expected_generation, 1);
-        assert_eq!(typed_conflict.on_disk_generation, 2);
+        assert_eq!(typed_conflict.expected_generation, 2);
+        assert_eq!(typed_conflict.on_disk_generation, 4);
         assert!(!dir.path().join("stale-compacted.json").exists());
         assert!(dir.path().join("alpha-1.json").exists());
         assert!(dir.path().join("alpha-2.json").exists());
         assert!(dir.path().join("alpha-3.json").exists());
 
-        // 4. Read refresh on Instance B (`retrieve`) detects `on_disk_generation == 2` and reloads,
+        // 4. Read refresh on Instance B (`retrieve`) detects `on_disk_generation == 4` and reloads,
         //    returning `alpha-3` written by Instance A!
         let hits_b = store_b.retrieve("unique_sapphire_beacon", 1).await.unwrap();
         assert_eq!(hits_b[0].id, "alpha-3");
-        assert_eq!(store_b.synced_generation(), Some(2));
+        assert_eq!(store_b.synced_generation(), Some(4));
         assert_eq!(store_b.indexed_record_count(), 3);
 
         // 5. Cross-instance append reconciliation: Instance A compacts `alpha-1`+`alpha-2` -> `alpha-12`
-        //    (advancing to generation 3), and then Instance B (still at generation 2) appends `alpha-4`:
-        //    Instance B reconciles generation 3 before appending `alpha-4`, advancing to generation 4
+        //    (advancing to generation 6), and then Instance B (still at generation 4) appends `alpha-4`:
+        //    Instance B reconciles generation 6 before appending `alpha-4`, advancing to generation 8
         //    without resurrecting `alpha-1`/`alpha-2` or dropping `alpha-12`!
         let mut merged_12 = sample_record("alpha-12");
         merged_12.content.summary = "merged_emerald_summary from instance A".to_string();
@@ -1830,22 +2091,409 @@ mod shard_b4_remove_records_tests {
             )
             .await
             .unwrap();
-        assert_eq!(store_a.on_disk_generation().unwrap(), 3);
+        assert_eq!(store_a.on_disk_generation().unwrap(), 6);
 
         let mut r4 = sample_record("alpha-4");
         r4.content.summary = "fresh_topaz_append from instance B".to_string();
         store_b.append(&r4).await.unwrap();
-        assert_eq!(store_b.on_disk_generation().unwrap(), 4);
-        assert_eq!(store_b.synced_generation(), Some(4));
+        assert_eq!(store_b.on_disk_generation().unwrap(), 8);
+        assert_eq!(store_b.synced_generation(), Some(8));
         assert_eq!(
             store_b.indexed_record_count(),
             3,
             "instance B index must reflect reconciled [alpha-12, alpha-3, alpha-4]"
         );
 
-        // Instance A read refresh also picks up generation 4 (`alpha-4`) automatically!
+        // Instance A read refresh also picks up generation 8 (`alpha-4`) automatically!
         let hits_a = store_a.retrieve("fresh_topaz_append", 1).await.unwrap();
         assert_eq!(hits_a[0].id, "alpha-4");
-        assert_eq!(store_a.synced_generation(), Some(4));
+        assert_eq!(store_a.synced_generation(), Some(8));
+    }
+
+    #[tokio::test]
+    async fn pre_mutation_marks_incomplete_before_disk_writes_and_latches_every_manifest_error_path(
+    ) {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().to_path_buf();
+        let store = Arc::new(LongTermStore::new(store_path.clone()));
+        let manifest_path = store_path.join(STORE_MANIFEST_FILENAME);
+
+        // Seed initial clean generation 1.
+        store
+            .store(&[sample_record("m-seed-1"), sample_record("m-seed-2")])
+            .await
+            .unwrap();
+        assert!(!store.is_incomplete());
+        assert!(!store.on_disk_manifest_incomplete().unwrap());
+
+        // 1. Verify pre-mutation marking across `store`, `compact_records`, and `try_remove_records`:
+        //    at the hook point BEFORE record `.json` files are written/unlinked, BOTH in-memory
+        //    `is_incomplete()` AND persisted `.store_manifest.v1` must already be `incomplete = true`,
+        //    and the target record file mutation has NOT occurred yet!
+        let observed_pre_mutations = Arc::new(AtomicUsize::new(0));
+        {
+            let store_ref = Arc::clone(&store);
+            let dir_ref = store_path.clone();
+            let count_ref = Arc::clone(&observed_pre_mutations);
+            *store.after_pre_mutation_hook.lock().unwrap() = Some(Box::new(move || {
+                assert!(
+                    store_ref.is_incomplete(),
+                    "in-memory index must be marked incomplete BEFORE mutating record files"
+                );
+                let disk_m = read_on_disk_manifest_unlocked(&dir_ref).unwrap();
+                assert!(
+                    disk_m.incomplete,
+                    "on-disk manifest must persist incomplete=true BEFORE mutating record files"
+                );
+                assert!(
+                    !dir_ref.join("m-appended.json").exists(),
+                    "record file must not exist yet when pre-mutation incomplete mark fires"
+                );
+                count_ref.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        store.append(&sample_record("m-appended")).await.unwrap();
+        assert_eq!(observed_pre_mutations.load(Ordering::SeqCst), 1);
+        assert!(
+            !store.is_incomplete() && !store.on_disk_manifest_incomplete().unwrap(),
+            "clean append + manifest commit must clear incomplete back to false"
+        );
+
+        // Pre-mutation check for `compact_records`: superseded `m-seed-1.json` still exists and
+        // replacement `m-compacted.json` does not exist yet when `incomplete = true` is persisted.
+        {
+            let store_ref = Arc::clone(&store);
+            let dir_ref = store_path.clone();
+            let count_ref = Arc::clone(&observed_pre_mutations);
+            *store.after_pre_mutation_hook.lock().unwrap() = Some(Box::new(move || {
+                assert!(store_ref.is_incomplete());
+                assert!(read_on_disk_manifest_unlocked(&dir_ref).unwrap().incomplete);
+                assert!(dir_ref.join("m-seed-1.json").exists());
+                assert!(!dir_ref.join("m-compacted.json").exists());
+                count_ref.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        store
+            .compact_records(
+                &["m-seed-1".to_string(), "m-seed-2".to_string()],
+                &[sample_record("m-compacted")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(observed_pre_mutations.load(Ordering::SeqCst), 2);
+        assert!(!store.is_incomplete() && !store.on_disk_manifest_incomplete().unwrap());
+
+        // Pre-mutation check for `try_remove_records`: `m-appended.json` still exists when marked incomplete.
+        {
+            let store_ref = Arc::clone(&store);
+            let dir_ref = store_path.clone();
+            let count_ref = Arc::clone(&observed_pre_mutations);
+            *store.after_pre_mutation_hook.lock().unwrap() = Some(Box::new(move || {
+                assert!(store_ref.is_incomplete());
+                assert!(read_on_disk_manifest_unlocked(&dir_ref).unwrap().incomplete);
+                assert!(dir_ref.join("m-appended.json").exists());
+                count_ref.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        assert_eq!(
+            store
+                .try_remove_records(&["m-appended".to_string()])
+                .unwrap(),
+            1
+        );
+        assert_eq!(observed_pre_mutations.load(Ordering::SeqCst), 3);
+        assert!(!store.is_incomplete() && !store.on_disk_manifest_incomplete().unwrap());
+        *store.after_pre_mutation_hook.lock().unwrap() = None;
+
+        // 2. Post-record-write manifest commit failure: sabotage `.store_manifest.v1` with a
+        //    symlink inside `after_pre_mutation_hook` so record write succeeds while final manifest
+        //    commit fails — `store` MUST return `Err` and latch `is_incomplete() == true`!
+        let symlink_target = dir.path().join("outside_manifest_target");
+        std::fs::write(&symlink_target, b"{}").unwrap();
+        let saved_manifest = std::fs::read(&manifest_path).unwrap();
+        {
+            let mp = manifest_path.clone();
+            let st = symlink_target.clone();
+            *store.after_pre_mutation_hook.lock().unwrap() = Some(Box::new(move || {
+                let _ = std::fs::remove_file(&mp);
+                std::os::unix::fs::symlink(&st, &mp).unwrap();
+            }));
+        }
+        assert!(
+            store
+                .append(&sample_record("m-manifest-commit-fail"))
+                .await
+                .is_err(),
+            "manifest commit failure after record write must fail store()"
+        );
+        assert!(
+            store.is_incomplete(),
+            "manifest commit failure must leave incomplete latched true"
+        );
+        *store.after_pre_mutation_hook.lock().unwrap() = None;
+
+        // Restore valid manifest, reindex cleanly, and test corrupt/parse/schema/generation-mismatch
+        // manifest error paths across read/retrieve/on_disk_generation/load_all/compact_records!
+        std::fs::remove_file(&manifest_path).unwrap();
+        std::fs::write(&manifest_path, &saved_manifest).unwrap();
+        store.index_existing().await.unwrap();
+        assert!(!store.is_incomplete());
+
+        // 3a. Corrupt JSON manifest on `retrieve` (`needs_generation_refresh`) latches `is_incomplete() == true`.
+        std::fs::write(&manifest_path, b"{corrupt-manifest").unwrap();
+        assert!(store.retrieve("compacted", 1).await.is_err());
+        assert!(
+            store.is_incomplete(),
+            "manifest parse error during retrieve refresh must latch incomplete = true"
+        );
+
+        // Restore, reindex, and verify `on_disk_generation` + `load_all` + `query_by_tag` also latch incomplete.
+        std::fs::write(&manifest_path, &saved_manifest).unwrap();
+        store.index_existing().await.unwrap();
+        assert!(!store.is_incomplete());
+
+        std::fs::write(&manifest_path, br#"{"schema_version":99,"generation":3}"#).unwrap();
+        assert!(store.on_disk_generation().is_err());
+        assert!(
+            store.is_incomplete(),
+            "unsupported manifest schema_version must latch incomplete = true"
+        );
+
+        std::fs::write(&manifest_path, &saved_manifest).unwrap();
+        store.index_existing().await.unwrap();
+        assert!(!store.is_incomplete());
+
+        std::fs::write(&manifest_path, b"{truncated").unwrap();
+        assert!(store.load_all().is_err());
+        assert!(
+            store.is_incomplete(),
+            "manifest parse error during load_all must latch incomplete = true"
+        );
+
+        std::fs::write(&manifest_path, &saved_manifest).unwrap();
+        store.index_existing().await.unwrap();
+        assert!(!store.is_incomplete());
+
+        // 3b. Generation mismatch on `compact_records` latches `is_incomplete() == true`.
+        write_on_disk_manifest_unlocked(&store_path, 999, false).unwrap();
+        let conflict = store
+            .compact_records(&["m-compacted".to_string()], &[sample_record("m-stale")])
+            .await
+            .unwrap_err();
+        assert!(conflict.downcast_ref::<GenerationConflictError>().is_some());
+        assert!(
+            store.is_incomplete(),
+            "generation conflict on compact_records must latch incomplete = true"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit14_pre_mutation_generation_bump_and_lock_ex_manifest_guard() {
+        use std::sync::atomic::AtomicBool;
+
+        struct MidEmbedManifestMutator {
+            storage_dir: std::path::PathBuf,
+            mutate_incomplete_same_gen: AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl EmbeddingProvider for MidEmbedManifestMutator {
+            async fn embed(&self, _text: &str) -> Result<Vec<f32>> {
+                if self.mutate_incomplete_same_gen.load(Ordering::Acquire) {
+                    let cur = read_on_disk_manifest_unlocked(&self.storage_dir)?;
+                    write_on_disk_manifest_unlocked(&self.storage_dir, cur.generation, true)?;
+                }
+                Ok(vec![1.0, 0.0, 0.0, 0.0])
+            }
+
+            async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                let mut out = Vec::with_capacity(texts.len());
+                for t in texts {
+                    out.push(self.embed(t).await?);
+                }
+                Ok(out)
+            }
+
+            fn dimension(&self) -> usize {
+                4
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().to_path_buf();
+        let store = Arc::new(LongTermStore::new(store_path.clone()));
+
+        // 1. Verify pre-mutation manifest write bumps generation immediately (+1 working_gen, +1 final)
+        //    across `store`, `compact_records`, and `try_remove_records`.
+        store
+            .store(&[sample_record("g-1"), sample_record("g-2")])
+            .await
+            .unwrap();
+        assert_eq!(store.on_disk_generation().unwrap(), 2);
+
+        {
+            let dir_ref = store_path.clone();
+            *store.after_pre_mutation_hook.lock().unwrap() = Some(Box::new(move || {
+                let m = read_on_disk_manifest_unlocked(&dir_ref).unwrap();
+                assert_eq!(
+                    m.generation, 3,
+                    "store pre-mutation write must immediately bump generation 2 -> 3"
+                );
+                assert!(m.incomplete);
+            }));
+        }
+        store.append(&sample_record("g-3")).await.unwrap();
+        assert_eq!(store.on_disk_generation().unwrap(), 4);
+
+        {
+            let dir_ref = store_path.clone();
+            *store.after_pre_mutation_hook.lock().unwrap() = Some(Box::new(move || {
+                let m = read_on_disk_manifest_unlocked(&dir_ref).unwrap();
+                assert_eq!(
+                    m.generation, 5,
+                    "compact_records pre-mutation write must immediately bump generation 4 -> 5"
+                );
+                assert!(m.incomplete);
+            }));
+        }
+        store
+            .compact_records(
+                &["g-1".to_string(), "g-2".to_string()],
+                &[sample_record("g-12")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.on_disk_generation().unwrap(), 6);
+
+        {
+            let dir_ref = store_path.clone();
+            *store.after_pre_mutation_hook.lock().unwrap() = Some(Box::new(move || {
+                let m = read_on_disk_manifest_unlocked(&dir_ref).unwrap();
+                assert_eq!(
+                    m.generation, 7,
+                    "try_remove_records pre-mutation write must immediately bump generation 6 -> 7"
+                );
+                assert!(m.incomplete);
+            }));
+        }
+        assert_eq!(store.try_remove_records(&["g-3".to_string()]).unwrap(), 1);
+        assert_eq!(store.on_disk_generation().unwrap(), 8);
+        *store.after_pre_mutation_hook.lock().unwrap() = None;
+
+        // 2. If `snapshot_manifest_incomplete` was `false` at snapshot start (meaning only LOCK_SH is
+        //    acquired) and `m.incomplete` becomes `true` before commit, `index_existing` MUST NOT
+        //    overwrite `.store_manifest.v1` and MUST NOT mark `index_complete = true`!
+        let mutator = Arc::new(MidEmbedManifestMutator {
+            storage_dir: store_path.clone(),
+            mutate_incomplete_same_gen: AtomicBool::new(true),
+        });
+        let reader = LongTermStore::with_embedder(
+            store_path.clone(),
+            Arc::clone(&mutator) as Arc<dyn EmbeddingProvider>,
+        );
+        // On retry attempt 0, snapshot sees `(gen=8, incomplete=false)`, then mid-embed manifest flips
+        // to `(gen=8, incomplete=true)` while keeping `mutate_incomplete_same_gen` active ONLY when
+        // starting from `incomplete == false`: flip the atomic off inside the first check? Wait: if
+        // `mutate_incomplete_same_gen` stays true on retry 1, retry 1 starts with `snapshot_manifest_incomplete == true`!
+        // To test strictly the `snapshot_manifest_incomplete == false -> m.incomplete == true` guard across all retries,
+        // have a second store reset `(gen + 1, false)` or cap via toggling:
+        struct AlwaysFlipFromCleanEmbedder {
+            storage_dir: std::path::PathBuf,
+        }
+        #[async_trait::async_trait]
+        impl EmbeddingProvider for AlwaysFlipFromCleanEmbedder {
+            async fn embed(&self, _text: &str) -> Result<Vec<f32>> {
+                let cur = read_on_disk_manifest_unlocked(&self.storage_dir)?;
+                // Simulate a concurrent writer starting pre-mutation right after clean snapshot:
+                write_on_disk_manifest_unlocked(
+                    &self.storage_dir,
+                    cur.generation.saturating_add(1),
+                    true,
+                )?;
+                Ok(vec![1.0, 0.0, 0.0, 0.0])
+            }
+            async fn embed_batch(&self, _texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                Ok(vec![])
+            }
+            fn dimension(&self) -> usize {
+                4
+            }
+        }
+
+        // First test exact same-gen `false -> true` transition on a 1-shot basis:
+        // On attempt 0: `snapshot_manifest_incomplete == false`; embedder flips `(8, false) -> (8, true)`
+        // AND then on attempt 1 we verify `.store_manifest.v1` was NOT cleared to `false` during attempt 0's commit!
+        let saw_preserved_incomplete_after_attempt0 = Arc::new(AtomicBool::new(false));
+        struct ObserveAttempt0DidNotClear {
+            storage_dir: std::path::PathBuf,
+            calls: std::sync::atomic::AtomicUsize,
+            saw_incomplete_on_retry: Arc<AtomicBool>,
+        }
+        #[async_trait::async_trait]
+        impl EmbeddingProvider for ObserveAttempt0DidNotClear {
+            async fn embed(&self, _text: &str) -> Result<Vec<f32>> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Snapshot 0 started with `snapshot_manifest_incomplete == false` at gen 8.
+                    write_on_disk_manifest_unlocked(&self.storage_dir, 8, true)?;
+                } else if n == 1 {
+                    // Attempt 1 runs ONLY if attempt 0 refused to commit AND left `incomplete == true` on disk!
+                    let m = read_on_disk_manifest_unlocked(&self.storage_dir)?;
+                    if m.incomplete && m.generation == 8 {
+                        self.saw_incomplete_on_retry.store(true, Ordering::SeqCst);
+                    }
+                }
+                Ok(vec![1.0, 0.0, 0.0, 0.0])
+            }
+            async fn embed_batch(&self, _texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                Ok(vec![])
+            }
+            fn dimension(&self) -> usize {
+                4
+            }
+        }
+
+        write_on_disk_manifest_unlocked(&store_path, 8, false).unwrap();
+        let observer_store = LongTermStore::with_embedder(
+            store_path.clone(),
+            Arc::new(ObserveAttempt0DidNotClear {
+                storage_dir: store_path.clone(),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                saw_incomplete_on_retry: Arc::clone(&saw_preserved_incomplete_after_attempt0),
+            }),
+        );
+        // Attempt 0 sees `false -> true` under LOCK_SH, refuses to touch `.store_manifest.v1` or commit,
+        // and retries as Attempt 1 with `snapshot_manifest_incomplete == true` (acquiring LOCK_EX!),
+        // which observes the preserved `incomplete == true` and then cleanly recovers it under LOCK_EX.
+        assert_eq!(observer_store.index_existing().await.unwrap(), 1);
+        assert!(
+            saw_preserved_incomplete_after_attempt0.load(Ordering::SeqCst),
+            "attempt 0 under LOCK_SH (snapshot_manifest_incomplete=false) must NOT clear m.incomplete or commit"
+        );
+        assert!(!observer_store.is_incomplete());
+        assert!(
+            !read_on_disk_manifest_unlocked(&store_path)
+                .unwrap()
+                .incomplete
+        );
+
+        // And when contention persists across all retries, `index_existing` aborts with `is_incomplete() == true`
+        // and leaves `.store_manifest.v1` marked `incomplete == true`.
+        let contended_store = LongTermStore::with_embedder(
+            store_path.clone(),
+            Arc::new(AlwaysFlipFromCleanEmbedder {
+                storage_dir: store_path.clone(),
+            }),
+        );
+        assert!(contended_store.index_existing().await.is_err());
+        assert!(contended_store.is_incomplete());
+        assert!(
+            read_on_disk_manifest_unlocked(&store_path)
+                .unwrap()
+                .incomplete
+        );
+        drop(reader);
     }
 }

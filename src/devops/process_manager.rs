@@ -52,7 +52,7 @@ pub enum ProcessStatus {
 }
 
 /// Configuration for starting a managed process
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProcessConfig {
     /// Unique identifier for this process
     pub id: String,
@@ -75,6 +75,31 @@ pub struct ProcessConfig {
     pub auto_restart: bool,
     /// Maximum restart attempts (0 = unlimited)
     pub max_restart_attempts: u32,
+}
+
+impl std::fmt::Debug for ProcessConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let env_val = serde_json::json!({ "env": &self.env });
+        let redacted_env = crate::api::usage::redact_json_value_secrets(&env_val);
+        f.debug_struct("ProcessConfig")
+            .field("id", &self.id)
+            .field(
+                "command",
+                &crate::api::usage::redact_and_bound_preview(&self.command, 200),
+            )
+            .field(
+                "args",
+                &crate::api::usage::redact_command_args_for_log(&self.args),
+            )
+            .field("cwd", &self.cwd)
+            .field("env", &redacted_env.get("env"))
+            .field("health_check_pattern", &self.health_check_pattern)
+            .field("health_check_timeout_secs", &self.health_check_timeout_secs)
+            .field("expected_port", &self.expected_port)
+            .field("auto_restart", &self.auto_restart)
+            .field("max_restart_attempts", &self.max_restart_attempts)
+            .finish()
+    }
 }
 
 struct PortReservation {
@@ -196,18 +221,29 @@ impl ManagedProcess {
             self.log_buffer.pop_front();
             self.dropped_lines = self.dropped_lines.saturating_add(1);
         }
+        let was_reader_truncated = content.ends_with(LOG_TRUNCATED_SUFFIX);
+        let raw_body = if was_reader_truncated {
+            &content[..content.len() - LOG_TRUNCATED_SUFFIX.len()]
+        } else {
+            content.as_str()
+        };
+        let mut redacted =
+            crate::api::usage::redact_and_bound_preview(raw_body, MAX_LOG_LINE_LEN + 1024);
+        if was_reader_truncated {
+            redacted.push_str(LOG_TRUNCATED_SUFFIX);
+        }
         let content =
-            if content.len() > MAX_LOG_LINE_LEN && !content.ends_with(LOG_TRUNCATED_SUFFIX) {
+            if redacted.len() > MAX_LOG_LINE_LEN && !redacted.ends_with(LOG_TRUNCATED_SUFFIX) {
                 self.lines_char_truncated = self.lines_char_truncated.saturating_add(1);
-                let mut end = MAX_LOG_LINE_LEN.min(content.len());
-                while end > 0 && !content.is_char_boundary(end) {
+                let mut end = MAX_LOG_LINE_LEN.min(redacted.len());
+                while end > 0 && !redacted.is_char_boundary(end) {
                     end -= 1;
                 }
-                let mut truncated = content[..end].to_string();
+                let mut truncated = redacted[..end].to_string();
                 truncated.push_str(LOG_TRUNCATED_SUFFIX);
                 truncated
             } else {
-                content
+                redacted
             };
         self.log_buffer.push_back(LogLine {
             timestamp: Utc::now(),
@@ -234,8 +270,8 @@ impl ManagedProcess {
 
         ProcessSummary {
             id: self.config.id.clone(),
-            command: self.config.command.clone(),
-            args: self.config.args.clone(),
+            command: crate::api::usage::redact_and_bound_preview(&self.config.command, 512),
+            args: crate::api::usage::redact_command_args_for_log(&self.config.args),
             status: self.status.clone(),
             pid: self.pid,
             started_at: self.started_at,
@@ -719,9 +755,13 @@ impl ProcessManager {
         #[cfg(unix)]
         cmd.process_group(0);
 
+        let safe_cmd = crate::api::usage::redact_and_bound_preview(&config.command, 200);
+        let safe_args = crate::api::usage::redact_command_args_for_log(&config.args);
         info!(
             "Starting process '{}': {} {:?}",
-            id, config.command, config.args
+            crate::api::usage::redact_and_bound_preview(&id, 120),
+            safe_cmd,
+            safe_args
         );
 
         // Hold the id map's write lock across the synchronous spawn and
@@ -772,10 +812,7 @@ impl ProcessManager {
                     let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
                     drop(reserved_port_listener);
                     let child = cmd.spawn().with_context(|| {
-                        format!(
-                            "Failed to spawn process: {} {:?}",
-                            config.command, config.args
-                        )
+                        format!("Failed to spawn process: {} {:?}", safe_cmd, safe_args)
                     })?;
                     let pid = child.id();
                     let child_handle = Arc::new(RwLock::new(Some(child)));
@@ -795,10 +832,7 @@ impl ProcessManager {
                 let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
                 drop(reserved_port_listener);
                 let child = cmd.spawn().with_context(|| {
-                    format!(
-                        "Failed to spawn process: {} {:?}",
-                        config.command, config.args
-                    )
+                    format!("Failed to spawn process: {} {:?}", safe_cmd, safe_args)
                 })?;
                 let pid = child.id();
                 let child_handle = Arc::new(RwLock::new(Some(child)));
@@ -1037,32 +1071,32 @@ impl ProcessManager {
         let summary = proc.to_summary(50);
         match &summary.status {
             ProcessStatus::HealthCheckFailed => {
-                let recent_output: Vec<&str> = summary
+                let recent_output: Vec<String> = summary
                     .recent_logs
                     .iter()
                     .rev()
                     .take(5)
-                    .map(|l| l.content.as_str())
+                    .map(|l| crate::api::usage::redact_and_bound_preview(&l.content, 240))
                     .collect();
                 anyhow::bail!(
                     "Process '{}' started but health check timed out after {}s. \
                      Recent output: {:?}",
-                    id,
+                    crate::api::usage::redact_and_bound_preview(&id, 120),
                     health_timeout,
                     recent_output
                 );
             }
             ProcessStatus::Crashed { exit_code } => {
-                let recent_output: Vec<&str> = summary
+                let recent_output: Vec<String> = summary
                     .recent_logs
                     .iter()
                     .rev()
                     .take(5)
-                    .map(|l| l.content.as_str())
+                    .map(|l| crate::api::usage::redact_and_bound_preview(&l.content, 240))
                     .collect();
                 anyhow::bail!(
                     "Process '{}' exited immediately with code {}. Recent output: {:?}",
-                    id,
+                    crate::api::usage::redact_and_bound_preview(&id, 120),
                     exit_code
                         .map(|c| c.to_string())
                         .unwrap_or_else(|| "unknown".to_string()),
@@ -1490,10 +1524,13 @@ fn record_managed_process(
         return Ok(());
     }
 
-    let label = std::iter::once(config.command.as_str())
-        .chain(config.args.iter().map(String::as_str))
+    let safe_cmd = crate::api::usage::redact_and_bound_preview(&config.command, 200);
+    let safe_args = crate::api::usage::redact_command_args_for_log(&config.args);
+    let label = std::iter::once(safe_cmd.as_str())
+        .chain(safe_args.iter().map(String::as_str))
         .collect::<Vec<_>>()
         .join(" ");
+    let safe_id = crate::api::usage::redact_and_bound_preview(&config.id, 120);
     registry
         .register(
             NewResource::new(
@@ -1504,16 +1541,11 @@ fn record_managed_process(
                     start_time,
                     managed_id: Some(config.id.clone()),
                 },
-                format!("{}: {label}", config.id),
+                format!("{safe_id}: {label}"),
             )
             .keep(keep),
         )
-        .with_context(|| {
-            format!(
-                "Failed to persist managed process resource for '{}'",
-                config.id
-            )
-        })?;
+        .with_context(|| format!("Failed to persist managed process resource for '{safe_id}'"))?;
     Ok(())
 }
 
@@ -1562,12 +1594,11 @@ async fn spawn_child_process(
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let child = cmd.spawn().with_context(|| {
-        format!(
-            "Failed to spawn process: {} {:?}",
-            config.command, config.args
-        )
-    })?;
+    let safe_cmd = crate::api::usage::redact_and_bound_preview(&config.command, 200);
+    let safe_args = crate::api::usage::redact_command_args_for_log(&config.args);
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("Failed to spawn process: {} {:?}", safe_cmd, safe_args))?;
 
     let pid = child.id();
     let child_handle = Arc::new(RwLock::new(Some(child)));
@@ -1702,7 +1733,8 @@ async fn collect_output<R: tokio::io::AsyncRead + Unpin>(
     let mut reader = BufReader::new(reader);
 
     while let Ok(Some(line)) = read_bounded_line(&mut reader, MAX_LOG_LINE_LEN).await {
-        debug!("[{}] {:?}: {}", id, stream, line);
+        let safe_line_preview = crate::api::usage::redact_and_bound_preview(&line, 240);
+        debug!("[{}] {:?}: {}", id, stream, safe_line_preview);
 
         // Check health pattern
         if let Some(ref pattern) = health_pattern {
@@ -1715,7 +1747,10 @@ async fn collect_output<R: tokio::io::AsyncRead + Unpin>(
                     if !proc.health_matched && matches!(proc.status, ProcessStatus::Starting) {
                         proc.health_matched = true;
                         proc.status = ProcessStatus::Running;
-                        info!("Process '{}' health check passed: {}", id, line);
+                        info!(
+                            "Process '{}' health check passed: {}",
+                            id, safe_line_preview
+                        );
                     }
                 }
             }
@@ -2016,7 +2051,11 @@ async fn monitor_process(
                         continue;
                     }
                     Err(e) => {
-                        warn!("Failed to restart process '{}': {}", id, e);
+                        warn!(
+                            "Failed to restart process '{}': {}",
+                            id,
+                            crate::api::usage::redact_and_bound_preview(&format!("{e:#}"), 300)
+                        );
                         let mut procs = processes.write().await;
                         if let Some(proc) = procs.get_mut(&id).filter(|proc| {
                             proc.generation == generation
@@ -2157,5 +2196,130 @@ mod persist_failure_tests {
             failing_registry.unreleased().is_empty(),
             "failed persist must leave no registry entry behind"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_manager_redacts_debug_spawn_errors_resource_labels_and_crash_stderr() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reg = crate::resources::ResourceRegistry::at_path(dir.path().join("res.json"));
+        let manager = ProcessManager::new();
+
+        let mut env = HashMap::new();
+        env.insert(
+            "OPENAI_API_KEY".to_string(),
+            "sk-pm-1234567890abcdef".to_string(),
+        );
+        env.insert("API_SECRET".to_string(), "pm_env_secret_111".to_string());
+
+        let bad_spawn_cfg = ProcessConfig {
+            id: "pm-bad-spawn".to_string(),
+            command: "/nonexistent/bin/pm_srv".to_string(),
+            args: vec![
+                "--token=pm_arg_tok_222".to_string(),
+                "https://admin:pm_url_pw_333@host.local/v1?api_key=pm_qk_444".to_string(),
+            ],
+            cwd: Some(dir.path().to_path_buf()),
+            env: env.clone(),
+            health_check_pattern: None,
+            health_check_timeout_secs: None,
+            expected_port: None,
+            auto_restart: false,
+            max_restart_attempts: 0,
+        };
+        let cfg_dbg = format!("{bad_spawn_cfg:?}");
+        for leaked in [
+            "1234567890abcdef",
+            "pm_env_secret_111",
+            "pm_arg_tok_222",
+            "pm_url_pw_333",
+            "pm_qk_444",
+        ] {
+            assert!(
+                !cfg_dbg.contains(leaked),
+                "ProcessConfig Debug leaked `{leaked}`: {cfg_dbg}"
+            );
+        }
+
+        let spawn_err = format!(
+            "{:#}",
+            manager
+                .start_tracked_with_registry(bad_spawn_cfg, false, &reg)
+                .await
+                .expect_err("nonexistent command")
+        );
+        for leaked in ["pm_arg_tok_222", "pm_url_pw_333", "pm_qk_444"] {
+            assert!(
+                !spawn_err.contains(leaked),
+                "spawn failure diagnostic leaked `{leaked}`: {spawn_err}"
+            );
+        }
+
+        let crash_cfg = ProcessConfig {
+            id: "pm-crash-stderr".to_string(),
+            command: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "printf '%s\\n' 'fatal: Bearer pm_stderr_tok_555 sk-1234567890abcdef https://u:pm_pw_666@h/v1?token=pm_t_777' >&2; exit 2".to_string(),
+            ],
+            cwd: Some(dir.path().to_path_buf()),
+            env,
+            health_check_pattern: Some("NEVER_READY".to_string()),
+            health_check_timeout_secs: Some(2),
+            expected_port: None,
+            auto_restart: false,
+            max_restart_attempts: 0,
+        };
+        let crash_err = format!(
+            "{:#}",
+            manager
+                .start_tracked_with_registry(crash_cfg, false, &reg)
+                .await
+                .expect_err("crashing command")
+        );
+        for leaked in [
+            "pm_stderr_tok_555",
+            "1234567890abcdef",
+            "pm_pw_666",
+            "pm_t_777",
+        ] {
+            assert!(
+                !crash_err.contains(leaked),
+                "crash Recent output diagnostic leaked `{leaked}`: {crash_err}"
+            );
+        }
+        for entry in reg.unreleased() {
+            for leaked in [
+                "pm_stderr_tok_555",
+                "1234567890abcdef",
+                "pm_pw_666",
+                "pm_t_777",
+            ] {
+                assert!(
+                    !entry.label.contains(leaked),
+                    "ResourceRegistry label leaked `{leaked}`: {}",
+                    entry.label
+                );
+            }
+        }
+        let summary_json =
+            serde_json::to_string(&manager.get("pm-crash-stderr").await.unwrap()).unwrap();
+        let logs_json =
+            serde_json::to_string(&manager.logs("pm-crash-stderr", 20).await.unwrap()).unwrap();
+        for leaked in [
+            "pm_stderr_tok_555",
+            "1234567890abcdef",
+            "pm_pw_666",
+            "pm_t_777",
+        ] {
+            assert!(
+                !summary_json.contains(leaked),
+                "ProcessSummary leaked `{leaked}`: {summary_json}"
+            );
+            assert!(
+                !logs_json.contains(leaked),
+                "ProcessManager::logs leaked `{leaked}`: {logs_json}"
+            );
+        }
     }
 }

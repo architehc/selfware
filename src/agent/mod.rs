@@ -1817,6 +1817,8 @@ pub struct Agent {
     pub(crate) device_journal: crate::session::device_journal::DeviceTransactionJournal,
     /// Shared interactive approval broker bridging CLI/TUI/Web Panel R4 approvals.
     pub(crate) approval_broker: Option<Arc<crate::safety::jit_access::PendingApprovalBroker>>,
+    /// Attached LAN Device Mesh hub for biometric mobile approval origination, TOCTOU revalidation, and settlement.
+    pub(crate) device_mesh_hub: Option<Arc<crate::evolve::server::device_mesh::DeviceMeshHub>>,
     /// First-encounter session latch for the R4 "Did you know?" micro-explanation.
     pub(crate) r4_walkthrough_tip_shown: bool,
     /// Suggested workdirs already handled or dismissed in this session.
@@ -2246,6 +2248,40 @@ To call a tool, use this EXACT XML structure:
     system_prompt
 }
 
+/// Validate programmatic agent budget caps before normalization or client/agent
+/// construction. `None` and `Some(0.0)` represent uncapped cost; negative or
+/// non-finite `max_cost_usd` (`< 0.0`, `NaN`, `±inf`) are rejected with
+/// [`crate::config::BudgetValidationError`].
+pub fn validate_agent_budgets(agent: &crate::config::AgentConfig) -> Result<()> {
+    crate::config::validate_cost_cap_usd(agent.max_cost_usd)
+        .map(|_| ())
+        .map_err(anyhow::Error::new)
+}
+
+/// Normalize zero-valued agent budget and timeout fields so `0` / `Some(0)` /
+/// `Some(0.0)` consistently means "unset / uncapped / default" across `Agent`,
+/// `RunBudgets`, [`ApiClient`], and [`crate::workflows::WorkflowBudget::from_agent_config`].
+///
+/// Invalid negative or non-finite `max_cost_usd` values (`< 0.0`, `NaN`, `±inf`)
+/// are intentionally preserved untouched so [`validate_agent_budgets`],
+/// [`ApiClient::new`], and [`RunBudgets::try_from_config`] reject them rather
+/// than silently converting them to `None` (uncapped).
+pub fn normalize_agent_budgets(agent: &mut crate::config::AgentConfig) {
+    agent.max_budget_tokens = agent.max_budget_tokens.filter(|&b| b > 0);
+    agent.max_wall_secs = agent.max_wall_secs.filter(|&s| s > 0);
+    if agent.max_cost_usd.is_some_and(|c| c == 0.0) {
+        agent.max_cost_usd = None;
+    }
+    agent.max_call_secs = agent.max_call_secs.filter(|&s| s > 0);
+    agent.stream_stall_timeout_secs = agent.stream_stall_timeout_secs.filter(|&s| s > 0);
+    if agent.max_iterations == 0 {
+        agent.max_iterations = crate::config::agent::default_max_iterations();
+    }
+    if agent.step_timeout_secs == 0 {
+        agent.step_timeout_secs = crate::config::agent::default_step_timeout();
+    }
+}
+
 impl Agent {
     /// Construct a fully-initialised agent from the given configuration.
     ///
@@ -2253,7 +2289,8 @@ impl Agent {
     /// safety checker, cognitive state (with persisted episodic memory),
     /// verification gate tuned to the detected project type, and the
     /// context compression pipeline. Returns an error if the API client
-    /// cannot be created (e.g. missing API key).
+    /// cannot be created (e.g. missing API key) or if programmatic budget
+    /// caps are invalid.
     pub async fn new(config: Config) -> Result<Self> {
         Self::new_boxed(config).await
     }
@@ -2265,7 +2302,9 @@ impl Agent {
         Box::pin(Self::new_inner(config))
     }
 
-    async fn new_inner(config: Config) -> Result<Self> {
+    async fn new_inner(mut config: Config) -> Result<Self> {
+        validate_agent_budgets(&config.agent)?;
+        normalize_agent_budgets(&mut config.agent);
         let cache_config = config.cache.clone();
         let client = ApiClient::new(&config)?;
         let mut tools = ToolRegistry::with_safety_config(Some(&config.safety));
@@ -2285,6 +2324,7 @@ impl Agent {
         let cancelled = Arc::new(AtomicBool::new(false));
         let esc_paused = Arc::new(AtomicBool::new(false));
         let esc_pause_ack = Arc::new(AtomicBool::new(false));
+        execution::register_esc_pause_cancel_token(&esc_paused, &cancelled);
         let task_control = crate::lifecycle::control::TaskControl::new(Arc::clone(&cancelled));
         if config.yolo.sandbox {
             task_control.set_sandbox_enabled(true);
@@ -2824,6 +2864,7 @@ impl Agent {
             session_taint: crate::safety::taint_airlock::SessionTaintState::default(),
             device_journal: crate::session::device_journal::DeviceTransactionJournal::new(),
             approval_broker: None,
+            device_mesh_hub: None,
             r4_walkthrough_tip_shown: false,
             dismissed_workdir_mismatches: HashSet::new(),
             r4_persist_overrides: None,
@@ -4283,6 +4324,7 @@ impl Agent {
     pub fn with_cancel_token(mut self, cancel: Arc<AtomicBool>) -> Self {
         if self.task_control_explicit && Arc::ptr_eq(&self.task_control.cancel_token(), &cancel) {
             self.cancelled = cancel;
+            execution::register_esc_pause_cancel_token(&self.esc_paused, &self.cancelled);
             self.compressor
                 .set_cancel_token(Arc::clone(&self.cancelled));
             return self;
@@ -4291,6 +4333,7 @@ impl Agent {
         self.task_control = crate::lifecycle::control::TaskControl::new(Arc::clone(&cancel));
         self.task_control_explicit = false;
         self.cancelled = cancel;
+        execution::register_esc_pause_cancel_token(&self.esc_paused, &self.cancelled);
         self.compressor
             .set_cancel_token(Arc::clone(&self.cancelled));
         self.rebind_clarification_tool();
@@ -4306,6 +4349,7 @@ impl Agent {
         self.cancelled = task_control.cancel_token();
         self.task_control = task_control;
         self.task_control_explicit = true;
+        execution::register_esc_pause_cancel_token(&self.esc_paused, &self.cancelled);
         self.compressor
             .set_cancel_token(Arc::clone(&self.cancelled));
         self.rebind_clarification_tool();
@@ -4457,6 +4501,7 @@ impl Agent {
     /// Rebind the session's `ask_user` (`ClarificationTool`) with the live
     /// execution mode, subagent depth, ESC pause handshake, and `TaskControl`.
     pub(crate) fn rebind_clarification_tool(&mut self) {
+        execution::register_esc_pause_cancel_token(&self.esc_paused, &self.cancelled);
         let enabled = Self::effective_allow_clarification_for(
             &self.config,
             self.subagent_depth > 0 || self.supervised_background,
@@ -4474,14 +4519,29 @@ impl Agent {
     }
 
     /// Rebind the session's `subagent` tool with the current supervisor, config,
-    /// workspace root, and recursion depth.
+    /// workspace root, recursion depth, and effective session taint (preventing
+    /// taint laundering across runtime mode/depth/model rebinds).
     fn rebind_subagent_tool(&mut self) {
-        self.tools.configure_subagent_tool(
+        let effective_taint = self.effective_session_taint();
+        let taint_handle = match self.tools.subagent_taint_handle_for(&self.run_supervisor) {
+            Some(existing) => {
+                if effective_taint.is_tainted() {
+                    existing
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .merge(&effective_taint);
+                }
+                existing
+            }
+            None => Arc::new(std::sync::RwLock::new(effective_taint)),
+        };
+        self.tools.configure_subagent_tool_with_taint(
             Arc::clone(&self.run_supervisor),
             self.config.clone(),
             self.subagent_depth,
             self.max_subagent_depth,
             None,
+            Some(taint_handle),
         );
     }
 
@@ -4574,6 +4634,7 @@ impl Agent {
         self.task_control = task_control;
         self.task_control_explicit = true;
         self.supervised_background = true;
+        execution::register_esc_pause_cancel_token(&self.esc_paused, &self.cancelled);
         self.compressor
             .set_cancel_token(Arc::clone(&self.cancelled));
         self.run_supervisor = supervisor;
@@ -5282,6 +5343,30 @@ impl Agent {
             .is_some_and(|b| b.has_web_operator())
     }
 
+    /// Attach a shared [`crate::evolve::server::device_mesh::DeviceMeshHub`] for mobile biometric approval origination.
+    pub fn with_device_mesh_hub(
+        mut self,
+        hub: Arc<crate::evolve::server::device_mesh::DeviceMeshHub>,
+    ) -> Self {
+        self.device_mesh_hub = Some(hub);
+        self
+    }
+
+    /// Replace or clear the attached [`crate::evolve::server::device_mesh::DeviceMeshHub`].
+    pub fn set_device_mesh_hub(
+        &mut self,
+        hub: Option<Arc<crate::evolve::server::device_mesh::DeviceMeshHub>>,
+    ) {
+        self.device_mesh_hub = hub;
+    }
+
+    /// Borrow the attached [`crate::evolve::server::device_mesh::DeviceMeshHub`], if any.
+    pub fn device_mesh_hub(
+        &self,
+    ) -> Option<&Arc<crate::evolve::server::device_mesh::DeviceMeshHub>> {
+        self.device_mesh_hub.as_ref()
+    }
+
     /// Snapshot operator availability for R4 fail-closed interactive prompting.
     pub fn interactive_assist_context(&self) -> workdir_assist::InteractiveAssistContext {
         let is_tty = self.is_interactive();
@@ -5704,7 +5789,9 @@ impl Agent {
                         ))
                     }
                 };
-                let _ = inv_store.seal_after();
+                if let Err(e) = inv_store.seal_after() {
+                    warn!("device_journal: failed to seal schedule store inverse preimage: {e}");
+                }
                 let inv = DeviceTxEntry::with_seq(
                     entry.undo_seq,
                     entry.description.clone(),
@@ -5787,13 +5874,17 @@ impl Agent {
                         ));
                     }
                     if let Some(ref mut ic) = inv_config {
-                        let _ = ic.seal_after();
+                        if let Err(e) = ic.seal_after() {
+                            warn!("device_journal: failed to seal config inverse preimage: {e}");
+                        }
                     }
                 }
                 if let Some(ref tf) = trust_file {
                     if let Err(e) = tf.restore_guarded() {
                         if let Some(ref ic) = inv_config {
-                            let _ = ic.restore_guarded();
+                            if let Err(rollback_err) = ic.restore_guarded() {
+                                warn!("device_journal: failed to roll back config file after trust restore error: {rollback_err}");
+                            }
                         }
                         return Err((
                             entry.clone(),
@@ -5809,7 +5900,14 @@ impl Agent {
                         .custom_flags(libc::O_NOFOLLOW)
                         .open(path)
                     {
-                        let _ = f.set_permissions(std::fs::Permissions::from_mode(*mode & 0o777));
+                        if let Err(e) =
+                            f.set_permissions(std::fs::Permissions::from_mode(*mode & 0o777))
+                        {
+                            warn!(
+                                path = %path.display(),
+                                "device_journal: failed to restore file permissions: {e}"
+                            );
+                        }
                     }
                 }
                 let inv_safety = self.config.safety.clone();
@@ -5820,7 +5918,9 @@ impl Agent {
                     trust_file: inv_trust,
                     modes_before: inv_modes,
                 };
-                let _ = inv_pre.seal_files_after();
+                if let Err(e) = inv_pre.seal_files_after() {
+                    warn!("device_journal: failed to seal access-state inverse files: {e}");
+                }
                 let inv =
                     DeviceTxEntry::with_seq(entry.undo_seq, entry.description.clone(), inv_pre);
                 Ok(DeviceTxApplyCommitted::Applied {
@@ -6186,7 +6286,9 @@ impl Agent {
         let Some((description, snapshots)) = self.redo_stack.pop() else {
             return "Nothing to redo".to_string();
         };
-        let _ = self.edit_history.redo();
+        if self.edit_history.redo().is_none() {
+            warn!("edit_history: redo stack desynchronized from agent redo_stack");
+        }
         let outcomes = crate::session::edit_history::restore_checkpoint_guarded(&snapshots).await;
         self.cache_manager.clear_all().await;
         render_restore_outcomes("Reapplied", &description, &outcomes)
@@ -6663,12 +6765,19 @@ impl Agent {
                 }
                 Ok(())
             }
-            Some(Err(e)) => {
+            Some(Err(mut e)) => {
                 if self.checkpoint_manager.is_some()
                     && self.current_checkpoint.is_some()
                     && !self.has_terminal_journal_persisted()
                 {
-                    let _ = self.fail_checkpoint(&e.to_string());
+                    if let Err(persist_err) = self.fail_checkpoint(&e.to_string()) {
+                        warn!(
+                            "Failed to persist failed task journal in run_task_bounded: {persist_err:#}"
+                        );
+                        e = e.context(format!(
+                            "failed to persist failed task journal: {persist_err:#}"
+                        ));
+                    }
                 }
                 let is_wall_exceeded = e
                     .chain()
@@ -6686,17 +6795,36 @@ impl Agent {
                 }
                 if completed_and_persisted {
                     let ok_res: Result<()> = Ok(());
-                    self.finish_forced_cancel(&ok_res).await;
+                    if let Some(log_err) = self.finish_forced_cancel(&ok_res).await {
+                        return Err(log_err);
+                    }
                     return ok_res;
                 }
-                let _ = self.fail_checkpoint(&timeout_message);
-                let timeout_err = anyhow::Error::new(crate::api::client::WallClockBudgetExceeded {
-                    elapsed_secs: bound_secs,
-                    limit_secs: bound_secs,
-                })
-                .context(timeout_message);
-                let err_res: Result<()> = Err(timeout_err);
-                self.finish_forced_cancel(&err_res).await;
+                let persist_err =
+                    if self.checkpoint_manager.is_some() && self.current_checkpoint.is_some() {
+                        self.fail_checkpoint(&timeout_message).err()
+                    } else {
+                        None
+                    };
+                let mut timeout_err =
+                    anyhow::Error::new(crate::api::client::WallClockBudgetExceeded {
+                        elapsed_secs: bound_secs,
+                        limit_secs: bound_secs,
+                    })
+                    .context(timeout_message);
+                if let Some(pe) = persist_err {
+                    warn!("Failed to persist timed-out task journal in run_task_bounded: {pe:#}");
+                    timeout_err = timeout_err
+                        .context(format!("failed to persist timed-out task journal: {pe:#}"));
+                }
+                let mut err_res: Result<()> = Err(timeout_err);
+                if let Some(log_err) = self.finish_forced_cancel(&err_res).await {
+                    err_res = err_res.map_err(|e| {
+                        e.context(format!(
+                            "terminal task lifecycle persistence also failed: {log_err:#}"
+                        ))
+                    });
+                }
                 err_res
             }
         }
@@ -6923,7 +7051,9 @@ impl Agent {
     /// (the usage ledger, wall-budget anchor and progress emitter carry
     /// over), so limits the client enforces itself and the context window
     /// budgets follow the change.
-    pub(crate) fn install_config(&mut self, config: Config) -> Result<()> {
+    pub(crate) fn install_config(&mut self, mut config: Config) -> Result<()> {
+        validate_agent_budgets(&config.agent)?;
+        normalize_agent_budgets(&mut config.agent);
         let prev_native_fc = !self.tool_schema_in_prompt;
         let prev_model = self.config.model.clone();
         let prev_compact_profile = resolve_compact_local_tool_profile(&self.config);
@@ -8546,5 +8676,93 @@ mod scout_failover_tests {
             TaskStatus::Completed,
             "persisted Completed journal must never be overwritten by late timeout/cancel"
         );
+    }
+
+    #[tokio::test]
+    async fn normalize_and_validate_agent_budgets_unify_zero_and_reject_invalid_cost_caps() {
+        let mut cfg = crate::config::AgentConfig {
+            max_budget_tokens: Some(0),
+            max_wall_secs: Some(0),
+            max_cost_usd: Some(0.0),
+            max_call_secs: Some(0),
+            stream_stall_timeout_secs: Some(0),
+            max_iterations: 0,
+            step_timeout_secs: 0,
+            ..Default::default()
+        };
+        validate_agent_budgets(&cfg).expect("0.0 sentinel is valid and means uncapped");
+        normalize_agent_budgets(&mut cfg);
+        assert_eq!(cfg.max_budget_tokens, None);
+        assert_eq!(cfg.max_wall_secs, None);
+        assert_eq!(cfg.max_cost_usd, None);
+        assert_eq!(cfg.max_call_secs, None);
+        assert_eq!(cfg.stream_stall_timeout_secs, None);
+        assert_eq!(
+            cfg.max_iterations,
+            crate::config::agent::default_max_iterations()
+        );
+        assert_eq!(
+            cfg.step_timeout_secs,
+            crate::config::agent::default_step_timeout()
+        );
+
+        // -0.0 also normalizes cleanly to None (uncapped).
+        cfg.max_cost_usd = Some(-0.0);
+        validate_agent_budgets(&cfg).expect("-0.0 sentinel normalizes to uncapped");
+        assert_eq!(
+            RunBudgets::try_from_config(&cfg).unwrap().max_cost_usd,
+            None
+        );
+        normalize_agent_budgets(&mut cfg);
+        assert_eq!(cfg.max_cost_usd, None);
+
+        // Invalid programmatic cost caps (-1.0, NaN, +inf, -inf) must NEVER be
+        // converted to None (uncapped); every validation/construction entry rejects them,
+        // and infallible `RunBudgets::from_config` fails closed with `Some(0.0)`.
+        for invalid in [-1.0, -0.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut bad_agent_cfg = cfg.clone();
+            bad_agent_cfg.max_cost_usd = Some(invalid);
+            normalize_agent_budgets(&mut bad_agent_cfg);
+            assert!(
+                bad_agent_cfg.max_cost_usd.is_some(),
+                "normalize_agent_budgets must not wipe invalid cap {invalid} to None"
+            );
+            assert!(
+                validate_agent_budgets(&bad_agent_cfg).is_err(),
+                "validate_agent_budgets must reject {invalid}"
+            );
+            assert!(
+                RunBudgets::try_from_config(&bad_agent_cfg).is_err(),
+                "RunBudgets::try_from_config must reject {invalid}"
+            );
+            assert_eq!(
+                RunBudgets::from_config(&bad_agent_cfg).max_cost_usd,
+                Some(0.0),
+                "infallible RunBudgets::from_config must clamp {invalid} fail-closed, never None"
+            );
+
+            let mut full_cfg = Config {
+                endpoint: "http://127.0.0.1:9/v1".to_string(),
+                agent: bad_agent_cfg,
+                ..Config::default()
+            };
+            full_cfg.safety.allowed_paths = vec!["./**".to_string()];
+            assert!(
+                ApiClient::new(&full_cfg).is_err(),
+                "ApiClient::new must reject invalid max_cost_usd={invalid}"
+            );
+            assert!(
+                Agent::new(full_cfg).await.is_err(),
+                "Agent::new must reject invalid max_cost_usd={invalid}"
+            );
+        }
+
+        cfg.max_cost_usd = Some(2.5);
+        validate_agent_budgets(&cfg).unwrap();
+        assert_eq!(
+            RunBudgets::try_from_config(&cfg).unwrap().max_cost_usd,
+            Some(2.5)
+        );
+        assert_eq!(RunBudgets::from_config(&cfg).max_cost_usd, Some(2.5));
     }
 }

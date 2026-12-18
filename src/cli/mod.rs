@@ -218,7 +218,7 @@ fn should_skip_calibration(cli: &Cli, config: &Config) -> bool {
                 | Commands::Analyze { .. }
                 | Commands::Garden { .. }
                 | Commands::Graph { .. }
-                | Commands::Journal
+                | Commands::Journal { .. }
                 | Commands::JournalEntry { .. }
                 | Commands::JournalDelete { .. }
                 | Commands::Skill { .. }
@@ -351,6 +351,67 @@ fn should_print_garden_banner(quiet: bool, output_format: HeadlessOutputFormat) 
         output_format,
         HeadlessOutputFormat::Json | HeadlessOutputFormat::StreamJson
     )
+}
+
+/// Whether a specific parsed [`Cli`] command requests machine-readable JSON output
+/// (including `--schemas-json`, `--format json`, `--json`, and subcommand JSON flags),
+/// in which case the `-C/--workdir` decorative garden banner must be suppressed.
+fn cli_subcommand_requests_json(cli: &Cli) -> bool {
+    match &cli.command {
+        Some(Commands::Access { command }) => access_cmd::access_command_wants_json(command),
+        Some(Commands::Engine { command }) => engine_cmd::engine_command_wants_json(command),
+        Some(Commands::Models { command }) => engine_cmd::models_command_wants_json(command),
+        Some(Commands::Mobile { command }) => mobile_cmd::mobile_command_wants_json(command),
+        Some(Commands::Tools(args)) => args.schemas_json || args.verify_batch.is_some(),
+        Some(Commands::Probe(args)) => args.json,
+        Some(Commands::Boot(BootArgs {
+            json,
+            schemas_json,
+            eval_sim,
+            ..
+        })) => *json || *schemas_json || *eval_sim,
+        Some(Commands::Test { format, .. }) => format.trim().eq_ignore_ascii_case("json"),
+        Some(Commands::Graph { format, .. }) => matches!(format, GraphFormat::Json),
+        Some(Commands::Review { json, .. }) => *json,
+        Some(Commands::Tour { json, .. }) => *json,
+        Some(Commands::Guide { command, json, .. }) => {
+            *json
+                || matches!(
+                    command,
+                    Some(args::GuideCommands::Enable { json: true, .. })
+                )
+        }
+        Some(Commands::Resources { command, json, .. }) => {
+            *json
+                || matches!(
+                    command,
+                    Some(args::ResourcesCommand::Reap { json: true, .. })
+                )
+        }
+        Some(Commands::Phi {
+            command:
+                args::PhiCommands::Policy {
+                    command:
+                        args::PhiPolicyCommands::Show { json: true }
+                        | args::PhiPolicyCommands::Set { json: true, .. },
+                }
+                | args::PhiCommands::Project {
+                    command:
+                        args::PhiProjectCommands::Status { json: true, .. }
+                        | args::PhiProjectCommands::Add { json: true, .. }
+                        | args::PhiProjectCommands::Milestone { json: true, .. }
+                        | args::PhiProjectCommands::Task { json: true, .. }
+                        | args::PhiProjectCommands::Tick { json: true, .. },
+                },
+        }) => true,
+        _ => false,
+    }
+}
+
+fn should_print_garden_banner_for_cli(cli: &Cli, json_mode_active: bool) -> bool {
+    !json_mode_active
+        && should_print_garden_banner(cli.quiet, cli.output_format)
+        && !cli_subcommand_requests_json(cli)
 }
 
 /// Merge the headless limit flags onto the loaded config.
@@ -509,25 +570,56 @@ fn answer_event_emitter(
     }
 }
 
+pub(crate) fn write_headless_line_to<W: std::io::Write>(mut writer: W, line: &str) -> Result<()> {
+    writeln!(writer, "{line}")?;
+    writer.flush()?;
+    Ok(())
+}
+
+pub(crate) fn write_headless_stdout_line(line: &str) -> Result<()> {
+    let stdout = std::io::stdout();
+    write_headless_line_to(stdout.lock(), line)
+}
+
+pub(crate) fn emit_structured_result_to<W: std::io::Write>(
+    writer: W,
+    agent: &Agent,
+    run_result: &Result<()>,
+    duration_ms: u64,
+    answer: Option<String>,
+    baseline: &headless::PatchBaseline,
+) -> Result<Option<String>> {
+    let _ = headless::emit_result;
+    let result = build_session_result(agent, run_result, duration_ms, answer, baseline);
+    let line = headless::try_emit_result_to(writer, &result, agent.grounding_status().as_ref())?;
+    if run_result.is_err() {
+        crate::mark_failure_reported();
+    }
+    Ok(Some(line))
+}
+
 /// Emit the final structured result object (`--output-format json` /
 /// `stream-json`) for an agent run. The ONE emitter shared by fresh runs
 /// (`-p`, `run`) and resumed runs (`resume <id>`, `--continue`,
 /// `--autocontinue`), so every path reports the same keys, an `exit_status`
 /// equal to the process exit code, and `grounding` when present. Returns
-/// the emitted line.
+/// the emitted line and propagates stdout write/flush failures.
 fn emit_structured_result(
     agent: &Agent,
     run_result: &Result<()>,
     duration_ms: u64,
     answer: Option<String>,
     baseline: &headless::PatchBaseline,
-) -> Option<String> {
-    let result = build_session_result(agent, run_result, duration_ms, answer, baseline);
-    let emitted = headless::emit_result(&result, agent.grounding_status().as_ref());
-    if run_result.is_err() {
-        crate::mark_failure_reported();
-    }
-    emitted
+) -> Result<Option<String>> {
+    let stdout = std::io::stdout();
+    emit_structured_result_to(
+        stdout.lock(),
+        agent,
+        run_result,
+        duration_ms,
+        answer,
+        baseline,
+    )
 }
 
 /// Continue a resumed agent to completion and report it like a fresh run:
@@ -557,7 +649,7 @@ async fn run_resumed_agent(
     if let Some(jsonl) = &jsonl {
         jsonl.flush_text();
     }
-    finish_resumed_run(
+    let emit_res = finish_resumed_run(
         &agent,
         &run_result,
         start.elapsed().as_millis() as u64,
@@ -566,6 +658,17 @@ async fn run_resumed_agent(
         output_format,
         &baseline,
     );
+    let stream_io_err = jsonl.as_ref().and_then(|j| j.take_io_error().err());
+    if let Err(write_err) = emit_res {
+        if run_result.is_ok() {
+            return Err(write_err);
+        }
+    }
+    if let Some(io_err) = stream_io_err {
+        if run_result.is_ok() {
+            return Err(io_err);
+        }
+    }
     run_result
 }
 
@@ -580,12 +683,12 @@ fn finish_resumed_run(
     quiet: bool,
     output_format: HeadlessOutputFormat,
     baseline: &headless::PatchBaseline,
-) -> Option<String> {
-    print_resume_run_summary(agent, run_result, quiet, output_format);
+) -> Result<Option<String>> {
+    print_resume_run_summary(agent, run_result, quiet, output_format)?;
     if is_structured_format(output_format) {
         emit_structured_result(agent, run_result, duration_ms, answer, baseline)
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -930,26 +1033,22 @@ fn print_resume_run_summary(
     run_result: &Result<()>,
     quiet: bool,
     output_format: HeadlessOutputFormat,
-) {
+) -> Result<()> {
     if quiet
         || matches!(
             output_format,
             HeadlessOutputFormat::Json | HeadlessOutputFormat::StreamJson
         )
     {
-        return;
+        return Ok(());
     }
-    println!(
-        "{}",
-        crate::output::hyperlink::linkify_for_terminal(&render_text_run_summary_for_agent(
-            agent,
-            &agent.chain_run_summary(),
-            run_result
-        ))
-    );
+    write_headless_stdout_line(&crate::output::hyperlink::linkify_for_terminal(
+        &render_text_run_summary_for_agent(agent, &agent.chain_run_summary(), run_result),
+    ))?;
     if let Err(e) = run_result {
         report_text_run_error(agent, e);
     }
+    Ok(())
 }
 
 /// Canonical, absolute identity of the current workspace, used by
@@ -1026,13 +1125,26 @@ where
         if s == "--" {
             break;
         }
-        if s == "--json" || s == "--output-format=json" || s == "--output-format=stream-json" {
+        if s == "--json"
+            || s == "--schemas-json"
+            || s.eq_ignore_ascii_case("--format=json")
+            || s.eq_ignore_ascii_case("--format=stream-json")
+            || s == "--output-format=json"
+            || s == "--output-format=stream-json"
+        {
             return true;
         }
         if s == "--output-format" {
             if let Some(next_val) = iter.next() {
                 let v = next_val.as_ref().to_string_lossy();
                 if v == "json" || v == "stream-json" {
+                    return true;
+                }
+            }
+        } else if s == "--format" {
+            if let Some(next_val) = iter.next() {
+                let v = next_val.as_ref().to_string_lossy();
+                if v.eq_ignore_ascii_case("json") || v.eq_ignore_ascii_case("stream-json") {
                     return true;
                 }
             }
@@ -1061,20 +1173,170 @@ pub(crate) fn build_version_json_payload() -> serde_json::Value {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CliErrorGuidance {
+    pub why: &'static str,
+    pub fix: &'static str,
+}
+
+/// Map common user-facing CLI/runtime failures into plain-language, blame-free
+/// root-cause explanations and copy-pasteable remediation commands.
+pub(crate) fn actionable_cli_error_guidance(raw_message: &str) -> Option<CliErrorGuidance> {
+    let lower = raw_message.to_ascii_lowercase();
+
+    if lower.contains("does not support chat")
+        || (lower.contains("embed") && lower.contains("chat"))
+    {
+        return Some(CliErrorGuidance {
+            why: "The configured model is an embedding or reranker model and cannot serve `/v1/chat/completions`.",
+            fix: "Run `selfware config show` to see which config set `model`, `selfware --offline` for local FunctionGemma, or `selfware boot` to pick a chat model.",
+        });
+    }
+    if lower.contains("offline_egress_blocked")
+        || lower.contains("while offline mode")
+        || lower.contains("zero-egress")
+    {
+        return Some(CliErrorGuidance {
+            why: "Offline mode (`--offline` or `SELFWARE_OFFLINE=1`) blocked an outbound network request to protect zero-egress privacy.",
+            fix: "Use a cached local GGUF (`selfware models list` / `selfware --offline`), or omit `--offline` and `unset SELFWARE_OFFLINE` to allow network access.",
+        });
+    }
+    if lower.contains("untrusted") && lower.contains("selfware.toml") {
+        return Some(CliErrorGuidance {
+            why: "Selfware isolates privileged settings and API keys from unreviewed repository-local `selfware.toml` files.",
+            fix: "Inspect `./selfware.toml`, preview with `selfware trust --dry-run`, then run `selfware trust ./selfware.toml` if safe.",
+        });
+    }
+    if lower.contains("connection refused")
+        || lower.contains("error trying to connect")
+        || lower.contains("failed to connect")
+    {
+        return Some(CliErrorGuidance {
+            why: "The configured inference server is not reachable (or a local `./selfware.toml` points to a stopped server).",
+            fix: "Run `selfware config path` to check active config precedence, `selfware --offline` to start built-in FunctionGemma, or `selfware llm-doctor` to diagnose the endpoint.",
+        });
+    }
+    if lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("authentication failed")
+        || lower.contains("missing api key")
+    {
+        return Some(CliErrorGuidance {
+            why: "The model endpoint rejected or is missing authentication credentials.",
+            fix: "Store your key securely with `selfware config set-key` (OS keyring) or set `export SELFWARE_API_KEY=<your-key>`.",
+        });
+    }
+    if lower.contains("model not found") || (lower.contains("404") && lower.contains("model")) {
+        return Some(CliErrorGuidance {
+            why: "The configured `model` identifier is not served by the target endpoint.",
+            fix: "Run `selfware llm-doctor` to list served models, or override for one command with `selfware --model <MODEL_ID> ...`.",
+        });
+    }
+    if lower.contains("requires confirmation")
+        && (lower.contains("non-interactive") || lower.contains("nobody can approve"))
+    {
+        return Some(CliErrorGuidance {
+            why: "A file-editing or shell tool required interactive approval while running non-interactively.",
+            fix: "Re-run with `-m auto-edit` to approve workspace file edits (e.g. `selfware run \"...\" -m auto-edit`), or run interactively without `-p`.",
+        });
+    }
+    None
+}
+
+pub(crate) fn extract_clap_suggestions(err: &clap::Error) -> Vec<String> {
+    use clap::error::{ContextKind, ContextValue};
+    let mut out = Vec::new();
+    for (kind, value) in err.context() {
+        if matches!(
+            kind,
+            ContextKind::SuggestedSubcommand
+                | ContextKind::SuggestedArg
+                | ContextKind::SuggestedValue
+                | ContextKind::Suggested
+        ) {
+            match value {
+                ContextValue::String(s) if !s.trim().is_empty() => out.push(s.trim().to_string()),
+                ContextValue::Strings(list) => {
+                    for s in list {
+                        if !s.trim().is_empty() {
+                            out.push(s.trim().to_string());
+                        }
+                    }
+                }
+                ContextValue::StyledStr(styled) => {
+                    let s = styled.to_string();
+                    if !s.trim().is_empty() {
+                        out.push(s.trim().to_string());
+                    }
+                }
+                ContextValue::StyledStrs(list) => {
+                    for styled in list {
+                        let s = styled.to_string();
+                        if !s.trim().is_empty() {
+                            out.push(s.trim().to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn build_cli_error_json(
     kind: &str,
     command: Option<&str>,
     raw_message: &str,
 ) -> serde_json::Value {
+    build_cli_error_json_with_suggestions(kind, command, raw_message, &[])
+}
+
+pub(crate) fn build_cli_error_json_with_suggestions(
+    kind: &str,
+    command: Option<&str>,
+    raw_message: &str,
+    suggestions: &[String],
+) -> serde_json::Value {
     let message = crate::observability::telemetry::redact_secrets(raw_message.trim());
-    serde_json::json!({
-        "ok": false,
-        "status": "error",
-        "kind": kind,
-        "command": command,
-        "offline": crate::boot::offline_fallback::is_process_offline_mode(),
-        "error": message,
-    })
+    let mut obj = serde_json::Map::new();
+    obj.insert("ok".into(), serde_json::Value::Bool(false));
+    obj.insert("status".into(), serde_json::Value::String("error".into()));
+    obj.insert("kind".into(), serde_json::Value::String(kind.into()));
+    obj.insert(
+        "command".into(),
+        command
+            .map(|c| serde_json::Value::String(c.into()))
+            .unwrap_or(serde_json::Value::Null),
+    );
+    obj.insert(
+        "offline".into(),
+        serde_json::Value::Bool(crate::boot::offline_fallback::is_process_offline_mode()),
+    );
+    obj.insert("error".into(), serde_json::Value::String(message.clone()));
+    if !suggestions.is_empty() {
+        obj.insert(
+            "suggestions".into(),
+            serde_json::Value::Array(
+                suggestions
+                    .iter()
+                    .map(|s| serde_json::Value::String(s.clone()))
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(guidance) = actionable_cli_error_guidance(&message) {
+        obj.insert(
+            "why".into(),
+            serde_json::Value::String(guidance.why.to_string()),
+        );
+        obj.insert(
+            "fix".into(),
+            serde_json::Value::String(guidance.fix.to_string()),
+        );
+    }
+    serde_json::Value::Object(obj)
 }
 
 pub(crate) enum EarlyCliParseOutcome {
@@ -1125,7 +1387,14 @@ where
 
             let rewrite_validate_subcmd = err.kind() == ErrorKind::InvalidSubcommand
                 && err.to_string().contains("'validate-config'");
-            let can_rewrite_json = raw_wants_json
+            let raw_has_format_alias = os_args.iter().skip(1).take_while(|a| *a != "--").any(|a| {
+                let s = a.to_string_lossy();
+                s == "--format"
+                    || s.eq_ignore_ascii_case("--format=text")
+                    || s.eq_ignore_ascii_case("--format=json")
+                    || s.eq_ignore_ascii_case("--format=stream-json")
+            });
+            let can_rewrite_json = (raw_wants_json || raw_has_format_alias)
                 && matches!(
                     err.kind(),
                     ErrorKind::UnknownArgument | ErrorKind::InvalidSubcommand
@@ -1135,26 +1404,52 @@ where
                 let mut rewritten = Vec::with_capacity(os_args.len() + 2);
                 let mut after_double_dash = false;
                 let mut replaced_validate = false;
-                for (idx, item) in os_args.iter().enumerate() {
+                let mut idx = 0usize;
+                while idx < os_args.len() {
+                    let item = &os_args[idx];
                     if idx > 0 && !after_double_dash {
                         let s = item.to_string_lossy();
                         if s == "--" {
                             after_double_dash = true;
                             rewritten.push(item.clone());
+                            idx += 1;
                             continue;
                         }
                         if can_rewrite_json && s == "--json" {
                             rewritten.push(std::ffi::OsString::from("--output-format"));
                             rewritten.push(std::ffi::OsString::from("json"));
+                            idx += 1;
                             continue;
+                        }
+                        if can_rewrite_json {
+                            if let Some(fmt_val) = s.strip_prefix("--format=") {
+                                let lower_fmt = fmt_val.to_ascii_lowercase();
+                                if matches!(lower_fmt.as_str(), "text" | "json" | "stream-json") {
+                                    rewritten.push(std::ffi::OsString::from("--output-format"));
+                                    rewritten.push(std::ffi::OsString::from(lower_fmt));
+                                    idx += 1;
+                                    continue;
+                                }
+                            } else if s == "--format" && idx + 1 < os_args.len() {
+                                let next_fmt =
+                                    os_args[idx + 1].to_string_lossy().to_ascii_lowercase();
+                                if matches!(next_fmt.as_str(), "text" | "json" | "stream-json") {
+                                    rewritten.push(std::ffi::OsString::from("--output-format"));
+                                    rewritten.push(std::ffi::OsString::from(next_fmt));
+                                    idx += 2;
+                                    continue;
+                                }
+                            }
                         }
                         if rewrite_validate_subcmd && !replaced_validate && s == "validate-config" {
                             replaced_validate = true;
                             rewritten.push(std::ffi::OsString::from("--validate-config"));
+                            idx += 1;
                             continue;
                         }
                     }
                     rewritten.push(item.clone());
+                    idx += 1;
                 }
 
                 if rewritten != os_args {
@@ -1185,10 +1480,12 @@ where
                                 return EarlyCliParseOutcome::DisplayExit(err2);
                             }
                             if raw_wants_json {
-                                let payload = build_cli_error_json(
+                                let suggestions = extract_clap_suggestions(&err2);
+                                let payload = build_cli_error_json_with_suggestions(
                                     "cli_parse_error",
                                     None,
                                     &err2.to_string(),
+                                    &suggestions,
                                 );
                                 return EarlyCliParseOutcome::ParseErrorJson { err: err2, payload };
                             }
@@ -1199,7 +1496,13 @@ where
             }
 
             if raw_wants_json {
-                let payload = build_cli_error_json("cli_parse_error", None, &err.to_string());
+                let suggestions = extract_clap_suggestions(&err);
+                let payload = build_cli_error_json_with_suggestions(
+                    "cli_parse_error",
+                    None,
+                    &err.to_string(),
+                    &suggestions,
+                );
                 EarlyCliParseOutcome::ParseErrorJson { err, payload }
             } else {
                 EarlyCliParseOutcome::DisplayExit(err)
@@ -1248,14 +1551,14 @@ pub async fn run() -> Result<()> {
             json_requested,
         } => (*cli, json_requested),
         EarlyCliParseOutcome::VersionJson(payload) => {
-            println!("{}", serde_json::to_string_pretty(&payload)?);
+            write_headless_stdout_line(&serde_json::to_string_pretty(&payload)?)?;
             return Ok(());
         }
         EarlyCliParseOutcome::DisplayExit(err) => err.exit(),
         EarlyCliParseOutcome::ParseErrorJson { err, payload } => {
-            println!("{}", serde_json::to_string_pretty(&payload)?);
-            crate::mark_failure_reported();
-            return Err(anyhow::anyhow!(err.to_string()));
+            write_headless_stdout_line(&serde_json::to_string_pretty(&payload)?)?;
+            eprintln!("{err}");
+            std::process::exit(err.exit_code());
         }
     };
 
@@ -1273,8 +1576,7 @@ pub async fn run() -> Result<()> {
                 "command_error"
             };
             let payload = build_cli_error_json(kind, Some(cmd_label), &format!("{err:#}"));
-            println!("{}", serde_json::to_string_pretty(&payload)?);
-            crate::mark_failure_reported();
+            let _ = write_headless_stdout_line(&serde_json::to_string_pretty(&payload)?);
         }
     }
     res
@@ -1334,40 +1636,28 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             std::env::set_current_dir(workdir)
                 .map_err(|e| anyhow::anyhow!("Cannot enter garden '{}': {}", workdir, e))?;
 
-            // Machine-readable output (--output-format json/stream-json) must stay
-            // valid: the garden banner would precede the JSON object on stdout and
-            // break every json.load(stdout). Drop it like the other human headers.
-            let access_json = matches!(
-                &cli.command,
-                Some(Commands::Access { command }) if access_cmd::access_command_wants_json(command)
-            ) || matches!(
-                &cli.command,
-                Some(Commands::Phi {
-                    command: args::PhiCommands::Policy {
-                        command: args::PhiPolicyCommands::Show { json: true }
-                            | args::PhiPolicyCommands::Set { json: true, .. }
-                    } | args::PhiCommands::Project {
-                        command: args::PhiProjectCommands::Status { json: true, .. }
-                            | args::PhiProjectCommands::Add { json: true, .. }
-                            | args::PhiProjectCommands::Milestone { json: true, .. }
-                            | args::PhiProjectCommands::Task { json: true, .. }
-                            | args::PhiProjectCommands::Tick { json: true, .. }
-                    }
-                })
-            );
-            if should_print_garden_banner(cli.quiet, cli.output_format) && !access_json {
-                println!(
+            // Machine-readable output (--output-format json/stream-json, --json,
+            // --schemas-json, --format json) must stay valid: the garden banner
+            // would precede the JSON object on stdout and break json.load(stdout).
+            if should_print_garden_banner_for_cli(&cli, crate::output::is_json_mode()) {
+                write_headless_stdout_line(&format!(
                     "{} Entering garden: {}",
                     Glyphs::sprout(),
                     workdir.as_str().path_local()
-                );
+                ))?;
             }
         }
     }
 
-    // `selfware trust` records repo trust and must run BEFORE Config::load so it
-    // is not blocked by the very credential-origin gate it manages.
-    if let Some(Commands::Trust { path }) = &cli.command {
+    // `selfware trust` records or revokes repo trust and must run BEFORE Config::load
+    // so it is not blocked by the very credential-origin gate it manages.
+    if let Some(Commands::Trust {
+        path,
+        dry_run,
+        revoke,
+        yes,
+    }) = &cli.command
+    {
         let mut cfg_path = std::path::Path::new(path).to_path_buf();
         // Trust is per config FILE (config::trust matches exact canonical
         // paths only). A directory argument means that directory's
@@ -1377,7 +1667,7 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             let candidate = cfg_path.join("selfware.toml");
             if !candidate.is_file() {
                 anyhow::bail!(
-                    "No selfware.toml in '{}' to trust. Create it first, then run \
+                    "No selfware.toml in '{}' to trust. Create it first (`selfware init`), then run \
                      `selfware trust {}`.",
                     path,
                     path
@@ -1385,14 +1675,110 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             }
             cfg_path = candidate;
         }
-        if !cfg_path.exists() {
+        if !*revoke && !cfg_path.exists() {
             anyhow::bail!(
                 "No config to trust at '{}'. Pass a path (`selfware trust <path>`) \
-                 or create ./selfware.toml first.",
+                 or create ./selfware.toml first (`selfware init`).",
                 path
             );
         }
         let canon = std::fs::canonicalize(&cfg_path).unwrap_or_else(|_| cfg_path.clone());
+        let currently_trusted = crate::config::trust::is_config_trusted(&cfg_path);
+
+        if *revoke {
+            if *dry_run {
+                if is_structured_format(cli.output_format) {
+                    let payload = serde_json::json!({
+                        "ok": true,
+                        "status": "dry_run",
+                        "action": "revoke_trust",
+                        "target_path": canon.display().to_string(),
+                        "currently_trusted": currently_trusted,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                    *json_stdout_emitted = true;
+                } else if !cli.quiet {
+                    println!(
+                        "[dry-run] Would revoke trust for {} (currently trusted: {}).",
+                        canon.display(),
+                        currently_trusted
+                    );
+                }
+                return Ok(());
+            }
+            let confirmed = *yes || cli.yolo;
+            if !confirmed {
+                if cli.unattended {
+                    anyhow::bail!(
+                        "Refusing to revoke trust for '{}' in --no-input / --unattended mode without `--yes` or `--force`. Re-run with `selfware trust {} --revoke --yes`.",
+                        canon.display(),
+                        path
+                    );
+                }
+                if std::io::IsTerminal::is_terminal(&std::io::stdin())
+                    && std::io::IsTerminal::is_terminal(&std::io::stderr())
+                {
+                    use std::io::Write;
+                    eprint!("Revoke trust for {}? [y/N]: ", canon.display());
+                    std::io::stderr().flush()?;
+                    let mut answer = String::new();
+                    std::io::stdin().read_line(&mut answer)?;
+                    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                        eprintln!("Aborted (trust unchanged).");
+                        return Ok(());
+                    }
+                }
+            }
+            let removed = crate::config::trust::remove_trusted_config(&cfg_path)?;
+            if is_structured_format(cli.output_format) {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "status": if removed { "revoked" } else { "was_not_trusted" },
+                    "target_path": canon.display().to_string(),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+                *json_stdout_emitted = true;
+            } else if !cli.quiet {
+                if removed {
+                    println!("Revoked trust for {}", canon.display());
+                } else {
+                    println!(
+                        "{} was not listed in trusted configs (no changes needed).",
+                        canon.display()
+                    );
+                }
+                println!("  Next step: run `selfware config show` to verify active settings.");
+            }
+            return Ok(());
+        }
+
+        if *dry_run {
+            use sha2::{Digest, Sha256};
+            let bytes = std::fs::read(&cfg_path)?;
+            let sha256_hex = hex::encode(Sha256::digest(&bytes));
+            if is_structured_format(cli.output_format) {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "status": "dry_run",
+                    "action": "trust",
+                    "trusted_path": canon.display().to_string(),
+                    "sha256": sha256_hex,
+                    "already_trusted": currently_trusted,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+                *json_stdout_emitted = true;
+            } else if !cli.quiet {
+                println!(
+                    "[dry-run] Would record SHA-256 trust for {} (digest: {}, already trusted: {}).",
+                    canon.display(),
+                    &sha256_hex[..16],
+                    currently_trusted
+                );
+                println!("  Next step: run `selfware trust {}` to apply.", path);
+            }
+            return Ok(());
+        }
+
         crate::config::trust::add_trusted_config(&cfg_path)?;
         if is_structured_format(cli.output_format) {
             let payload = serde_json::json!({
@@ -1409,8 +1795,11 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                  and post-edit command, apply its permission/yolo/safety settings, \
                  and use its endpoint with your API key. Trust covers the file as it \
                  is now: after it changes (a pull, a branch switch, an edit), review \
-                 it and run `selfware trust` again. Untrust by removing that line \
-                 from ~/.selfware/trusted_repos."
+                 it and run `selfware trust` again."
+            );
+            println!(
+                "  Next steps: `selfware config show` (inspect settings) or `selfware trust {} --revoke` (undo).",
+                path
             );
         }
         return Ok(());
@@ -1714,25 +2103,33 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         all,
     }) = &cli.command
     {
-        let json_mode = *json || is_structured_format(cli.output_format);
-        if json_mode {
+        let json_mode = *json
+            || is_structured_format(cli.output_format)
+            || crate::output::is_json_mode()
+            || matches!(
+                command,
+                Some(args::ResourcesCommand::Reap { json: true, .. })
+            );
+        let res = run_resources_command(command.as_ref(), *zombies, json_mode, *all).await;
+        if res.is_ok() && json_mode {
             *json_stdout_emitted = true;
         }
-        return run_resources_command(command.as_ref(), *zombies, json_mode, *all).await;
+        return res;
     }
 
     // `selfware engine` and `selfware models` inspect hardware, GGUF headers,
     // and cohort fit deterministically without requiring a valid config file.
     if let Some(Commands::Engine { command }) = &cli.command {
-        *json_stdout_emitted = true;
-        return engine_cmd::run_engine_command_with_offline(command, cli.offline);
+        let json_global = is_structured_format(cli.output_format) || crate::output::is_json_mode();
+        return engine_cmd::run_engine_command_with_options_tracked(
+            command,
+            json_global,
+            cli.offline,
+            json_stdout_emitted,
+        );
     }
     if let Some(Commands::Models { command }) = &cli.command {
-        *json_stdout_emitted = true;
-        let json_global = matches!(
-            cli.output_format,
-            HeadlessOutputFormat::Json | HeadlessOutputFormat::StreamJson
-        );
+        let json_global = is_structured_format(cli.output_format) || crate::output::is_json_mode();
         let env_config = std::env::var("SELFWARE_CONFIG")
             .ok()
             .map(|s| s.trim().to_string())
@@ -1754,17 +2151,23 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         } else {
             None
         };
-        return engine_cmd::run_models_command_with_offline(
+        return engine_cmd::run_models_command_with_offline_tracked(
             command,
             models_cfg.as_deref(),
             json_global,
             cli.offline,
+            json_stdout_emitted,
         )
         .await;
     }
     if let Some(Commands::Mobile { command }) = &cli.command {
-        *json_stdout_emitted = true;
-        return mobile_cmd::run_mobile_command(command).await;
+        let json_global = is_structured_format(cli.output_format) || crate::output::is_json_mode();
+        return mobile_cmd::run_mobile_command_with_options(
+            command,
+            json_global,
+            json_stdout_emitted,
+        )
+        .await;
     }
     if let Some(Commands::Access { command }) = &cli.command {
         *json_stdout_emitted = true;
@@ -1902,8 +2305,21 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         return Ok(());
     }
     if let Some(Commands::Tools(tools_args)) = &cli.command {
-        *json_stdout_emitted = true;
-        return tools_cmd::run_tools_command(tools_args, cli.output_format).await;
+        let res = tools_cmd::run_tools_command(tools_args, cli.output_format).await;
+        match &res {
+            Ok(()) => {
+                *json_stdout_emitted = true;
+            }
+            Err(err)
+                if tools_args.verify_batch.is_some()
+                    && err.to_string().starts_with("verify-batch: ")
+                    && err.to_string().ends_with(" record(s) failed") =>
+            {
+                *json_stdout_emitted = true;
+            }
+            Err(_) => {}
+        }
+        return res;
     }
     if let Some(Commands::Probe(probe_args)) = &cli.command {
         *json_stdout_emitted = true;
@@ -1912,7 +2328,7 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
 
     // Recovery must remain reachable even when the selected configuration
     // cannot be parsed or trusted. Load it only for the diagnostic branch.
-    if let Some(Commands::Boot {
+    if let Some(Commands::Boot(BootArgs {
         auto,
         chat,
         check,
@@ -1925,7 +2341,7 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         interval_secs,
         model_path,
         guide,
-    }) = &cli.command
+    })) = &cli.command
     {
         if *monitor {
             let json_mode = *json
@@ -2397,6 +2813,23 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                 format!("http://127.0.0.1:{}/v1", crate::boot::model::SERVER_PORT),
             );
             retargeted_bare_defaults = true;
+        }
+    }
+    if crate::config::unpack::is_non_chat_model_id(&config.model) {
+        let src_note = config
+            .loaded_config_path()
+            .map(|p| format!(" (loaded from {})", p.display()))
+            .unwrap_or_default();
+        tracing::warn!(
+            "Configured model '{}'{} appears to be an embedding/reranker model rather than a chat model",
+            config.model,
+            src_note
+        );
+        if is_interactive_tui && !cli.quiet && !is_structured_output {
+            eprintln!(
+                "Warning: Configured model '{}'{} is an embedding/reranker model and cannot serve chat completions.\n  Run `selfware boot` (or `-m boot-assistant` for local FunctionGemma, or remove stale `./selfware.toml`) to switch to a chat model.",
+                config.model, src_note
+            );
         }
     }
     let mut boot_server_started = guide_keep_warm_handoff
@@ -2927,13 +3360,13 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             )
             .await;
         }
-        if let Some(Commands::Orchestrate {
+        if let Some(Commands::Orchestrate(OrchestrateArgs {
             task,
             roles,
             concurrency,
             max_depth,
             timeout,
-        }) = &cli.command
+        })) = &cli.command
         {
             if let Some(positional) = task {
                 anyhow::bail!(
@@ -2981,12 +3414,12 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         }
 
         if !cli.quiet && !is_structured {
-            println!("{}", render_header(&ctx));
-            println!(
+            write_headless_stdout_line(&render_header(&ctx))?;
+            write_headless_stdout_line(&format!(
                 "\n{} {}\n",
                 Glyphs::gear(),
                 "Headless Mode".workshop_title()
-            );
+            ))?;
         }
 
         preflight_or_rescue_llm_endpoint(&mut config, cli.quiet).await?;
@@ -3046,43 +3479,58 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             jsonl.flush_text();
         }
 
+        let mut stdout_write_err: Option<anyhow::Error> =
+            jsonl.as_ref().and_then(|j| j.take_io_error().err());
         if !cli.quiet && !is_structured {
-            println!(
-                "{}",
-                crate::output::hyperlink::linkify_for_terminal(&render_text_run_summary_for_agent(
-                    &agent,
-                    &agent.run_summary(),
-                    &run_result
+            if let Err(err) =
+                write_headless_stdout_line(&crate::output::hyperlink::linkify_for_terminal(
+                    &render_text_run_summary_for_agent(&agent, &agent.run_summary(), &run_result),
                 ))
-            );
+            {
+                stdout_write_err = Some(err);
+            }
             // A wall-clock TIMEOUT without a final answer: show what was
             // gathered, labelled PARTIAL — the run still fails below.
-            if let Some(partial) = agent.partial_progress(&run_result) {
-                println!("{}", partial.render());
+            if stdout_write_err.is_none() {
+                if let Some(partial) = agent.partial_progress(&run_result) {
+                    if let Err(err) = write_headless_stdout_line(&partial.render()) {
+                        stdout_write_err = Some(err);
+                    }
+                }
             }
         }
 
         if is_structured {
             *json_stdout_emitted = true;
-            emit_structured_result(
+            if let Err(err) = emit_structured_result(
                 &agent,
                 &run_result,
                 duration_ms,
                 answer_capture.take(),
                 &baseline,
-            );
+            ) {
+                stdout_write_err = Some(err);
+            }
         } else if !cli.quiet
+            && stdout_write_err.is_none()
             && run_result.is_ok()
             && earns_task_complete_banner(&agent)
             && agent
                 .grounding_status()
                 .is_none_or(|g| g.warning_note().is_none())
         {
-            println!("{}", render_task_complete(start.elapsed()));
+            if let Err(err) = write_headless_stdout_line(&render_task_complete(start.elapsed())) {
+                stdout_write_err = Some(err);
+            }
         }
         if let Err(e) = &run_result {
             if !cli.quiet && !is_structured {
                 report_text_run_error(&agent, e);
+            }
+        }
+        if let Some(write_err) = stdout_write_err {
+            if run_result.is_ok() {
+                return Err(write_err);
             }
         }
         return run_result;
@@ -3751,6 +4199,1250 @@ fn run_live_agent_tui_input_loop_with_outcome_boxed<'a>(
 }
 
 #[cfg(feature = "tui")]
+fn send_tui_log_line(
+    bridge_event_tx: &std::sync::mpsc::Sender<crate::ui::tui::TuiEvent>,
+    message: String,
+) {
+    let safe_lines = crate::ui::components::tui_safe_lines(&message);
+    if safe_lines.is_empty() {
+        let safe = crate::ui::components::tui_safe_text(&message);
+        if !safe.is_empty() {
+            let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::Log {
+                level: crate::ui::tui::LogLevel::Info,
+                message: safe,
+            });
+        }
+    } else {
+        for line in safe_lines {
+            let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::Log {
+                level: crate::ui::tui::LogLevel::Info,
+                message: line,
+            });
+        }
+    }
+}
+
+#[cfg(feature = "tui")]
+enum TuiSingleLineDispatch {
+    Handled,
+    Fallthrough(String),
+}
+
+#[cfg(feature = "tui")]
+#[inline(never)]
+fn dispatch_tui_endpoint_and_model_slash_boxed<'a>(
+    input: &'a str,
+    agent: &'a mut Agent,
+    bridge_event_tx: &'a std::sync::mpsc::Sender<crate::ui::tui::TuiEvent>,
+    bridge_shared_state: &'a crate::ui::tui::SharedDashboardState,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + 'a>> {
+    Box::pin(dispatch_tui_endpoint_and_model_slash(
+        input,
+        agent,
+        bridge_event_tx,
+        bridge_shared_state,
+    ))
+}
+
+#[cfg(feature = "tui")]
+async fn dispatch_tui_endpoint_and_model_slash(
+    raw_input: &str,
+    agent: &mut Agent,
+    bridge_event_tx: &std::sync::mpsc::Sender<crate::ui::tui::TuiEvent>,
+    bridge_shared_state: &crate::ui::tui::SharedDashboardState,
+) -> bool {
+    let log_line = |msg: String| send_tui_log_line(bridge_event_tx, msg);
+
+    if raw_input == "/model" {
+        log_line(model_status_text(agent));
+        return true;
+    }
+    if let Some(name) = raw_input.strip_prefix("/model ") {
+        let name = name.trim();
+        if name.is_empty() {
+            log_line(model_status_text(agent));
+        } else {
+            match agent.switch_model_with_local_boot(name).await {
+                Ok(outcome) => {
+                    let is_offline = matches!(
+                        outcome,
+                        crate::agent::ModelSwitchOutcome::RolledBackOffline { .. }
+                    );
+                    if let Ok(mut state) = bridge_shared_state.lock() {
+                        state.model = agent.config().model.clone();
+                        state.connected =
+                            !is_offline && agent.config().endpoint != "http://127.0.0.1:0/v1";
+                    }
+                    if is_offline {
+                        let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::Log {
+                            level: crate::ui::tui::LogLevel::Warning,
+                            message: outcome.render_slash_message(agent),
+                        });
+                    } else {
+                        log_line(outcome.render_slash_message(agent));
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut state) = bridge_shared_state.lock() {
+                        state.model = agent.config().model.clone();
+                        state.connected = agent.config().endpoint != "http://127.0.0.1:0/v1";
+                    }
+                    log_line(format!("/model failed: {e}"));
+                }
+            }
+        }
+        return true;
+    }
+
+    let endpoint_owned;
+    let input = if raw_input == "/upgrade" || raw_input.starts_with("/upgrade ") {
+        let arg = raw_input
+            .strip_prefix("/upgrade")
+            .map(str::trim)
+            .unwrap_or("");
+        endpoint_owned = if arg.is_empty() {
+            "/endpoint upgrade".to_string()
+        } else {
+            format!("/endpoint upgrade {arg}")
+        };
+        endpoint_owned.as_str()
+    } else {
+        raw_input
+    };
+
+    if input == "/endpoint" || input.starts_with("/endpoint ") {
+        let sub = input.strip_prefix("/endpoint").map(str::trim).unwrap_or("");
+        let sub_lower = sub.to_ascii_lowercase();
+        match sub_lower.as_str() {
+            "" | "status" => {
+                let gemma_online =
+                    crate::boot::model::is_boot_server_healthy(crate::boot::model::SERVER_PORT)
+                        .await;
+                let srv_kind = crate::boot::model::active_boot_server_kind();
+                let kind_note = match srv_kind {
+                    Some(crate::engine::EngineKind::StubHarness) => "non-neural offline stub",
+                    Some(_) if gemma_online => "online (neural)",
+                    _ if gemma_online => "online",
+                    _ => "standby",
+                };
+                log_line(format!(
+                    "/endpoint: {} · model: {} · ctx: {} · local boot (:8787): {} (use `/endpoint scout` or `/endpoint upgrade <model>`)",
+                    crate::config::redact_endpoint(&agent.config().endpoint),
+                    agent.config().model,
+                    agent.config().context_length,
+                    kind_note
+                ));
+            }
+            "scout" | "gemma" | "find" | "auto" | "recover" => {
+                let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::StatusUpdate {
+                    message: "🦊 Loading FunctionGemma 270M & scouting live endpoints…".to_string(),
+                });
+                match agent
+                    .recover_unreachable_endpoint_with_functiongemma(true)
+                    .await
+                {
+                    Ok(Some(report)) => {
+                        if let Ok(mut state) = bridge_shared_state.lock() {
+                            state.model = agent.config().model.clone();
+                            state.connected = true;
+                        }
+                        let summary = report.summary_line();
+                        let _ =
+                            bridge_event_tx.send(crate::ui::tui::TuiEvent::RunOutcome { summary });
+                    }
+                    Ok(None) => {
+                        log_line(
+                            "⚠️ Endpoint Scout: no live fallback endpoints responded.".to_string(),
+                        );
+                    }
+                    Err(e) => {
+                        log_line(format!("⚠️ Endpoint Scout failed: {e}"));
+                    }
+                }
+            }
+            "guide" => {
+                let active = agent.config().model.clone();
+                let text = crate::cli::guide_cmd::guide_slash_text("models", Some(&active)).await;
+                for line in text.lines() {
+                    log_line(line.to_string());
+                }
+            }
+            "upgrade" => {
+                let hw = crate::engine::probe_hardware();
+                let rec = hw.recommended_cohort_model_id();
+                log_line(format!(
+                    "Usage: `/endpoint upgrade <gemma|lfm3|lfm3-256k|slq|bonsai|inkling>` — recommended for this host ({:.1} GiB RAM, {}): `{rec}`",
+                    hw.ram_total_mb as f64 / 1024.0,
+                    hw.preferred_backend().as_str()
+                ));
+            }
+            _ if sub_lower.starts_with("upgrade ") => {
+                let raw_arg = sub.get("upgrade ".len()..).map(str::trim).unwrap_or("");
+                let mut clean_superseded = false;
+                let mut target_parts: Vec<&str> = Vec::new();
+                for tok in raw_arg.split_whitespace() {
+                    if matches!(tok, "--clean-old" | "--cleanup" | "--cleanup-superseded") {
+                        clean_superseded = true;
+                    } else {
+                        target_parts.push(tok);
+                    }
+                }
+                let target_joined = target_parts.join(" ");
+                let target_opt = (!target_joined.is_empty()).then_some(target_joined.as_str());
+                let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::StatusUpdate {
+                    message: format!(
+                        "🦊 Running atomic model upgrade ({}) with SHA-256 & tool-call canary…",
+                        target_opt.unwrap_or("auto")
+                    ),
+                });
+                match crate::boot::upgrade::upgrade_agent_endpoint(
+                    agent,
+                    target_opt,
+                    clean_superseded,
+                )
+                .await
+                {
+                    Ok(outcome) if outcome.ok => {
+                        if let Ok(mut state) = bridge_shared_state.lock() {
+                            state.model = agent.config().model.clone();
+                            state.connected = true;
+                        }
+                        let summary =
+                            crate::boot::upgrade::format_endpoint_upgrade_success(&outcome);
+                        let _ =
+                            bridge_event_tx.send(crate::ui::tui::TuiEvent::RunOutcome { summary });
+                    }
+                    Ok(outcome) => {
+                        if let Ok(mut state) = bridge_shared_state.lock() {
+                            state.model = agent.config().model.clone();
+                            state.connected = outcome.server_restored;
+                        }
+                        log_line(crate::boot::upgrade::format_endpoint_upgrade_failure(
+                            &outcome,
+                        ));
+                    }
+                    Err(e) => {
+                        if let Ok(mut state) = bridge_shared_state.lock() {
+                            state.model = agent.config().model.clone();
+                        }
+                        log_line(format!("⚠️ Model upgrade failed: {e:#}"));
+                    }
+                }
+            }
+            _ if sub.starts_with("http://") || sub.starts_with("https://") => {
+                let target_url = sub.trim();
+                if crate::boot::chat::url_has_embedded_credentials(target_url) {
+                    log_line(
+                        "⚠️ Refused endpoint URL with embedded credentials; set `SELFWARE_API_KEY` instead."
+                            .to_string(),
+                    );
+                    return true;
+                }
+                if crate::safety::functiongemma_guardrail::check_ssrf_metadata_url(target_url)
+                    .is_some()
+                {
+                    log_line(
+                        "⚠️ Refused link-local, metadata, or zone-ID SSRF endpoint URL."
+                            .to_string(),
+                    );
+                    return true;
+                }
+                let expected_model = agent.config().model.clone();
+                let probed = crate::boot::endpoint_scout::probe_openai_endpoint(
+                    target_url,
+                    "User Endpoint",
+                    None,
+                    Some(&expected_model),
+                    Some(agent.config().context_length),
+                    None,
+                    std::time::Duration::from_millis(3000),
+                )
+                .await;
+                let chosen = match probed {
+                    Some(chosen) => chosen,
+                    None => {
+                        if let Some(other) = crate::boot::endpoint_scout::probe_openai_endpoint(
+                            target_url,
+                            "User Endpoint",
+                            None,
+                            None,
+                            None,
+                            None,
+                            std::time::Duration::from_millis(1500),
+                        )
+                        .await
+                        {
+                            if crate::boot::endpoint_scout::boot_model_ids_agree(
+                                &other.model,
+                                &expected_model,
+                            ) {
+                                other
+                            } else {
+                                log_line(format!(
+                                    "⚠️ Refused `/endpoint` switch to `{}`: `/models` served `{}` instead of `{}` (active endpoint `{}` unchanged).",
+                                    crate::config::redact_endpoint(target_url),
+                                    other.model,
+                                    expected_model,
+                                    crate::config::redact_endpoint(&agent.config().endpoint),
+                                ));
+                                return true;
+                            }
+                        } else {
+                            log_line(format!(
+                                "⚠️ Refused `/endpoint` switch to `{}`: `/models` probe did not verify a live OpenAI-compatible endpoint serving `{}` (active endpoint `{}` unchanged).",
+                                crate::config::redact_endpoint(target_url),
+                                expected_model,
+                                crate::config::redact_endpoint(&agent.config().endpoint),
+                            ));
+                            return true;
+                        }
+                    }
+                };
+                if !crate::boot::endpoint_scout::boot_model_ids_agree(
+                    &chosen.model,
+                    &expected_model,
+                ) {
+                    log_line(format!(
+                        "⚠️ Refused `/endpoint` switch to `{}`: `/models` served `{}` instead of `{}` (active endpoint `{}` unchanged).",
+                        crate::config::redact_endpoint(target_url),
+                        chosen.model,
+                        expected_model,
+                        crate::config::redact_endpoint(&agent.config().endpoint),
+                    ));
+                    return true;
+                }
+                let live_ctx = chosen.context_length;
+                let latency_ms = chosen.latency_ms;
+                match agent.apply_scouted_endpoint(&chosen) {
+                    Ok(()) => {
+                        if let Ok(mut state) = bridge_shared_state.lock() {
+                            state.model = agent.config().model.clone();
+                            state.connected = true;
+                        }
+                        let ctx_display = live_ctx
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| "unknown".to_string());
+                        let msg = format!(
+                            "🦊 Switched session endpoint to `{}` (model `{}` · ctx {ctx_display} · verified via `/models` in {latency_ms}ms)",
+                            crate::config::redact_endpoint(&agent.config().endpoint),
+                            agent.config().model,
+                        );
+                        let _ = bridge_event_tx
+                            .send(crate::ui::tui::TuiEvent::RunOutcome { summary: msg });
+                    }
+                    Err(e) => log_line(format!("/endpoint switch failed: {e}")),
+                }
+            }
+            _ => {
+                log_line(
+                    "Usage: `/endpoint [status | scout | gemma | upgrade <model> | <http(s)://host:port/v1>]`"
+                        .to_string(),
+                );
+            }
+        }
+        return true;
+    }
+
+    if input == "/doctor" {
+        let report = crate::doctor::run_doctor(None).await;
+        let issues: Vec<&str> = report
+            .checks
+            .iter()
+            .filter(|check| !matches!(check.status, crate::doctor::CheckStatus::Ok))
+            .map(|check| check.name.as_str())
+            .collect();
+        if issues.is_empty() {
+            log_line(format!(
+                "/doctor: all {} checks passed",
+                report.checks.len()
+            ));
+        } else {
+            log_line(format!(
+                "/doctor: {} issue(s) — {}",
+                issues.len(),
+                issues.join(", ")
+            ));
+        }
+        return true;
+    }
+    if input == "/mcp" {
+        log_line(mcp_servers_text(agent.config()));
+        return true;
+    }
+    if input == "/guide" || input.starts_with("/guide ") {
+        let sub = input.strip_prefix("/guide").map(str::trim).unwrap_or("");
+        if let Some(slug_arg) = guide_cmd::parse_guide_use_subcommand(sub) {
+            let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::StatusUpdate {
+                message: format!("🦊 Activating `{slug_arg}` via pure-Rust engine…"),
+            });
+            match guide_cmd::guide_use_model_for_agent(agent, &slug_arg).await {
+                Ok((outcome, summary)) => {
+                    if let Ok(mut state) = bridge_shared_state.lock() {
+                        state.model = outcome.entry.model_id.to_string();
+                        state.connected = true;
+                    }
+                    let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::RunOutcome { summary });
+                }
+                Err(e) => {
+                    log_line(format!("⚠️ {e}"));
+                }
+            }
+        } else {
+            let active = agent.config().model.clone();
+            log_line(guide_cmd::guide_slash_text(sub, Some(&active)).await);
+        }
+        return true;
+    }
+    if input == "/mobile" || input.starts_with("/mobile ") {
+        let sub = input.strip_prefix("/mobile").map(str::trim).unwrap_or("");
+        log_line(mobile_cmd::mobile_slash_text(sub).await);
+        return true;
+    }
+    if input == "/tour"
+        || input.starts_with("/tour ")
+        || input == "/walkthrough"
+        || input.starts_with("/walkthrough ")
+    {
+        let arg = input
+            .strip_prefix("/tour")
+            .or_else(|| input.strip_prefix("/walkthrough"))
+            .map(str::trim)
+            .unwrap_or("");
+        let step = arg.parse::<usize>().ok();
+        let ws_root = agent.workspace_root_path();
+        log_line(tour_cmd::format_walkthrough_text(step, &ws_root));
+        return true;
+    }
+    if input == "/restore-primary" {
+        match agent.restore_primary_endpoint().await {
+            Ok(msg) => {
+                if let Ok(mut state) = bridge_shared_state.lock() {
+                    state.model = agent.config().model.clone();
+                    state.connected = true;
+                }
+                log_line(msg);
+            }
+            Err(err) => {
+                log_line(format!("Restore primary failed: {err:#}"));
+            }
+        }
+        return true;
+    }
+    false
+}
+
+#[cfg(feature = "tui")]
+#[inline(never)]
+fn dispatch_tui_edit_and_ops_slash_boxed<'a>(
+    input: &'a str,
+    agent: &'a mut Agent,
+    task_control: &'a crate::lifecycle::control::TaskControl,
+    bridge_event_tx: &'a std::sync::mpsc::Sender<crate::ui::tui::TuiEvent>,
+    bridge_shared_state: &'a crate::ui::tui::SharedDashboardState,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<TuiSingleLineDispatch>> + 'a>> {
+    Box::pin(dispatch_tui_edit_and_ops_slash(
+        input,
+        agent,
+        task_control,
+        bridge_event_tx,
+        bridge_shared_state,
+    ))
+}
+
+#[cfg(feature = "tui")]
+async fn dispatch_tui_edit_and_ops_slash(
+    input: &str,
+    agent: &mut Agent,
+    task_control: &crate::lifecycle::control::TaskControl,
+    bridge_event_tx: &std::sync::mpsc::Sender<crate::ui::tui::TuiEvent>,
+    bridge_shared_state: &crate::ui::tui::SharedDashboardState,
+) -> Option<TuiSingleLineDispatch> {
+    let log_line = |msg: String| send_tui_log_line(bridge_event_tx, msg);
+
+    // Shell passthrough (gemini/aider `!cmd`): run the command, show the
+    // output, and push it into the conversation as context so the next task
+    // sees it. When container sandbox isolation is enabled (`Ctrl+K` or
+    // `/sandbox on`), execute inside the isolated container instead of on host.
+    if let Some(cmd) = input.strip_prefix('!').map(str::trim) {
+        if cmd.is_empty() {
+            log_line("usage: !<command>".to_string());
+            return Some(TuiSingleLineDispatch::Handled);
+        }
+        let rendered = if task_control.is_sandbox_enabled() {
+            execute_container_sandbox_command(cmd).await
+        } else {
+            agent.shell_passthrough(cmd).await
+        };
+        log_line(rendered);
+        return Some(TuiSingleLineDispatch::Handled);
+    }
+    if input == "/undo" {
+        let out = agent.undo_last_edit().await;
+        if let Ok(mut state) = bridge_shared_state.lock() {
+            state.model = agent.config().model.clone();
+            state.connected = agent.config().endpoint != "http://127.0.0.1:0/v1";
+        }
+        log_line(out);
+        return Some(TuiSingleLineDispatch::Handled);
+    }
+    if input == "/redo" {
+        let out = agent.redo_last_edit().await;
+        if let Ok(mut state) = bridge_shared_state.lock() {
+            state.model = agent.config().model.clone();
+            state.connected = agent.config().endpoint != "http://127.0.0.1:0/v1";
+        }
+        log_line(out);
+        return Some(TuiSingleLineDispatch::Handled);
+    }
+    if input == "/rollback" || input.starts_with("/rollback ") {
+        use crate::safety::git_exec::{GitScope, SanitizedGitExt};
+        let sub = input
+            .strip_prefix("/rollback")
+            .map(str::trim)
+            .unwrap_or("edit");
+        match sub {
+            "" | "edit" | "undo" => {
+                let undo_out = agent.undo_last_edit().await;
+                if let Ok(mut state) = bridge_shared_state.lock() {
+                    state.model = agent.config().model.clone();
+                    state.connected = agent.config().endpoint != "http://127.0.0.1:0/v1";
+                }
+                log_line(format!("/rollback edit: {undo_out}"));
+            }
+            "stash" => {
+                let res = std::process::Command::new("git")
+                    .sanitized_git(".", GitScope::Internal)
+                    .env("LC_ALL", "C")
+                    .args(["stash", "push", "-u", "-m", "selfware-tui-rollback"])
+                    .output();
+                match res {
+                    Ok(out) => {
+                        let stdout = String::from_utf8_lossy(&out.stdout);
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        log_line(format_rollback_stash_outcome(
+                            out.status.success(),
+                            out.status.code(),
+                            &stdout,
+                            &stderr,
+                        ));
+                    }
+                    Err(e) => log_line(format!("/rollback stash failed: {e}")),
+                }
+            }
+            "status" => {
+                let git_stat = std::process::Command::new("git")
+                    .sanitized_git(".", GitScope::Internal)
+                    .args(["status", "--short", "--branch"])
+                    .output()
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_else(|| "(git status unavailable)".to_string());
+                log_line(format!(
+                    "/rollback status:\n{git_stat}\n{}",
+                    journal_entries_text(5)
+                ));
+            }
+            other => log_line(format!(
+                "/rollback: unknown mode '{other}' (use: /rollback [edit|stash|status])"
+            )),
+        }
+        return Some(TuiSingleLineDispatch::Handled);
+    }
+    if input == "/unstuck" || input.starts_with("/unstuck ") {
+        let sub = input.strip_prefix("/unstuck").map(str::trim).unwrap_or("");
+        let before = agent.message_count();
+        let target = agent.compaction_threshold();
+        let _ = agent.compress_to_structured_summary(target);
+        let after = agent.message_count();
+        if sub.eq_ignore_ascii_case("reset") {
+            agent.reset_cancellation();
+            log_line(format!(
+                "/unstuck reset: cleared cancellation latch and compacted context ({before} → {after} messages)"
+            ));
+        } else {
+            let note = if sub.is_empty() || sub.eq_ignore_ascii_case("nudge") {
+                "Unstuck recovery activated: compacted stale turns. Ready for your next instruction."
+            } else {
+                sub
+            };
+            let _ = task_control.enqueue_user_message(note);
+            log_line(format!(
+                "/unstuck: compacted context ({before} → {after} messages) and queued recovery directive"
+            ));
+        }
+        return Some(TuiSingleLineDispatch::Handled);
+    }
+    if input == "/sandbox" || input.starts_with("/sandbox ") {
+        let sub = input.strip_prefix("/sandbox").map(str::trim).unwrap_or("");
+        let sub_lower = sub.to_ascii_lowercase();
+        match sub_lower.as_str() {
+            "" | "status" => {
+                let rt = crate::ui::tui::detect_container_runtime().unwrap_or("none detected");
+                log_line(format!(
+                    "/sandbox: {} (container runtime: {rt})",
+                    if task_control.is_sandbox_enabled() {
+                        "ON"
+                    } else {
+                        "OFF"
+                    }
+                ));
+            }
+            "on" | "true" | "1" | "enable" => {
+                agent.set_sandbox_mode(true);
+                task_control.set_sandbox_enabled(true);
+                let rt = crate::ui::tui::detect_container_runtime().unwrap_or("none detected");
+                log_line(format!(
+                    "/sandbox: container isolation ENABLED (runtime: {rt})"
+                ));
+            }
+            "off" | "false" | "0" | "disable" => {
+                agent.set_sandbox_mode(false);
+                task_control.set_sandbox_enabled(false);
+                log_line("/sandbox: container isolation DISABLED".to_string());
+            }
+            _ if sub_lower.starts_with("run ") => {
+                let cmd_str = sub[4..].trim();
+                if cmd_str.is_empty() {
+                    log_line("Usage: /sandbox run <command>".to_string());
+                } else {
+                    let out = execute_container_sandbox_command(cmd_str).await;
+                    log_line(out);
+                }
+            }
+            _ => {
+                log_line("Usage: /sandbox [on|off|status|run <cmd>] (or Ctrl+K in TUI)".to_string())
+            }
+        }
+        return Some(TuiSingleLineDispatch::Handled);
+    }
+    if input == "/queue" || input.starts_with("/queue ") {
+        let sub = input.strip_prefix("/queue").map(str::trim).unwrap_or("");
+        match sub {
+            "" | "list" | "ls" => {
+                let items = task_control.list_queued_messages();
+                if items.is_empty() {
+                    log_line("/queue: empty".to_string());
+                } else {
+                    log_line(format!(
+                        "/queue ({} pending): {}",
+                        items.len(),
+                        items.join(" | ")
+                    ));
+                }
+            }
+            "clear" | "flush" => {
+                let n = task_control.clear_queued_messages();
+                log_line(format!("/queue: cleared {n} message(s)"));
+            }
+            other => {
+                let n = task_control.enqueue_user_message(other);
+                log_line(format!("/queue: queued message #{n}"));
+            }
+        }
+        return Some(TuiSingleLineDispatch::Handled);
+    }
+    if let Some(rendered) = agent.dispatch_ops_or_security_slash(input, true).await {
+        log_line(rendered);
+        let trimmed_slash = input.trim();
+        if trimmed_slash == "/project"
+            || trimmed_slash.starts_with("/project ")
+            || trimmed_slash == "/phi"
+            || trimmed_slash.starts_with("/phi ")
+        {
+            if let Some(tip) = agent.micro_tips.maybe_emit(
+                tour_cmd::MicroTipKind::PhiProjectPolicy,
+                crate::output::should_suppress_output(),
+            ) {
+                let body = tip.strip_prefix("Did you know? ").unwrap_or(tip);
+                log_line(format!("💡 Did you know? {body}"));
+            }
+        }
+        return Some(TuiSingleLineDispatch::Handled);
+    }
+    if input == "/subagent" || input.starts_with("/subagent ") {
+        match subagent_cmd::parse_subagent_slash(input) {
+            Ok(action) => {
+                let rendered = subagent_cmd::execute_subagent_slash_command(
+                    action,
+                    &agent.run_supervisor(),
+                    agent.config(),
+                )
+                .await;
+                log_line(rendered);
+            }
+            Err(e) => log_line(format!("❌ {e}")),
+        }
+        return Some(TuiSingleLineDispatch::Handled);
+    }
+    if input == "/orchestrate" || input == "/swarm" {
+        log_line("Usage: /orchestrate <task> (or /swarm <task>)".to_string());
+        return Some(TuiSingleLineDispatch::Handled);
+    }
+    if let Some(rest) = input
+        .strip_prefix("/orchestrate ")
+        .or_else(|| input.strip_prefix("/swarm "))
+    {
+        let task_text = rest.trim();
+        if task_text.is_empty() {
+            log_line("Usage: /orchestrate <task> (or /swarm <task>)".to_string());
+            return Some(TuiSingleLineDispatch::Handled);
+        }
+        agent.activate_tool("subagent");
+        agent.authorize_tool_session("subagent");
+        return Some(TuiSingleLineDispatch::Fallthrough(
+            orchestrate_cmd::wrap_orchestrator_task_prompt(
+                task_text,
+                &[],
+                agent.max_subagent_depth(),
+            ),
+        ));
+    }
+    if input == "/permissions" {
+        log_line(permissions_text(agent));
+        return Some(TuiSingleLineDispatch::Handled);
+    }
+    if input == "/bug" {
+        log_line(bug_report_text(agent));
+        return Some(TuiSingleLineDispatch::Handled);
+    }
+    if input == "/journal" {
+        log_line(journal_entries_text(10));
+        return Some(TuiSingleLineDispatch::Handled);
+    }
+    if input == "/memory" {
+        log_line(agent.memory_status_text());
+        return Some(TuiSingleLineDispatch::Handled);
+    }
+    if input == "/tools" {
+        log_line(tools_text(agent));
+        return Some(TuiSingleLineDispatch::Handled);
+    }
+    if input == "/garden" {
+        match crate::ui::garden::build_garden_from_path(".") {
+            Ok(garden) => {
+                let rendered = garden.render();
+                for line in crate::ui::components::tui_safe_lines(&rendered)
+                    .into_iter()
+                    .take(24)
+                {
+                    log_line(line);
+                }
+            }
+            Err(e) => log_line(format!("/garden failed: {e}")),
+        }
+        return Some(TuiSingleLineDispatch::Handled);
+    }
+    None
+}
+
+#[cfg(feature = "tui")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_tui_analysis_and_resume_slash_boxed<'a>(
+    input: String,
+    agent: &'a mut Agent,
+    bridge_event_tx: &'a std::sync::mpsc::Sender<crate::ui::tui::TuiEvent>,
+    skill_registry: &'a crate::skills::SkillRegistry,
+    last_run_outcome: &'a mut Option<TuiLastRunOutcome>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = TuiSingleLineDispatch> + 'a>> {
+    Box::pin(dispatch_tui_analysis_and_resume_slash(
+        input,
+        agent,
+        bridge_event_tx,
+        skill_registry,
+        last_run_outcome,
+    ))
+}
+
+#[cfg(feature = "tui")]
+async fn dispatch_tui_analysis_and_resume_slash(
+    mut input: String,
+    agent: &mut Agent,
+    bridge_event_tx: &std::sync::mpsc::Sender<crate::ui::tui::TuiEvent>,
+    skill_registry: &crate::skills::SkillRegistry,
+    last_run_outcome: &mut Option<TuiLastRunOutcome>,
+) -> TuiSingleLineDispatch {
+    let log_line = |msg: String| send_tui_log_line(bridge_event_tx, msg);
+
+    if input == "/analyze" || input.starts_with("/analyze ") {
+        let path = input
+            .strip_prefix("/analyze")
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .unwrap_or(".");
+        let analyze_res = agent.analyze(path).await;
+        *last_run_outcome = Some(TuiLastRunOutcome::from_run_result(&analyze_res));
+        if let Err(e) = analyze_res {
+            log_line(format!("/analyze failed: {e}"));
+        }
+        return TuiSingleLineDispatch::Handled;
+    }
+    if input == "/review" || input.starts_with("/review ") {
+        let path = input
+            .strip_prefix("/review")
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .unwrap_or(".");
+        let review_res = agent.review(path).await;
+        *last_run_outcome = Some(TuiLastRunOutcome::from_run_result(&review_res));
+        if let Err(e) = review_res {
+            log_line(format!("/review failed: {e}"));
+        }
+        return TuiSingleLineDispatch::Handled;
+    }
+    if input == "/explain" || input.starts_with("/explain ") {
+        let args = input.strip_prefix("/explain").map(str::trim).unwrap_or("");
+        if args.is_empty() {
+            log_line(
+                "Usage: /explain <path> | /explain --level <level> | /explain --curriculum <dir>"
+                    .to_string(),
+            );
+        } else {
+            for line in agent.handle_explain_command(args).await {
+                log_line(line);
+            }
+        }
+        return TuiSingleLineDispatch::Handled;
+    }
+    if input == "/scan" || input.starts_with("/scan ") {
+        let path_arg = input
+            .strip_prefix("/scan")
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .unwrap_or(".");
+        if path_arg == "help" {
+            log_line("Usage: /scan <path>".to_string());
+        } else {
+            for line in agent.handle_scan_command(path_arg).await {
+                log_line(line);
+            }
+        }
+        return TuiSingleLineDispatch::Handled;
+    }
+    if input == "/resume" {
+        log_line(journal_entries_text(10));
+        log_line("resume one with: /resume <task-id-prefix>".to_string());
+        return TuiSingleLineDispatch::Handled;
+    }
+    if let Some(prefix) = input.strip_prefix("/resume ").map(str::trim) {
+        let tasks = crate::agent::Agent::list_tasks().unwrap_or_default();
+        let entry = tasks.iter().find(|t| t.task_id.starts_with(prefix));
+        match entry {
+            Some(entry) => {
+                let task_id = entry.task_id.clone();
+                let title = format!(
+                    "{}{}",
+                    journal_title(&entry.task_description, 48),
+                    entry.edited_suffix()
+                );
+                match Agent::resume(agent.config().clone(), &task_id).await {
+                    Ok(resumed) => {
+                        let (lines, cont_result) =
+                            finish_tui_resumed_agent(agent, resumed, &title).await;
+                        if let Some(ref res) = cont_result {
+                            *last_run_outcome = Some(TuiLastRunOutcome::from_run_result(res));
+                            let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::RunOutcome {
+                                summary: tui_run_outcome_text(agent, res),
+                            });
+                        }
+                        for line in lines {
+                            log_line(line);
+                        }
+                    }
+                    Err(e) => log_line(format!("/resume failed: {e}")),
+                }
+            }
+            None => log_line(format!("no journal entry matching '{prefix}'")),
+        }
+        return TuiSingleLineDispatch::Handled;
+    }
+    if input == "/skills" {
+        if skill_registry.is_empty() {
+            log_line(
+                "no skills found in ~/.selfware/skills, ./.selfware/skills, or ./.selfware/commands"
+                    .to_string(),
+            );
+        } else {
+            let mut out = format!("{} skill(s) available:", skill_registry.len());
+            for skill in skill_registry.list() {
+                let unverified_suffix = if skill.verified { "" } else { " (UNVERIFIED)" };
+                out.push_str(&format!(
+                    "\n  /{}{} — {}",
+                    skill.name, unverified_suffix, skill.description
+                ));
+            }
+            log_line(out);
+        }
+        return TuiSingleLineDispatch::Handled;
+    }
+    // Dynamic slash skill invocation or unsupported slash command.
+    if crate::agent::interactive::looks_like_slash_command(input.trim()) {
+        if let Some(cmd_rest) = input.trim().strip_prefix('/') {
+            let mut parts = cmd_rest.splitn(2, ' ');
+            let skill_name = parts.next().unwrap_or("");
+            let arguments = parts.next().unwrap_or("").trim();
+            if let Some(skill) = skill_registry.get(skill_name) {
+                let unverified_suffix = if skill.verified { "" } else { " (UNVERIFIED)" };
+                log_line(format!("Activated skill: /{skill_name}{unverified_suffix}"));
+                input = skill.render_with_trust_gate(arguments);
+            } else {
+                warn!("Slash command '{}' not supported in TUI mode", input);
+                let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::Log {
+                    level: crate::ui::tui::LogLevel::Warning,
+                    message: format!(
+                        "'{}' is not supported in TUI mode — use interactive CLI mode",
+                        input
+                    ),
+                });
+                return TuiSingleLineDispatch::Handled;
+            }
+        }
+    }
+    TuiSingleLineDispatch::Fallthrough(input)
+}
+
+#[cfg(feature = "tui")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_tui_single_line_input_boxed<'a>(
+    input: String,
+    agent: &'a mut Agent,
+    task_control: &'a crate::lifecycle::control::TaskControl,
+    bridge_event_tx: &'a std::sync::mpsc::Sender<crate::ui::tui::TuiEvent>,
+    bridge_shared_state: &'a crate::ui::tui::SharedDashboardState,
+    skill_registry: &'a crate::skills::SkillRegistry,
+    last_run_outcome: &'a mut Option<TuiLastRunOutcome>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = TuiSingleLineDispatch> + 'a>> {
+    Box::pin(async move {
+        let log_line = |msg: String| send_tui_log_line(bridge_event_tx, msg);
+
+        if input.starts_with('!') {
+            if let Some(outcome) = dispatch_tui_edit_and_ops_slash_boxed(
+                &input,
+                agent,
+                task_control,
+                bridge_event_tx,
+                bridge_shared_state,
+            )
+            .await
+            {
+                return outcome;
+            }
+        }
+
+        // /clear resets the model conversation so the next task starts
+        // fresh (the TUI already cleared the display).
+        if input == "/clear" {
+            agent.clear_conversation();
+            return TuiSingleLineDispatch::Handled;
+        }
+        // Plan-mode commands drive the real agent state via the same
+        // public setters the interactive dispatcher uses; the
+        // execution gate keys off the `plan_mode` bool.
+        if input == "/plan" {
+            agent.set_plan_mode(true);
+            agent.enter_plan_mode();
+            return TuiSingleLineDispatch::Handled;
+        }
+        if let Some(plan_task) = input.strip_prefix("/plan ").map(str::trim) {
+            if plan_task.is_empty() {
+                agent.set_plan_mode(true);
+                agent.enter_plan_mode();
+                return TuiSingleLineDispatch::Handled;
+            }
+            return TuiSingleLineDispatch::Fallthrough(build_plan_task_prompt(plan_task));
+        }
+        if input == "/execute" {
+            agent.approve_plan();
+            agent.set_plan_mode(false);
+            return TuiSingleLineDispatch::Handled;
+        }
+        if input == "/modify" {
+            agent.clear_plan();
+            agent.set_plan_mode(false);
+            return TuiSingleLineDispatch::Handled;
+        }
+        if input == "/yolo" || input.starts_with("/yolo ") {
+            let arg = input.strip_prefix("/yolo").map(str::trim).unwrap_or("");
+            match agent.apply_yolo_slash_arg(arg) {
+                Ok((mode, summary)) => {
+                    let _ = bridge_event_tx
+                        .send(crate::ui::tui::TuiEvent::ModeChangeRequested { mode });
+                    log_line(format!("/yolo: {summary}"));
+                }
+                Err(usage) => log_line(usage.to_string()),
+            }
+            return TuiSingleLineDispatch::Handled;
+        }
+        if input == "/mode" || input.starts_with("/mode ") {
+            let arg = input.strip_prefix("/mode").map(str::trim).unwrap_or("");
+            let next_mode = if arg.is_empty() {
+                Some(agent.cycle_execution_mode())
+            } else {
+                crate::config::ExecutionMode::parse_user_arg(arg).inspect(|&m| {
+                    agent.set_execution_mode(m);
+                })
+            };
+            match next_mode {
+                Some(mode) => {
+                    let _ = bridge_event_tx
+                        .send(crate::ui::tui::TuiEvent::ModeChangeRequested { mode });
+                }
+                None => log_line(format!(
+                    "/mode: unknown mode '{arg}' (valid: normal, auto-edit, yolo, daemon)"
+                )),
+            }
+            return TuiSingleLineDispatch::Handled;
+        }
+        if input == "/help" {
+            for line in slash_help_text().lines() {
+                log_line(line.to_string());
+            }
+            return TuiSingleLineDispatch::Handled;
+        }
+        if input == "/status" {
+            log_line(session_status_text(agent));
+            return TuiSingleLineDispatch::Handled;
+        }
+        if input == "/compact" {
+            let before = agent.message_count();
+            let target = agent.compaction_threshold();
+            let did_compact = agent.compress_to_structured_summary(target);
+            if did_compact {
+                log_line(format!(
+                    "/compact: dropped older messages to codebase-map listing — {} → {} messages (target ~{} tokens)",
+                    before,
+                    agent.message_count(),
+                    target
+                ));
+            } else {
+                log_line(format!(
+                    "/compact: no messages dropped — history ({before} messages) already fits target ~{target} tokens"
+                ));
+            }
+            return TuiSingleLineDispatch::Handled;
+        }
+        if input == "/ctx" {
+            log_line(agent.context_usage_text());
+            return TuiSingleLineDispatch::Handled;
+        }
+        if input == "/cost" {
+            for line in agent
+                .session_usage()
+                .render_cost_lines(agent.session_main_loop_tokens())
+            {
+                log_line(line);
+            }
+            return TuiSingleLineDispatch::Handled;
+        }
+
+        if dispatch_tui_endpoint_and_model_slash_boxed(
+            &input,
+            agent,
+            bridge_event_tx,
+            bridge_shared_state,
+        )
+        .await
+        {
+            return TuiSingleLineDispatch::Handled;
+        }
+
+        if let Some(outcome) = dispatch_tui_edit_and_ops_slash_boxed(
+            &input,
+            agent,
+            task_control,
+            bridge_event_tx,
+            bridge_shared_state,
+        )
+        .await
+        {
+            return outcome;
+        }
+
+        dispatch_tui_analysis_and_resume_slash_boxed(
+            input,
+            agent,
+            bridge_event_tx,
+            skill_registry,
+            last_run_outcome,
+        )
+        .await
+    })
+}
+
+#[cfg(feature = "tui")]
+#[inline(never)]
+fn run_tui_agent_task_boxed<'a>(
+    agent: &'a mut Agent,
+    task: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + 'a>> {
+    Box::pin(agent.run_task(task))
+}
+
+#[cfg(feature = "tui")]
+#[inline(never)]
+fn recover_tui_failed_task_run_boxed<'a>(
+    agent: &'a mut Agent,
+    task: &'a str,
+    run_result: Result<()>,
+    bridge_event_tx: &'a std::sync::mpsc::Sender<crate::ui::tui::TuiEvent>,
+    bridge_shared_state: &'a crate::ui::tui::SharedDashboardState,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + 'a>> {
+    Box::pin(recover_tui_failed_task_run(
+        agent,
+        task,
+        run_result,
+        bridge_event_tx,
+        bridge_shared_state,
+    ))
+}
+
+#[cfg(feature = "tui")]
+async fn recover_tui_failed_task_run(
+    agent: &mut Agent,
+    task: &str,
+    mut run_result: Result<()>,
+    bridge_event_tx: &std::sync::mpsc::Sender<crate::ui::tui::TuiEvent>,
+    bridge_shared_state: &crate::ui::tui::SharedDashboardState,
+) -> Result<()> {
+    let log_line = |msg: String| send_tui_log_line(bridge_event_tx, msg);
+
+    // If the configured endpoint is down / unreachable, load local
+    // FunctionGemma 270M IT (`functiongemma-270m-it` on 127.0.0.1:8787),
+    // scout candidate LAN/local/cloud endpoints, switch to the best
+    // verified live endpoint, and retry the task automatically.
+    if let Err(ref err) = run_result {
+        let err_text = format!("{err:#}");
+        if !agent.is_cancelled()
+            && crate::boot::offline_fallback::is_offline_connectivity_error(&err_text)
+        {
+            let offline_already_active = agent.offline_fallback_status().state
+                != crate::boot::offline_fallback::OfflineFallbackState::OnlinePrimary;
+            let offline_forced = crate::boot::offline_fallback::is_offline_forced(agent.config());
+            if !offline_already_active && !offline_forced {
+                if let Ok(mut state) = bridge_shared_state.lock() {
+                    state.connected = false;
+                }
+                log_line(format!(
+                    "⚠️ Endpoint `{}` is down — loading FunctionGemma 270M to scout a live endpoint…",
+                    crate::config::redact_endpoint(&agent.config().endpoint)
+                ));
+                let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::StatusUpdate {
+                    message:
+                        "🦊 Endpoint down — loading FunctionGemma 270M to find a live endpoint…"
+                            .to_string(),
+                });
+                if let Ok(Some(report)) = agent
+                    .recover_unreachable_endpoint_with_functiongemma(true)
+                    .await
+                {
+                    if let Ok(mut state) = bridge_shared_state.lock() {
+                        state.model = agent.config().model.clone();
+                        state.connected = true;
+                    }
+                    let summary = report.summary_line();
+                    let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::RunOutcome { summary });
+                    agent.reset_cancellation();
+                    run_result = run_tui_agent_task_boxed(agent, task).await;
+                    if let Err(e) = &run_result {
+                        warn!("Agent failed after FunctionGemma endpoint failover: {}", e);
+                    }
+                }
+            }
+            if run_result.is_err()
+                && agent.offline_fallback_status().state
+                    == crate::boot::offline_fallback::OfflineFallbackState::OnlinePrimary
+                && crate::boot::offline_fallback::should_auto_offline_fallback(agent.config())
+            {
+                if let Ok(banner) = agent
+                    .activate_offline_fallback_live(None, offline_forced)
+                    .await
+                {
+                    if let Ok(mut state) = bridge_shared_state.lock() {
+                        state.model = agent.config().model.clone();
+                        state.connected = true;
+                    }
+                    log_line(banner.clone());
+                    let _ = bridge_event_tx
+                        .send(crate::ui::tui::TuiEvent::RunOutcome { summary: banner });
+                    agent.reset_cancellation();
+                    run_result = run_tui_agent_task_boxed(agent, task).await;
+                }
+            }
+        }
+    }
+
+    // If a single turn hit CALL_TIME_CAP (agent.max_call_secs) and the
+    // operator did not cancel the run, automatically compact context
+    // and run one recovery continuation so an autonomous workflow
+    // does not die on a single over-long model call.
+    if run_result.is_err()
+        && !agent.is_cancelled()
+        && agent
+            .last_run_failure_mode()
+            .is_some_and(|fm| fm.kind == crate::agent::failure_mode::FailureKind::CallTimeCap)
+    {
+        log_line(
+            "⚡ CALL_TIME_CAP hit on a single model turn — compacting context and auto-continuing autonomous workflow…"
+                .to_string(),
+        );
+        let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::StatusUpdate {
+            message: "⚡ Auto-recovering from CALL_TIME_CAP…".to_string(),
+        });
+        let target = agent.compaction_threshold();
+        let _ = agent.compress_to_structured_summary(target);
+        agent.reset_cancellation();
+        let recovery_task = format!(
+            "Continue the autonomous workflow for the task below from the current workspace state. \
+             The previous turn hit the per-call time cap (CALL_TIME_CAP / agent.max_call_secs). \
+             Keep each turn concise and execute one direct tool call at a time without over-long single-turn generation.\n\n\
+             Original task:\n{task}"
+        );
+        run_result = run_tui_agent_task_boxed(agent, &recovery_task).await;
+        if let Err(e) = &run_result {
+            warn!("Agent failed on CALL_TIME_CAP recovery continuation: {}", e);
+        }
+    }
+
+    run_result
+}
+
+#[cfg(feature = "tui")]
+#[inline(never)]
+fn drain_tui_queued_followups_boxed<'a>(
+    agent: &'a mut Agent,
+    task_control: &'a crate::lifecycle::control::TaskControl,
+    bridge_event_tx: &'a std::sync::mpsc::Sender<crate::ui::tui::TuiEvent>,
+    last_run_outcome: &'a mut Option<TuiLastRunOutcome>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>> {
+    Box::pin(async move {
+        loop {
+            let remaining_queued = task_control.take_queued_messages();
+            if remaining_queued.is_empty() {
+                break;
+            }
+            let follow_up = remaining_queued.join("\n\n");
+            send_tui_log_line(
+                bridge_event_tx,
+                format!(
+                    "▶ Running {} queued follow-up message(s)…",
+                    remaining_queued.len()
+                ),
+            );
+            agent.reset_cancellation();
+            let follow_result = run_tui_agent_task_boxed(agent, &follow_up).await;
+            if let Err(e) = &follow_result {
+                warn!("Agent failed to run queued follow-up task: {}", e);
+            }
+            *last_run_outcome = Some(TuiLastRunOutcome::from_run_result(&follow_result));
+            let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::RunOutcome {
+                summary: tui_run_outcome_text(agent, &follow_result),
+            });
+        }
+    })
+}
+
+#[cfg(feature = "tui")]
 #[allow(clippy::too_many_arguments)]
 async fn run_live_agent_tui_input_loop_with_outcome_inner(
     async_input_rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
@@ -3772,951 +5464,21 @@ async fn run_live_agent_tui_input_loop_with_outcome_inner(
                 break
             }
             Some(mut input) => {
-                // Log helper for the slash handlers below (TUI log panel).
-                // Sanitizes raw ANSI/tabs/VS-16 and splits multi-line payloads so
-                // TUI spans never drift or inject raw escape codes.
-                let log_line = |message: String| {
-                    let safe_lines = crate::ui::components::tui_safe_lines(&message);
-                    if safe_lines.is_empty() {
-                        let safe = crate::ui::components::tui_safe_text(&message);
-                        if !safe.is_empty() {
-                            let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::Log {
-                                level: crate::ui::tui::LogLevel::Info,
-                                message: safe,
-                            });
-                        }
-                    } else {
-                        for line in safe_lines {
-                            let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::Log {
-                                level: crate::ui::tui::LogLevel::Info,
-                                message: line,
-                            });
-                        }
-                    }
-                };
-
                 if !input.contains(['\n', '\r']) {
-                    // Shell passthrough (gemini/aider `!cmd`): run the command,
-                    // show the output, and push it into the conversation as
-                    // context so the next task sees it. When container sandbox
-                    // isolation is enabled (`Ctrl+K` or `/sandbox on`), execute
-                    // inside the isolated container instead of on the host.
-                    if let Some(cmd) = input.strip_prefix('!').map(str::trim) {
-                        if cmd.is_empty() {
-                            log_line("usage: !<command>".to_string());
-                            continue;
-                        }
-                        let rendered = if task_control.is_sandbox_enabled() {
-                            execute_container_sandbox_command(cmd).await
-                        } else {
-                            agent.shell_passthrough(cmd).await
-                        };
-                        log_line(rendered);
-                        continue;
-                    }
-
-                    // /clear resets the model conversation so the next task starts
-                    // fresh (the TUI already cleared the display).
-                    if input == "/clear" {
-                        agent.clear_conversation();
-                        continue;
-                    }
-                    // Plan-mode commands drive the real agent state via the same
-                    // public setters the interactive dispatcher uses; the
-                    // execution gate keys off the `plan_mode` bool.
-                    if input == "/plan" {
-                        agent.set_plan_mode(true);
-                        agent.enter_plan_mode();
-                        continue;
-                    }
-                    if let Some(plan_task) = input.strip_prefix("/plan ").map(str::trim) {
-                        if plan_task.is_empty() {
-                            agent.set_plan_mode(true);
-                            agent.enter_plan_mode();
-                            continue;
-                        }
-                        input = build_plan_task_prompt(plan_task);
-                    }
-                    if input == "/execute" {
-                        agent.approve_plan();
-                        agent.set_plan_mode(false);
-                        continue;
-                    }
-                    if input == "/modify" {
-                        agent.clear_plan();
-                        agent.set_plan_mode(false);
-                        continue;
-                    }
-                    if input == "/yolo" || input.starts_with("/yolo ") {
-                        let arg = input.strip_prefix("/yolo").map(str::trim).unwrap_or("");
-                        match agent.apply_yolo_slash_arg(arg) {
-                            Ok((mode, summary)) => {
-                                let _ = bridge_event_tx
-                                    .send(crate::ui::tui::TuiEvent::ModeChangeRequested { mode });
-                                log_line(format!("/yolo: {summary}"));
-                            }
-                            Err(usage) => log_line(usage.to_string()),
-                        }
-                        continue;
-                    }
-                    if input == "/mode" || input.starts_with("/mode ") {
-                        let arg = input.strip_prefix("/mode").map(str::trim).unwrap_or("");
-                        let next_mode = if arg.is_empty() {
-                            Some(agent.cycle_execution_mode())
-                        } else {
-                            crate::config::ExecutionMode::parse_user_arg(arg).inspect(|&m| {
-                                agent.set_execution_mode(m);
-                            })
-                        };
-                        match next_mode {
-                            Some(mode) => {
-                                let _ = bridge_event_tx
-                                    .send(crate::ui::tui::TuiEvent::ModeChangeRequested { mode });
-                            }
-                            None => log_line(format!(
-                            "/mode: unknown mode '{arg}' (valid: normal, auto-edit, yolo, daemon)"
-                        )),
-                        }
-                        continue;
-                    }
-                    // Session slash commands (harness-alignment round E). All of
-                    // them answer in the TUI log panel; the same handlers serve
-                    // the palette (its commands route through this loop).
-                    if input == "/help" {
-                        for line in slash_help_text().lines() {
-                            log_line(line.to_string());
-                        }
-                        continue;
-                    }
-                    if input == "/status" {
-                        log_line(session_status_text(agent));
-                        continue;
-                    }
-                    if input == "/compact" {
-                        let before = agent.message_count();
-                        let target = agent.compaction_threshold();
-                        let did_compact = agent.compress_to_structured_summary(target);
-                        if did_compact {
-                            log_line(format!(
-                                "/compact: dropped older messages to codebase-map listing — {} → {} messages (target ~{} tokens)",
-                                before,
-                                agent.message_count(),
-                                target
-                            ));
-                        } else {
-                            log_line(format!(
-                                "/compact: no messages dropped — history ({before} messages) already fits target ~{target} tokens"
-                            ));
-                        }
-                        continue;
-                    }
-                    if input == "/ctx" {
-                        // The REPL's measured label: current conversation tokens
-                        // of the model's window, plus the compaction threshold.
-                        log_line(agent.context_usage_text());
-                        continue;
-                    }
-                    if input == "/cost" {
-                        // Session scope (every task), same fold as the REPL's
-                        // /cost and /quit — the run summary is per task.
-                        for line in agent
-                            .session_usage()
-                            .render_cost_lines(agent.session_main_loop_tokens())
-                        {
-                            log_line(line);
-                        }
-                        continue;
-                    }
-                    if input == "/model" {
-                        log_line(model_status_text(agent));
-                        continue;
-                    }
-                    if let Some(name) = input.strip_prefix("/model ") {
-                        let name = name.trim();
-                        if name.is_empty() {
-                            log_line(model_status_text(agent));
-                        } else {
-                            match agent.switch_model_with_local_boot(name).await {
-                                Ok(outcome) => {
-                                    let is_offline = matches!(
-                                        outcome,
-                                        crate::agent::ModelSwitchOutcome::RolledBackOffline { .. }
-                                    );
-                                    if let Ok(mut state) = bridge_shared_state.lock() {
-                                        state.model = agent.config().model.clone();
-                                        state.connected = !is_offline
-                                            && agent.config().endpoint != "http://127.0.0.1:0/v1";
-                                    }
-                                    if is_offline {
-                                        let _ =
-                                            bridge_event_tx.send(crate::ui::tui::TuiEvent::Log {
-                                                level: crate::ui::tui::LogLevel::Warning,
-                                                message: outcome.render_slash_message(agent),
-                                            });
-                                    } else {
-                                        log_line(outcome.render_slash_message(agent));
-                                    }
-                                }
-                                Err(e) => {
-                                    if let Ok(mut state) = bridge_shared_state.lock() {
-                                        state.model = agent.config().model.clone();
-                                        state.connected =
-                                            agent.config().endpoint != "http://127.0.0.1:0/v1";
-                                    }
-                                    log_line(format!("/model failed: {e}"));
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    if input == "/upgrade" || input.starts_with("/upgrade ") {
-                        let arg = input.strip_prefix("/upgrade").map(str::trim).unwrap_or("");
-                        input = if arg.is_empty() {
-                            "/endpoint upgrade".to_string()
-                        } else {
-                            format!("/endpoint upgrade {arg}")
-                        };
-                    }
-                    if input == "/endpoint" || input.starts_with("/endpoint ") {
-                        let sub = input.strip_prefix("/endpoint").map(str::trim).unwrap_or("");
-                        let sub_lower = sub.to_ascii_lowercase();
-                        match sub_lower.as_str() {
-                            "" | "status" => {
-                                let gemma_online = crate::boot::model::is_boot_server_healthy(
-                                    crate::boot::model::SERVER_PORT,
-                                )
-                                .await;
-                                let srv_kind = crate::boot::model::active_boot_server_kind();
-                                let kind_note = match srv_kind {
-                                    Some(crate::engine::EngineKind::StubHarness) => {
-                                        "non-neural offline stub"
-                                    }
-                                    Some(_) if gemma_online => "online (neural)",
-                                    _ if gemma_online => "online",
-                                    _ => "standby",
-                                };
-                                log_line(format!(
-                                "/endpoint: {} · model: {} · ctx: {} · local boot (:8787): {} (use `/endpoint scout` or `/endpoint upgrade <model>`)",
-                                crate::config::redact_endpoint(&agent.config().endpoint),
-                                agent.config().model,
-                                agent.config().context_length,
-                                kind_note
-                            ));
-                            }
-                            "scout" | "gemma" | "find" | "auto" | "recover" => {
-                                let _ = bridge_event_tx
-                                    .send(crate::ui::tui::TuiEvent::StatusUpdate {
-                                    message:
-                                        "🦊 Loading FunctionGemma 270M & scouting live endpoints…"
-                                            .to_string(),
-                                });
-                                match agent
-                                    .recover_unreachable_endpoint_with_functiongemma(true)
-                                    .await
-                                {
-                                    Ok(Some(report)) => {
-                                        if let Ok(mut state) = bridge_shared_state.lock() {
-                                            state.model = agent.config().model.clone();
-                                            state.connected = true;
-                                        }
-                                        let summary = report.summary_line();
-                                        let _ = bridge_event_tx
-                                            .send(crate::ui::tui::TuiEvent::RunOutcome { summary });
-                                    }
-                                    Ok(None) => {
-                                        log_line(
-                                        "⚠️ Endpoint Scout: no live fallback endpoints responded."
-                                            .to_string(),
-                                    );
-                                    }
-                                    Err(e) => {
-                                        log_line(format!("⚠️ Endpoint Scout failed: {e}"));
-                                    }
-                                }
-                            }
-                            "guide" => {
-                                let active = agent.config().model.clone();
-                                let text = crate::cli::guide_cmd::guide_slash_text(
-                                    "models",
-                                    Some(&active),
-                                )
-                                .await;
-                                for line in text.lines() {
-                                    log_line(line.to_string());
-                                }
-                            }
-                            "upgrade" => {
-                                let hw = crate::engine::probe_hardware();
-                                let rec = hw.recommended_cohort_model_id();
-                                log_line(format!(
-                                "Usage: `/endpoint upgrade <gemma|lfm3|lfm3-256k|slq|bonsai|inkling>` — recommended for this host ({:.1} GiB RAM, {}): `{rec}`",
-                                hw.ram_total_mb as f64 / 1024.0,
-                                hw.preferred_backend().as_str()
-                            ));
-                            }
-                            _ if sub_lower.starts_with("upgrade ") => {
-                                let raw_arg =
-                                    sub.get("upgrade ".len()..).map(str::trim).unwrap_or("");
-                                let mut clean_superseded = false;
-                                let mut target_parts: Vec<&str> = Vec::new();
-                                for tok in raw_arg.split_whitespace() {
-                                    if matches!(
-                                        tok,
-                                        "--clean-old" | "--cleanup" | "--cleanup-superseded"
-                                    ) {
-                                        clean_superseded = true;
-                                    } else {
-                                        target_parts.push(tok);
-                                    }
-                                }
-                                let target_joined = target_parts.join(" ");
-                                let target_opt =
-                                    (!target_joined.is_empty()).then_some(target_joined.as_str());
-                                let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::StatusUpdate {
-                                    message: format!(
-                                        "🦊 Running atomic model upgrade ({}) with SHA-256 & tool-call canary…",
-                                        target_opt.unwrap_or("auto")
-                                    ),
-                                });
-                                match crate::boot::upgrade::upgrade_agent_endpoint(
-                                    agent,
-                                    target_opt,
-                                    clean_superseded,
-                                )
-                                .await
-                                {
-                                    Ok(outcome) if outcome.ok => {
-                                        if let Ok(mut state) = bridge_shared_state.lock() {
-                                            state.model = agent.config().model.clone();
-                                            state.connected = true;
-                                        }
-                                        let summary =
-                                            crate::boot::upgrade::format_endpoint_upgrade_success(
-                                                &outcome,
-                                            );
-                                        let _ = bridge_event_tx
-                                            .send(crate::ui::tui::TuiEvent::RunOutcome { summary });
-                                    }
-                                    Ok(outcome) => {
-                                        if let Ok(mut state) = bridge_shared_state.lock() {
-                                            state.model = agent.config().model.clone();
-                                            state.connected = outcome.server_restored;
-                                        }
-                                        log_line(
-                                            crate::boot::upgrade::format_endpoint_upgrade_failure(
-                                                &outcome,
-                                            ),
-                                        );
-                                    }
-                                    Err(e) => {
-                                        if let Ok(mut state) = bridge_shared_state.lock() {
-                                            state.model = agent.config().model.clone();
-                                        }
-                                        log_line(format!("⚠️ Model upgrade failed: {e:#}"));
-                                    }
-                                }
-                            }
-                            _ if sub.starts_with("http://") || sub.starts_with("https://") => {
-                                let target_url = sub.trim();
-                                if crate::boot::chat::url_has_embedded_credentials(target_url) {
-                                    log_line(
-                                        "⚠️ Refused endpoint URL with embedded credentials; set `SELFWARE_API_KEY` instead."
-                                            .to_string(),
-                                    );
-                                    continue;
-                                }
-                                if crate::safety::functiongemma_guardrail::check_ssrf_metadata_url(
-                                    target_url,
-                                )
-                                .is_some()
-                                {
-                                    log_line(
-                                        "⚠️ Refused link-local, metadata, or zone-ID SSRF endpoint URL."
-                                            .to_string(),
-                                    );
-                                    continue;
-                                }
-                                let expected_model = agent.config().model.clone();
-                                let probed = crate::boot::endpoint_scout::probe_openai_endpoint(
-                                    target_url,
-                                    "User Endpoint",
-                                    None,
-                                    Some(&expected_model),
-                                    Some(agent.config().context_length),
-                                    None,
-                                    std::time::Duration::from_millis(3000),
-                                )
-                                .await;
-                                let chosen = match probed {
-                                    Some(chosen) => chosen,
-                                    None => {
-                                        if let Some(other) =
-                                            crate::boot::endpoint_scout::probe_openai_endpoint(
-                                                target_url,
-                                                "User Endpoint",
-                                                None,
-                                                None,
-                                                None,
-                                                None,
-                                                std::time::Duration::from_millis(1500),
-                                            )
-                                            .await
-                                        {
-                                            if crate::boot::endpoint_scout::boot_model_ids_agree(
-                                                &other.model,
-                                                &expected_model,
-                                            ) {
-                                                other
-                                            } else {
-                                                log_line(format!(
-                                                    "⚠️ Refused `/endpoint` switch to `{}`: `/models` served `{}` instead of `{}` (active endpoint `{}` unchanged).",
-                                                    crate::config::redact_endpoint(target_url),
-                                                    other.model,
-                                                    expected_model,
-                                                    crate::config::redact_endpoint(&agent.config().endpoint),
-                                                ));
-                                                continue;
-                                            }
-                                        } else {
-                                            log_line(format!(
-                                                "⚠️ Refused `/endpoint` switch to `{}`: `/models` probe did not verify a live OpenAI-compatible endpoint serving `{}` (active endpoint `{}` unchanged).",
-                                                crate::config::redact_endpoint(target_url),
-                                                expected_model,
-                                                crate::config::redact_endpoint(&agent.config().endpoint),
-                                            ));
-                                            continue;
-                                        }
-                                    }
-                                };
-                                if !crate::boot::endpoint_scout::boot_model_ids_agree(
-                                    &chosen.model,
-                                    &expected_model,
-                                ) {
-                                    log_line(format!(
-                                        "⚠️ Refused `/endpoint` switch to `{}`: `/models` served `{}` instead of `{}` (active endpoint `{}` unchanged).",
-                                        crate::config::redact_endpoint(target_url),
-                                        chosen.model,
-                                        expected_model,
-                                        crate::config::redact_endpoint(&agent.config().endpoint),
-                                    ));
-                                    continue;
-                                }
-                                let live_ctx = chosen.context_length;
-                                let latency_ms = chosen.latency_ms;
-                                match agent.apply_scouted_endpoint(&chosen) {
-                                    Ok(()) => {
-                                        if let Ok(mut state) = bridge_shared_state.lock() {
-                                            state.model = agent.config().model.clone();
-                                            state.connected = true;
-                                        }
-                                        let ctx_display = live_ctx
-                                            .map(|n| n.to_string())
-                                            .unwrap_or_else(|| "unknown".to_string());
-                                        let msg = format!(
-                                            "🦊 Switched session endpoint to `{}` (model `{}` · ctx {ctx_display} · verified via `/models` in {latency_ms}ms)",
-                                            crate::config::redact_endpoint(&agent.config().endpoint),
-                                            agent.config().model,
-                                        );
-                                        let _ = bridge_event_tx.send(
-                                            crate::ui::tui::TuiEvent::RunOutcome { summary: msg },
-                                        );
-                                    }
-                                    Err(e) => log_line(format!("/endpoint switch failed: {e}")),
-                                }
-                            }
-                            _ => {
-                                log_line(
-                                "Usage: `/endpoint [status | scout | gemma | upgrade <model> | <http(s)://host:port/v1>]`"
-                                    .to_string(),
-                            );
-                            }
-                        }
-                        continue;
-                    }
-                    if input == "/doctor" {
-                        let report = crate::doctor::run_doctor(None).await;
-                        let issues: Vec<&str> = report
-                            .checks
-                            .iter()
-                            .filter(|check| !matches!(check.status, crate::doctor::CheckStatus::Ok))
-                            .map(|check| check.name.as_str())
-                            .collect();
-                        if issues.is_empty() {
-                            log_line(format!(
-                                "/doctor: all {} checks passed",
-                                report.checks.len()
-                            ));
-                        } else {
-                            log_line(format!(
-                                "/doctor: {} issue(s) — {}",
-                                issues.len(),
-                                issues.join(", ")
-                            ));
-                        }
-                        continue;
-                    }
-                    if input == "/mcp" {
-                        log_line(mcp_servers_text(agent.config()));
-                        continue;
-                    }
-                    if input == "/guide" || input.starts_with("/guide ") {
-                        let sub = input.strip_prefix("/guide").map(str::trim).unwrap_or("");
-                        if let Some(slug_arg) = guide_cmd::parse_guide_use_subcommand(sub) {
-                            let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::StatusUpdate {
-                                message: format!(
-                                    "🦊 Activating `{slug_arg}` via pure-Rust engine…"
-                                ),
-                            });
-                            match guide_cmd::guide_use_model_for_agent(agent, &slug_arg).await {
-                                Ok((outcome, summary)) => {
-                                    if let Ok(mut state) = bridge_shared_state.lock() {
-                                        state.model = outcome.entry.model_id.to_string();
-                                        state.connected = true;
-                                    }
-                                    let _ = bridge_event_tx
-                                        .send(crate::ui::tui::TuiEvent::RunOutcome { summary });
-                                }
-                                Err(e) => {
-                                    log_line(format!("⚠️ {e}"));
-                                }
-                            }
-                        } else {
-                            let active = agent.config().model.clone();
-                            log_line(guide_cmd::guide_slash_text(sub, Some(&active)).await);
-                        }
-                        continue;
-                    }
-                    if input == "/mobile" || input.starts_with("/mobile ") {
-                        let sub = input.strip_prefix("/mobile").map(str::trim).unwrap_or("");
-                        log_line(mobile_cmd::mobile_slash_text(sub).await);
-                        continue;
-                    }
-                    if input == "/tour"
-                        || input.starts_with("/tour ")
-                        || input == "/walkthrough"
-                        || input.starts_with("/walkthrough ")
+                    match dispatch_tui_single_line_input_boxed(
+                        input,
+                        agent,
+                        task_control,
+                        bridge_event_tx,
+                        bridge_shared_state,
+                        skill_registry,
+                        last_run_outcome,
+                    )
+                    .await
                     {
-                        let arg = input
-                            .strip_prefix("/tour")
-                            .or_else(|| input.strip_prefix("/walkthrough"))
-                            .map(str::trim)
-                            .unwrap_or("");
-                        let step = arg.parse::<usize>().ok();
-                        let ws_root = agent.workspace_root_path();
-                        log_line(tour_cmd::format_walkthrough_text(step, &ws_root));
-                        continue;
-                    }
-                    if input == "/restore-primary" {
-                        match agent.restore_primary_endpoint().await {
-                            Ok(msg) => {
-                                if let Ok(mut state) = bridge_shared_state.lock() {
-                                    state.model = agent.config().model.clone();
-                                    state.connected = true;
-                                }
-                                log_line(msg);
-                            }
-                            Err(err) => {
-                                log_line(format!("Restore primary failed: {err:#}"));
-                            }
-                        }
-                        continue;
-                    }
-                    // ── Round E2 handlers (classic ↔ TUI parity + power features)
-                    if input == "/undo" {
-                        let out = agent.undo_last_edit().await;
-                        if let Ok(mut state) = bridge_shared_state.lock() {
-                            state.model = agent.config().model.clone();
-                            state.connected = agent.config().endpoint != "http://127.0.0.1:0/v1";
-                        }
-                        log_line(out);
-                        continue;
-                    }
-                    if input == "/redo" {
-                        let out = agent.redo_last_edit().await;
-                        if let Ok(mut state) = bridge_shared_state.lock() {
-                            state.model = agent.config().model.clone();
-                            state.connected = agent.config().endpoint != "http://127.0.0.1:0/v1";
-                        }
-                        log_line(out);
-                        continue;
-                    }
-                    if input == "/rollback" || input.starts_with("/rollback ") {
-                        use crate::safety::git_exec::{GitScope, SanitizedGitExt};
-                        let sub = input
-                            .strip_prefix("/rollback")
-                            .map(str::trim)
-                            .unwrap_or("edit");
-                        match sub {
-                            "" | "edit" | "undo" => {
-                                let undo_out = agent.undo_last_edit().await;
-                                if let Ok(mut state) = bridge_shared_state.lock() {
-                                    state.model = agent.config().model.clone();
-                                    state.connected =
-                                        agent.config().endpoint != "http://127.0.0.1:0/v1";
-                                }
-                                log_line(format!("/rollback edit: {undo_out}"));
-                            }
-                            "stash" => {
-                                let res = std::process::Command::new("git")
-                                    .sanitized_git(".", GitScope::Internal)
-                                    .env("LC_ALL", "C")
-                                    .args(["stash", "push", "-u", "-m", "selfware-tui-rollback"])
-                                    .output();
-                                match res {
-                                    Ok(out) => {
-                                        let stdout = String::from_utf8_lossy(&out.stdout);
-                                        let stderr = String::from_utf8_lossy(&out.stderr);
-                                        log_line(format_rollback_stash_outcome(
-                                            out.status.success(),
-                                            out.status.code(),
-                                            &stdout,
-                                            &stderr,
-                                        ));
-                                    }
-                                    Err(e) => log_line(format!("/rollback stash failed: {e}")),
-                                }
-                            }
-                            "status" => {
-                                let git_stat = std::process::Command::new("git")
-                                    .sanitized_git(".", GitScope::Internal)
-                                    .args(["status", "--short", "--branch"])
-                                    .output()
-                                    .ok()
-                                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                                    .unwrap_or_else(|| "(git status unavailable)".to_string());
-                                log_line(format!(
-                                    "/rollback status:\n{git_stat}\n{}",
-                                    journal_entries_text(5)
-                                ));
-                            }
-                            other => log_line(format!(
-                            "/rollback: unknown mode '{other}' (use: /rollback [edit|stash|status])"
-                        )),
-                        }
-                        continue;
-                    }
-                    if input == "/unstuck" || input.starts_with("/unstuck ") {
-                        let sub = input.strip_prefix("/unstuck").map(str::trim).unwrap_or("");
-                        let before = agent.message_count();
-                        let target = agent.compaction_threshold();
-                        let _ = agent.compress_to_structured_summary(target);
-                        let after = agent.message_count();
-                        if sub.eq_ignore_ascii_case("reset") {
-                            agent.reset_cancellation();
-                            log_line(format!(
-                            "/unstuck reset: cleared cancellation latch and compacted context ({before} → {after} messages)"
-                        ));
-                        } else {
-                            let note = if sub.is_empty() || sub.eq_ignore_ascii_case("nudge") {
-                                "Unstuck recovery activated: compacted stale turns. Ready for your next instruction."
-                            } else {
-                                sub
-                            };
-                            let _ = task_control.enqueue_user_message(note);
-                            log_line(format!(
-                            "/unstuck: compacted context ({before} → {after} messages) and queued recovery directive"
-                        ));
-                        }
-                        continue;
-                    }
-                    if input == "/sandbox" || input.starts_with("/sandbox ") {
-                        let sub = input.strip_prefix("/sandbox").map(str::trim).unwrap_or("");
-                        let sub_lower = sub.to_ascii_lowercase();
-                        match sub_lower.as_str() {
-                            "" | "status" => {
-                                let rt = crate::ui::tui::detect_container_runtime()
-                                    .unwrap_or("none detected");
-                                log_line(format!(
-                                    "/sandbox: {} (container runtime: {rt})",
-                                    if task_control.is_sandbox_enabled() {
-                                        "ON"
-                                    } else {
-                                        "OFF"
-                                    }
-                                ));
-                            }
-                            "on" | "true" | "1" | "enable" => {
-                                agent.set_sandbox_mode(true);
-                                task_control.set_sandbox_enabled(true);
-                                let rt = crate::ui::tui::detect_container_runtime()
-                                    .unwrap_or("none detected");
-                                log_line(format!(
-                                    "/sandbox: container isolation ENABLED (runtime: {rt})"
-                                ));
-                            }
-                            "off" | "false" | "0" | "disable" => {
-                                agent.set_sandbox_mode(false);
-                                task_control.set_sandbox_enabled(false);
-                                log_line("/sandbox: container isolation DISABLED".to_string());
-                            }
-                            _ if sub_lower.starts_with("run ") => {
-                                let cmd_str = sub[4..].trim();
-                                if cmd_str.is_empty() {
-                                    log_line("Usage: /sandbox run <command>".to_string());
-                                } else {
-                                    let out = execute_container_sandbox_command(cmd_str).await;
-                                    log_line(out);
-                                }
-                            }
-                            _ => log_line(
-                                "Usage: /sandbox [on|off|status|run <cmd>] (or Ctrl+K in TUI)"
-                                    .to_string(),
-                            ),
-                        }
-                        continue;
-                    }
-                    if input == "/queue" || input.starts_with("/queue ") {
-                        let sub = input.strip_prefix("/queue").map(str::trim).unwrap_or("");
-                        match sub {
-                            "" | "list" | "ls" => {
-                                let items = task_control.list_queued_messages();
-                                if items.is_empty() {
-                                    log_line("/queue: empty".to_string());
-                                } else {
-                                    log_line(format!(
-                                        "/queue ({} pending): {}",
-                                        items.len(),
-                                        items.join(" | ")
-                                    ));
-                                }
-                            }
-                            "clear" | "flush" => {
-                                let n = task_control.clear_queued_messages();
-                                log_line(format!("/queue: cleared {n} message(s)"));
-                            }
-                            other => {
-                                let n = task_control.enqueue_user_message(other);
-                                log_line(format!("/queue: queued message #{n}"));
-                            }
-                        }
-                        continue;
-                    }
-                    if let Some(rendered) = agent.dispatch_ops_or_security_slash(&input, true).await
-                    {
-                        log_line(rendered);
-                        let trimmed_slash = input.trim();
-                        if trimmed_slash == "/project"
-                            || trimmed_slash.starts_with("/project ")
-                            || trimmed_slash == "/phi"
-                            || trimmed_slash.starts_with("/phi ")
-                        {
-                            if let Some(tip) = agent.micro_tips.maybe_emit(
-                                tour_cmd::MicroTipKind::PhiProjectPolicy,
-                                crate::output::should_suppress_output(),
-                            ) {
-                                let body = tip.strip_prefix("Did you know? ").unwrap_or(tip);
-                                log_line(format!("💡 Did you know? {body}"));
-                            }
-                        }
-                        continue;
-                    }
-                    if input == "/subagent" || input.starts_with("/subagent ") {
-                        match subagent_cmd::parse_subagent_slash(&input) {
-                            Ok(action) => {
-                                let rendered = subagent_cmd::execute_subagent_slash_command(
-                                    action,
-                                    &agent.run_supervisor(),
-                                    agent.config(),
-                                )
-                                .await;
-                                log_line(rendered);
-                            }
-                            Err(e) => log_line(format!("❌ {e}")),
-                        }
-                        continue;
-                    }
-                    if input == "/orchestrate" || input == "/swarm" {
-                        log_line("Usage: /orchestrate <task> (or /swarm <task>)".to_string());
-                        continue;
-                    }
-                    if let Some(rest) = input
-                        .strip_prefix("/orchestrate ")
-                        .or_else(|| input.strip_prefix("/swarm "))
-                    {
-                        let task_text = rest.trim();
-                        if task_text.is_empty() {
-                            log_line("Usage: /orchestrate <task> (or /swarm <task>)".to_string());
-                            continue;
-                        }
-                        agent.activate_tool("subagent");
-                        agent.authorize_tool_session("subagent");
-                        input = orchestrate_cmd::wrap_orchestrator_task_prompt(
-                            task_text,
-                            &[],
-                            agent.max_subagent_depth(),
-                        );
-                    }
-                    if input == "/permissions" {
-                        log_line(permissions_text(agent));
-                        continue;
-                    }
-                    if input == "/bug" {
-                        log_line(bug_report_text(agent));
-                        continue;
-                    }
-                    if input == "/journal" {
-                        log_line(journal_entries_text(10));
-                        continue;
-                    }
-                    if input == "/memory" {
-                        log_line(agent.memory_status_text());
-                        continue;
-                    }
-                    if input == "/tools" {
-                        log_line(tools_text(agent));
-                        continue;
-                    }
-                    if input == "/garden" {
-                        match crate::ui::garden::build_garden_from_path(".") {
-                            Ok(garden) => {
-                                let rendered = garden.render();
-                                for line in crate::ui::components::tui_safe_lines(&rendered)
-                                    .into_iter()
-                                    .take(24)
-                                {
-                                    log_line(line);
-                                }
-                            }
-                            Err(e) => log_line(format!("/garden failed: {e}")),
-                        }
-                        continue;
-                    }
-                    if input == "/analyze" || input.starts_with("/analyze ") {
-                        let path = input
-                            .strip_prefix("/analyze")
-                            .map(str::trim)
-                            .filter(|p| !p.is_empty())
-                            .unwrap_or(".");
-                        let analyze_res = agent.analyze(path).await;
-                        *last_run_outcome = Some(TuiLastRunOutcome::from_run_result(&analyze_res));
-                        if let Err(e) = analyze_res {
-                            log_line(format!("/analyze failed: {e}"));
-                        }
-                        continue;
-                    }
-                    if input == "/review" || input.starts_with("/review ") {
-                        let path = input
-                            .strip_prefix("/review")
-                            .map(str::trim)
-                            .filter(|p| !p.is_empty())
-                            .unwrap_or(".");
-                        let review_res = agent.review(path).await;
-                        *last_run_outcome = Some(TuiLastRunOutcome::from_run_result(&review_res));
-                        if let Err(e) = review_res {
-                            log_line(format!("/review failed: {e}"));
-                        }
-                        continue;
-                    }
-                    if input == "/explain" || input.starts_with("/explain ") {
-                        let args = input.strip_prefix("/explain").map(str::trim).unwrap_or("");
-                        if args.is_empty() {
-                            log_line("Usage: /explain <path> | /explain --level <level> | /explain --curriculum <dir>".to_string());
-                        } else {
-                            for line in agent.handle_explain_command(args).await {
-                                log_line(line);
-                            }
-                        }
-                        continue;
-                    }
-                    if input == "/scan" || input.starts_with("/scan ") {
-                        let path_arg = input
-                            .strip_prefix("/scan")
-                            .map(str::trim)
-                            .filter(|p| !p.is_empty())
-                            .unwrap_or(".");
-                        if path_arg == "help" {
-                            log_line("Usage: /scan <path>".to_string());
-                        } else {
-                            for line in agent.handle_scan_command(path_arg).await {
-                                log_line(line);
-                            }
-                        }
-                        continue;
-                    }
-                    if input == "/resume" {
-                        log_line(journal_entries_text(10));
-                        log_line("resume one with: /resume <task-id-prefix>".to_string());
-                        continue;
-                    }
-                    if let Some(prefix) = input.strip_prefix("/resume ").map(str::trim) {
-                        let tasks = crate::agent::Agent::list_tasks().unwrap_or_default();
-                        let entry = tasks.iter().find(|t| t.task_id.starts_with(prefix));
-                        match entry {
-                            Some(entry) => {
-                                let task_id = entry.task_id.clone();
-                                let title = format!(
-                                    "{}{}",
-                                    journal_title(&entry.task_description, 48),
-                                    entry.edited_suffix()
-                                );
-                                match Agent::resume(agent.config().clone(), &task_id).await {
-                                    Ok(resumed) => {
-                                        let (lines, cont_result) =
-                                            finish_tui_resumed_agent(agent, resumed, &title).await;
-                                        if let Some(ref res) = cont_result {
-                                            *last_run_outcome =
-                                                Some(TuiLastRunOutcome::from_run_result(res));
-                                            let _ = bridge_event_tx.send(
-                                                crate::ui::tui::TuiEvent::RunOutcome {
-                                                    summary: tui_run_outcome_text(agent, res),
-                                                },
-                                            );
-                                        }
-                                        for line in lines {
-                                            log_line(line);
-                                        }
-                                    }
-                                    Err(e) => log_line(format!("/resume failed: {e}")),
-                                }
-                            }
-                            None => log_line(format!("no journal entry matching '{prefix}'")),
-                        }
-                        continue;
-                    }
-                    if input == "/skills" {
-                        if skill_registry.is_empty() {
-                            log_line(
-                            "no skills found in ~/.selfware/skills, ./.selfware/skills, or ./.selfware/commands"
-                                .to_string(),
-                        );
-                        } else {
-                            let mut out = format!("{} skill(s) available:", skill_registry.len());
-                            for skill in skill_registry.list() {
-                                let unverified_suffix =
-                                    if skill.verified { "" } else { " (UNVERIFIED)" };
-                                out.push_str(&format!(
-                                    "\n  /{}{} — {}",
-                                    skill.name, unverified_suffix, skill.description
-                                ));
-                            }
-                            log_line(out);
-                        }
-                        continue;
-                    }
-                    // Dynamic slash skill invocation or unsupported slash command.
-                    if crate::agent::interactive::looks_like_slash_command(input.trim()) {
-                        if let Some(cmd_rest) = input.trim().strip_prefix('/') {
-                            let mut parts = cmd_rest.splitn(2, ' ');
-                            let skill_name = parts.next().unwrap_or("");
-                            let arguments = parts.next().unwrap_or("").trim();
-                            if let Some(skill) = skill_registry.get(skill_name) {
-                                let unverified_suffix =
-                                    if skill.verified { "" } else { " (UNVERIFIED)" };
-                                log_line(format!(
-                                    "Activated skill: /{skill_name}{unverified_suffix}"
-                                ));
-                                input = skill.render_with_trust_gate(arguments);
-                            } else {
-                                warn!("Slash command '{}' not supported in TUI mode", input);
-                                let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::Log {
-                                    level: crate::ui::tui::LogLevel::Warning,
-                                    message: format!(
-                                    "'{}' is not supported in TUI mode — use interactive CLI mode",
-                                    input
-                                ),
-                                });
-                                continue;
-                            }
+                        TuiSingleLineDispatch::Handled => continue,
+                        TuiSingleLineDispatch::Fallthrough(next_input) => {
+                            input = next_input;
                         }
                     }
                 }
@@ -4735,124 +5497,34 @@ async fn run_live_agent_tui_input_loop_with_outcome_inner(
                 let task = if attachments.is_empty() {
                     input
                 } else {
-                    log_line(format!(
-                        "attached {} file(s): {}",
-                        attachments.len(),
-                        attachments
-                            .iter()
-                            .map(|a| a.path.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ));
+                    send_tui_log_line(
+                        bridge_event_tx,
+                        format!(
+                            "attached {} file(s): {}",
+                            attachments.len(),
+                            attachments
+                                .iter()
+                                .map(|a| a.path.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    );
                     format!("{}{}", input, render_attachments(&attachments))
                 };
                 // Run the task — this will emit events to the TUI through event_tx
-                let mut run_result = agent.run_task(&task).await;
+                let mut run_result = run_tui_agent_task_boxed(agent, &task).await;
                 if let Err(e) = &run_result {
                     warn!("Agent failed to run task: {}", e);
                 }
-
-                // If the configured endpoint is down / unreachable, load local
-                // FunctionGemma 270M IT (`functiongemma-270m-it` on 127.0.0.1:8787),
-                // scout candidate LAN/local/cloud endpoints, switch to the best
-                // verified live endpoint, and retry the task automatically.
-                if let Err(ref err) = run_result {
-                    let err_text = format!("{err:#}");
-                    if !agent.is_cancelled()
-                        && crate::boot::offline_fallback::is_offline_connectivity_error(&err_text)
-                    {
-                        let offline_already_active = agent.offline_fallback_status().state
-                            != crate::boot::offline_fallback::OfflineFallbackState::OnlinePrimary;
-                        let offline_forced =
-                            crate::boot::offline_fallback::is_offline_forced(agent.config());
-                        if !offline_already_active && !offline_forced {
-                            if let Ok(mut state) = bridge_shared_state.lock() {
-                                state.connected = false;
-                            }
-                            log_line(format!(
-                                "⚠️ Endpoint `{}` is down — loading FunctionGemma 270M to scout a live endpoint…",
-                                crate::config::redact_endpoint(&agent.config().endpoint)
-                            ));
-                            let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::StatusUpdate {
-                                message:
-                                    "🦊 Endpoint down — loading FunctionGemma 270M to find a live endpoint…"
-                                        .to_string(),
-                            });
-                            if let Ok(Some(report)) = agent
-                                .recover_unreachable_endpoint_with_functiongemma(true)
-                                .await
-                            {
-                                if let Ok(mut state) = bridge_shared_state.lock() {
-                                    state.model = agent.config().model.clone();
-                                    state.connected = true;
-                                }
-                                let summary = report.summary_line();
-                                let _ = bridge_event_tx
-                                    .send(crate::ui::tui::TuiEvent::RunOutcome { summary });
-                                agent.reset_cancellation();
-                                run_result = agent.run_task(&task).await;
-                                if let Err(e) = &run_result {
-                                    warn!(
-                                        "Agent failed after FunctionGemma endpoint failover: {}",
-                                        e
-                                    );
-                                }
-                            }
-                        }
-                        if run_result.is_err()
-                            && agent.offline_fallback_status().state
-                                == crate::boot::offline_fallback::OfflineFallbackState::OnlinePrimary
-                            && crate::boot::offline_fallback::should_auto_offline_fallback(
-                                agent.config(),
-                            )
-                        {
-                            if let Ok(banner) = agent
-                                .activate_offline_fallback_live(None, offline_forced)
-                                .await
-                            {
-                                if let Ok(mut state) = bridge_shared_state.lock() {
-                                    state.model = agent.config().model.clone();
-                                    state.connected = true;
-                                }
-                                log_line(banner.clone());
-                                let _ = bridge_event_tx
-                                    .send(crate::ui::tui::TuiEvent::RunOutcome { summary: banner });
-                                agent.reset_cancellation();
-                                run_result = agent.run_task(&task).await;
-                            }
-                        }
-                    }
-                }
-
-                // If a single turn hit CALL_TIME_CAP (agent.max_call_secs) and the
-                // operator did not cancel the run, automatically compact context
-                // and run one recovery continuation so an autonomous workflow
-                // does not die on a single over-long model call.
-                if run_result.is_err()
-                    && !agent.is_cancelled()
-                    && agent.last_run_failure_mode().is_some_and(|fm| {
-                        fm.kind == crate::agent::failure_mode::FailureKind::CallTimeCap
-                    })
-                {
-                    log_line(
-                        "⚡ CALL_TIME_CAP hit on a single model turn — compacting context and auto-continuing autonomous workflow…".to_string(),
-                    );
-                    let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::StatusUpdate {
-                        message: "⚡ Auto-recovering from CALL_TIME_CAP…".to_string(),
-                    });
-                    let target = agent.compaction_threshold();
-                    let _ = agent.compress_to_structured_summary(target);
-                    agent.reset_cancellation();
-                    let recovery_task = format!(
-                        "Continue the autonomous workflow for the task below from the current workspace state. \
-                         The previous turn hit the per-call time cap (CALL_TIME_CAP / agent.max_call_secs). \
-                         Keep each turn concise and execute one direct tool call at a time without over-long single-turn generation.\n\n\
-                         Original task:\n{task}"
-                    );
-                    run_result = agent.run_task(&recovery_task).await;
-                    if let Err(e) = &run_result {
-                        warn!("Agent failed on CALL_TIME_CAP recovery continuation: {}", e);
-                    }
+                if run_result.is_err() {
+                    run_result = recover_tui_failed_task_run_boxed(
+                        agent,
+                        &task,
+                        run_result,
+                        bridge_event_tx,
+                        bridge_shared_state,
+                    )
+                    .await;
                 }
 
                 // End-of-task outcome in the chat + logs, like the CLI's
@@ -4865,26 +5537,13 @@ async fn run_live_agent_tui_input_loop_with_outcome_inner(
                 // If the user queued follow-up messages during the final step
                 // (after the last `task_control_safe_point` check), drain and
                 // execute them immediately so nothing sits stranded in the queue.
-                loop {
-                    let remaining_queued = task_control.take_queued_messages();
-                    if remaining_queued.is_empty() {
-                        break;
-                    }
-                    let follow_up = remaining_queued.join("\n\n");
-                    log_line(format!(
-                        "▶ Running {} queued follow-up message(s)…",
-                        remaining_queued.len()
-                    ));
-                    agent.reset_cancellation();
-                    let follow_result = agent.run_task(&follow_up).await;
-                    if let Err(e) = &follow_result {
-                        warn!("Agent failed to run queued follow-up task: {}", e);
-                    }
-                    *last_run_outcome = Some(TuiLastRunOutcome::from_run_result(&follow_result));
-                    let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::RunOutcome {
-                        summary: tui_run_outcome_text(agent, &follow_result),
-                    });
-                }
+                drain_tui_queued_followups_boxed(
+                    agent,
+                    task_control,
+                    bridge_event_tx,
+                    last_run_outcome,
+                )
+                .await;
             }
             _ => break,
         }
@@ -5396,13 +6055,13 @@ async fn handle_command_inner(
             }
         }
 
-        Commands::Orchestrate {
+        Commands::Orchestrate(OrchestrateArgs {
             task,
             roles,
             concurrency,
             max_depth,
             timeout,
-        } => {
+        }) => {
             crate::safety::killswitch::check_killswitch(None)?;
             let opts = orchestrate_cmd::OrchestrateOptions {
                 roles,
@@ -5425,13 +6084,13 @@ async fn handle_command_inner(
             }
         }
 
-        Commands::ArtifactHarness {
+        Commands::ArtifactHarness(ArtifactHarnessArgs {
             task,
             path,
             rounds,
             max_artifacts,
             allow_remote_source_egress,
-        } => {
+        }) => {
             let report = crate::orchestration::primitives::run_artifact_harness(
                 &config,
                 &task,
@@ -5521,8 +6180,8 @@ async fn handle_command_inner(
             }
 
             if !quiet && !is_structured {
-                println!("{}", render_header(ctx));
-                println!("{}", render_task_start(&task));
+                write_headless_stdout_line(&render_header(ctx))?;
+                write_headless_stdout_line(&render_task_start(&task))?;
             }
 
             // Wrap the task with the requested skill's instructions, if any.
@@ -5622,38 +6281,51 @@ async fn handle_command_inner(
                 jsonl.flush_text();
             }
 
+            let mut stdout_write_err: Option<anyhow::Error> =
+                jsonl.as_ref().and_then(|j| j.take_io_error().err());
             if !quiet && !is_structured {
-                println!(
-                    "{}",
-                    crate::output::hyperlink::linkify_for_terminal(
+                if let Err(err) =
+                    write_headless_stdout_line(&crate::output::hyperlink::linkify_for_terminal(
                         &render_text_run_summary_for_agent(
                             &agent,
                             &agent.run_summary(),
-                            &run_result
-                        )
-                    )
-                );
-                if let Some(partial) = agent.partial_progress(&run_result) {
-                    println!("{}", partial.render());
+                            &run_result,
+                        ),
+                    ))
+                {
+                    stdout_write_err = Some(err);
+                }
+                if stdout_write_err.is_none() {
+                    if let Some(partial) = agent.partial_progress(&run_result) {
+                        if let Err(err) = write_headless_stdout_line(&partial.render()) {
+                            stdout_write_err = Some(err);
+                        }
+                    }
                 }
             }
 
             if is_structured {
-                emit_structured_result(
+                if let Err(err) = emit_structured_result(
                     &agent,
                     &run_result,
                     duration_ms,
                     answer_capture.take(),
                     &baseline,
-                );
+                ) {
+                    stdout_write_err = Some(err);
+                }
             } else if !quiet
+                && stdout_write_err.is_none()
                 && run_result.is_ok()
                 && earns_task_complete_banner(&agent)
                 && agent
                     .grounding_status()
                     .is_none_or(|g| g.warning_note().is_none())
             {
-                println!("{}", render_task_complete(start.elapsed()));
+                if let Err(err) = write_headless_stdout_line(&render_task_complete(start.elapsed()))
+                {
+                    stdout_write_err = Some(err);
+                }
             }
             if let Err(e) = &run_result {
                 if !quiet && !is_structured {
@@ -5661,6 +6333,9 @@ async fn handle_command_inner(
                 }
             }
             run_result?;
+            if let Some(write_err) = stdout_write_err {
+                return Err(write_err);
+            }
         }
 
         Commands::Analyze { path } => {
@@ -5697,7 +6372,7 @@ async fn handle_command_inner(
                 &inventory,
             );
             let plan = inventory.review_plan(scope);
-            if json {
+            if json || is_structured_format(output_format) || crate::output::is_json_mode() {
                 let value = serde_json::json!({
                     "inventory": inventory,
                     "review": plan,
@@ -5838,158 +6513,53 @@ async fn handle_command_inner(
             }
         }
 
-        Commands::Journal => {
-            if !quiet {
-                println!("{}", render_header(ctx));
+        Commands::Journal { command } => match command.unwrap_or(JournalCommands::List) {
+            JournalCommands::List => {
+                render_journal_list_output(ctx, quiet, output_format)?;
             }
-            let tasks = Agent::list_tasks()?;
-
-            if tasks.is_empty() {
-                println!(
-                    "\n{} {} Your journal is empty. Start a task to create entries.\n",
-                    Glyphs::journal(),
-                    "Note:".muted()
-                );
-            } else {
-                println!(
-                    "\n{} {}\n",
-                    Glyphs::journal(),
-                    "Your Journal Entries:".workshop_title()
-                );
-
-                for task in tasks {
-                    let status_glyph = journal_task_status_glyph(&task.status);
-
-                    let desc = format!(
-                        "{}{}",
-                        journal_title(&task.task_description, JOURNAL_DESC_MAX_CHARS),
-                        task.edited_suffix()
-                    );
-
-                    println!(
-                        "   {} {} {}",
-                        status_glyph,
-                        task.task_id.muted(),
-                        desc.craftsman_voice()
-                    );
-                    println!(
-                        "      {} Step {} · {:?}",
-                        Glyphs::branch().muted(),
-                        task.current_step.to_string().muted(),
-                        task.status
-                    );
-                }
-                println!();
+            JournalCommands::Show { task_id } => {
+                render_journal_entry_output(ctx, quiet, output_format, &task_id)?;
             }
-        }
+            JournalCommands::Delete {
+                task_id,
+                dry_run,
+                yes,
+                force,
+            } => {
+                let confirmed = yes
+                    || force
+                    || matches!(exec_mode, ExecutionMode::Yolo | ExecutionMode::Daemon);
+                execute_journal_delete_command(
+                    &config,
+                    quiet,
+                    output_format,
+                    &task_id,
+                    dry_run,
+                    confirmed,
+                )?;
+            }
+        },
 
         Commands::JournalEntry { task_id } => {
-            if !quiet {
-                println!("{}", render_header(ctx));
-            }
-            let checkpoint = Agent::task_status(&task_id)?;
-
-            println!(
-                "\n{} {}\n",
-                Glyphs::journal(),
-                "Journal Entry".workshop_title()
-            );
-
-            let weather = journal_task_weather_label(&checkpoint.status);
-
-            println!(
-                "   {} Entry ID:    {}",
-                Glyphs::key(),
-                checkpoint.task_id.as_str().muted()
-            );
-            println!("   {} Weather:     {}", Glyphs::sprout(), weather);
-            println!(
-                "   {} Step:        {}",
-                Glyphs::branch().muted(),
-                checkpoint.current_step
-            );
-            println!(
-                "   {} Started:     {}",
-                Glyphs::seedling(),
-                checkpoint.created_at.timestamp()
-            );
-            println!(
-                "   {} Last tended: {}",
-                Glyphs::leaf(),
-                checkpoint.updated_at.timestamp()
-            );
-            println!();
-            println!(
-                "   {} {}",
-                Glyphs::journal(),
-                "Reflection:".craftsman_voice()
-            );
-            println!("   {}", checkpoint.task_description.as_str().emphasis());
-            if let Some(edited) = checkpoint.edited_description() {
-                println!(
-                    "   {}",
-                    format!("(edited mid-run; started as: {})", edited.original).muted()
-                );
-            }
-            println!();
-
-            if let Some(ref git) = checkpoint.git_checkpoint {
-                println!(
-                    "   {} {}",
-                    Glyphs::tree(),
-                    "Garden State:".craftsman_voice()
-                );
-                println!("      Branch: {}", git.branch.as_str().path_local());
-                println!(
-                    "      Commit: {}",
-                    take_prefix_chars(&git.commit_hash, COMMIT_HASH_PREFIX_CHARS)
-                        .as_str()
-                        .muted()
-                );
-                if git.dirty {
-                    println!("      {} Uncommitted changes", Glyphs::wilt());
-                }
-                println!();
-            }
-
-            println!(
-                "   {} Growth rings: {} messages, {} tool calls",
-                Glyphs::harvest(),
-                checkpoint.messages.len().to_string().garden_healthy(),
-                checkpoint.tool_calls.len().to_string().muted()
-            );
-
-            if !checkpoint.errors.is_empty() {
-                println!(
-                    "\n   {} {}",
-                    Glyphs::frost(),
-                    "Frost damage:".garden_wilting()
-                );
-                for error in checkpoint
-                    .errors
-                    .iter()
-                    .rev()
-                    .take(MAX_JOURNAL_ERRORS_DISPLAY)
-                {
-                    println!(
-                        "      Step {}: {}",
-                        error.step,
-                        error.error.as_str().muted()
-                    );
-                }
-            }
-            println!();
+            render_journal_entry_output(ctx, quiet, output_format, &task_id)?;
         }
 
-        Commands::JournalDelete { task_id } => {
-            Agent::delete_task(&task_id)?;
-            if !quiet {
-                println!(
-                    "{} Journal entry {} has been composted.",
-                    Glyphs::fallen_leaf(),
-                    task_id.muted()
-                );
-            }
+        Commands::JournalDelete {
+            task_id,
+            dry_run,
+            yes,
+            force,
+        } => {
+            let confirmed =
+                yes || force || matches!(exec_mode, ExecutionMode::Yolo | ExecutionMode::Daemon);
+            execute_journal_delete_command(
+                &config,
+                quiet,
+                output_format,
+                &task_id,
+                dry_run,
+                confirmed,
+            )?;
         }
 
         Commands::Status => {
@@ -6007,6 +6577,8 @@ async fn handle_command_inner(
             // to satisfy Rule 3 (never claim Connected without verification).
             let (endpoint_reachable, endpoint_status_detail) = probe_status_endpoint(&config).await;
             let redacted_endpoint = crate::config::redact_endpoint(&config.endpoint);
+            let precedence = inspect_config_precedence(&config);
+            let git_branch = detect_current_git_branch();
 
             // The global --output-format flag covers this command: both JSON
             // variants emit a single machine-readable object here.
@@ -6019,6 +6591,9 @@ async fn handle_command_inner(
                         "endpoint_reachable": endpoint_reachable,
                         "endpoint_status": endpoint_status_detail,
                         "project_path": ctx.project_path,
+                        "git_branch": git_branch,
+                        "active_config_path": precedence.active_path,
+                        "local_shadows_global": precedence.local_shadows_global,
                         "execution_mode": format!("{:?}", exec_mode),
                         "journal": {
                             "total": tasks.len(),
@@ -6071,10 +6646,28 @@ async fn handle_command_inner(
                     );
                     println!("   {}", hosting);
                     println!(
-                        "   {} Garden: {}",
+                        "   {} Garden: {}{}",
                         Glyphs::sprout(),
-                        ctx.project_path.as_str().path_local()
+                        ctx.project_path.as_str().path_local(),
+                        git_branch
+                            .as_deref()
+                            .map(|b| format!(" (branch: {b})"))
+                            .unwrap_or_default()
+                            .muted()
                     );
+                    if let Some(ref active_cfg) = precedence.active_path {
+                        let shadow_suffix = if precedence.local_shadows_global {
+                            " (overrides global ~/.config/selfware/config.toml)"
+                        } else {
+                            ""
+                        };
+                        println!(
+                            "   {} Config: {}{}",
+                            Glyphs::bookmark(),
+                            active_cfg.as_str().path_local(),
+                            shadow_suffix.muted()
+                        );
+                    }
 
                     if completed_with_caveat > 0 {
                         println!(
@@ -6092,6 +6685,12 @@ async fn handle_command_inner(
                             tasks.len().to_string().emphasis(),
                             completed.to_string().garden_healthy(),
                             in_progress.to_string().muted()
+                        );
+                    }
+
+                    if !endpoint_reachable {
+                        println!(
+                            "\n   Next steps: run `selfware llm-doctor` (diagnose endpoint), `selfware --offline` (local FunctionGemma), or `selfware config show`."
                         );
                     }
 
@@ -6116,7 +6715,7 @@ async fn handle_command_inner(
         }
 
         #[cfg(feature = "self-improvement")]
-        Commands::Evolve {
+        Commands::Evolve(EvolveArgs {
             generations,
             population,
             parallel,
@@ -6128,7 +6727,7 @@ async fn handle_command_inner(
             bench_cmd,
             arm_sandbox,
             keep_arms,
-        } => {
+        }) => {
             improve_cmd::handle_evolve_command(
                 &config,
                 ctx,
@@ -6150,13 +6749,13 @@ async fn handle_command_inner(
             .await?;
         }
 
-        Commands::Batch {
+        Commands::Batch(BatchArgs {
             file,
             workers,
             timeout,
             output,
             aggregate,
-        } => {
+        }) => {
             subcommands::handle_batch_command(
                 &config, ctx, quiet, file, workers, timeout, output, aggregate,
             )
@@ -6173,12 +6772,141 @@ async fn handle_command_inner(
 
         Commands::Config { command } => match command {
             ConfigCommands::Show { json } => {
-                config_show(&config, json || is_structured_format(output_format))?;
+                let want_json = json || is_structured_format(output_format);
+                config_show(&config, want_json)?;
+                if !want_json && !quiet {
+                    let precedence = inspect_config_precedence(&config);
+                    println!();
+                    println!(
+                        "  Precedence: CLI flags > SELFWARE_* env vars > ./selfware.toml > ~/.config/selfware/config.toml > defaults"
+                    );
+                    if precedence.local_shadows_global {
+                        println!(
+                            "  Note: Local ./selfware.toml is overriding global {}. Run `selfware config path` for details.",
+                            precedence
+                                .global_path
+                                .as_deref()
+                                .unwrap_or("~/.config/selfware/config.toml")
+                        );
+                    }
+                }
+            }
+            ConfigCommands::Validate { json } => {
+                let want_json = json || is_structured_format(output_format);
+                config.validate()?;
+                let precedence = inspect_config_precedence(&config);
+                let is_non_chat = crate::config::unpack::is_non_chat_model_id(&config.model);
+                if want_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "valid": true,
+                            "active_config_path": precedence.active_path,
+                            "local_shadows_global": precedence.local_shadows_global,
+                            "non_chat_model_warning": is_non_chat,
+                            "model": config.model,
+                            "endpoint": crate::config::redact_endpoint(&config.endpoint),
+                        }))?
+                    );
+                } else if !quiet {
+                    println!(
+                        "Configuration valid ({})",
+                        precedence
+                            .active_path
+                            .as_deref()
+                            .unwrap_or("built-in defaults")
+                    );
+                    if precedence.local_shadows_global {
+                        println!(
+                            "  Note: Local ./selfware.toml overrides global {}.",
+                            precedence
+                                .global_path
+                                .as_deref()
+                                .unwrap_or("~/.config/selfware/config.toml")
+                        );
+                    }
+                    if is_non_chat {
+                        println!(
+                            "  Warning: model '{}' looks like an embedding/reranker model rather than a chat LLM (`selfware boot` to switch).",
+                            config.model
+                        );
+                    }
+                    println!("  Next step: run `selfware llm-doctor` to verify live endpoint connectivity.");
+                }
+            }
+            ConfigCommands::Path { json } => {
+                let want_json = json || is_structured_format(output_format);
+                let precedence = inspect_config_precedence(&config);
+                if want_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "precedence": [
+                                "cli_flags",
+                                "environment_variables",
+                                "local_selfware_toml",
+                                "global_user_config_toml",
+                                "builtin_defaults"
+                            ],
+                            "active_config_path": precedence.active_path,
+                            "local_config_path": precedence.local_path,
+                            "local_exists": precedence.local_exists,
+                            "global_config_path": precedence.global_path,
+                            "global_exists": precedence.global_exists,
+                            "local_shadows_global": precedence.local_shadows_global,
+                        }))?
+                    );
+                } else {
+                    println!("Configuration Precedence (highest to lowest):");
+                    println!("  1. CLI flags            (--model, --config, -m, --offline, ...)");
+                    println!("  2. Environment vars     (SELFWARE_CONFIG, SELFWARE_ENDPOINT, SELFWARE_MODEL, SELFWARE_API_KEY)");
+                    println!(
+                        "  3. Local project file   {} [{}]",
+                        precedence.local_path,
+                        if precedence.local_exists {
+                            "present"
+                        } else {
+                            "absent"
+                        }
+                    );
+                    println!(
+                        "  4. Global user file     {} [{}]",
+                        precedence
+                            .global_path
+                            .as_deref()
+                            .unwrap_or("~/.config/selfware/config.toml"),
+                        if precedence.global_exists {
+                            "present"
+                        } else {
+                            "absent"
+                        }
+                    );
+                    println!("  5. Built-in defaults");
+                    println!(
+                        "\nActive config file: {}",
+                        precedence
+                            .active_path
+                            .as_deref()
+                            .unwrap_or("(none — using defaults / env / CLI flags)")
+                    );
+                    if precedence.local_shadows_global {
+                        println!(
+                            "Shadowing alert: ./selfware.toml is overriding your global config. Pass `--config ~/.config/selfware/config.toml` or move `./selfware.toml` to use your global defaults."
+                        );
+                    }
+                }
             }
             ConfigCommands::SetKey { key } => {
                 let key = match key {
                     Some(k) => k,
                     None => {
+                        if config.yolo.unattended {
+                            anyhow::bail!(
+                                "Cannot prompt for API key in --no-input / --unattended mode. Pass `selfware config set-key <KEY>` or set `SELFWARE_API_KEY`."
+                            );
+                        }
                         eprintln!("Enter API key (input echoed; prefer your OS keyring prompt in the future):");
                         let mut buf = String::new();
                         std::io::stdin().read_line(&mut buf)?;
@@ -6197,6 +6925,11 @@ async fn handle_command_inner(
                     );
                 } else {
                     println!("API key stored in the OS keyring for {}", endpoint);
+                    if !quiet {
+                        println!(
+                            "  Next step: run `selfware llm-doctor` to verify authentication."
+                        );
+                    }
                 }
             }
         },
@@ -6555,7 +7288,7 @@ async fn handle_command_inner(
             .await?;
         }
 
-        Commands::LongTest {
+        Commands::LongTest(LongTestArgs {
             hours,
             timeout,
             max_iters,
@@ -6564,7 +7297,7 @@ async fn handle_command_inner(
             model,
             templates,
             output,
-        } => {
+        }) => {
             bench_cmd::handle_long_test_command(
                 &config,
                 ctx,
@@ -6587,13 +7320,14 @@ async fn handle_command_inner(
 
         Commands::Doctor { .. } => unreachable!("Doctor is handled before global Config::load"),
 
-        Commands::AutoConfig {
+        Commands::AutoConfig(AutoConfigArgs {
             endpoint,
             model,
             api_key,
             toml,
             save,
-        } => {
+            dry_run,
+        }) => {
             use crate::config::auto_config::AutoConfigurator;
             use colored::Colorize;
 
@@ -6673,7 +7407,15 @@ async fn handle_command_inner(
 
             println!("   Found {} model(s)", models.len());
 
-            let model_to_test = model.unwrap_or_else(|| models[0].id.clone());
+            let model_to_test = match model {
+                Some(explicit) => explicit,
+                None => models
+                    .iter()
+                    .find(|m| !crate::config::unpack::is_non_chat_model_id(&m.id))
+                    .unwrap_or(&models[0])
+                    .id
+                    .clone(),
+            };
             println!("   Testing model: {}\n", model_to_test.clone().emphasis());
 
             let results = match configurator.run_tests(&model_to_test).await {
@@ -6729,11 +7471,17 @@ async fn handle_command_inner(
                 }
             );
 
-            if toml || save {
+            if toml || save || dry_run {
                 configurator.print_config_toml(&detected_config);
             }
 
-            if save {
+            if dry_run {
+                println!(
+                    "{} [dry-run] Validated configuration preview complete (no files modified).",
+                    "ℹ".cyan()
+                );
+                println!("  Next step: re-run with `--save` (without `--dry-run`) to write selfware.toml.");
+            } else if save {
                 if !results.chat_works {
                     anyhow::bail!(
                         "Refusing to save configuration to selfware.toml: basic chat completion probe failed"
@@ -6814,20 +7562,38 @@ max_recovery_attempts = 3
                     );
                 }
                 println!("{} Configuration saved to selfware.toml", "✓".green());
+                println!("  Next steps: `selfware status` (verify readiness) or `selfware chat` (start session).");
             }
 
             println!();
         }
 
-        Commands::Unpack { scan, save } => {
+        Commands::Unpack {
+            scan,
+            save,
+            dry_run,
+        } => {
             use crate::config::unpack;
             use colored::Colorize;
 
             println!("{}", render_header(ctx));
 
-            match unpack::unpack_with_options(scan).await {
+            match unpack::unpack_with_options(scan || dry_run).await {
                 Ok(Some(detected_config)) => {
-                    if !scan {
+                    if dry_run {
+                        println!(
+                            "  {} [dry-run] Would configure endpoint `{}` with model `{}` (context: {} tokens; no files written).",
+                            "ℹ".cyan(),
+                            crate::config::redact_endpoint(&detected_config.endpoint),
+                            detected_config.model,
+                            detected_config.context_length
+                        );
+                        println!(
+                            "  {} Next step: run {} to persist this configuration.",
+                            "→".dimmed(),
+                            "selfware unpack --save".bright_white()
+                        );
+                    } else if !scan {
                         if save {
                             match unpack::save_unpack_config(&detected_config) {
                                 Ok(path) => {
@@ -6835,6 +7601,10 @@ max_recovery_attempts = 3
                                         "  {} Saved configuration to {}",
                                         "✓".bright_green(),
                                         path.display().to_string().bright_white()
+                                    );
+                                    println!(
+                                        "  {} Next steps: `selfware status` or `selfware chat`.",
+                                        "→".dimmed()
                                     );
                                 }
                                 Err(e) => {
@@ -6844,9 +7614,10 @@ max_recovery_attempts = 3
                             }
                         } else {
                             println!(
-                                "  {} Run {} to persist this configuration.",
+                                "  {} Run {} to persist this configuration (or {} to preview).",
                                 "→".dimmed(),
-                                "selfware unpack --save".bright_white()
+                                "selfware unpack --save".bright_white(),
+                                "selfware unpack --dry-run".bright_white()
                             );
                         }
                     }
@@ -6865,12 +7636,12 @@ max_recovery_attempts = 3
             println!();
         }
 
-        Commands::Init {
+        Commands::Init(InitArgs {
             template,
             scaffold,
             with_boot_assistant,
             guide,
-        } => {
+        }) => {
             if guide {
                 let active = Some(config.model.as_str());
                 guide_cmd::run_guide_cli(
@@ -8023,6 +8794,336 @@ fn render_run_end_notice_with_mode(
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ConfigPrecedenceInspection {
+    pub active_path: Option<String>,
+    pub local_path: String,
+    pub local_exists: bool,
+    pub global_path: Option<String>,
+    pub global_exists: bool,
+    pub local_shadows_global: bool,
+}
+
+pub(crate) fn detect_current_git_branch() -> Option<String> {
+    let mut dir = std::env::current_dir().ok()?;
+    loop {
+        let dot_git = dir.join(".git");
+        let git_dir = if dot_git.is_dir() {
+            Some(dot_git)
+        } else if dot_git.is_file() {
+            let text = std::fs::read_to_string(&dot_git).ok()?;
+            let rel = text.trim().strip_prefix("gitdir:")?.trim();
+            Some(dir.join(rel))
+        } else {
+            None
+        };
+        if let Some(gd) = git_dir {
+            let head = std::fs::read_to_string(gd.join("HEAD")).ok()?;
+            let trimmed = head.trim();
+            if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
+                return Some(branch.to_string());
+            }
+            if trimmed.len() >= 8 {
+                return Some(trimmed[..8].to_string());
+            }
+            return None;
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
+pub(crate) fn inspect_config_precedence(config: &Config) -> ConfigPrecedenceInspection {
+    let local_buf = std::env::current_dir()
+        .map(|cwd| cwd.join("selfware.toml"))
+        .unwrap_or_else(|_| std::path::PathBuf::from("selfware.toml"));
+    let local_exists = local_buf.is_file();
+    let global_buf = dirs::home_dir().map(|h| h.join(".config/selfware/config.toml"));
+    let global_exists = global_buf.as_ref().is_some_and(|p| p.is_file());
+    let active_buf = config
+        .loaded_config_path()
+        .map(std::path::Path::to_path_buf);
+
+    let active_is_local = match (&active_buf, &local_buf) {
+        (Some(active), local) if local_exists => {
+            let active_canon = std::fs::canonicalize(active).unwrap_or_else(|_| active.clone());
+            let local_canon = std::fs::canonicalize(local).unwrap_or_else(|_| local.clone());
+            active_canon == local_canon
+                || active.file_name() == Some(std::ffi::OsStr::new("selfware.toml"))
+        }
+        _ => false,
+    };
+
+    ConfigPrecedenceInspection {
+        active_path: active_buf.map(|p| p.display().to_string()),
+        local_path: local_buf.display().to_string(),
+        local_exists,
+        global_path: global_buf.map(|p| p.display().to_string()),
+        global_exists,
+        local_shadows_global: local_exists && global_exists && active_is_local,
+    }
+}
+
+fn render_journal_list_output(
+    ctx: &WorkshopContext,
+    quiet: bool,
+    output_format: HeadlessOutputFormat,
+) -> Result<()> {
+    let tasks = Agent::list_tasks()?;
+    if is_structured_format(output_format) {
+        let items: Vec<serde_json::Value> = tasks
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "task_id": t.task_id,
+                    "description": t.task_description,
+                    "step": t.current_step,
+                    "status": format!("{:?}", t.status),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "count": items.len(),
+                "entries": items,
+            }))?
+        );
+        return Ok(());
+    }
+    if !quiet {
+        println!("{}", render_header(ctx));
+    }
+    if tasks.is_empty() {
+        println!(
+            "\n{} {} Your journal is empty. Start a task to create entries.\n",
+            Glyphs::journal(),
+            "Note:".muted()
+        );
+    } else {
+        println!(
+            "\n{} {}\n",
+            Glyphs::journal(),
+            "Your Journal Entries:".workshop_title()
+        );
+        for task in tasks {
+            let status_glyph = journal_task_status_glyph(&task.status);
+            let desc = format!(
+                "{}{}",
+                journal_title(&task.task_description, JOURNAL_DESC_MAX_CHARS),
+                task.edited_suffix()
+            );
+            println!(
+                "   {} {} {}",
+                status_glyph,
+                task.task_id.muted(),
+                desc.craftsman_voice()
+            );
+            println!(
+                "      {} Step {} · {:?}",
+                Glyphs::branch().muted(),
+                task.current_step.to_string().muted(),
+                task.status
+            );
+        }
+        println!();
+    }
+    Ok(())
+}
+
+fn render_journal_entry_output(
+    ctx: &WorkshopContext,
+    quiet: bool,
+    output_format: HeadlessOutputFormat,
+    task_id: &str,
+) -> Result<()> {
+    let checkpoint = Agent::task_status(task_id)?;
+    if is_structured_format(output_format) {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "task_id": checkpoint.task_id,
+                "status": format!("{:?}", checkpoint.status),
+                "step": checkpoint.current_step,
+                "description": checkpoint.task_description,
+                "messages": checkpoint.messages.len(),
+                "tool_calls": checkpoint.tool_calls.len(),
+                "errors": checkpoint.errors.len(),
+            }))?
+        );
+        return Ok(());
+    }
+    if !quiet {
+        println!("{}", render_header(ctx));
+    }
+    println!(
+        "\n{} {}\n",
+        Glyphs::journal(),
+        "Journal Entry".workshop_title()
+    );
+    let weather = journal_task_weather_label(&checkpoint.status);
+    println!(
+        "   {} Entry ID:    {}",
+        Glyphs::key(),
+        checkpoint.task_id.as_str().muted()
+    );
+    println!("   {} Weather:     {}", Glyphs::sprout(), weather);
+    println!(
+        "   {} Step:        {}",
+        Glyphs::branch().muted(),
+        checkpoint.current_step
+    );
+    println!(
+        "   {} Started:     {}",
+        Glyphs::seedling(),
+        checkpoint.created_at.timestamp()
+    );
+    println!(
+        "   {} Last tended: {}",
+        Glyphs::leaf(),
+        checkpoint.updated_at.timestamp()
+    );
+    println!();
+    println!(
+        "   {} {}",
+        Glyphs::journal(),
+        "Reflection:".craftsman_voice()
+    );
+    println!("   {}", checkpoint.task_description.as_str().emphasis());
+    if let Some(edited) = checkpoint.edited_description() {
+        println!(
+            "   {}",
+            format!("(edited mid-run; started as: {})", edited.original).muted()
+        );
+    }
+    println!();
+    if let Some(ref git) = checkpoint.git_checkpoint {
+        println!(
+            "   {} {}",
+            Glyphs::tree(),
+            "Garden State:".craftsman_voice()
+        );
+        println!("      Branch: {}", git.branch.as_str().path_local());
+        println!(
+            "      Commit: {}",
+            take_prefix_chars(&git.commit_hash, COMMIT_HASH_PREFIX_CHARS)
+                .as_str()
+                .muted()
+        );
+        if git.dirty {
+            println!("      {} Uncommitted changes", Glyphs::wilt());
+        }
+        println!();
+    }
+    println!(
+        "   {} Growth rings: {} messages, {} tool calls",
+        Glyphs::harvest(),
+        checkpoint.messages.len().to_string().garden_healthy(),
+        checkpoint.tool_calls.len().to_string().muted()
+    );
+    if !checkpoint.errors.is_empty() {
+        println!(
+            "\n   {} {}",
+            Glyphs::frost(),
+            "Frost damage:".garden_wilting()
+        );
+        for error in checkpoint
+            .errors
+            .iter()
+            .rev()
+            .take(MAX_JOURNAL_ERRORS_DISPLAY)
+        {
+            println!(
+                "      Step {}: {}",
+                error.step,
+                error.error.as_str().muted()
+            );
+        }
+    }
+    println!();
+    Ok(())
+}
+
+fn execute_journal_delete_command(
+    config: &Config,
+    quiet: bool,
+    output_format: HeadlessOutputFormat,
+    task_id: &str,
+    dry_run: bool,
+    confirmed: bool,
+) -> Result<()> {
+    if dry_run {
+        let checkpoint = Agent::task_status(task_id)?;
+        if is_structured_format(output_format) {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "status": "dry_run",
+                    "action": "journal_delete",
+                    "task_id": checkpoint.task_id,
+                    "description": checkpoint.task_description,
+                }))?
+            );
+        } else if !quiet {
+            println!(
+                "[dry-run] Would delete journal entry {} (\"{}\").",
+                checkpoint.task_id,
+                journal_title(&checkpoint.task_description, JOURNAL_DESC_MAX_CHARS)
+            );
+            println!(
+                "  Next step: re-run with `--yes` (without `--dry-run`) to delete permanently."
+            );
+        }
+        return Ok(());
+    }
+
+    if !confirmed {
+        if config.yolo.unattended {
+            anyhow::bail!(
+                "Refusing to delete journal entry '{}' in --no-input / --unattended mode without `--yes` or `--force`. Re-run with `selfware journal delete {} --yes`.",
+                task_id,
+                task_id
+            );
+        }
+        if std::io::IsTerminal::is_terminal(&std::io::stdin())
+            && std::io::IsTerminal::is_terminal(&std::io::stderr())
+        {
+            use std::io::Write;
+            eprint!("Delete journal entry '{}'? [y/N]: ", task_id);
+            std::io::stderr().flush()?;
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                eprintln!("Aborted (journal entry preserved).");
+                return Ok(());
+            }
+        }
+    }
+
+    Agent::delete_task(task_id)?;
+    if is_structured_format(output_format) {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "status": "deleted",
+                "task_id": task_id,
+            }))?
+        );
+    } else if !quiet {
+        println!(
+            "{} Journal entry {} has been composted.",
+            Glyphs::fallen_leaf(),
+            task_id.muted()
+        );
+    }
+    Ok(())
+}
+
 /// The last line `main` prints for an error that reached the process edge,
 /// or `None` when the CLI already reported the run's end (see
 /// [`crate::mark_failure_reported`]). A user interrupt reads
@@ -8036,7 +9137,18 @@ pub fn process_exit_message(e: &anyhow::Error, already_reported: bool) -> Option
     Some(match RunEnd::classify_error(e) {
         RunEnd::Interrupted => format!("Interrupted: {}", redact(&e.to_string())),
         RunEnd::Terminated => format!("Terminated: {}", redact(&e.to_string())),
-        RunEnd::Failed | RunEnd::Completed => format!("Error: {}", redact(&format!("{e:?}"))),
+        RunEnd::Failed | RunEnd::Completed => {
+            let scrubbed = redact(&format!("{e:?}"));
+            if let Some(guidance) = actionable_cli_error_guidance(&scrubbed) {
+                format!(
+                    "Error: {scrubbed}\n  Why: {}\n  Fix: {}",
+                    redact(guidance.why),
+                    redact(guidance.fix)
+                )
+            } else {
+                format!("Error: {scrubbed}")
+            }
+        }
     })
 }
 
@@ -8047,7 +9159,7 @@ pub fn process_exit_message(e: &anyhow::Error, already_reported: bool) -> Option
 async fn run_resources_command(
     command: Option<&args::ResourcesCommand>,
     zombies: bool,
-    json: bool,
+    json_mode: bool,
     all: bool,
 ) -> Result<()> {
     use crate::resources::reaper;
@@ -8056,7 +9168,7 @@ async fn run_resources_command(
     match command {
         None => {
             let listing = reaper::list(registry, &driver, true, all).await;
-            if json {
+            if json_mode {
                 let entries: Vec<&reaper::Entry> = listing
                     .entries
                     .iter()
@@ -8078,13 +9190,14 @@ async fn run_resources_command(
             dry_run,
             include_kept,
             deadline_secs,
-            json,
+            json: reap_json,
         }) => {
+            let want_json = json_mode || *reap_json;
             let policy = crate::resources::TeardownPolicy::with_deadline(
                 std::time::Duration::from_secs(*deadline_secs),
             );
             let report = reaper::reap(registry, &driver, *dry_run, *include_kept, policy).await;
-            if *json {
+            if want_json {
                 let drained = report
                     .drained
                     .as_ref()
@@ -8104,7 +9217,7 @@ async fn run_resources_command(
                 .as_ref()
                 .is_some_and(|d| !d.leaked.is_empty())
             {
-                if *json {
+                if want_json {
                     crate::mark_failure_reported();
                 }
                 anyhow::bail!("some resources could not be confirmed released");
@@ -9732,5 +10845,58 @@ mod rollback_and_probe_tests {
             );
         })
         .await;
+    }
+
+    #[test]
+    fn audit18_raw_args_and_garden_banner_suppress_on_schemas_json_and_format_json() {
+        use clap::Parser;
+
+        assert!(super::raw_args_request_json([
+            "selfware",
+            "-C",
+            ".",
+            "tools",
+            "--schemas-json"
+        ]));
+        assert!(super::raw_args_request_json([
+            "selfware",
+            "-C",
+            ".",
+            "boot",
+            "--schemas-json"
+        ]));
+        assert!(super::raw_args_request_json([
+            "selfware", "-C", ".", "test", "--format", "json"
+        ]));
+        assert!(super::raw_args_request_json([
+            "selfware",
+            "-C",
+            ".",
+            "graph",
+            "--format=json"
+        ]));
+        assert!(!super::raw_args_request_json([
+            "selfware", "-C", ".", "test", "--format", "text"
+        ]));
+
+        for argv in [
+            vec!["selfware", "-C", ".", "tools", "--schemas-json"],
+            vec!["selfware", "-C", ".", "boot", "--schemas-json"],
+            vec!["selfware", "-C", ".", "test", "--format", "json"],
+            vec!["selfware", "-C", ".", "graph", "--format", "json"],
+            vec!["selfware", "-C", ".", "mobile", "fleet", "--json"],
+            vec!["selfware", "-C", ".", "resources", "reap", "--json"],
+            vec!["selfware", "-C", ".", "review", "--json"],
+        ] {
+            let cli = super::Cli::try_parse_from(&argv).expect("parse cli");
+            assert!(
+                !super::should_print_garden_banner_for_cli(&cli, false),
+                "garden banner must be suppressed for {argv:?}"
+            );
+        }
+
+        let text_cli = super::Cli::try_parse_from(["selfware", "-C", ".", "review"]).unwrap();
+        assert!(super::should_print_garden_banner_for_cli(&text_cli, false));
+        assert!(!super::should_print_garden_banner_for_cli(&text_cli, true));
     }
 }

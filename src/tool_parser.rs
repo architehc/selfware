@@ -1396,12 +1396,23 @@ pub fn parse_tool_calls(content: &str) -> ParseResult {
                             .iter()
                             .any(|r| r.start >= prev_span.end && r.end <= candidate.span.start)
                     });
+                let whitespace_or_wrappers_only_between =
+                    last_accepted.as_ref().is_some_and(|(_, prev_span, _, _)| {
+                        content
+                            .get(prev_span.end..candidate.span.start)
+                            .is_some_and(|between| {
+                                between.trim().is_empty() || strip_wrappers(between).is_empty()
+                            })
+                    });
                 // An identical call restated immediately back-to-back in another
                 // syntax family (or stuttered immediately back-to-back by
-                // FunctionGemma) with no intervening call runs once while still
-                // claiming its text span. Non-adjacent repeats after an
-                // intervening call (e.g. read -> write/edit -> read) always run.
+                // FunctionGemma) with only whitespace (or stray outer container
+                // wrapper tokens) between the two spans runs once while still
+                // claiming its text span. Intervening prose or an intervening
+                // call (e.g. read -> write/edit -> read) breaks adjacency so
+                // both calls run.
                 let adjacent_duplicate = !has_intervening_unparsed
+                    && whitespace_or_wrappers_only_between
                     && last_accepted.as_ref().is_some_and(
                         |(prev_family, _, prev_name, prev_args)| {
                             (*prev_family != candidate.family
@@ -3686,6 +3697,74 @@ mod cohort_dialect_tests {
         assert_eq!(res_adj.tool_calls.len(), 1, "{res_adj:?}");
         assert_eq!(res_adj.tool_calls[0].tool_name, "file_read");
         assert_eq!(res_adj.tool_calls[0].arguments["path"], "a.txt");
+    }
+
+    #[test]
+    fn parser_dedup_requires_whitespace_only_adjacency_and_preserves_intervening_prose_calls() {
+        // 1. Whitespace-only FunctionGemma stutter collapses to 1 call.
+        let ws_stutter = concat!(
+            "<start_function_call>call:shell_exec{command:<escape>cargo test<escape>}<end_function_call>\n  \t\n",
+            "<start_function_call>call:shell_exec{command:<escape>cargo test<escape>}<end_function_call>"
+        );
+        let res_ws = parse_tool_calls(ws_stutter);
+        assert!(res_ws.rejections.is_empty(), "{res_ws:?}");
+        assert_eq!(res_ws.tool_calls.len(), 1, "{res_ws:?}");
+
+        // 2. Intervening prose between identical FunctionGemma calls preserves BOTH calls.
+        let prose_fg = concat!(
+            "<start_function_call>call:shell_exec{command:<escape>cargo test<escape>}<end_function_call>",
+            " Now let me rerun after explaining: ",
+            "<start_function_call>call:shell_exec{command:<escape>cargo test<escape>}<end_function_call>"
+        );
+        let res_prose_fg = parse_tool_calls(prose_fg);
+        assert!(res_prose_fg.rejections.is_empty(), "{res_prose_fg:?}");
+        assert_eq!(
+            res_prose_fg.tool_calls.len(),
+            2,
+            "intervening prose must prevent duplicate collapse: {res_prose_fg:?}"
+        );
+        assert!(
+            res_prose_fg
+                .text_content
+                .contains("Now let me rerun after explaining:"),
+            "{res_prose_fg:?}"
+        );
+
+        // 3. Intervening prose between cross-family calls also preserves BOTH calls,
+        //    whereas whitespace-only cross-family restatement still collapses to 1.
+        let prose_cross = concat!(
+            "<tool><name>shell_exec</name><arguments>{\"command\":\"pwd\"}</arguments></tool>\n",
+            "Checking working directory a second time:\n",
+            "<tool_call><function=shell_exec><parameter=command>pwd</parameter></function></tool_call>"
+        );
+        let res_prose_cross = parse_tool_calls(prose_cross);
+        assert!(res_prose_cross.rejections.is_empty(), "{res_prose_cross:?}");
+        assert_eq!(
+            res_prose_cross.tool_calls.len(),
+            2,
+            "intervening prose across syntax families must preserve both calls: {res_prose_cross:?}"
+        );
+
+        // 4. Stray container wrapper plus prose still preserves BOTH calls, while
+        //    whitespace-only cross-family restatement collapses to 1.
+        let wrapper_plus_prose = concat!(
+            "<tool><name>shell_exec</name><arguments>{\"command\":\"pwd\"}</arguments></tool>\n</tool_call>\n",
+            "Re-running after explanation:\n",
+            "<tool_call><function=shell_exec><parameter=command>pwd</parameter></function></tool_call>"
+        );
+        let res_wrapper_prose = parse_tool_calls(wrapper_plus_prose);
+        assert_eq!(
+            res_wrapper_prose.tool_calls.len(),
+            2,
+            "{res_wrapper_prose:?}"
+        );
+
+        let ws_cross = concat!(
+            "<tool><name>shell_exec</name><arguments>{\"command\":\"pwd\"}</arguments></tool>\n  \n",
+            "<tool_call><function=shell_exec><parameter=command>pwd</parameter></function></tool_call>"
+        );
+        let res_ws_cross = parse_tool_calls(ws_cross);
+        assert_eq!(res_ws_cross.tool_calls.len(), 1, "{res_ws_cross:?}");
     }
 
     #[test]

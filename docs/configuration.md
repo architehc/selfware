@@ -36,10 +36,12 @@ built-in defaults  <  model-defaults profile  <  TOML file  <  env var  <  CLI f
 | 4. Env var | `SELFWARE_TEMPERATURE=0.2` | Per-process |
 | 5. CLI flag | `selfware --max-turns 20` | Per-invocation; only some settings have flags |
 
-There are no `--endpoint` / `--model` / `--temperature` CLI flags — use the
-`SELFWARE_ENDPOINT` / `SELFWARE_MODEL` / `SELFWARE_TEMPERATURE` environment
-variables for per-invocation overrides. The CLI flags that do adjust
-configuration are `--mode` / `-y` / `--daemon` (execution mode),
+`--model <MODEL>` is a supported CLI flag (overriding `model` per invocation,
+alongside `SELFWARE_MODEL`), whereas `endpoint` and `temperature` do not have
+`--endpoint` / `--temperature` CLI flags — configure those in TOML or use the
+`SELFWARE_ENDPOINT` / `SELFWARE_TEMPERATURE` environment variables for
+per-invocation overrides. The CLI flags that adjust configuration are
+`--model <MODEL>`, `--mode` / `-y` / `--daemon` (execution mode),
 `--profile <name>` (built-in profiles `architect`, `swarm-8`, `batch-16`,
 `batch-32`, `visual`, `quick` — overrides `max_tokens`, `temperature`,
 iteration and timeout limits), `--max-turns`, `--max-budget-tokens`,
@@ -102,6 +104,8 @@ over the fallback.
 
 ```toml
 # API endpoint URL (must start with http:// or https://)
+# Default (`Config::default()`): "https://llm.selfware.design/v1"
+# Pass `--offline` or `SELFWARE_OFFLINE=1` to block all non-loopback endpoints.
 endpoint = "http://localhost:8000/v1"
 
 # Model identifier sent to the API
@@ -132,8 +136,10 @@ The API key is resolved in this priority order:
 # Set via environment (recommended for CI/scripts)
 export SELFWARE_API_KEY="sk-..."
 
-# Selfware reads from the system keyring automatically if a key is already stored there.
-# This repo does not expose a dedicated CLI command for writing to the keyring.
+# Write to the OS keyring for the active endpoint (reads from stdin if <KEY> is omitted)
+selfware config set-key
+
+# Selfware reads from the system keyring automatically once stored via `selfware config set-key`.
 ```
 
 ### Extra Body Fields
@@ -161,8 +167,8 @@ composed context may occupy in `auto` mode. Default `0.70`, range `0.1..=1.0`.
 ```toml
 [agent]
 # Maximum tool-call iterations per task
-# Default: 100
-max_iterations = 100
+# Default: 400
+max_iterations = 400
 
 # Timeout per agent step in seconds
 # Default: 300
@@ -682,7 +688,7 @@ max_tokens = 65536
 temperature = 1.0
 
 [agent]
-max_iterations = 100
+max_iterations = 400
 step_timeout_secs = 300
 token_budget = 500000
 streaming = true

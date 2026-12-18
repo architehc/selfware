@@ -77,6 +77,8 @@ pub enum AgentEvent {
     PermissionRequested {
         prompt: crate::safety::confirm_view::PermissionPrompt,
     },
+    /// Active permission modal dismissed (e.g., settled via Device Mesh or timed out)
+    PermissionDismissed,
     /// Mode change requested (e.g., user selected "Yolo" from permission prompt)
     ModeChangeRequested {
         mode: crate::config::ExecutionMode,
@@ -195,6 +197,7 @@ impl EventEmitter for TuiEmitter {
                 TuiEvent::InputQueued { message, position }
             }
             AgentEvent::PermissionRequested { prompt } => TuiEvent::PermissionRequested { prompt },
+            AgentEvent::PermissionDismissed => TuiEvent::PermissionDismissed,
             AgentEvent::ModeChangeRequested { mode } => TuiEvent::ModeChangeRequested { mode },
         };
         let _ = self.tx.send(tui_event);

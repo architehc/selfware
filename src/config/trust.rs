@@ -24,6 +24,61 @@ fn canonical(path: &Path) -> PathBuf {
 /// Maximum size of a trusted config or `trusted_repos` file (1 MiB).
 const MAX_TRUST_FILE_BYTES: u64 = 1024 * 1024;
 
+/// Returns `Ok(true)` if any ancestor directory component of `path` is a user
+/// symlink (exempting macOS root firmlinks `/var`, `/tmp`, `/etc`, `/home`), or
+/// if `disallow_parent_dir` is set and `path` contains `..`.
+pub(crate) fn has_user_symlink_ancestor(
+    path: &Path,
+    disallow_parent_dir: bool,
+) -> std::io::Result<bool> {
+    if disallow_parent_dir
+        && path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Ok(true);
+    }
+    let anchored = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let Some(abs_parent) = anchored.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(false);
+    };
+    let mut cur = PathBuf::new();
+    for comp in abs_parent.components() {
+        match comp {
+            std::path::Component::Prefix(p) => cur.push(p.as_os_str()),
+            std::path::Component::RootDir => cur.push(comp.as_os_str()),
+            std::path::Component::CurDir => continue,
+            std::path::Component::ParentDir => {
+                if disallow_parent_dir {
+                    return Ok(true);
+                }
+                cur.pop();
+                continue;
+            }
+            std::path::Component::Normal(seg) => cur.push(seg),
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let cur_str = cur.to_string_lossy();
+                    let is_macos_root_firmlink = cfg!(target_os = "macos")
+                        && matches!(cur_str.as_ref(), "/var" | "/tmp" | "/etc" | "/home");
+                    if !is_macos_root_firmlink {
+                        return Ok(true);
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(false)
+}
+
 /// Read a regular, non-symlink file capped at `MAX_TRUST_FILE_BYTES`.
 fn read_regular_capped(path: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
@@ -115,8 +170,17 @@ pub(crate) fn inspect_config_trust_in(trust_file: &Path, config_path: &Path) -> 
     if !cfg_meta.is_file() {
         return TrustState::MissingConfig;
     }
+    match has_user_symlink_ancestor(config_path, false) {
+        Ok(true) => return TrustState::SymlinkBlocked,
+        Ok(false) => {}
+        Err(_) => return TrustState::MissingConfig,
+    }
 
-    if let Some(parent) = trust_file.parent() {
+    match has_user_symlink_ancestor(trust_file, true) {
+        Ok(true) | Err(_) => return TrustState::TrustFileInvalid,
+        Ok(false) => {}
+    }
+    if let Some(parent) = trust_file.parent().filter(|p| !p.as_os_str().is_empty()) {
         match std::fs::symlink_metadata(parent) {
             Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
                 return TrustState::TrustFileInvalid;
@@ -147,10 +211,18 @@ pub(crate) fn inspect_config_trust_in(trust_file: &Path, config_path: &Path) -> 
         return TrustState::TrustFileInvalid;
     };
 
-    let target = canonical(config_path);
-    let Some(digest) = content_digest(&target) else {
+    let Some(digest) = content_digest(config_path) else {
+        if std::fs::symlink_metadata(config_path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return TrustState::SymlinkBlocked;
+        }
         return TrustState::TrustFileInvalid;
     };
+    let target = canonical(config_path);
+    if !std::fs::symlink_metadata(config_path)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+    {
+        return TrustState::SymlinkBlocked;
+    }
 
     let mut saw_path_match = false;
     for line in content.lines() {
@@ -196,21 +268,38 @@ pub fn is_config_trusted(config_path: &Path) -> bool {
 /// bare-path lines written by older builds therefore stop matching; the
 /// credential-origin gate's refusal names the exact file to trust, so
 /// re-trusting is one command.
-fn is_config_trusted_in(trust_file: &Path, config_path: &Path) -> bool {
+pub(crate) fn is_config_trusted_in(trust_file: &Path, config_path: &Path) -> bool {
+    let Ok(cfg_meta) = std::fs::symlink_metadata(config_path) else {
+        return false;
+    };
+    if cfg_meta.file_type().is_symlink() || !cfg_meta.file_type().is_file() {
+        return false;
+    }
+    if !matches!(has_user_symlink_ancestor(trust_file, true), Ok(false)) {
+        return false;
+    }
+    if !matches!(has_user_symlink_ancestor(config_path, false), Ok(false)) {
+        return false;
+    }
     let Some(bytes) = read_regular_capped(trust_file) else {
         return false;
     };
     let Ok(content) = String::from_utf8(bytes) else {
         return false;
     };
+    let Some(digest) = content_digest(config_path) else {
+        return false;
+    };
     let target = canonical(config_path);
+    if !std::fs::symlink_metadata(config_path)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+    {
+        return false;
+    }
     // A directory is never a trusted config, even when listed verbatim.
     if target.is_dir() {
         return false;
     }
-    let Some(digest) = content_digest(&target) else {
-        return false;
-    };
     content.lines().any(|line| {
         let line = line.trim();
         if line.is_empty() {
@@ -272,7 +361,19 @@ pub(crate) fn add_trusted_config_to(trust_file: &Path, config_path: &Path) -> Re
         Err(_) => {}
     }
 
-    if let Some(parent) = trust_file.parent() {
+    if has_user_symlink_ancestor(config_path, false)? {
+        anyhow::bail!(
+            "refusing to trust '{}' under a symlinked ancestor directory",
+            config_path.display()
+        );
+    }
+    if has_user_symlink_ancestor(trust_file, true)? {
+        anyhow::bail!(
+            "refusing to write under symlinked or traversal trust ancestor '{}'",
+            trust_file.display()
+        );
+    }
+    if let Some(parent) = trust_file.parent().filter(|p| !p.as_os_str().is_empty()) {
         if let Ok(meta) = std::fs::symlink_metadata(parent) {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 anyhow::bail!(
@@ -311,7 +412,21 @@ pub(crate) fn add_trusted_config_to(trust_file: &Path, config_path: &Path) -> Re
         }
     };
 
+    let digest = content_digest(config_path).ok_or_else(|| {
+        anyhow::anyhow!(
+            "cannot read '{}' to record what was trusted",
+            config_path.display()
+        )
+    })?;
     let target = canonical(config_path);
+    if !std::fs::symlink_metadata(config_path)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+    {
+        anyhow::bail!(
+            "refusing to trust symlink '{}': trust targets a regular config file",
+            config_path.display()
+        );
+    }
     let target_str = target.to_string_lossy();
     // `trusted_repos` is a newline-delimited list of absolute canonical paths.
     // A path containing `\n` or `\r` (for example inside a directory named
@@ -327,14 +442,14 @@ pub(crate) fn add_trusted_config_to(trust_file: &Path, config_path: &Path) -> Re
     if is_config_trusted_in(trust_file, config_path) {
         return Ok(());
     }
-    let digest = content_digest(&target).ok_or_else(|| {
-        anyhow::anyhow!(
-            "cannot read '{}' to record what was trusted",
-            target.display()
-        )
-    })?;
-    if let Some(parent) = trust_file.parent() {
+    if let Some(parent) = trust_file.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
+        if has_user_symlink_ancestor(trust_file, true)? {
+            anyhow::bail!(
+                "refusing to write under symlinked trust ancestor '{}'",
+                parent.display()
+            );
+        }
         let parent_meta = std::fs::symlink_metadata(parent)?;
         if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
             anyhow::bail!(
@@ -404,7 +519,13 @@ pub(crate) fn remove_trusted_config_from(trust_file: &Path, config_path: &Path) 
         }
     }
 
-    if let Some(parent) = trust_file.parent() {
+    if has_user_symlink_ancestor(trust_file, true)? {
+        anyhow::bail!(
+            "refusing to read/write under symlinked or traversal trust ancestor '{}'",
+            trust_file.display()
+        );
+    }
+    if let Some(parent) = trust_file.parent().filter(|p| !p.as_os_str().is_empty()) {
         match std::fs::symlink_metadata(parent) {
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
                 anyhow::bail!(
@@ -477,3 +598,53 @@ pub(crate) fn remove_trusted_config_from(trust_file: &Path, config_path: &Path) 
 #[cfg(test)]
 #[path = "../../tests/unit/config/trust/trust_test.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod audit17_symlink_tests {
+    use super::*;
+
+    #[test]
+    fn leaf_symlink_to_trusted_config_is_never_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let trusted_repo = dir.path().join("trusted_repo");
+        let untrusted_repo = dir.path().join("untrusted_repo");
+        std::fs::create_dir_all(&trusted_repo).unwrap();
+        std::fs::create_dir_all(&untrusted_repo).unwrap();
+
+        let real_cfg = trusted_repo.join("selfware.toml");
+        std::fs::write(&real_cfg, "endpoint = \"https://trusted.example/v1\"\n").unwrap();
+        let trust_file = dir.path().join("trusted_repos");
+        add_trusted_config_to(&trust_file, &real_cfg).unwrap();
+        assert!(is_config_trusted_in(&trust_file, &real_cfg));
+
+        let symlink_cfg = untrusted_repo.join("selfware.toml");
+        std::os::unix::fs::symlink(&real_cfg, &symlink_cfg).unwrap();
+
+        assert!(
+            !is_config_trusted_in(&trust_file, &symlink_cfg),
+            "leaf symlink pointing to a trusted selfware.toml must never inherit trust"
+        );
+        assert_eq!(
+            inspect_config_trust_in(&trust_file, &symlink_cfg),
+            TrustState::SymlinkBlocked
+        );
+        assert!(
+            add_trusted_config_to(&trust_file, &symlink_cfg).is_err(),
+            "add_trusted_config_to must refuse leaf symlink"
+        );
+    }
+
+    #[test]
+    fn has_user_symlink_ancestor_anchors_relative_paths_and_rejects_symlink_ancestors() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let sym_dir = dir.path().join("sym");
+        std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+
+        assert!(has_user_symlink_ancestor(&sym_dir.join("selfware.toml"), false).unwrap());
+        assert!(has_user_symlink_ancestor(Path::new("../selfware.toml"), true).unwrap());
+        // Bare relative filename resolves against `current_dir()` without short-circuiting on empty `.parent()`
+        assert!(!has_user_symlink_ancestor(Path::new("selfware.toml"), false).unwrap());
+    }
+}

@@ -63,6 +63,13 @@ pub enum GrammarMaskError {
         /// 1-based decode step index.
         step: usize,
     },
+    /// Model backend does not implement logit-level constrained decoding when a grammar mask was required.
+    UnsupportedModel {
+        /// Model identifier of the engine that lacked grammar-mask support.
+        model_id: String,
+        /// GGUF architecture family of the engine.
+        architecture: String,
+    },
 }
 
 impl fmt::Display for GrammarMaskError {
@@ -84,6 +91,15 @@ impl fmt::Display for GrammarMaskError {
                 write!(
                     f,
                     "grammar mask produced an empty allowed finite token set at step {step}"
+                )
+            }
+            Self::UnsupportedModel {
+                model_id,
+                architecture,
+            } => {
+                write!(
+                    f,
+                    "model `{model_id}` (architecture `{architecture}`) does not support logit-level grammar masking"
                 )
             }
         }

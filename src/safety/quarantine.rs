@@ -160,9 +160,13 @@ pub fn git_version(git: &Path, env: &[(OsString, OsString)]) -> Option<(u32, u32
         .envs(env.iter().map(|(k, v)| (k, v)))
         .arg("--version")
         .stdin(std::process::Stdio::null());
-    let out = crate::tools::process_guard::std_output_retry_etxtbsy(&mut cmd)
-        .ok()
-        .filter(|o| o.status.success())?;
+    let out = crate::tools::process_guard::std_output_bounded_in_process_group(
+        &mut cmd,
+        std::time::Duration::from_secs(5),
+        64 * 1024,
+    )
+    .ok()
+    .filter(|o| o.status.success())?;
     parse_git_version(&String::from_utf8_lossy(&out.stdout))
 }
 

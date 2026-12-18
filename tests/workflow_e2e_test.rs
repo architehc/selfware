@@ -318,12 +318,52 @@ fn cli_workflow_run_dry_run_all_12_and_input_or_workflow_flag_errors() {
         cmd.assert().success();
     }
 
-    // 4 YAML dry-runs
+    // 4 YAML dry-runs (with explicit required verification / smoke-test commands)
     for (file, inputs) in [
         ("product_discovery.yml", vec!["idea=workflow engine"]),
         (
             "product_delivery.yml",
+            vec![
+                "idea=workflow engine",
+                "discovery_brief=wedge",
+                "verification_command=echo verify-ok",
+            ],
+        ),
+        (
+            "product_release.yml",
+            vec![
+                "idea=workflow engine",
+                "discovery_brief=wedge",
+                "architecture_plan=arch",
+                "implementation_sprint=impl",
+                "review_gate=gate",
+                "smoke_test_command=echo smoke-ok",
+            ],
+        ),
+        (
+            "product_build.yml",
+            vec![
+                "idea=workflow engine",
+                "verification_command=echo verify-ok",
+                "smoke_test_command=echo smoke-ok",
+            ],
+        ),
+    ] {
+        let mut cmd = cli_cmd(&cfg, dir.path(), "http://127.0.0.1:1/v1");
+        cmd.args(["workflow", "run", "--dry-run"])
+            .arg(workflow_file(file));
+        for kv in inputs {
+            cmd.args(["-i", kv]);
+        }
+        cmd.assert().success();
+    }
+
+    // Missing required verification_command / smoke_test_command fails closed (no vacuous `git --version` default)
+    for (file, inputs, missing_name) in [
+        (
+            "product_delivery.yml",
             vec!["idea=workflow engine", "discovery_brief=wedge"],
+            "verification_command",
         ),
         (
             "product_release.yml",
@@ -334,8 +374,18 @@ fn cli_workflow_run_dry_run_all_12_and_input_or_workflow_flag_errors() {
                 "implementation_sprint=impl",
                 "review_gate=gate",
             ],
+            "smoke_test_command",
         ),
-        ("product_build.yml", vec!["idea=workflow engine"]),
+        (
+            "product_build.yml",
+            vec!["idea=workflow engine"],
+            "verification_command",
+        ),
+        (
+            "product_build.yml",
+            vec!["idea=workflow engine", "verification_command=echo ok"],
+            "smoke_test_command",
+        ),
     ] {
         let mut cmd = cli_cmd(&cfg, dir.path(), "http://127.0.0.1:1/v1");
         cmd.args(["workflow", "run", "--dry-run"])
@@ -343,7 +393,9 @@ fn cli_workflow_run_dry_run_all_12_and_input_or_workflow_flag_errors() {
         for kv in inputs {
             cmd.args(["-i", kv]);
         }
-        cmd.assert().success();
+        cmd.assert()
+            .failure()
+            .stderr(predicate::str::contains(missing_name));
     }
 
     // Malformed `-i no_equals` fails non-zero
@@ -837,7 +889,7 @@ async fn e2e_all_4_yaml_workflows_and_unrelated_yaml_resilience() {
         .assert()
         .success();
 
-    // 2. product_delivery.yml (no verification_command, with `echo ok`, and failing `false`)
+    // 2. product_delivery.yml (missing verification_command rejected, passing `echo ok` succeeds, failing `false` fails)
     cli_cmd(&cfg, dir.path(), &endpoint_v1)
         .args([
             "workflow",
@@ -849,7 +901,8 @@ async fn e2e_all_4_yaml_workflows_and_unrelated_yaml_resilience() {
         ])
         .arg(flows_dir.join("product_delivery.yml"))
         .assert()
-        .success();
+        .failure()
+        .stderr(predicate::str::contains("verification_command"));
 
     cli_cmd(&cfg, dir.path(), &endpoint_v1)
         .args([
@@ -881,7 +934,7 @@ async fn e2e_all_4_yaml_workflows_and_unrelated_yaml_resilience() {
         .assert()
         .failure();
 
-    // 3. product_release.yml
+    // 3. product_release.yml (missing smoke_test_command rejected, passing `echo smoke-ok` succeeds)
     cli_cmd(&cfg, dir.path(), &endpoint_v1)
         .args([
             "workflow",
@@ -899,11 +952,49 @@ async fn e2e_all_4_yaml_workflows_and_unrelated_yaml_resilience() {
         ])
         .arg(flows_dir.join("product_release.yml"))
         .assert()
+        .failure()
+        .stderr(predicate::str::contains("smoke_test_command"));
+
+    cli_cmd(&cfg, dir.path(), &endpoint_v1)
+        .args([
+            "workflow",
+            "run",
+            "-i",
+            "idea=local runner",
+            "-i",
+            "discovery_brief=wedge",
+            "-i",
+            "architecture_plan=arch",
+            "-i",
+            "implementation_sprint=impl",
+            "-i",
+            "review_gate=gate",
+            "-i",
+            "smoke_test_command=echo smoke-ok",
+        ])
+        .arg(flows_dir.join("product_release.yml"))
+        .assert()
         .success();
 
     // 4. product_build.yml (3-level sub_workflow orchestration with unrelated docker-compose.yml in dir)
     cli_cmd(&cfg, dir.path(), &endpoint_v1)
         .args(["workflow", "run", "-i", "idea=end to end build"])
+        .arg(flows_dir.join("product_build.yml"))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("verification_command"));
+
+    cli_cmd(&cfg, dir.path(), &endpoint_v1)
+        .args([
+            "workflow",
+            "run",
+            "-i",
+            "idea=end to end build",
+            "-i",
+            "verification_command=echo verify-ok",
+            "-i",
+            "smoke_test_command=echo smoke-ok",
+        ])
         .arg(flows_dir.join("product_build.yml"))
         .assert()
         .success()
@@ -976,7 +1067,7 @@ workflows:
     let cfg = write_mock_toml(dir.path(), &endpoint_v1);
 
     cli_cmd(&cfg, dir.path(), &endpoint_v1)
-        .args(["workflow", "run"])
+        .args(["-m", "auto-edit", "workflow", "run"])
         .arg(&swl_path)
         .assert()
         .success()
@@ -1716,7 +1807,7 @@ workflows:
     let cfg = write_native_fc_mock_toml(dir.path(), &endpoint_v1);
 
     cli_cmd(&cfg, dir.path(), &endpoint_v1)
-        .args(["workflow", "run"])
+        .args(["--yolo", "workflow", "run"])
         .arg(&swl_path)
         .assert()
         .success()
@@ -2045,7 +2136,7 @@ workflows:
     let cfg = write_native_fc_mock_toml(dir.path(), &endpoint_v1);
 
     cli_cmd(&cfg, dir.path(), &endpoint_v1)
-        .args(["workflow", "run"])
+        .args(["-m", "auto-edit", "workflow", "run"])
         .arg(&swl_path)
         .assert()
         .success()

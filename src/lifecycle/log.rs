@@ -7,8 +7,11 @@
 //! records). `from` is `null` when an entity (or a new segment of
 //! a task) is first recorded.
 //!
-//! Writing is best-effort and never fails the run: an I/O error is logged
-//! once as a warning and the transition proceeds. Each record is written with
+//! Required lifecycle transitions propagate [`EventLog::try_append`] I/O errors
+//! (via [`super::Tracked::try_record_created`] and [`super::ApplyError::Log`]) so a
+//! failed durability write on an enabled log never reports clean completion;
+//! infallible drop/cleanup paths use [`EventLog::append`], which logs the error and
+//! latches [`EventLog::is_persistence_degraded`]. Each record is written with
 //! a single `write` on an `O_APPEND` handle so concurrent selfware processes
 //! do not interleave lines; only terminal records are `fsync`ed
 //! ("fsync-light"). The file rotates once to `events.jsonl.1` past
