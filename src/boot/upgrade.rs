@@ -2930,6 +2930,7 @@ mod offline_upgrade_tests {
         // 1. Empty / whitespace / malformed / zero-RAM/CPU `simulate_hardware_json` fails closed
         //    with `invalid_simulated_hardware_json` BEFORE any live OS hardware probing.
         let tmp = tempfile::tempdir().unwrap();
+        let _probe_lock = crate::engine::hardware_probe::lock_hardware_probe_count_for_test();
         let probes_before = crate::engine::hardware_probe::live_hardware_probe_count();
         for bad_hw in [
             "",
