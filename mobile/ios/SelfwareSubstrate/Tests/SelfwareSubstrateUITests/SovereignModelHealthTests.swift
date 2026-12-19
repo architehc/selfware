@@ -45,13 +45,26 @@ final class SovereignModelHealthTests: XCTestCase {
         let baseAxes = SovereignModelDoctorReport.functionGemma270mV5_1.normalizedAxes
         let cleanLoop = SovereignModelDoctorReport.functionGemma270mV5_1.loopTelemetry
 
-        // Baseline 10/10 PASS earns verifiedFullAuto
+        // AGENTS.md Rule-2 & Rule-3 Note (P2 #2 / B-P1-8):
+        // Unprobed / simulated descriptors (`hasLiveProbeReceipt == false` or `isSimulatedDescriptor == true`
+        // or `isModelInstalled == false`) MUST withhold green `.verifiedFullAuto` and hold in `.sandboxedDraftOnly`.
+        // `.verifiedFullAuto` is earned strictly when 10/10 axes PASS AND `hasLiveProbeReceipt && !isSimulatedDescriptor && isModelInstalled`.
         XCTAssertEqual(
             SovereignModelTrustBadge.derive(axisResults: baseAxes, loopTelemetry: cleanLoop),
+            .sandboxedDraftOnly
+        )
+        XCTAssertEqual(
+            SovereignModelTrustBadge.derive(
+                axisResults: baseAxes,
+                loopTelemetry: cleanLoop,
+                hasLiveProbeReceipt: true,
+                isSimulatedDescriptor: false,
+                isModelInstalled: true
+            ),
             .verifiedFullAuto
         )
 
-        // Mutating ANY 1 of the 10 axes to ANY non-passing status MUST forbid green Verified
+        // Mutating ANY 1 of the 10 axes to ANY non-passing status MUST forbid green Verified even with live receipt
         let nonPassing: [ModelDoctorAxisStatus] = [.failed, .unchecked, .degraded, .sandboxed, .clamped]
         for axis in ModelDoctorAxis.allCases {
             for badStatus in nonPassing {
@@ -66,7 +79,13 @@ final class SovereignModelHealthTests: XCTestCase {
                     }
                     return item
                 }
-                let derived = SovereignModelTrustBadge.derive(axisResults: mutated, loopTelemetry: cleanLoop)
+                let derived = SovereignModelTrustBadge.derive(
+                    axisResults: mutated,
+                    loopTelemetry: cleanLoop,
+                    hasLiveProbeReceipt: true,
+                    isSimulatedDescriptor: false,
+                    isModelInstalled: true
+                )
                 XCTAssertNotEqual(
                     derived,
                     .verifiedFullAuto,
@@ -132,8 +151,14 @@ final class SovereignModelHealthTests: XCTestCase {
     func testBuiltInFiveGroundedProfilesDeriveExpectedHonestBadgesAndMetrics() {
         XCTAssertEqual(SovereignModelDoctorReport.builtInProfiles.count, 5)
 
+        // AGENTS.md Rule-2 Note (P2 #2 / B-P1-8):
+        // Built-in static fixture profiles (`hasLiveProbeReceipt == false, isSimulatedDescriptor == true`)
+        // MUST NEVER render `.verifiedFullAuto` until backed by a live installed-model probe receipt!
         let fg = SovereignModelDoctorReport.functionGemma270mV5_1
-        XCTAssertEqual(fg.derivedBadge, .verifiedFullAuto)
+        XCTAssertFalse(fg.hasLiveProbeReceipt)
+        XCTAssertTrue(fg.isSimulatedDescriptor)
+        XCTAssertEqual(fg.derivedBadge, .sandboxedDraftOnly)
+        XCTAssertEqual(fg.headerBadgeShortLabel, "UNPROBED FIXTURE")
         XCTAssertEqual(fg.passedAxisCount, 10)
         XCTAssertEqual(fg.failedAxisCount, 0)
         XCTAssertEqual(fg.uncheckedAxisCount, 0)
@@ -253,11 +278,12 @@ final class SovereignModelHealthTests: XCTestCase {
         XCTAssertEqual(lfm3Doctor.doctorRunCount, lfm3Q.doctorRunCount + 1)
         XCTAssertLessThanOrEqual(lfm3Doctor.lastDoctorDurationSeconds ?? 99.0, 15.0)
 
-        // 5. Quarantined -> Switch to Verified Model -> Verified FunctionGemma baseline
+        // 5. Quarantined -> Switch to Verified Model -> unprobed FunctionGemma fixture baseline (sandboxed until live probe receipt; AGENTS.md Rule-2 / B-P1-8)
         let switched = lfm3Q.applying(.switchToVerifiedModel)
         XCTAssertEqual(switched.profileId, SovereignModelDoctorReport.functionGemma270mV5_1.profileId)
-        XCTAssertEqual(switched.derivedBadge, .verifiedFullAuto)
-        XCTAssertTrue(switched.derivedBadge.isGreenVerified)
+        XCTAssertFalse(switched.derivedBadge.isExecutionBlocked)
+        XCTAssertEqual(switched.derivedBadge, .sandboxedDraftOnly)
+        XCTAssertFalse(switched.derivedBadge.isGreenVerified)
 
         // 6. Sandboxed draft & Degraded LAN offload NEVER fabricate green after 15s Doctor sweep
         let omniDoctor = SovereignModelDoctorReport.lfm3Omni2bLoopedLatentDraft.applying(.run15sModelDoctor)

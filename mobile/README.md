@@ -143,7 +143,7 @@ Both native shells bind to the unified **`146`-symbol C99 ABI (`sw_mobile_*`)** 
 
 ### Sovereign `DeviceMeshHub` Wire Contract (`/api/mesh/*`)
 
-When `privacy_mode` is explicitly switched to `AllowPrivateLanPairing (1)`, mobile Control Plane clients communicate exclusively with a loopback (`127.0.0.1` / `adb reverse`) or private-LAN (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, Tailscale `100.64.0.0/10`, `.local`/`.lan`/`.ts.net`) desktop [`DeviceMeshHub`](../src/evolve/server/device_mesh.rs) (`cloud_bytes_sent` is strictly `0`) using **RFC-1918 / Tailscale LAN Ed25519 + Hardware-Attested P-256 Pairing (TLS SNI preserved, zero redirects on `/api/mesh/*`, validated `<=3`-hop HTTPS redirects on Hugging Face model downloads)**:
+When `privacy_mode` is explicitly switched to `AllowPrivateLanPairing (1)`, mobile Control Plane clients communicate exclusively with a loopback (`127.0.0.1` / `adb reverse`) or private-LAN (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, Tailscale `100.64.0.0/10`, `.local`/`.lan`/`.ts.net`) desktop [`DeviceMeshHub`](../src/evolve/server/device_mesh.rs) (`cloud_bytes_sent` is strictly `0`) using **RFC-1918 / Tailscale LAN Ed25519 + Hardware-Attested P-256 Pairing** over **Android pinned HTTPS (`PinnedInetAddressSslSocketFactory`) and iOS `NWConnection` peer-verified LAN transport (TLS SNI preserved, zero redirects on `/api/mesh/*`, validated `<=3`-hop HTTPS redirects on Hugging Face model downloads)**:
 
 0. **Production Attestation & Trusted Root Onboarding (`P0 #1`)**:
    - Provision trusted platform attestation roots before production remote approval pairing via `selfware mobile` (`<project_root>/.selfware/mesh_trusted_roots.json`), pinning verified NIST P-256 hardware attestation roots and certificate serial revocation lists under workspace control.
@@ -237,7 +237,7 @@ When `privacy_mode` is explicitly switched to `AllowPrivateLanPairing (1)`, mobi
        }
      }
      ```
-   - **Response JSON**:
+   - **Response JSON** (carries the desktop's Ed25519 signature over the `v2` decide-ack transcript `selfware-mesh-decide-ack:v2:<device_id>:<approval_id>:<biometric_challenge_nonce>:<payload_sha256>:<decision>:<permission_answer>:<toctou_verified>:<biometric_verified>:<hardware_attestation_verified>`, verified fail-closed by mobile clients against the pinned `desktop_public_key_hex` from pairing):
      ```json
      {
        "status": "decided",
@@ -253,6 +253,9 @@ When `privacy_mode` is explicitly switched to `AllowPrivateLanPairing (1)`, mobi
        "biometric_challenge_nonce": "<32-hex>",
        "decided_by_device_id": "iphone-16-pro-local",
        "biometric_modality": "face_id",
+       "desktop_public_key_hex": "<64-hex pinned desktop Ed25519 pubkey>",
+       "desktop_fingerprint_hex": "<32-hex pinned desktop fingerprint>",
+       "desktop_signature_hex": "<128-hex desktop Ed25519 sig over selfware-mesh-decide-ack:v2:...>",
        "cloud_bytes_sent": 0
      }
      ```
@@ -264,7 +267,7 @@ Both native shells route all optional outbound sockets (GGUF weight downloads fr
 
 1. **Deterministic Quiescence on Air-Gap Lock**: Switching to `SovereignDeviceOnly (0)` immediately closes the controller gate, invokes `sw_mobile_cancel_operation(handle, 0)`, cancels/invalidates every active `URLSession` / `HttpURLConnection` task and mesh poll timer, and waits for in-flight socket readers/writers to drain (`active_transfers == 0`) before transitioning from `QUIESCING` to locked air-gap state. Any socket attempt while locked is rejected before DNS/TCP connect and recorded as an egress block.
 2. **Transport Redirect Policy & Measured-Body vs Estimated-Header Byte Accounting (`P1 #5`, `AGENTS.md` Rules 3 & 4)**:
-   - **Transport & Redirect Boundaries**: LAN Control Plane sockets use **RFC-1918 / Tailscale LAN Ed25519 + Hardware-Attested P-256 Pairing** with **TLS SNI preserved** over hostname-verified HTTPS, enforce **zero redirects (`0` hops)** on `/api/mesh/*` (blocking redirect-based SSRF / LAN escape), and permit **validated `<=3`-hop HTTPS redirects** strictly on allowlisted Hugging Face CDN hosts during pinned-SHA-256 GGUF model downloads.
+   - **Transport & Redirect Boundaries**: LAN Control Plane sockets use **RFC-1918 / Tailscale LAN Ed25519 + Hardware-Attested P-256 Pairing** over **Android pinned HTTPS (`PinnedInetAddressSslSocketFactory`) and iOS `NWConnection` peer-verified LAN transport** with **TLS SNI preserved** and pinned desktop X.509/Ed25519 identity, enforce **zero redirects (`0` hops)** on `/api/mesh/*` (blocking redirect-based SSRF / LAN escape), and permit **validated `<=3`-hop HTTPS redirects** strictly on allowlisted Hugging Face CDN hosts during pinned-SHA-256 GGUF model downloads.
    - **Measured Body vs Estimated HTTP Header TX Labels**: Every allowed LAN request, GGUF chunk download, or blocked socket attempt reports into Rust via `sw_mobile_record_network_outcome` (`nativeRecordNetworkOutcome`) with **exact measured HTTP request/response body bytes** (`measured_tx_body_bytes` / `measured_rx_body_bytes`) tracked separately from **explicitly labeled estimated HTTP header TX bytes** (`estimated_tx_header_bytes`, since `URLSession` and `HttpURLConnection` do not expose raw serialized request-header wire bytes). Estimated header overhead is never silently conflated with kernel-measured wire counters.
 3. **Honest Core-vs-Kernel Telemetry Badges (`AGENTS.md` Rule 3)**:
    - **Rust Core + Controller Ledger**: Reports exact measured body bytes (`cloud_bytes_sent`, `lan_bytes_sent`, `lan_bytes_received`), separately labeled estimated HTTP header TX byte overhead, and `egress_blocks` tracked by `selfware-mobile` + `AirGapNetworkController`.
@@ -324,7 +327,7 @@ Every `v0.9.22` mobile build enforces the formally verified `MS1..MS8` invariant
 - `mobile/ios/SelfwareSubstrateApp/` — XcodeGen iOS 17.0+ App wrapper (`project.yml` @ `MARKETING_VERSION = "0.9.22"`, `Info.plist`, `Resources/PrivacyInfo.xcprivacy`, `Sources/AppEntry.swift`, `SelfwareSubstrateTests`, `UITests/SelfwareSubstrateUITests.swift`) linking `SelfwareCore.xcframework` for 1-click Xcode, iOS Simulator XCTest/XCUITest, & TestFlight builds.
 - `mobile/ios/run_macos_preview.sh` — One-command Apple Silicon Metal live preview launcher.
 - `mobile/android/SelfwareSubstrate/` — Gradle KTS / Kotlin / Material 3 Jetpack Compose Android app (`versionName = "0.9.22"`, `versionCode = 922`, `minSdk = 29` — Android 10+, with API 31+ guard on `SpeechRecognizer.createOnDeviceSpeechRecognizer` and 16 kHz local PCM fallback on API 29–30 — `targetSdk = 35`, `arm64-v8a`, including `PhiMascot.kt`) + CMake C99 JNI shim (`app/src/main/cpp/selfware_jni.c` -> `146`-symbol `libselfware_mobile_jni.so`, auto-skipped when a prebuilt `.so` is already staged in `jniLibs/arm64-v8a/`).
-- `scripts/mobile_simulator_validation.sh` — Standard 5-Stage Simulator & Physical-Device Validation Suite (Rust Core, macOS SwiftUI Preview, iOS Simulator/iPhone S1–S3 with atomic backup/restore of any pre-existing `SelfwareCore.xcframework` and `SelfwareSubstrate.xcodeproj`, Android Emulator/Device S1–S3 with on-device `pm path` SHA-256 verification, and outcome-derived JSON/Markdown/receipt reporting).
+- `scripts/mobile_simulator_validation.sh` — Standard 5-Stage Simulator & Physical-Device Validation Suite (Rust Core, macOS SwiftUI Preview, iOS Simulator/iPhone S1–S3 with non-destructive backup/restore of any pre-existing `SelfwareCore.xcframework` and `SelfwareSubstrate.xcodeproj` plus `--keep-xcodeproj` support, Android Emulator/Device S1–S3 with non-destructive backup/restore of pre-existing `libselfware_mobile.so` and `libselfware_mobile_jni.so` plus on-device `pm path` SHA-256 verification, and measured `suite_evidence` / `session_id` / `session_log_sha256` JSON, Markdown, and MS8 receipt reporting).
 - `scripts/verify_mobile_artifact_bound_evidence.py` — Pure-stdlib repo contract & `MS8` artifact-hash-bound CI/release receipt verifier (`146` C99 exports, `146` JNI exports, `v0.9.22` / `versionCode = 922` version parity, `iOS 17.0+` and `Android API 29+` target checks, raw `am instrument -w -r` JUnit/JSON parser, `--derive-outcomes-from-json` / `--derive-outcomes-from-junit`, and `.apk` / `androidTest.apk` / `.ipa` / `.xcframework` SHA-256 receipt binding).
 - `.github/workflows/mobile-ci.yml` — Automated repo contract & ABI parity gate (`146` C99 exports / `146` JNI exports, `v0.9.22`, `iOS >= 17.0`, `minSdk = 29` / `targetSdk = 35`), Rust host tests + validation script syntax check, macOS SwiftPM tests (`swift test`) + iOS `SelfwareCore.xcframework` + XcodeGen `.xcodeproj` + `SelfwareSubstrateTests` & `SelfwareSubstrateUITests`, and Android `arm64-v8a` `libselfware_mobile.so` + `146`-symbol `libselfware_mobile_jni.so` + `:app:testDebugUnitTest` + connected ARM64 emulator `adb shell am instrument -w -r` bound by pre- and post-test on-device `pm path` SHA-256 verification to the exact staged `.apk`, `androidTest.apk`, and `.xcframework`.
 

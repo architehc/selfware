@@ -949,12 +949,10 @@ fun PrivacyLedgerScreen(
             if (receipt.cancelledCount > 0) {
                 lastQuiescenceReceipt = receipt
             }
-        } else {
+        } else if (sovereignLanPairingEnabled) {
+            // Pass-2 P0 #4: Enabling LAN pairing unlocks ONLY private LAN transfers — NEVER public WAN model downloads!
             networkController.unlockPrivateLanWindow()
-            transferPolicyController.setAirGapMode(
-                hardLock = false,
-                allowDownloadsOrLan = true
-            )
+            transferPolicyController.unlockPrivateLanOnly()
         }
     }
 

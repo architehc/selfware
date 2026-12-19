@@ -3447,8 +3447,9 @@ fn run_mobile_roots_command(
     }
 }
 
-/// Default local `self-evolve` / Sovereign Device Mesh HTTP endpoint when `--endpoint` is omitted.
-const DEFAULT_MESH_PAIR_ENDPOINT: &str = "http://127.0.0.1:7777";
+/// Default local `self-evolve` / Sovereign Device Mesh HTTPS endpoint when `--endpoint` is omitted
+/// (satisfies Android `cleartextTrafficPermitted=false` and iOS App Transport Security by default).
+const DEFAULT_MESH_PAIR_ENDPOINT: &str = "https://127.0.0.1:7777";
 
 fn validate_sovereign_mesh_endpoint(raw_endpoint: Option<&str>) -> Result<String> {
     let candidate = raw_endpoint
@@ -4661,6 +4662,46 @@ mod tests {
             seed,
             secret,
         );
+
+        // Default endpoint (None / blank) MUST use https:// so Android cleartextTrafficPermitted=false
+        // and iOS App Transport Security accept desktop QR pairing URIs out of the box (`AN-1`).
+        let default_bundle =
+            build_sovereign_mesh_pairing_bundle_with_hub(&hub, None, 1_234_567_890_000, false)
+                .expect("default https pairing bundle");
+        assert_eq!(default_bundle["endpoint"], json!("https://127.0.0.1:7777"));
+        let default_uri = default_bundle["pairing_uri"]
+            .as_str()
+            .expect("default pairing_uri");
+        assert!(
+            default_uri
+                .starts_with("selfware://mesh/pair?v=1&ep=https%3A%2F%2F127.0.0.1%3A7777&pk="),
+            "expected default https:// pairing_uri, got {default_uri}"
+        );
+        let blank_bundle = build_sovereign_mesh_pairing_bundle_with_hub(
+            &hub,
+            Some("   "),
+            1_234_567_890_000,
+            false,
+        )
+        .expect("blank override falls back to default https endpoint");
+        assert_eq!(blank_bundle["endpoint"], json!("https://127.0.0.1:7777"));
+
+        // Explicit --endpoint overrides (both https:// LAN and explicit http:// override) remain honored.
+        let https_lan_bundle = build_sovereign_mesh_pairing_bundle_with_hub(
+            &hub,
+            Some("https://192.168.1.42:7777/"),
+            1_234_567_890_000,
+            false,
+        )
+        .expect("https LAN pairing bundle");
+        assert_eq!(
+            https_lan_bundle["endpoint"],
+            json!("https://192.168.1.42:7777")
+        );
+        assert!(https_lan_bundle["pairing_uri"]
+            .as_str()
+            .unwrap()
+            .starts_with("selfware://mesh/pair?v=1&ep=https%3A%2F%2F192.168.1.42%3A7777&pk="));
 
         // RFC 6238 reference clock 1_234_567_890_000 ms -> TOTP-SHA256 = "819424"
         let bundle = build_sovereign_mesh_pairing_bundle_with_hub(

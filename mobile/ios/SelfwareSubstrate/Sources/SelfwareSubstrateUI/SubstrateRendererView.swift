@@ -61,16 +61,33 @@ public typealias SubstrateActionDispatcher = (
     _ widgetKind: String?
 ) -> Void
 
-/// Triple-fenced async widget action completion token (`P1 #8`).
-/// Prevents stale generations, cross-app completions, or duplicate base-version replays
-/// from overwriting active Micro-App widget state.
+/// Quad-fenced async widget action completion token (`P0 #2` & `P1 #8`).
+/// Separates client-monotonic `clientOperationId` (`1, 2, 3...` for optimistic UI snapshot ordering)
+/// from authoritative `coreOpGeneration` (`client.currentRuntimeOpGeneration` bumped on cancel/rollback/edit).
 public struct WidgetActionFenceToken: Equatable, Hashable, Sendable, Codable {
     public let opGeneration: UInt64
+    public let clientOperationId: UInt64
+    public let coreOpGeneration: UInt64
     public let appId: String
     public let expectedVersion: UInt64
 
     public init(opGeneration: UInt64, appId: String, expectedVersion: UInt64) {
         self.opGeneration = opGeneration
+        self.clientOperationId = opGeneration
+        self.coreOpGeneration = opGeneration
+        self.appId = appId
+        self.expectedVersion = expectedVersion
+    }
+
+    public init(
+        clientOperationId: UInt64,
+        coreOpGeneration: UInt64,
+        appId: String,
+        expectedVersion: UInt64
+    ) {
+        self.opGeneration = coreOpGeneration
+        self.clientOperationId = clientOperationId
+        self.coreOpGeneration = coreOpGeneration
         self.appId = appId
         self.expectedVersion = expectedVersion
     }
@@ -103,32 +120,49 @@ public struct OptimisticWidgetStateSnapshot: Equatable, Sendable {
     }
 }
 
-/// Fenced async widget action coordinator enforcing `(opGeneration, appId, expectedVersion)` completion
-/// fencing and optimistic widget state snapshot & rollback on failure (`P1 #8`).
+/// Fenced async widget action coordinator separating `clientOperationId` (`1, 2, 3...` optimistic sequence)
+/// from authoritative `coreOpGeneration` (`client.currentRuntimeOpGeneration`) (`P0 #2` & `P1 #8`).
 @MainActor
 public final class FencedWidgetActionCoordinator: ObservableObject {
-    @Published public private(set) var currentGeneration: UInt64 = 0
+    @Published public private(set) var clientOperationId: UInt64 = 0
+    @Published public private(set) var coreOpGeneration: UInt64
     @Published public private(set) var activeAppId: String
     @Published public private(set) var activeVersion: UInt64
     @Published public private(set) var lastRollbackReason: String? = nil
 
-    private var snapshotsByGeneration: [UInt64: OptimisticWidgetStateSnapshot] = [:]
+    public var currentGeneration: UInt64 {
+        clientOperationId
+    }
 
-    public init(appId: String = "", version: UInt64) {
+    private var snapshotsByClientOperationId: [UInt64: OptimisticWidgetStateSnapshot] = [:]
+
+    public init(appId: String = "", version: UInt64, coreOpGeneration: UInt64 = 1) {
         self.activeAppId = appId
         self.activeVersion = version
+        self.coreOpGeneration = max(1, coreOpGeneration)
     }
 
     public var pendingSnapshotCount: Int {
-        snapshotsByGeneration.count
+        snapshotsByClientOperationId.count
     }
 
-    public func syncActiveBundle(appId: String, version: UInt64) {
+    public func syncCoreOpGeneration(_ generation: UInt64) {
+        let resolved = max(1, generation)
+        if coreOpGeneration != resolved {
+            coreOpGeneration = resolved
+            snapshotsByClientOperationId.removeAll()
+        }
+    }
+
+    public func syncActiveBundle(appId: String, version: UInt64, coreOpGeneration: UInt64? = nil) {
+        if let coreOpGeneration {
+            syncCoreOpGeneration(coreOpGeneration)
+        }
         if activeAppId != appId || activeVersion != version {
-            currentGeneration &+= 1
+            clientOperationId &+= 1
             activeAppId = appId
             activeVersion = version
-            snapshotsByGeneration.removeAll()
+            snapshotsByClientOperationId.removeAll()
         }
     }
 
@@ -140,13 +174,14 @@ public final class FencedWidgetActionCoordinator: ObservableObject {
         activeTabOverrides: [String: String] = [:],
         checkedOverrides: [String: Bool] = [:]
     ) -> WidgetActionFenceToken {
-        currentGeneration &+= 1
+        clientOperationId &+= 1
         let fence = WidgetActionFenceToken(
-            opGeneration: currentGeneration,
+            clientOperationId: clientOperationId,
+            coreOpGeneration: coreOpGeneration,
             appId: activeAppId,
             expectedVersion: activeVersion
         )
-        snapshotsByGeneration[fence.opGeneration] = OptimisticWidgetStateSnapshot(
+        snapshotsByClientOperationId[fence.clientOperationId] = OptimisticWidgetStateSnapshot(
             fence: fence,
             actionId: actionId,
             previousAppState: appState,
@@ -161,7 +196,8 @@ public final class FencedWidgetActionCoordinator: ObservableObject {
     }
 
     public func isFenceCurrent(_ fence: WidgetActionFenceToken) -> Bool {
-        fence.opGeneration == currentGeneration
+        fence.clientOperationId == clientOperationId
+            && fence.coreOpGeneration == coreOpGeneration
             && fence.appId == activeAppId
             && fence.expectedVersion == activeVersion
     }
@@ -176,7 +212,7 @@ public final class FencedWidgetActionCoordinator: ObservableObject {
         guard isFenceCurrent(fence) else {
             return false
         }
-        snapshotsByGeneration.removeValue(forKey: fence.opGeneration)
+        snapshotsByClientOperationId.removeValue(forKey: fence.clientOperationId)
         if let committedState {
             appState = committedState
         }
@@ -194,10 +230,13 @@ public final class FencedWidgetActionCoordinator: ObservableObject {
         activeTabOverrides: inout [String: String],
         checkedOverrides: inout [String: Bool]
     ) -> Bool {
-        guard let snapshot = snapshotsByGeneration.removeValue(forKey: fence.opGeneration) else {
+        guard let snapshot = snapshotsByClientOperationId.removeValue(forKey: fence.clientOperationId) else {
             return false
         }
-        guard isFenceCurrent(fence) else {
+        guard fence.clientOperationId == clientOperationId
+            && fence.appId == activeAppId
+            && fence.expectedVersion == activeVersion
+        else {
             return false
         }
         appState = snapshot.previousAppState
@@ -1146,8 +1185,13 @@ public struct UiNodeView: View {
                         inputs: [
                             "id": itemId,
                             "item_id": itemId,
+                            "record_id": itemId,
+                            "key_field": "id",
+                            "field": checkedKey,
+                            "checked": nextChecked,
                             checkedKey: nextChecked,
-                        ]
+                        ],
+                        widgetKindOverride: "Checklist"
                     )
                 },
                 onAdd: { text in
@@ -1157,9 +1201,12 @@ public struct UiNodeView: View {
                     dispatchWithContext(
                         actionId: actionId,
                         inputs: [
+                            "field": labelKey,
+                            "checked": false,
                             labelKey: text,
                             checkedKey: false,
-                        ]
+                        ],
+                        widgetKindOverride: "Checklist"
                     )
                 }
             )
@@ -1904,8 +1951,15 @@ public struct UiNodeView: View {
                 appState[key] = newValue ? "true" : "false"
                 if let action = node.action, !action.isEmpty {
                     var payload = typedInputsFromAppState()
+                    payload["field"] = key
+                    payload["checked"] = newValue
+                    payload["value"] = newValue
                     payload[key] = newValue
-                    dispatchWithContext(actionId: action, inputs: payload)
+                    dispatchWithContext(
+                        actionId: action,
+                        inputs: payload,
+                        widgetKindOverride: "Toggle"
+                    )
                 }
             }
         )
@@ -2111,8 +2165,17 @@ public struct UiNodeView: View {
                         let committed = currentBinding.wrappedValue
                         if let actionId = node.action, !actionId.isEmpty {
                             var payload = typedInputsFromAppState()
+                            payload["field"] = key
+                            payload["value"] = committed
+                            payload["min"] = minVal
+                            payload["max"] = maxVal
+                            payload["step"] = stepVal
                             payload[key] = committed
-                            dispatchWithContext(actionId: actionId, inputs: payload)
+                            dispatchWithContext(
+                                actionId: actionId,
+                                inputs: payload,
+                                widgetKindOverride: "Slider"
+                            )
                         }
                     }
                 }
@@ -2209,12 +2272,30 @@ public struct UiNodeView: View {
             set: { appState[key] = $0 }
         )
 
-        func nudge(_ delta: Double) {
-            let current = Double(textBinding.wrappedValue) ?? (optMin ?? 0.0)
-            var next = current + delta
+        func commitNumberValue(_ rawNum: Double) {
+            var next = rawNum
             if let lo = optMin { next = max(next, lo) }
             if let hi = optMax { next = min(next, hi) }
             textBinding.wrappedValue = formatCompactNumber(next)
+            if let actionId = node.action, !actionId.isEmpty {
+                var payload = typedInputsFromAppState()
+                payload["field"] = key
+                payload["value"] = next
+                if let lo = optMin { payload["min"] = lo }
+                if let hi = optMax { payload["max"] = hi }
+                payload["step"] = stepVal
+                payload[key] = next
+                dispatchWithContext(
+                    actionId: actionId,
+                    inputs: payload,
+                    widgetKindOverride: "NumberInput"
+                )
+            }
+        }
+
+        func nudge(_ delta: Double) {
+            let current = Double(textBinding.wrappedValue) ?? (optMin ?? 0.0)
+            commitNumberValue(current + delta)
         }
 
         return VStack(alignment: .leading, spacing: 6) {
@@ -2247,6 +2328,13 @@ public struct UiNodeView: View {
                     #endif
                     .accessibilityLabel(node.title ?? "Number Input")
                     .accessibilityIdentifier(widgetAccessibilityId)
+                    .onSubmit {
+                        if let parsed = Double(textBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)),
+                           parsed.isFinite
+                        {
+                            commitNumberValue(parsed)
+                        }
+                    }
 
                 if let unit = SelfwareUnitFormatter.cleanUnit(node.unit) {
                     Text(unit)
@@ -2284,8 +2372,16 @@ public struct UiNodeView: View {
                 appState[key] = next
                 if let actionId = node.action, !actionId.isEmpty {
                     var payload = typedInputsFromAppState()
+                    payload["field"] = key
+                    payload["options"] = choices
+                    payload["selected"] = next
+                    payload["value"] = next
                     payload[key] = next
-                    dispatchWithContext(actionId: actionId, inputs: payload)
+                    dispatchWithContext(
+                        actionId: actionId,
+                        inputs: payload,
+                        widgetKindOverride: "SegmentedControl"
+                    )
                 }
             }
         )
@@ -2446,7 +2542,7 @@ public struct UiNodeView: View {
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
-    // MARK: - M2.2 27-Widget Parity Renderers (SuggestionChips, KanbanBoard, FlashcardDeck)
+    // MARK: - M2.2 28-Widget Parity Renderers (SuggestionChips, KanbanBoard, FlashcardDeck)
 
     private var suggestionChipsView: some View {
         let sourceKey = node.sourceKey ?? node.valueKey ?? node.stateKey ?? "proactive_chips"
@@ -2500,8 +2596,14 @@ public struct UiNodeView: View {
                     actionId: actionId,
                     inputs: [
                         "id": cardId,
+                        "record_id": cardId,
+                        "key_field": "id",
+                        "status_field": statusField,
+                        "field": statusField,
+                        "value": nextStatus,
                         statusField: nextStatus,
-                    ]
+                    ],
+                    widgetKindOverride: "KanbanBoard"
                 )
             },
             onAddCard: { cardTitle, initialStatus in
@@ -2509,9 +2611,13 @@ public struct UiNodeView: View {
                 dispatchWithContext(
                     actionId: actionId,
                     inputs: [
+                        "status_field": statusField,
+                        "field": statusField,
+                        "value": initialStatus,
                         titleField: cardTitle,
                         statusField: initialStatus,
-                    ]
+                    ],
+                    widgetKindOverride: "KanbanBoard"
                 )
             }
         )
@@ -2528,6 +2634,7 @@ public struct UiNodeView: View {
         let dueField = node.dueField ?? "due_day"
         let repsField = node.repsField ?? "reps"
         let lapsesField = node.lapsesField ?? "lapses"
+        let lastReviewField = node.lastReviewField ?? "last_review_day"
         let stateCurrentDay: Double? = {
             if let raw = appState["current_day"]?.trimmingCharacters(in: .whitespacesAndNewlines),
                let parsed = Double(raw),
@@ -2558,6 +2665,7 @@ public struct UiNodeView: View {
             dueField: dueField,
             repsField: repsField,
             lapsesField: lapsesField,
+            lastReviewField: lastReviewField,
             stateCurrentDay: stateCurrentDay,
             accentColor: accentColor,
             onReviewCard: { preReviewInputs in
@@ -3089,7 +3197,7 @@ private struct SubstrateTimerView: View {
     }
 }
 
-// MARK: - M2.2 27-Widget Parity Views (SuggestionChips, KanbanBoard, FlashcardDeck)
+// MARK: - M2.2 28-Widget Parity Views (SuggestionChips, KanbanBoard, FlashcardDeck)
 
 private struct SubstrateSuggestionChipsView: View {
     let nodeId: String
@@ -3491,6 +3599,15 @@ public enum SelfwareFsrs5 {
         }
     }
 
+    /// Computes the real UTC epoch day (`UInt64(max(0, floor(now.timeIntervalSince1970 / 86_400.0)))`) — NEVER derived from `dueDay` (`P1/P2 #8`).
+    public static func currentUtcEpochDay(now: Date = Date()) -> UInt64 {
+        let rawDays = floor(now.timeIntervalSince1970 / 86_400.0)
+        guard rawDays.isFinite, rawDays > 0.0 else {
+            return 0
+        }
+        return UInt64(rawDays)
+    }
+
     /// Computes actual elapsed days `max(0.0, currentDay - lastReviewDay)` (including overdue days when `currentDay > dueDay`).
     public static func computeElapsedDays(
         currentDay: Double,
@@ -3621,10 +3738,10 @@ public enum SelfwareFsrs5 {
             grade: grade,
             desiredRetention: desiredRetention
         )
-        let baseDay = currentDay.isFinite ? Int(max(0.0, currentDay).rounded()) : Int(max(0.0, dueDay).rounded())
+        let baseDay = currentDay.isFinite ? Int(max(0.0, currentDay).rounded()) : Int(Self.currentUtcEpochDay())
         return (outcome: outcome, elapsedDays: elapsed, nextDueDay: baseDay + outcome.scheduledDays)
     }
-    /// Builds the canonical pre-review `FlashcardDeck` action inputs (`P2 #10c`) without pre-computing
+    /// Builds the canonical pre-review `FlashcardDeck` action inputs (`P1/P2 #8` & `P2 #10c`) without pre-computing
     /// post-review stability or difficulty in Swift — delegating the single authoritative FSRS-5 update to Rust!
     public static func buildCanonicalFlashcardReviewInputs(
         record: [String: JsonValue],
@@ -3636,14 +3753,18 @@ public enum SelfwareFsrs5 {
         difficultyField: String = "difficulty",
         dueField: String = "due_day",
         repsField: String = "reps",
-        lapsesField: String = "lapses"
+        lapsesField: String = "lapses",
+        lastReviewField: String = "last_review_day",
+        now: Date = Date()
     ) -> [String: Any] {
         let clampedRating = min(max(rating, 1), 4)
         let cardId = record["id"]?.stringValue ?? fallbackCardId
         let rawStability = record[stabilityField]?.doubleValue
         let rawDifficulty = record[difficultyField]?.doubleValue
         let dueDay = Int((record[dueField]?.doubleValue ?? 0.0).rounded(.towardZero))
-        let lastReviewDay = record["last_review_day"]?.doubleValue ?? record["reviewed_day"]?.doubleValue
+        let lastReviewDay = record[lastReviewField]?.doubleValue
+            ?? record["last_review_day"]?.doubleValue
+            ?? record["reviewed_day"]?.doubleValue
         let recordCurrentDay = record["current_day"]?.doubleValue
         let hasExplicitReps = (record[repsField]?.doubleValue != nil)
         let prevReps = max(0, Int((record[repsField]?.doubleValue ?? 0.0).rounded(.towardZero)))
@@ -3657,18 +3778,17 @@ public enum SelfwareFsrs5 {
             return !hasValidStability
         }()
 
-        let effectiveCurrentDay: Double = {
-            if let stateCur = stateCurrentDay, stateCur.isFinite {
-                return max(0.0, stateCur)
+        // P1/P2 #8: Compute real UTC epoch day as integer `UInt64` — NEVER derive `current_day` from `dueDay`!
+        let currentDayUInt64: UInt64 = {
+            if let stateCur = stateCurrentDay, stateCur.isFinite, stateCur >= 0.0 {
+                return UInt64(floor(stateCur))
             }
-            if let recCur = recordCurrentDay, recCur.isFinite {
-                return max(0.0, recCur)
+            if let recCur = recordCurrentDay, recCur.isFinite, recCur >= 0.0 {
+                return UInt64(floor(recCur))
             }
-            if dueDay >= 10_000 {
-                return floor(Date().timeIntervalSince1970 / 86_400.0)
-            }
-            return Double(max(0, dueDay))
+            return Self.currentUtcEpochDay(now: now)
         }()
+        let effectiveCurrentDay = Double(currentDayUInt64)
 
         let elapsedDays: Double = isUnreviewed
             ? 0.0
@@ -3683,18 +3803,25 @@ public enum SelfwareFsrs5 {
             "widget_kind": "FlashcardDeck",
             "id": cardId,
             "card_id": cardId,
+            "record_id": cardId,
+            "key_field": "id",
             "collection": collection,
             "rating": clampedRating,
             "prev_reps": isUnreviewed ? 0 : max(1, prevReps),
             "prev_lapses": prevLapses,
             "elapsed_days": elapsedDays,
-            "current_day": effectiveCurrentDay,
+            "current_day": currentDayUInt64,
+            "last_review_day": currentDayUInt64,
             "stability_field": stabilityField,
             "difficulty_field": difficultyField,
             "due_field": dueField,
             "reps_field": repsField,
             "lapses_field": lapsesField,
+            "last_review_field": lastReviewField,
         ]
+        if !lastReviewField.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            payload[lastReviewField] = currentDayUInt64
+        }
         if !isUnreviewed, let s = rawStability {
             payload["prev_stability_days"] = s
             let clampedD: Double = {
@@ -3721,6 +3848,7 @@ private struct SubstrateFlashcardDeckView: View {
     let dueField: String
     let repsField: String
     let lapsesField: String
+    let lastReviewField: String
     let stateCurrentDay: Double?
     let accentColor: Color
     let onReviewCard: (_ preReviewInputs: [String: Any]) -> Void
@@ -3894,7 +4022,8 @@ private struct SubstrateFlashcardDeckView: View {
                                 difficultyField: difficultyField,
                                 dueField: dueField,
                                 repsField: repsField,
-                                lapsesField: lapsesField
+                                lapsesField: lapsesField,
+                                lastReviewField: lastReviewField
                             )
                             onReviewCard(preReviewInputs)
                             isFlipped = false

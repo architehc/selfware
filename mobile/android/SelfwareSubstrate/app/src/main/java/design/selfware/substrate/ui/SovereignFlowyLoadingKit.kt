@@ -215,8 +215,19 @@ data class SovereignWaitingContext(
     val totalMiB: Double? = null,
     val elapsedSeconds: Double? = null,
     val zeroEgressVerified: Boolean = true,
-    val isCancellable: Boolean = false
+    val isCancellable: Boolean = false,
+    val activeOpId: Long? = null,
+    val isCancelling: Boolean = false
 ) {
+    val opHeaderBadgeText: String?
+        get() = activeOpId?.takeIf { it >= 1L }?.let { "op #$it" }
+
+    val effectivePhaseTitle: String
+        get() = if (isCancelling) {
+            activeOpId?.takeIf { it >= 1L }?.let { "Cancelling… (op #$it)" } ?: "Cancelling…"
+        } else {
+            phaseTitle
+        }
     val hasMeasuredByteProgress: Boolean
         get() = loadedMiB != null && totalMiB != null &&
             loadedMiB.isFinite() && totalMiB.isFinite() &&
@@ -310,7 +321,9 @@ object SovereignLoadingRouter {
         totalMiB: Double? = null,
         elapsedSeconds: Double? = null,
         zeroEgressVerified: Boolean = true,
-        isCancellable: Boolean = false
+        isCancellable: Boolean = false,
+        activeOpId: Long? = null,
+        isCancelling: Boolean = false
     ): SovereignWaitingContext {
         val style = styleFor(phase)
         val cleanTitle = phaseTitle?.trim()?.takeIf { it.isNotEmpty() } ?: style.defaultPhaseTitle
@@ -327,7 +340,9 @@ object SovereignLoadingRouter {
             totalMiB = if (validBytes) totalMiB else null,
             elapsedSeconds = cleanElapsed,
             zeroEgressVerified = zeroEgressVerified,
-            isCancellable = isCancellable
+            isCancellable = isCancellable,
+            activeOpId = activeOpId?.takeIf { it >= 1L },
+            isCancelling = isCancelling
         )
     }
 
@@ -774,18 +789,34 @@ fun SovereignFlowyLoadingScreen(
 
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.semantics {
+                    liveRegion = if (context.isCancelling) LiveRegionMode.Assertive else LiveRegionMode.Polite
+                }
             ) {
+                context.opHeaderBadgeText?.let { opLabel ->
+                    FlowyTelemetryPill(
+                        text = opLabel,
+                        ink = ink,
+                        accent = if (context.isCancelling) tertiary else primary
+                    )
+                }
                 Text(
-                    text = context.phaseTitle,
+                    text = context.effectivePhaseTitle,
                     color = ink,
                     fontSize = if (compact) 17.sp else 20.sp,
                     fontWeight = FontWeight.SemiBold,
                     textAlign = TextAlign.Center,
-                    modifier = Modifier.semantics { heading() }
+                    modifier = Modifier
+                        .semantics { heading() }
+                        .testTag("sovereign_flowy_phase_title_${style.wireId}")
                 )
                 Text(
-                    text = context.subtitle,
+                    text = if (context.isCancelling) {
+                        "Awaiting native worker quiescence & verifying vault unmodified (0 B cloud egress)…"
+                    } else {
+                        context.subtitle
+                    },
                     color = muted,
                     fontSize = 14.sp,
                     lineHeight = 20.sp,
@@ -843,9 +874,14 @@ fun SovereignFlowyLoadingScreen(
                 }
             }
 
-            if (context.isCancellable || onCancel != null) {
+            if (context.isCancellable || onCancel != null || context.isCancelling) {
                 OutlinedButton(
-                    onClick = { onCancel?.invoke() },
+                    onClick = {
+                        if (!context.isCancelling) {
+                            onCancel?.invoke()
+                        }
+                    },
+                    enabled = !context.isCancelling && onCancel != null,
                     border = BorderStroke(1.2.dp, ink.copy(alpha = 0.34f)),
                     colors = ButtonDefaults.outlinedButtonColors(
                         containerColor = ink.copy(alpha = 0.10f),
@@ -856,7 +892,11 @@ fun SovereignFlowyLoadingScreen(
                         .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                         .testTag("sovereign_flowy_cancel_${style.wireId}")
                 ) {
-                    Text(text = "Cancel", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                    Text(
+                        text = if (context.isCancelling) context.effectivePhaseTitle else "Cancel",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 15.sp
+                    )
                 }
             }
         }

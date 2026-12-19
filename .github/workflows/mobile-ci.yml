@@ -9,9 +9,14 @@ on:
       - "crates/selfware-mobile/**"
       - "mobile/**"
       - "src/engine/**"
+      - "src/evolve/server.rs"
+      - "src/evolve/server/**"
       - "src/evolve/server/device_mesh.rs"
       - "src/cli/mobile_cmd.rs"
+      - "src/agent/**"
       - "src/agent/tool_dispatch/**"
+      - "src/tools/**"
+      - "src/safety/**"
       - "formal/**"
       - "scripts/*mobile*"
       - "scripts/tests/*mobile*"
@@ -30,9 +35,14 @@ on:
       - "crates/selfware-mobile/**"
       - "mobile/**"
       - "src/engine/**"
+      - "src/evolve/server.rs"
+      - "src/evolve/server/**"
       - "src/evolve/server/device_mesh.rs"
       - "src/cli/mobile_cmd.rs"
+      - "src/agent/**"
       - "src/agent/tool_dispatch/**"
+      - "src/tools/**"
+      - "src/safety/**"
       - "formal/**"
       - "scripts/*mobile*"
       - "scripts/tests/*mobile*"
@@ -69,7 +79,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Verify C99 header byte-parity, ABI export counts & stdlib MS8 evidence unit tests
         run: |
@@ -87,12 +97,12 @@ jobs:
           rm -rf /tmp/mobile-evidence-bare-venv
 
       - name: Install Rust stable (rustfmt + clippy)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: test-default
           save-if: false
@@ -101,7 +111,7 @@ jobs:
         run: cargo fmt --check
 
       - name: Run Clippy on selfware-mobile
-        run: cargo clippy -p selfware-mobile --all-targets -- -D warnings
+        run: cargo clippy --locked -p selfware-mobile --all-targets -- -D warnings
 
       - name: Install Pillow for store-asset PNG verification tests
         run: |
@@ -113,14 +123,20 @@ jobs:
           python3 -c "from PIL import Image; print('Pillow OK:', Image.__file__)"
 
       - name: Run unit tests on selfware-mobile
-        run: cargo test -p selfware-mobile --verbose
+        run: cargo test --locked -p selfware-mobile --verbose
 
       - name: Run desktop DeviceMeshHub, CLI mobile, and mesh approval-origination tests
         run: |
           set -euo pipefail
-          cargo test --lib evolve::server::device_mesh
-          cargo test --lib cli::mobile_cmd
-          cargo test --lib agent::tool_dispatch::tests::e2e_normal_mode_agent_originates_mesh_approvals
+          cargo test --locked --lib evolve::server::device_mesh
+          cargo test --locked --lib evolve::server::tests::
+          cargo test --locked --lib evolve::server::phi_panel::tests::phi_approvals_roundtrip_bridges_pending_approval_broker
+          cargo test --locked --lib cli::mobile_cmd
+          cargo test --locked --lib agent::tool_dispatch::tests::e2e_normal_mode_agent_originates_mesh_approvals
+          cargo test --locked --lib agent::tool_dispatch::tests::p0_2d_e2e_post_approval_toctou
+          cargo test --locked --lib agent::tool_dispatch::tests::r4_fail_closed_in_unattended
+          cargo test --locked --lib safety::jit_access::
+          cargo test --locked --lib tools::patch_apply::
 
       - name: Verify 146 C99 FFI exports, 146 JNI exports, and iOS >= 17.0 deployment target parity
         run: |
@@ -302,7 +318,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Verify C99 header byte-parity, ABI export counts & stdlib MS8 evidence unit tests
         run: |
@@ -320,28 +336,28 @@ jobs:
           rm -rf /tmp/mobile-evidence-bare-venv
 
       - name: Install Rust stable with iOS targets
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
 
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: mobile-ios-xcframework
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build static library for macOS host SwiftPM test linking
-        run: cargo build --release -p selfware-mobile
+        run: cargo build --locked --release -p selfware-mobile
 
       - name: Build static library for iOS device (aarch64-apple-ios)
         env:
           CARGO_PROFILE_RELEASE_LTO: "false"
-        run: cargo build --release -p selfware-mobile --target aarch64-apple-ios
+        run: cargo build --locked --release -p selfware-mobile --target aarch64-apple-ios
 
       - name: Build static library for iOS simulator (aarch64-apple-ios-sim)
         env:
           CARGO_PROFILE_RELEASE_LTO: "false"
-        run: cargo build --release -p selfware-mobile --target aarch64-apple-ios-sim
+        run: cargo build --locked --release -p selfware-mobile --target aarch64-apple-ios-sim
 
       - name: Package SelfwareCore.xcframework and record SHA-256 digest
         run: |
@@ -394,24 +410,42 @@ jobs:
             SELFWARE_MOBILE_LIB_DIR="${SELFWARE_MOBILE_LIB_DIR}" swift test 2>&1 | tee "$SWIFTPM_TEST_LOG"
             rm -rf .build
           )
-          python3 - "$SWIFTPM_TEST_LOG" <<'PY'
-          import json, pathlib, re, sys
-          log = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+          mkdir -p build
+          cp "$SWIFTPM_TEST_LOG" build/ios_swiftpm_test.log
+          python3 - build/ios_swiftpm_test.log <<'PY'
+          import hashlib, json, os, pathlib, re, sys
+          log_path = pathlib.Path(sys.argv[1])
+          raw_bytes = log_path.read_bytes()
+          log = raw_bytes.decode("utf-8", errors="replace")
+          if not log.strip():
+              print("Error: empty SwiftPM execution log", file=sys.stderr)
+              sys.exit(1)
+          log_sha = hashlib.sha256(raw_bytes).hexdigest()
           xctest_runs = [int(n) for n in re.findall(r"Executed\s+([1-9][0-9]*)\s+tests?,\s+with\s+0\s+failures?", log)]
           swift_testing_runs = [int(n) for n in re.findall(r"Test run with\s+([1-9][0-9]*)\s+tests?\s+(?:in\s+\d+\s+suites?\s+)?passed", log)]
           if " failures" in log and re.search(r"with\s+[1-9][0-9]*\s+failures?", log):
               print("Error: swift test reported non-zero failures", file=sys.stderr)
               sys.exit(1)
+          if re.search(r"with\s+[1-9][0-9]*\s+tests?\s+skipped|\bTest\s+\S+\s+skipped\b|\([1-9][0-9]*\s+skipped\)", log):
+              print("Error: swift test reported skipped tests (fail-closed zero-skip gate)", file=sys.stderr)
+              sys.exit(1)
           total_passed = sum(xctest_runs) + sum(swift_testing_runs)
           if total_passed <= 0:
               print("Error: swift test did not report a positive executed test count with 0 failures", file=sys.stderr)
               sys.exit(1)
-          pathlib.Path("build").mkdir(parents=True, exist_ok=True)
+          build_id = os.environ.get("GITHUB_RUN_ID", "").strip() or "local"
+          git_commit_sha = os.environ.get("GITHUB_SHA", "").strip().lower()
           pathlib.Path("build/ios_swiftpm_test_evidence.json").write_text(
               json.dumps(
                   {
                       "status": "passed",
                       "verified": True,
+                      "git_commit_sha": git_commit_sha or None,
+                      "session_id": f"gha-{build_id}-ios-swiftpm",
+                      "build_id": build_id,
+                      "session_log_path": str(log_path),
+                      "session_log_sha256": log_sha,
+                      "log_sha256": log_sha,
                       "executed_tests": total_passed,
                       "passed_tests": total_passed,
                       "failed_tests": 0,
@@ -424,7 +458,7 @@ jobs:
               + "\n",
               encoding="utf-8",
           )
-          print(f"Verified SwiftPM tests passed (total={total_passed}, xctest={xctest_runs}, swift_testing={swift_testing_runs})")
+          print(f"Verified SwiftPM tests passed (total={total_passed}, xctest={xctest_runs}, swift_testing={swift_testing_runs}, log_sha256={log_sha})")
           PY
           rm -rf mobile/ios/SelfwareSubstrate/.build
 
@@ -438,7 +472,28 @@ jobs:
           done
           shopt -u nullglob
           plutil -lint mobile/ios/SelfwareSubstrateApp/Info.plist
-          rm -rf mobile/ios/SelfwareSubstrateApp/Frameworks/SelfwareCore.xcframework
+          IOS_PREEXISTING_BACKUP_DIR="${RUNNER_TEMP:-/tmp}/selfware-ios-preexisting-backup-${GITHUB_RUN_ID:-$$}"
+          rm -rf "$IOS_PREEXISTING_BACKUP_DIR"
+          mkdir -p "$IOS_PREEXISTING_BACKUP_DIR"
+          git status --porcelain -- mobile/ios/SelfwareSubstrateApp > "${IOS_PREEXISTING_BACKUP_DIR}/git_status_before.txt"
+          echo "IOS_PREEXISTING_BACKUP_DIR=${IOS_PREEXISTING_BACKUP_DIR}" >> "$GITHUB_ENV"
+          if [ -d mobile/ios/SelfwareSubstrateApp/Frameworks ]; then
+            echo "IOS_HAD_PREEXISTING_FRAMEWORKS_DIR=1" >> "$GITHUB_ENV"
+          else
+            echo "IOS_HAD_PREEXISTING_FRAMEWORKS_DIR=0" >> "$GITHUB_ENV"
+          fi
+          if [ -e mobile/ios/SelfwareSubstrateApp/Frameworks/SelfwareCore.xcframework ] || [ -L mobile/ios/SelfwareSubstrateApp/Frameworks/SelfwareCore.xcframework ]; then
+            mv mobile/ios/SelfwareSubstrateApp/Frameworks/SelfwareCore.xcframework "${IOS_PREEXISTING_BACKUP_DIR}/SelfwareCore.xcframework"
+            echo "IOS_HAD_PREEXISTING_XCFW=1" >> "$GITHUB_ENV"
+          else
+            echo "IOS_HAD_PREEXISTING_XCFW=0" >> "$GITHUB_ENV"
+          fi
+          if [ -e mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj ] || [ -L mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj ]; then
+            mv mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj "${IOS_PREEXISTING_BACKUP_DIR}/SelfwareSubstrate.xcodeproj"
+            echo "IOS_HAD_PREEXISTING_XCODEPROJ=1" >> "$GITHUB_ENV"
+          else
+            echo "IOS_HAD_PREEXISTING_XCODEPROJ=0" >> "$GITHUB_ENV"
+          fi
           mkdir -p mobile/ios/SelfwareSubstrateApp/Frameworks
           cp -R build/SelfwareCore.xcframework mobile/ios/SelfwareSubstrateApp/Frameworks/SelfwareCore.xcframework
           diff -u crates/selfware-mobile/include/selfware_mobile.h mobile/ios/SelfwareSubstrateApp/Frameworks/SelfwareCore.xcframework/ios-arm64-simulator/Headers/selfware_mobile.h
@@ -557,6 +612,7 @@ jobs:
             echo "Error: No available iPhone Simulator found on macos-15 runner (fail-closed)" >&2
             exit 1
           fi
+          echo "IOS_SIM_UDID=${SIM_UDID}" >> "$GITHUB_ENV"
 
           ONLY_TESTING_ARGS=(
             "-only-testing:SelfwareSubstrateTests"
@@ -576,10 +632,17 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             test 2>&1 | tee "$XCODEBUILD_TEST_LOG"
+          cp "$XCODEBUILD_TEST_LOG" build/ios_xcodebuild_test.log
 
-          python3 - "$XCODEBUILD_TEST_LOG" "$SIM_UDID" "${XCFRAMEWORK_SHA256:-}" <<'PY'
-          import json, pathlib, re, subprocess, sys
-          log = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+          python3 - build/ios_xcodebuild_test.log "$SIM_UDID" "${XCFRAMEWORK_SHA256:-}" <<'PY'
+          import hashlib, json, os, pathlib, re, subprocess, sys
+          log_path = pathlib.Path(sys.argv[1])
+          raw_bytes = log_path.read_bytes()
+          log = raw_bytes.decode("utf-8", errors="replace")
+          if not log.strip():
+              print("Error: empty xcodebuild test execution log", file=sys.stderr)
+              sys.exit(1)
+          log_sha = hashlib.sha256(raw_bytes).hexdigest()
           sim_udid, expected_sha = sys.argv[2], sys.argv[3].strip().lower()
           if not re.match(r"^[0-9a-f]{64}$", expected_sha):
               print("Error: missing or invalid XCFRAMEWORK_SHA256 env digest (fail-closed)", file=sys.stderr)
@@ -598,6 +661,9 @@ jobs:
           if "** TEST FAILED **" in log:
               print("Error: xcodebuild test log contains ** TEST FAILED **", file=sys.stderr)
               sys.exit(1)
+          if re.search(r"Test Case\s+'[^']+'\s+skipped\b|with\s+[1-9][0-9]*\s+tests?\s+skipped", log):
+              print("Error: xcodebuild test reported skipped tests (fail-closed zero-skip gate)", file=sys.stderr)
+              sys.exit(1)
           counts = {}
           for bundle in ("SelfwareSubstrateTests.xctest", "SelfwareSubstrateUITests.xctest"):
               pat = rf"Test Suite '{re.escape(bundle)}' passed[^\n]*\n\s*Executed\s+([1-9][0-9]*)\s+tests?,\s+with\s+0\s+failures?"
@@ -607,11 +673,19 @@ jobs:
                   sys.exit(1)
               counts[bundle] = int(m.group(1))
               print(f"Verified {bundle}: Executed {m.group(1)} test(s), 0 failures")
+          build_id = os.environ.get("GITHUB_RUN_ID", "").strip() or "local"
+          git_commit_sha = os.environ.get("GITHUB_SHA", "").strip().lower()
           evidence = {
               "status": "passed",
               "verified": True,
-              "git_sha": "${GITHUB_SHA:-unknown}",
+              "git_sha": os.environ.get("GITHUB_SHA", "unknown"),
+              "git_commit_sha": git_commit_sha or None,
+              "session_id": f"gha-{build_id}-ios-sim-{sim_udid}",
+              "build_id": build_id,
               "simulator_udid": sim_udid,
+              "session_log_path": str(log_path),
+              "session_log_sha256": log_sha,
+              "log_sha256": log_sha,
               "executed_tests": sum(counts.values()),
               "passed_tests": sum(counts.values()),
               "failed_tests": 0,
@@ -630,20 +704,36 @@ jobs:
         run: |
           set -euo pipefail
           test -n "${XCFRAMEWORK_SHA256:-}"
+          test -n "${IOS_SIM_UDID:-}"
+          IOS_BUILD_ID="${GITHUB_RUN_ID:-local}"
+          IOS_SESSION_ID="gha-${IOS_BUILD_ID}-ios-${IOS_SIM_UDID}"
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --emit-receipt build/ios_xcframework_receipt.json \
+            --require-release-grade-evidence \
+            --strict-provenance \
+            --expected-commit-sha "${GITHUB_SHA}" \
+            --session-id "${IOS_SESSION_ID}" \
+            --build-id "${IOS_BUILD_ID}" \
+            --simulator-udid "${IOS_SIM_UDID}" \
+            --session-log "ios_swiftpm_tests=build/ios_swiftpm_test.log" \
+            --session-log "ios_simulator_tests=build/ios_xcodebuild_test.log" \
             --artifact xcframework=build/SelfwareCore.xcframework \
             --expected-artifact-sha256 "xcframework=${XCFRAMEWORK_SHA256}" \
             --derive-outcomes-from-json ios_swiftpm_tests=build/ios_swiftpm_test_evidence.json \
             --derive-outcomes-from-json ios_simulator_tests=build/ios_validation_evidence.json
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --verify-receipt build/ios_xcframework_receipt.json \
+            --require-release-grade-evidence \
+            --strict-provenance \
+            --expected-commit-sha "${GITHUB_SHA}" \
+            --session-log "ios_swiftpm_tests=build/ios_swiftpm_test.log" \
+            --session-log "ios_simulator_tests=build/ios_xcodebuild_test.log" \
             --required-artifacts xcframework \
             --artifact xcframework=build/SelfwareCore.xcframework \
             --expected-artifact-sha256 "xcframework=${XCFRAMEWORK_SHA256}"
 
       - name: Upload SelfwareCore.xcframework and XcodeGen project artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: SelfwareCore-xcframework
           path: |
@@ -651,6 +741,8 @@ jobs:
             build/ios_xcframework_receipt.json
             build/ios_swiftpm_test_evidence.json
             build/ios_validation_evidence.json
+            build/ios_swiftpm_test.log
+            build/ios_xcodebuild_test.log
             mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj
           if-no-files-found: error
 
@@ -660,15 +752,36 @@ jobs:
           set -euo pipefail
           rm -rf mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj
           rm -rf mobile/ios/SelfwareSubstrateApp/Frameworks/SelfwareCore.xcframework
-          rmdir mobile/ios/SelfwareSubstrateApp/Frameworks 2>/dev/null || true
-          if [ -n "$(git status --porcelain -- mobile/ios/SelfwareSubstrateApp)" ]; then
+          if [ "${IOS_HAD_PREEXISTING_XCFW:-0}" = "1" ] && [ -n "${IOS_PREEXISTING_BACKUP_DIR:-}" ] && { [ -e "${IOS_PREEXISTING_BACKUP_DIR}/SelfwareCore.xcframework" ] || [ -L "${IOS_PREEXISTING_BACKUP_DIR}/SelfwareCore.xcframework" ]; }; then
+            mkdir -p mobile/ios/SelfwareSubstrateApp/Frameworks
+            mv "${IOS_PREEXISTING_BACKUP_DIR}/SelfwareCore.xcframework" mobile/ios/SelfwareSubstrateApp/Frameworks/SelfwareCore.xcframework
+          elif [ "${IOS_HAD_PREEXISTING_FRAMEWORKS_DIR:-0}" != "1" ]; then
+            rmdir mobile/ios/SelfwareSubstrateApp/Frameworks 2>/dev/null || true
+          fi
+          if [ "${IOS_HAD_PREEXISTING_XCODEPROJ:-0}" = "1" ] && [ -n "${IOS_PREEXISTING_BACKUP_DIR:-}" ] && { [ -e "${IOS_PREEXISTING_BACKUP_DIR}/SelfwareSubstrate.xcodeproj" ] || [ -L "${IOS_PREEXISTING_BACKUP_DIR}/SelfwareSubstrate.xcodeproj" ]; }; then
+            mv "${IOS_PREEXISTING_BACKUP_DIR}/SelfwareSubstrate.xcodeproj" mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj
+          fi
+          EXPECTED_GIT_STATUS=""
+          if [ -n "${IOS_PREEXISTING_BACKUP_DIR:-}" ] && [ -f "${IOS_PREEXISTING_BACKUP_DIR}/git_status_before.txt" ]; then
+            EXPECTED_GIT_STATUS="$(cat "${IOS_PREEXISTING_BACKUP_DIR}/git_status_before.txt")"
+          fi
+          if [ -n "${IOS_PREEXISTING_BACKUP_DIR:-}" ] && [ -d "${IOS_PREEXISTING_BACKUP_DIR}" ]; then
+            rm -rf "${IOS_PREEXISTING_BACKUP_DIR}"
+          fi
+          ACTUAL_GIT_STATUS="$(git status --porcelain -- mobile/ios/SelfwareSubstrateApp)"
+          if [ "$ACTUAL_GIT_STATUS" != "$EXPECTED_GIT_STATUS" ]; then
             echo "Error: mobile/ios/SelfwareSubstrateApp left dirty after XcodeGen iOS CI job (fail-closed):" >&2
             git status --short mobile/ios/SelfwareSubstrateApp >&2
             exit 1
           fi
+          HYGIENE_ARGS=()
+          if [ "${IOS_HAD_PREEXISTING_XCODEPROJ:-0}" = "1" ]; then
+            HYGIENE_ARGS+=(--allow-generated-xcodeproj)
+          fi
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --check-repo-contracts \
-            --require-package-swift-ios17
+            --require-package-swift-ios17 \
+            "${HYGIENE_ARGS[@]+"${HYGIENE_ARGS[@]}"}"
 
   android-arm64-aar:
     name: Build Android arm64-v8a Native Library & Sideloadable APK
@@ -677,7 +790,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Verify C99 header byte-parity, ABI export counts & stdlib MS8 evidence unit tests
         run: |
@@ -695,7 +808,7 @@ jobs:
           rm -rf /tmp/mobile-evidence-bare-venv
 
       - name: Install Rust stable with Android arm64 and x86_64 emulator targets
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: aarch64-linux-android,x86_64-linux-android
 
@@ -755,7 +868,7 @@ jobs:
           echo "Using Android SDK at $SDK_PATH and NDK at $NDK_PATH (API $NDK_API_LEVEL)"
 
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: mobile-android-arm64
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -770,7 +883,7 @@ jobs:
             -t x86_64 \
             --platform "${NDK_API_LEVEL:-29}" \
             -o mobile/android/SelfwareSubstrate/app/src/main/jniLibs \
-            build --release -p selfware-mobile
+            build --locked --release -p selfware-mobile
 
       - name: Verify libselfware_mobile.so ELF AArch64 header, 16 KiB page alignment, and all 146 C99 exports
         run: |
@@ -898,20 +1011,20 @@ jobs:
           PY
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up Gradle 8.10.2
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
         with:
           gradle-version: "8.10.2"
 
       - name: Build host JNI shared libraries and run real Android adapter-to-Rust FFI contract test
         run: |
           set -euo pipefail
-          cargo build --manifest-path crates/selfware-mobile/Cargo.toml --release
+          cargo build --locked --manifest-path crates/selfware-mobile/Cargo.toml --release
           mkdir -p /tmp/selfware-host-jni
           cp crates/selfware-mobile/target/release/libselfware_mobile.so /tmp/selfware-host-jni/libselfware_mobile.so 2>/dev/null \
             || cp target/release/libselfware_mobile.so /tmp/selfware-host-jni/libselfware_mobile.so
@@ -924,6 +1037,7 @@ jobs:
             -lselfware_mobile \
             -Wl,-rpath,/tmp/selfware-host-jni \
             -o /tmp/selfware-host-jni/libselfware_mobile_jni.so
+          rm -rf mobile/android/SelfwareSubstrate/app/build/test-results/testDebugUnitTest
           if [ -x mobile/android/SelfwareSubstrate/gradlew ]; then
             mobile/android/SelfwareSubstrate/gradlew -p mobile/android/SelfwareSubstrate \
               :app:testDebugUnitTest \
@@ -939,6 +1053,41 @@ jobs:
               -PselfwareHostJniDir=/tmp/selfware-host-jni \
               --no-daemon --stacktrace
           fi
+          python3 - <<'PY'
+          import pathlib, sys, xml.etree.ElementTree as ET
+          xml_files = sorted(pathlib.Path("mobile/android/SelfwareSubstrate/app/build/test-results/testDebugUnitTest").rglob("*.xml"))
+          if not xml_files:
+              print("Error: missing JUnit XML results from RealHostJniMeshContractTest", file=sys.stderr)
+              sys.exit(1)
+          executed_tests = passed = failures = errors = skipped_tests = 0
+          for xf in xml_files:
+              root = ET.parse(xf).getroot()
+              suites = [root] if (root.tag == "testsuite" and root.find("./testsuite") is None) else [
+                  el for el in root.iter("testsuite") if el.find("./testsuite") is None
+              ]
+              for st in suites:
+                  tcs = list(st.findall("./testcase"))
+                  t = max(int(st.attrib.get("tests", "0") or 0), len(tcs)) if tcs else int(st.attrib.get("tests", "0") or 0)
+                  f = max(int(st.attrib.get("failures", "0") or 0), sum(1 for tc in tcs if tc.find("./failure") is not None))
+                  e = max(int(st.attrib.get("errors", "0") or 0), sum(1 for tc in tcs if tc.find("./error") is not None))
+                  sk = max(
+                      int(st.attrib.get("skipped", "0") or 0) + int(st.attrib.get("disabled", "0") or 0),
+                      sum(1 for tc in tcs if tc.find("./skipped") is not None),
+                  )
+                  p = max(0, t - f - e - sk)
+                  executed_tests += p + f + e
+                  passed += p
+                  failures += f
+                  errors += e
+                  skipped_tests += sk
+          if executed_tests <= 0 or passed <= 0 or skipped_tests != 0 or failures > 0 or errors > 0:
+              print(
+                  f"Error: RealHostJniMeshContractTest gate failed (executed_tests={executed_tests}, passed={passed}, skipped_tests={skipped_tests}, failures={failures}, errors={errors})",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print(f"Verified RealHostJniMeshContractTest: executed_tests={executed_tests}, passed={passed}, skipped_tests=0, failures=0, errors=0")
+          PY
 
       - name: Run Android JVM unit tests and assemble arm64-v8a debug + androidTest APKs
         run: |
@@ -946,12 +1095,13 @@ jobs:
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --check-repo-contracts \
             --require-package-swift-ios17
+          ANDROID_UNIT_LOG="${GITHUB_WORKSPACE:-$PWD}/android_jvm_unit_test.log"
           cd mobile/android/SelfwareSubstrate
           rm -rf app/build/test-results/testDebugUnitTest
           if [ -x ./gradlew ]; then
-            ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon --stacktrace
+            ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon --stacktrace 2>&1 | tee "$ANDROID_UNIT_LOG"
           else
-            gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon --stacktrace
+            gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon --stacktrace 2>&1 | tee "$ANDROID_UNIT_LOG"
           fi
           python3 - <<'PY'
           import pathlib, sys, xml.etree.ElementTree as ET
@@ -959,22 +1109,34 @@ jobs:
           if not xml_files:
               print("Error: missing JUnit XML results from :app:testDebugUnitTest", file=sys.stderr)
               sys.exit(1)
-          passed = failures = errors = 0
+          executed_tests = passed = failures = errors = skipped_tests = 0
           for xf in xml_files:
               root = ET.parse(xf).getroot()
-              suites = [root] if root.tag == "testsuite" else list(root.findall(".//testsuite"))
+              suites = [root] if (root.tag == "testsuite" and root.find("./testsuite") is None) else [
+                  el for el in root.iter("testsuite") if el.find("./testsuite") is None
+              ]
               for st in suites:
-                  t = int(st.attrib.get("tests", "0") or 0)
-                  f = int(st.attrib.get("failures", "0") or 0)
-                  e = int(st.attrib.get("errors", "0") or 0)
-                  sk = int(st.attrib.get("skipped", "0") or 0)
-                  passed += max(0, t - f - e - sk)
+                  tcs = list(st.findall("./testcase"))
+                  t = max(int(st.attrib.get("tests", "0") or 0), len(tcs)) if tcs else int(st.attrib.get("tests", "0") or 0)
+                  f = max(int(st.attrib.get("failures", "0") or 0), sum(1 for tc in tcs if tc.find("./failure") is not None))
+                  e = max(int(st.attrib.get("errors", "0") or 0), sum(1 for tc in tcs if tc.find("./error") is not None))
+                  sk = max(
+                      int(st.attrib.get("skipped", "0") or 0) + int(st.attrib.get("disabled", "0") or 0),
+                      sum(1 for tc in tcs if tc.find("./skipped") is not None),
+                  )
+                  p = max(0, t - f - e - sk)
+                  executed_tests += p + f + e
+                  passed += p
                   failures += f
                   errors += e
-          if passed <= 0 or failures > 0 or errors > 0:
-              print(f"Error: Android JVM unit test gate failed (passed={passed}, failures={failures}, errors={errors})", file=sys.stderr)
+                  skipped_tests += sk
+          if executed_tests <= 0 or passed <= 0 or skipped_tests != 0 or failures > 0 or errors > 0:
+              print(
+                  f"Error: Android JVM unit test gate failed (executed_tests={executed_tests}, passed={passed}, skipped_tests={skipped_tests}, failures={failures}, errors={errors})",
+                  file=sys.stderr,
+              )
               sys.exit(1)
-          print(f"Verified :app:testDebugUnitTest: {passed} passed, 0 failures, 0 errors")
+          print(f"Verified :app:testDebugUnitTest: executed_tests={executed_tests}, passed={passed}, skipped_tests=0, failures=0, errors=0")
           PY
 
       - name: Verify sideloadable APK contents, emit SHA-256 receipt & manifest, and stage artifacts
@@ -1025,8 +1187,16 @@ jobs:
           )"
           IFS='|' read -r STAGED_APK_SHA256 STAGED_TEST_APK_SHA256 <<< "$SHA_PAIR"
           echo "Bound APK SHA-256: apk=${STAGED_APK_SHA256} androidTest=${STAGED_TEST_APK_SHA256}"
+          ANDROID_BUILD_ID="${GITHUB_RUN_ID:-local}"
+          ANDROID_BUILD_SESSION_ID="gha-${ANDROID_BUILD_ID}-android-jvm-build"
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --emit-receipt android_apk_build_receipt.json \
+            --require-release-grade-evidence \
+            --strict-provenance \
+            --expected-commit-sha "${GITHUB_SHA}" \
+            --session-id "${ANDROID_BUILD_SESSION_ID}" \
+            --build-id "${ANDROID_BUILD_ID}" \
+            --session-log "android_jvm_unit_tests=android_jvm_unit_test.log" \
             --artifact apk=selfware-substrate-arm64-debug.apk \
             --artifact android_test_apk=selfware-substrate-arm64-debug-androidTest.apk \
             --expected-artifact-sha256 "apk=${STAGED_APK_SHA256}" \
@@ -1034,15 +1204,19 @@ jobs:
             --derive-outcomes-from-junit android_jvm_unit_tests=mobile/android/SelfwareSubstrate/app/build/test-results/testDebugUnitTest
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --verify-receipt android_apk_build_receipt.json \
+            --require-release-grade-evidence \
+            --strict-provenance \
+            --expected-commit-sha "${GITHUB_SHA}" \
+            --session-log "android_jvm_unit_tests=android_jvm_unit_test.log" \
             --required-artifacts apk,android_test_apk \
             --artifact apk=selfware-substrate-arm64-debug.apk \
             --artifact android_test_apk=selfware-substrate-arm64-debug-androidTest.apk \
             --expected-artifact-sha256 "apk=${STAGED_APK_SHA256}" \
             --expected-artifact-sha256 "android_test_apk=${STAGED_TEST_APK_SHA256}"
-          ls -lh selfware-substrate-arm64-debug.apk selfware-substrate-arm64-debug-androidTest.apk android_apk_build_receipt.json android_apk_sha256_manifest.json
+          ls -lh selfware-substrate-arm64-debug.apk selfware-substrate-arm64-debug-androidTest.apk android_apk_build_receipt.json android_apk_sha256_manifest.json android_jvm_unit_test.log
 
       - name: Upload Android arm64-v8a native library artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: android-arm64-v8a-libselfware-mobile
           path: |
@@ -1051,7 +1225,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload sideloadable Android arm64-v8a APKs (app + androidTest + SHA-256 receipt & manifest)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: android-arm64-v8a-apk
           path: |
@@ -1059,6 +1233,7 @@ jobs:
             selfware-substrate-arm64-debug-androidTest.apk
             android_apk_build_receipt.json
             android_apk_sha256_manifest.json
+            android_jvm_unit_test.log
           if-no-files-found: error
 
   android-connected-emulator-evidence:
@@ -1069,22 +1244,22 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Download built iOS SelfwareCore.xcframework + receipt
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: SelfwareCore-xcframework
           path: staged-ios
 
       - name: Download built Android arm64-v8a APKs + SHA-256 build receipt & manifest
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: android-arm64-v8a-apk
           path: staged-android-apk
 
       - name: Download built Android arm64-v8a JNI shared libraries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: android-arm64-v8a-libselfware-mobile
           path: mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a
@@ -1141,11 +1316,20 @@ jobs:
           echo "EXPECTED_XCFW_SHA256=${EXPECTED_XCFW_SHA256}" >> "$GITHUB_ENV"
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --verify-receipt staged-ios/build/ios_xcframework_receipt.json \
+            --require-release-grade-evidence \
+            --strict-provenance \
+            --expected-commit-sha "${GITHUB_SHA}" \
+            --session-log "ios_swiftpm_tests=staged-ios/build/ios_swiftpm_test.log" \
+            --session-log "ios_simulator_tests=staged-ios/build/ios_xcodebuild_test.log" \
             --required-artifacts xcframework \
             --artifact xcframework=staged-ios/build/SelfwareCore.xcframework \
             --expected-artifact-sha256 "xcframework=${EXPECTED_XCFW_SHA256}"
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --verify-receipt staged-android-apk/android_apk_build_receipt.json \
+            --require-release-grade-evidence \
+            --strict-provenance \
+            --expected-commit-sha "${GITHUB_SHA}" \
+            --session-log "android_jvm_unit_tests=staged-android-apk/android_jvm_unit_test.log" \
             --required-artifacts apk,android_test_apk \
             --artifact apk=staged-android-apk/selfware-substrate-arm64-debug.apk \
             --artifact android_test_apk=staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk \
@@ -1153,7 +1337,7 @@ jobs:
             --expected-artifact-sha256 "android_test_apk=${EXPECTED_TEST_APK_SHA256}"
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: "17"
@@ -1177,10 +1361,21 @@ jobs:
           adb shell wm dismiss-keyguard || true
           adb shell input keyevent 82 || true
 
-          # Install upstream staged APKs directly without invoking connectedDebugAndroidTest
-          # (which would rebuild and overwrite the staged upstream artifact on device).
-          adb install -r staged-android-apk/selfware-substrate-arm64-debug.apk
-          adb install -r staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk
+          # Verify host staged APKs via sha256sum BEFORE and AFTER test execution and install
+          # them directly via adb install -r (never invoking any Gradle connected* rebuild task).
+          STAGED_HOST_APK="staged-android-apk/selfware-substrate-arm64-debug.apk"
+          STAGED_HOST_TEST_APK="staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk"
+          MANIFEST_APK_SHA="$(python3 -c 'import json; print(json.load(open("staged-android-apk/android_apk_sha256_manifest.json"))["artifacts"]["apk"]["sha256"].strip().lower())')"
+          MANIFEST_TEST_APK_SHA="$(python3 -c 'import json; print(json.load(open("staged-android-apk/android_apk_sha256_manifest.json"))["artifacts"]["android_test_apk"]["sha256"].strip().lower())')"
+          PRE_HOST_APK_SHA="$(sha256sum "$STAGED_HOST_APK" | awk '{print tolower($1)}')"
+          PRE_HOST_TEST_APK_SHA="$(sha256sum "$STAGED_HOST_TEST_APK" | awk '{print tolower($1)}')"
+          if [ "$PRE_HOST_APK_SHA" != "$MANIFEST_APK_SHA" ] || [ "$PRE_HOST_TEST_APK_SHA" != "$MANIFEST_TEST_APK_SHA" ]; then
+            echo "Error: pre-install staged host APK sha256sum mismatch (apk=${PRE_HOST_APK_SHA}!=${MANIFEST_APK_SHA}, test_apk=${PRE_HOST_TEST_APK_SHA}!=${MANIFEST_TEST_APK_SHA})" >&2
+            exit 1
+          fi
+
+          adb install -r "$STAGED_HOST_APK"
+          adb install -r "$STAGED_HOST_TEST_APK"
 
           verify_installed_apks_on_device() {
             local phase_label="$1"
@@ -1248,12 +1443,14 @@ jobs:
               print(f"[{phase_label}] Verified on-device {pkg} ({dev_apk}) SHA-256: {sha}")
               return dev_apk, sha
 
+          dev_serial = subprocess.check_output(["adb", "get-serialno"], text=True).strip() or "emulator-5554"
           apk_dev_path, apk_dev_sha = measure_on_device("design.selfware.substrate", expected_apk)
           test_dev_path, test_dev_sha = measure_on_device("design.selfware.substrate.test", expected_test_apk)
           pathlib.Path(out_json).write_text(
               json.dumps(
                   {
                       "phase": phase_label,
+                      "device_serial": dev_serial,
                       "device_apk_path": apk_dev_path,
                       "device_test_apk_path": test_dev_path,
                       "installed_device_apk_sha256": apk_dev_sha,
@@ -1274,13 +1471,50 @@ jobs:
             design.selfware.substrate.test/androidx.test.runner.AndroidJUnitRunner \
             | tee build/evidence/android_emulator_instrument.log
 
+          POST_HOST_APK_SHA="$(sha256sum "$STAGED_HOST_APK" | awk '{print tolower($1)}')"
+          POST_HOST_TEST_APK_SHA="$(sha256sum "$STAGED_HOST_TEST_APK" | awk '{print tolower($1)}')"
+          if [ "$POST_HOST_APK_SHA" != "$PRE_HOST_APK_SHA" ] || [ "$POST_HOST_TEST_APK_SHA" != "$PRE_HOST_TEST_APK_SHA" ]; then
+            echo "Error: post-test staged host APK sha256sum drifted during instrumentation (apk=${POST_HOST_APK_SHA}!=${PRE_HOST_APK_SHA}, test_apk=${POST_HOST_TEST_APK_SHA}!=${PRE_HOST_TEST_APK_SHA})" >&2
+            exit 1
+          fi
+
           verify_installed_apks_on_device "post_test" "build/evidence/on_device_post_test_sha256.json"
+
+          python3 - build/evidence/android_emulator_instrument.log <<'PY'
+          import pathlib, re, sys
+          raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+          ok_counts = [int(n) for n in re.findall(r"(?m)^\s*OK\s+\((\d+)\s+tests?\)\s*$", raw)]
+          num_totals = [int(n) for n in re.findall(r"(?m)^INSTRUMENTATION_STATUS:\s*numtests=(\d+)\s*$", raw)]
+          codes = [int(c) for c in re.findall(r"(?m)^INSTRUMENTATION_STATUS_CODE:\s*(-?\d+)\s*$", raw)]
+          skipped = sum(1 for c in codes if c in (-3, -4))
+          failures = sum(1 for c in codes if c < 0 and c not in (-3, -4))
+          passed = sum(1 for c in codes if c == 0)
+          inst_num_total = max(num_totals) if num_totals else 0
+          ok_n = ok_counts[-1] if ok_counts else 0
+          if (
+              not ok_counts
+              or ok_n <= 0
+              or inst_num_total <= 0
+              or passed != ok_n
+              or passed != inst_num_total
+              or skipped != 0
+              or failures != 0
+              or "FAILURES!!!" in raw
+              or "INSTRUMENTATION_FAILED" in raw
+          ):
+              print(
+                  f"Error: staged-APK am instrument gate failed (ok_banner={ok_n}, INST_NUM_TOTAL={inst_num_total}, passed={passed}, skipped={skipped}, failures={failures})",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print(f"Verified staged-APK am instrument: OK ({ok_n} tests), INST_NUM_TOTAL={inst_num_total}, skipped=0, failures=0")
+          PY
           ENDSCRIPT
           chmod +x /tmp/run_connected_android_ci.sh
           bash -n /tmp/run_connected_android_ci.sh
 
       - name: Run connected Android emulator instrumentation tests against staged APKs
-        uses: reactivecircus/android-emulator-runner@v2
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         with:
           api-level: 34
           target: google_apis
@@ -1298,8 +1532,15 @@ jobs:
           test -n "${EXPECTED_APK_SHA256:-}"
           test -n "${EXPECTED_TEST_APK_SHA256:-}"
           test -n "${EXPECTED_XCFW_SHA256:-}"
+          CI_BUILD_ID="${GITHUB_RUN_ID:-local}"
+          EMU_SERIAL="$(python3 -c 'import json; print(json.load(open("build/evidence/on_device_post_test_sha256.json")).get("device_serial") or "emulator-5554")')"
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --parse-am-instrument-log build/evidence/android_emulator_instrument.log \
+            --strict-provenance \
+            --expected-commit-sha "${GITHUB_SHA}" \
+            --session-id "gha-${CI_BUILD_ID}-android-${EMU_SERIAL}" \
+            --build-id "${CI_BUILD_ID}" \
+            --device-serial "${EMU_SERIAL}" \
             --write-instrument-junit-xml build/evidence/connected-junit/TEST-installed-artifact-androidTest.xml \
             --write-connected-evidence-json build/evidence/android_connected_test_evidence.json \
             --upstream-apk-manifest staged-android-apk/android_apk_sha256_manifest.json \
@@ -1312,6 +1553,10 @@ jobs:
 
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --verify-receipt staged-android-apk/android_apk_build_receipt.json \
+            --require-release-grade-evidence \
+            --strict-provenance \
+            --expected-commit-sha "${GITHUB_SHA}" \
+            --session-log "android_jvm_unit_tests=staged-android-apk/android_jvm_unit_test.log" \
             --required-artifacts apk,android_test_apk \
             --artifact apk=staged-android-apk/selfware-substrate-arm64-debug.apk \
             --artifact android_test_apk=staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk \
@@ -1319,12 +1564,28 @@ jobs:
             --expected-artifact-sha256 "android_test_apk=${EXPECTED_TEST_APK_SHA256}"
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --verify-receipt staged-ios/build/ios_xcframework_receipt.json \
+            --require-release-grade-evidence \
+            --strict-provenance \
+            --expected-commit-sha "${GITHUB_SHA}" \
+            --session-log "ios_swiftpm_tests=staged-ios/build/ios_swiftpm_test.log" \
+            --session-log "ios_simulator_tests=staged-ios/build/ios_xcodebuild_test.log" \
             --required-artifacts xcframework \
             --artifact xcframework=staged-ios/build/SelfwareCore.xcframework \
             --expected-artifact-sha256 "xcframework=${EXPECTED_XCFW_SHA256}"
 
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --emit-receipt build/evidence/mobile_ci_artifact_bound_receipt.json \
+            --require-release-grade-evidence \
+            --strict-provenance \
+            --expected-commit-sha "${GITHUB_SHA}" \
+            --session-id "gha-${CI_BUILD_ID}-unified-mobile-ci" \
+            --build-id "${CI_BUILD_ID}" \
+            --device-serial "${EMU_SERIAL}" \
+            --session-log "repo_abi_and_version_contracts=build/evidence/repo_contracts_evidence.json" \
+            --session-log "ios_swiftpm_tests=staged-ios/build/ios_swiftpm_test.log" \
+            --session-log "ios_simulator_tests=staged-ios/build/ios_xcodebuild_test.log" \
+            --session-log "android_jvm_unit_tests=staged-android-apk/android_jvm_unit_test.log" \
+            --session-log "android_connected_emulator_tests=build/evidence/android_emulator_instrument.log" \
             --artifact apk=staged-android-apk/selfware-substrate-arm64-debug.apk \
             --artifact android_test_apk=staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk \
             --artifact xcframework=staged-ios/build/SelfwareCore.xcframework \
@@ -1335,13 +1596,19 @@ jobs:
             --derive-outcomes-from-json repo_abi_and_version_contracts=build/evidence/repo_contracts_evidence.json \
             --derive-outcomes-from-json ios_swiftpm_tests=staged-ios/build/ios_swiftpm_test_evidence.json \
             --derive-outcomes-from-json ios_simulator_tests=staged-ios/build/ios_validation_evidence.json \
-            --derive-outcomes-from-json ios_swiftpm_and_simulator_tests=staged-ios/build/ios_xcframework_receipt.json \
             --derive-outcomes-from-json android_jvm_unit_tests=staged-android-apk/android_apk_build_receipt.json \
-            --derive-outcomes-from-json android_connected_emulator_tests=build/evidence/android_connected_test_evidence.json \
-            --derive-outcomes-from-junit android_connected_emulator_junit=build/evidence/connected-junit
+            --derive-outcomes-from-json android_connected_emulator_tests=build/evidence/android_connected_test_evidence.json
 
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --verify-receipt build/evidence/mobile_ci_artifact_bound_receipt.json \
+            --require-release-grade-evidence \
+            --strict-provenance \
+            --expected-commit-sha "${GITHUB_SHA}" \
+            --session-log "repo_abi_and_version_contracts=build/evidence/repo_contracts_evidence.json" \
+            --session-log "ios_swiftpm_tests=staged-ios/build/ios_swiftpm_test.log" \
+            --session-log "ios_simulator_tests=staged-ios/build/ios_xcodebuild_test.log" \
+            --session-log "android_jvm_unit_tests=staged-android-apk/android_jvm_unit_test.log" \
+            --session-log "android_connected_emulator_tests=build/evidence/android_emulator_instrument.log" \
             --required-artifacts apk,android_test_apk,xcframework \
             --artifact apk=staged-android-apk/selfware-substrate-arm64-debug.apk \
             --artifact android_test_apk=staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk \
@@ -1352,7 +1619,7 @@ jobs:
             --upstream-apk-manifest staged-android-apk/android_apk_sha256_manifest.json
 
       - name: Upload artifact-bound mobile CI evidence receipt, connected XML reports, and emulator log
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mobile-ci-artifact-bound-evidence
           path: |

@@ -68,9 +68,29 @@ class Wave18HardenedControlPlaneInstrumentedTest {
     companion object {
         private const val LOG_TAG = "Wave18ControlPlane"
         private const val SPOOFED_PAIRING_URI =
-            "selfware://mesh/pair?v=1&ep=http://10.1.2.3.attacker.com:8888" +
+            "selfware://mesh/pair?v=1&ep=https://10.1.2.3.attacker.com:8888" +
                 "&pk=0101010101010101010101010101010101010101010101010101010101010101" +
                 "&sec=02020202020202020202020202020202&fp=72cd6e8422c407fb"
+
+        private const val TEST_GATE_DIFF = """@@ -41,4 +41,4 @@
+-    conn.instanceFollowRedirects = true
+-    val hostOk = url.host.endsWith(".local")
++    conn.instanceFollowRedirects = false // P0 #4 zero-redirect pinned IP
++    val pinned = SovereignLanChannelValidator.resolveAndPinEndpoint(url)"""
+
+        private val TEST_HARDENED_LIVE_GATE_APPROVAL = design.selfware.substrate.ui.MobilePendingApproval(
+            approvalId = "appr_live_gate_01",
+            toolName = "file_edit",
+            riskLabel = "[remote gate · non-sandbox]",
+            summary = "Enforce resolved-IP LAN pinning & hardware-signed approval receipt",
+            diffOrPreview = TEST_GATE_DIFF,
+            payloadSha256 = design.selfware.substrate.bridge.SovereignLanChannelValidator.computeApprovalPayloadSha256(
+                "file_edit",
+                TEST_GATE_DIFF
+            ),
+            serverNonce = "a9f8e7d6c5b4a3928171615141312110",
+            isLocalPreview = false
+        )
     }
 
     @get:Rule
@@ -498,13 +518,13 @@ class Wave18HardenedControlPlaneInstrumentedTest {
             )
 
             // Frame 2: Tap open_hardened_control_plane_btn -> Modes, Pause/Abort, Gauges, PDVR & Preview Sandbox
+            // EXTRA_SEED_HARDENED_GATE_QA routes into explicit Preview Sandbox mode first (live mode starts empty).
             scrollAndClick("open_hardened_control_plane_btn")
             waitForTag("sheet_control_plane", 15_000L)
             waitForTag("control_plane_close_btn", 15_000L)
             waitForTag("control_execution_mode_pill", 15_000L)
             waitForTag("control_kill_switch_btn", 15_000L)
-            waitForTag("control_live_approvals_section", 15_000L)
-            waitForTag("control_approval_card_appr_live_gate_01", 15_000L)
+            waitForTag("control_preview_sandbox_banner", 15_000L)
 
             verifyTouchAndClipping("control_plane_close_btn", bounds.decorWidthDp, touchViolations, clipped, scrollFirst = false)
             verifyTouchAndClipping("control_execution_mode_pill", bounds.decorWidthDp, touchViolations, clipped)
@@ -514,15 +534,12 @@ class Wave18HardenedControlPlaneInstrumentedTest {
             waitUntilTagTextContains("control_kill_switch_btn", "Pause / Abort")
             waitUntilRootTextContains("CONTEXT & BUDGET")
 
-            scrollIntoFrame("control_preview_sandbox_section")
-            waitUntilTagTextContains("control_preview_sandbox_section", "LOCAL PREVIEW SANDBOX")
-
             for (role in listOf("all", "architect", "coder", "tester", "reviewer")) {
                 scrollIntoFrame("control_role_tab_$role")
             }
             scrollIntoFrame("control_pdvr_pdvr-2")
 
-            // Frame top of Control Plane so Execution Mode, Pause/Abort, Gauges, Live Gate & Preview Sandbox are visible
+            // Frame top of Control Plane so Execution Mode, Pause/Abort, Gauges, PDVR & Preview Sandbox are visible
             scrollIntoFrame("control_execution_mode_pill")
             val shot2 = captureMilestone(
                 name = "02_control_plane_modes_pdvr_and_sandbox",
@@ -530,6 +547,17 @@ class Wave18HardenedControlPlaneInstrumentedTest {
                 testStartMs = testStartMs,
                 milestones = milestones
             )
+
+            // Switch to live mode via explicit test-only hook to verify fail-closed live approval gate
+            scenario.onActivity { activity ->
+                activity.seedLiveControlPlaneStateForTest(
+                    approvals = listOf(TEST_HARDENED_LIVE_GATE_APPROVAL),
+                    pdvrCards = design.selfware.substrate.ui.PreviewPdvrCards
+                )
+            }
+            composeRule.waitForIdle()
+            waitForTag("control_live_approvals_section", 15_000L)
+            waitForTag("control_approval_card_appr_live_gate_01", 15_000L)
 
             // Frame 3: Transactional Diff Sheet & P0 #3 Fail-Closed Unsigned Block (zero false "Approved once")
             scrollAndClick("control_approval_card_appr_live_gate_01")

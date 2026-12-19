@@ -45,6 +45,8 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
     @Published public var statusBanner: String?
     @Published public var errorMessage: String?
     @Published public var isBusy: Bool = false
+    @Published public private(set) var livePrivacyLedger: PrivacyLedger?
+    @Published public private(set) var isNativeLedgerBacked: Bool = false
 
     private let client: SelfwareCoreClient?
     private let onTimelineMutated: (() -> Void)?
@@ -63,8 +65,13 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
             || (failedUrgentEscalation?.triggered == true)
     }
 
+    public var hasMeasuredNativeEgress: Bool {
+        isNativeLedgerBacked && capability != nil && errorMessage == nil
+    }
+
     public var totalEgressCloudBytes: UInt64 {
         var maxBytes: UInt64 = 0
+        maxBytes = max(maxBytes, livePrivacyLedger?.cloudBytesSent ?? 0)
         maxBytes = max(maxBytes, capability?.egressCloudBytes ?? 0)
         maxBytes = max(maxBytes, lastResponse?.egressCloudBytes ?? 0)
         maxBytes = max(maxBytes, overviewResponse?.egressCloudBytes ?? 0)
@@ -73,6 +80,19 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
         maxBytes = max(maxBytes, exportedSnapshotResponse?.egressCloudBytes ?? 0)
         maxBytes = max(maxBytes, lastRestoreResponse?.egressCloudBytes ?? 0)
         return maxBytes
+    }
+
+    private func refreshNativePrivacyLedgerBacking(using client: SelfwareCoreClient) {
+        if let ledger = try? client.privacyLedger() {
+            livePrivacyLedger = ledger
+            isNativeLedgerBacked = !ledger.ledgerDegraded
+                && !ledger.isFailClosedBlocked
+                && !client.isPrivacyLedgerDegraded
+                && ledger.cloudBytesMeasured
+        } else {
+            livePrivacyLedger = nil
+            isNativeLedgerBacked = false
+        }
     }
 
     public var activeInferenceMode: HealthInferenceMode {
@@ -84,6 +104,8 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
 
     public func refreshCapabilityAndRecords() {
         guard let client else {
+            livePrivacyLedger = nil
+            isNativeLedgerBacked = false
             errorMessage = "Native Rust substrate client unavailable."
             return
         }
@@ -92,7 +114,9 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
             capability = try client.healthCapability()
             let listResp = try client.healthListRecords()
             timelineRecords = listResp.records
+            refreshNativePrivacyLedgerBacking(using: client)
         } catch {
+            isNativeLedgerBacked = false
             errorMessage = error.localizedDescription
         }
     }
@@ -176,6 +200,7 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
                 statusBanner = "Saved compact deterministic record \(response.recordId ?? "") to encrypted local timeline."
                 onTimelineMutated?()
             }
+            refreshNativePrivacyLedgerBacking(using: client)
         } catch let SelfwareCoreError.healthBackendError(message, urgent) {
             failedUrgentEscalation = urgent
             errorMessage = message
@@ -352,6 +377,7 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
             calibration = HealthCalibrationProfile()
             interviewSkipped = false
             statusBanner = "Cryptographic panic-wipe complete: \(receipt.filesWiped) file(s) shredded, vault key & Keychain deleted."
+            refreshNativePrivacyLedgerBacking(using: client)
             onTimelineMutated?()
         } catch {
             errorMessage = error.localizedDescription
@@ -379,6 +405,7 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
             let resp = try client.healthExportSnapshot(recoveryKeyHex: pqRecoveryKeyHex)
             exportedSnapshotResponse = resp
             restoreSnapshotInput = resp.snapshot
+            refreshNativePrivacyLedgerBacking(using: client)
             statusBanner = "Exported encrypted snapshot (\(resp.recordCount) record(s), cloud_escrow=\(resp.cloudEscrow ? "true" : "false"))."
         } catch {
             errorMessage = error.localizedDescription
@@ -399,6 +426,7 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
             lastRestoreResponse = resp
             timelineRecords = try client.healthListRecords().records
             overviewResponse = nil
+            refreshNativePrivacyLedgerBacking(using: client)
             statusBanner = "Restored \(resp.restoredCount) encrypted record(s) locally (0 B cloud egress)."
             onTimelineMutated?()
         } catch {
@@ -520,9 +548,16 @@ public struct HealthDiagnosticsView: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 4)
+            let hasMeasuredEgress = viewModel.hasMeasuredNativeEgress
             HonestStatusBadge(
-                viewModel.totalEgressCloudBytes == 0 ? "AIR-GAP · 0 B CLOUD" : "EGRESS DETECTED",
-                level: viewModel.totalEgressCloudBytes == 0 && airGapHardLock ? .verified : .blocked
+                !hasMeasuredEgress
+                    ? "UNMEASURED"
+                    : (viewModel.totalEgressCloudBytes == 0
+                        ? (airGapHardLock ? "AIR-GAP · 0 B APP" : "UNLOCKED · 0 B APP")
+                        : "EGRESS DETECTED"),
+                level: !hasMeasuredEgress
+                    ? .partial
+                    : (viewModel.totalEgressCloudBytes == 0 ? (airGapHardLock ? .info : .partial) : .blocked)
             )
             .fixedSize(horizontal: true, vertical: false)
             if let onClose {
@@ -539,15 +574,26 @@ public struct HealthDiagnosticsView: View {
 
     private var statusAndCapabilityCard: some View {
         let mode = viewModel.activeInferenceMode
-        let modeLevel: HonestStatusBadge.Level = mode.isNeuralLive ? .verified : .info
+        let hasMeasuredCapability = (viewModel.capability != nil && viewModel.errorMessage == nil)
+        let hasMeasuredEgress = viewModel.hasMeasuredNativeEgress
+        let modeLevel: HonestStatusBadge.Level = hasMeasuredCapability ? (mode.isNeuralLive ? .verified : .info) : .partial
         return cardContainer {
             HStack(spacing: 8) {
-                HonestStatusBadge("0 B CLOUD EGRESS", level: .verified)
-                HonestStatusBadge(mode.displayBadge, level: modeLevel)
+                if hasMeasuredEgress {
+                    HonestStatusBadge(
+                        viewModel.totalEgressCloudBytes == 0 ? "0 B APP EGRESS" : "\(viewModel.totalEgressCloudBytes) B EGRESS",
+                        level: viewModel.totalEgressCloudBytes == 0 ? .info : .blocked
+                    )
+                } else {
+                    HonestStatusBadge("UNMEASURED", level: .partial)
+                }
+                if hasMeasuredCapability {
+                    HonestStatusBadge(mode.displayBadge, level: modeLevel)
+                }
                 Spacer()
             }
 
-            if let cap = viewModel.capability {
+            if let cap = viewModel.capability, viewModel.errorMessage == nil {
                 HStack(spacing: 8) {
                     HonestStatusBadge(
                         cap.medgemmaE4bSupported ? "E4B CAPABILITY READY" : "RAM GATE: FALLBACK",
@@ -561,8 +607,12 @@ public struct HealthDiagnosticsView: View {
                     .font(.caption)
                     .foregroundStyle(SelfwarePalette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
+            } else if let err = viewModel.errorMessage, !err.isEmpty {
+                Text("Unmeasured (probe failed: \(err))")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(SelfwarePalette.statusPartialInk)
             } else {
-                Text("Probing local RAM capability gate...")
+                Text("Unmeasured — local RAM & privacy capability probe pending.")
                     .font(.caption.monospaced())
                     .foregroundStyle(SelfwarePalette.textMuted)
             }
@@ -1139,13 +1189,23 @@ public struct HealthDiagnosticsView: View {
     // MARK: - Dual-Custody Offline PQ Recovery Key
 
     private var dualCustodyPqRecoveryCard: some View {
-        cardContainer {
+        let escrowProbedZero = viewModel.hasMeasuredNativeEgress
+            && viewModel.totalEgressCloudBytes == 0
+            && (viewModel.exportedSnapshotResponse?.cloudEscrow != true)
+        let escrowBreached = (viewModel.hasMeasuredNativeEgress && viewModel.totalEgressCloudBytes > 0)
+            || (viewModel.exportedSnapshotResponse?.cloudEscrow == true)
+        return cardContainer {
             HStack {
                 Text("DUAL-CUSTODY OFFLINE PQ RECOVERY")
                     .font(.caption.monospaced().weight(.bold))
                     .foregroundStyle(SelfwarePalette.textMuted)
                 Spacer()
-                HonestStatusBadge("0 B CLOUD ESCROW", level: .verified)
+                HonestStatusBadge(
+                    escrowBreached
+                        ? "\(viewModel.totalEgressCloudBytes) B EGRESS"
+                        : (escrowProbedZero ? "0 B CLOUD ESCROW" : "UNMEASURED · LOCAL KEY"),
+                    level: escrowBreached ? .blocked : (escrowProbedZero ? .verified : .partial)
+                )
             }
 
             Text("Export or restore encrypted timeline snapshots using a user-held offline 256-bit (64-hex) recovery key. Zero cloud key escrow.")

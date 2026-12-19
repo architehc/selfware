@@ -1,6 +1,7 @@
 package design.selfware.substrate
 
 import design.selfware.substrate.bridge.InMemoryWorkManagerDriver
+import design.selfware.substrate.bridge.SovereignAutomationJobService
 import design.selfware.substrate.bridge.SovereignBackgroundAutonomyTier
 import design.selfware.substrate.bridge.SovereignBackgroundBlueprintSpec
 import design.selfware.substrate.bridge.SovereignBackgroundDeviceSnapshot
@@ -13,6 +14,7 @@ import design.selfware.substrate.bridge.SovereignBackgroundTaskKind
 import design.selfware.substrate.bridge.SovereignBackgroundTriggerKind
 import design.selfware.substrate.bridge.SovereignNetworkType
 import design.selfware.substrate.bridge.SovereignPeriodicWorkRequestSpec
+import design.selfware.substrate.bridge.SovereignRunLedger
 import design.selfware.substrate.bridge.SovereignRunLedgerEntry
 import design.selfware.substrate.bridge.SovereignScheduleDecision
 import design.selfware.substrate.bridge.SovereignTopologyEdge
@@ -641,5 +643,60 @@ class SovereignBackgroundSchedulerUnitTest {
         // Redacted toString hides vault payload markers
         val desc = SovereignBackgroundPolicyEngine.blueprintReceiptOcrExpenseVault().toString()
         assertTrue(desc.contains("[REDACTED_VAULT_DATA]"))
+    }
+
+    @Test
+    fun jobServiceWakeEmitsSchemaValidHashChainedRunLedgerEntriesThatReloadAndVerifyCleanly() {
+        val tempDir = java.nio.file.Files.createTempDirectory("sw_sadg_job_wake").toFile()
+        try {
+            val wake1 = SovereignAutomationJobService.executeScheduledJobWake(
+                baseFilesDir = tempDir,
+                jobId = SovereignBackgroundSchedulerTokens.JOB_ID_HEARTBEAT_REFRESH,
+                nowUnixMs = 1_765_700_000_000L
+            )
+            assertEquals(2, wake1.size) // migraine_barometer_alert + morning_sovereign_briefing (L3 percolator excluded)
+
+            val wake2 = SovereignAutomationJobService.executeScheduledJobWake(
+                baseFilesDir = tempDir,
+                jobId = SovereignBackgroundSchedulerTokens.JOB_ID_VAULT_MAINTENANCE,
+                nowUnixMs = 1_765_700_060_000L
+            )
+            assertEquals(1, wake2.size) // receipt_ocr_expense_vault
+
+            val ledgerFile = java.io.File(java.io.File(tempDir, "automations"), "RUN_LEDGER.jsonl")
+            assertTrue("RUN_LEDGER.jsonl must exist after JobService wake", ledgerFile.isFile)
+            val lines = ledgerFile.readLines(Charsets.UTF_8).filter { it.isNotBlank() }
+            assertEquals(3, lines.size)
+
+            var expectedPrev = SovereignRunLedgerEntry.GENESIS_PREV_SHA256
+            for ((idx, line) in lines.withIndex()) {
+                val parsed = SovereignRunLedgerEntry.parseJsonLine(line)
+                assertEquals(idx + 1, parsed.seqNo)
+                assertEquals(0, parsed.cloudEgressBytes)
+                assertEquals(0, parsed.biometricEgressBytes)
+                assertEquals(expectedPrev, parsed.prevEntrySha256)
+                assertNotNull(parsed.entrySha256)
+                assertEquals(64, parsed.entrySha256!!.length)
+                expectedPrev = parsed.entrySha256!!
+            }
+
+            // Reloading SovereignRunLedger(ledgerFile) parses all entries cleanly and verifies the full SHA-256 chain
+            val reloaded = SovereignRunLedger(backingFile = ledgerFile)
+            assertEquals(3, reloaded.count)
+            assertTrue(reloaded.verifyHashChain())
+            assertEquals(expectedPrev, reloaded.chainTipSha256Hex)
+
+            // Reject old 4-field ad-hoc stub line fail-closed
+            try {
+                SovereignRunLedgerEntry.parseJsonLine(
+                    """{"jobId":1398212887,"taskKind":"heartbeat_refresh","timestampUnixMs":123,"cloudEgressBytes":0}"""
+                )
+                fail("4-field ad-hoc stub must fail SovereignRunLedgerEntry schema validation")
+            } catch (_: IllegalArgumentException) {
+                // expected
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }

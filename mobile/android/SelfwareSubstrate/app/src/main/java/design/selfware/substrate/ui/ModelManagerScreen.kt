@@ -2,6 +2,8 @@ package design.selfware.substrate.ui
 
 import android.app.ActivityManager
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -50,6 +52,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -78,6 +81,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -294,6 +298,10 @@ val DefaultBootRecipes = listOf(
 sealed interface ModelDownloadState {
     data object NotInstalled : ModelDownloadState
     data class Downloading(val progress: Float) : ModelDownloadState
+    data class Paused(val downloadedBytes: Long, val totalBytes: Long) : ModelDownloadState {
+        val progress: Float
+            get() = (downloadedBytes.toFloat() / totalBytes.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+    }
     data object VerifyingSha256 : ModelDownloadState
     data class Installed(val sha256Hex: String, val verified: Boolean) : ModelDownloadState
     data class Failed(val reason: String) : ModelDownloadState
@@ -302,6 +310,214 @@ sealed interface ModelDownloadState {
         fun Error(reason: String): Failed = Failed(reason)
     }
 }
+
+/**
+ * Durable `.part.meta.json` sidecar persisted alongside `${filename}.part` so paused/interrupted
+ * HTTP `Range` downloads survive Activity and process recreation (`Pass-2 P1`).
+ */
+data class PersistedPartDownloadMetadata(
+    val modelId: String,
+    val filename: String,
+    val downloadUrl: String,
+    val expectedSha256: String,
+    val expectedSizeBytes: Long,
+    val downloadedBytes: Long,
+    val paused: Boolean,
+    val updatedAtUnixMs: Long = System.currentTimeMillis()
+) {
+    fun toJsonString(): String = JSONObject()
+        .put("model_id", modelId)
+        .put("filename", filename)
+        .put("download_url", downloadUrl)
+        .put("expected_sha256", expectedSha256)
+        .put("expected_size_bytes", expectedSizeBytes)
+        .put("downloaded_bytes", downloadedBytes)
+        .put("paused", paused)
+        .put("updated_at_unix_ms", updatedAtUnixMs)
+        .toString()
+
+    companion object {
+        fun fromJsonOrNull(raw: String): PersistedPartDownloadMetadata? = runCatching {
+            val obj = JSONObject(raw)
+            val modelId = obj.optString("model_id", "").trim()
+            val filename = obj.optString("filename", "").trim()
+            if (modelId.isEmpty() || filename.isEmpty()) return@runCatching null
+            PersistedPartDownloadMetadata(
+                modelId = modelId,
+                filename = filename,
+                downloadUrl = obj.optString("download_url", "").trim(),
+                expectedSha256 = obj.optString("expected_sha256", "").trim(),
+                expectedSizeBytes = obj.optLong("expected_size_bytes", 0L).coerceAtLeast(0L),
+                downloadedBytes = obj.optLong("downloaded_bytes", 0L).coerceAtLeast(0L),
+                paused = obj.optBoolean("paused", true),
+                updatedAtUnixMs = obj.optLong("updated_at_unix_ms", 0L)
+            )
+        }.getOrNull()
+    }
+}
+
+object PartDownloadMetaStore {
+    fun partFileFor(modelsDir: File, entry: AndroidModelCatalogEntry): File =
+        File(modelsDir, "${entry.filename}.part")
+
+    fun metaFileFor(modelsDir: File, entry: AndroidModelCatalogEntry): File =
+        File(modelsDir, "${entry.filename}.part.meta.json")
+
+    fun writeMetadata(modelsDir: File, entry: AndroidModelCatalogEntry, downloadedBytes: Long, paused: Boolean) {
+        val modelsPath = modelsDir.toPath()
+        if (Files.isSymbolicLink(modelsPath)) return
+        modelsDir.mkdirs()
+        val metaFile = metaFileFor(modelsDir, entry)
+        if (Files.isSymbolicLink(metaFile.toPath())) return
+        val total = entry.expectedSizeBytes.takeIf { it > 0L } ?: entry.approxSizeBytes
+        val payload = PersistedPartDownloadMetadata(
+            modelId = entry.id,
+            filename = entry.filename,
+            downloadUrl = entry.downloadUrl,
+            expectedSha256 = entry.expectedSha256,
+            expectedSizeBytes = total,
+            downloadedBytes = downloadedBytes.coerceAtLeast(0L),
+            paused = paused
+        ).toJsonString().toByteArray(Charsets.UTF_8)
+        val tmp = File(modelsDir, "${entry.filename}.part.meta.json.tmp")
+        if (!Files.isSymbolicLink(tmp.toPath())) {
+            tmp.writeBytes(payload)
+            if (!tmp.renameTo(metaFile)) {
+                metaFile.writeBytes(payload)
+                tmp.delete()
+            }
+        }
+    }
+
+    fun readMetadataOrNull(modelsDir: File, entry: AndroidModelCatalogEntry): PersistedPartDownloadMetadata? {
+        val metaFile = metaFileFor(modelsDir, entry)
+        val metaPath = metaFile.toPath()
+        if (Files.isSymbolicLink(metaPath) || !Files.isRegularFile(metaPath, LinkOption.NOFOLLOW_LINKS)) {
+            return null
+        }
+        return runCatching {
+            PersistedPartDownloadMetadata.fromJsonOrNull(metaFile.readText(Charsets.UTF_8))
+        }.getOrNull()
+    }
+
+    fun inspectResumablePausedState(modelsDir: File, entry: AndroidModelCatalogEntry): ModelDownloadState.Paused? {
+        val partPath = partFileFor(modelsDir, entry).toPath()
+        if (Files.isSymbolicLink(partPath) || !Files.isRegularFile(partPath, LinkOption.NOFOLLOW_LINKS)) {
+            return null
+        }
+        val partBytes = runCatching { Files.size(partPath) }.getOrDefault(0L)
+        val meta = readMetadataOrNull(modelsDir, entry)
+        if (partBytes <= 0L && (meta == null || !meta.paused)) {
+            return null
+        }
+        if (meta != null && meta.expectedSha256.isNotEmpty() &&
+            !meta.expectedSha256.equals(entry.expectedSha256, ignoreCase = true)
+        ) {
+            cancelAndDeletePart(modelsDir, entry)
+            return null
+        }
+        val total = (entry.expectedSizeBytes.takeIf { it > 0L } ?: meta?.expectedSizeBytes?.takeIf { it > 0L } ?: entry.approxSizeBytes)
+            .coerceAtLeast(1L)
+        if (partBytes > total) {
+            cancelAndDeletePart(modelsDir, entry)
+            return null
+        }
+        return ModelDownloadState.Paused(downloadedBytes = partBytes, totalBytes = total)
+    }
+
+    fun deleteMetaOnly(modelsDir: File, entry: AndroidModelCatalogEntry) {
+        val metaPath = metaFileFor(modelsDir, entry).toPath()
+        if (!Files.isSymbolicLink(metaPath)) {
+            runCatching { Files.deleteIfExists(metaPath) }
+        }
+    }
+
+    fun cancelAndDeletePart(modelsDir: File, entry: AndroidModelCatalogEntry) {
+        val partPath = partFileFor(modelsDir, entry).toPath()
+        if (!Files.isSymbolicLink(partPath)) {
+            runCatching { Files.deleteIfExists(partPath) }
+        }
+        deleteMetaOnly(modelsDir, entry)
+    }
+}
+
+/**
+ * Preflight confirmation summary separating recipe/model selection from WAN download consent (`Pass-2 P1`).
+ */
+data class ModelDownloadPreflightSpec(
+    val title: String,
+    val entries: List<AndroidModelCatalogEntry>,
+    val totalBytes: Long,
+    val remainingBytesToDownload: Long,
+    val networkTransportLabel: String,
+    val freeStorageBytes: Long?,
+    val requiredStorageBytesWithHeadroom: Long,
+    val hasEnoughStorage: Boolean,
+    val preservedBackupFiles: List<String>
+) {
+    companion object {
+        const val STORAGE_SAFETY_HEADROOM_BYTES: Long = 64L * 1024L * 1024L // 64 MiB
+
+        fun build(
+            title: String,
+            entries: List<AndroidModelCatalogEntry>,
+            modelsDir: File,
+            freeStorageMb: Long?,
+            networkTransportLabel: String
+        ): ModelDownloadPreflightSpec {
+            val totalBytes = entries.sumOf { (it.expectedSizeBytes.takeIf { s -> s > 0L } ?: it.approxSizeBytes).coerceAtLeast(0L) }
+            val existingPartBytes = entries.sumOf { entry ->
+                val partPath = PartDownloadMetaStore.partFileFor(modelsDir, entry).toPath()
+                if (!Files.isSymbolicLink(partPath) && Files.isRegularFile(partPath, LinkOption.NOFOLLOW_LINKS)) {
+                    runCatching { Files.size(partPath) }.getOrDefault(0L).coerceAtLeast(0L)
+                } else {
+                    0L
+                }
+            }
+            val remaining = (totalBytes - existingPartBytes).coerceAtLeast(0L)
+            val requiredWithHeadroom = remaining + STORAGE_SAFETY_HEADROOM_BYTES
+            val freeBytes = freeStorageMb?.takeIf { it >= 0L }?.let { it * 1024L * 1024L }
+            val enough = freeBytes != null && freeBytes >= requiredWithHeadroom
+            val backups = entries.mapNotNull { entry ->
+                val finalPath = File(modelsDir, entry.filename).toPath()
+                val bakPath = File(modelsDir, "${entry.filename}.bak").toPath()
+                when {
+                    !Files.isSymbolicLink(finalPath) && Files.isRegularFile(finalPath, LinkOption.NOFOLLOW_LINKS) ->
+                        "${entry.filename} (preserved as .bak until SHA-256 verified)"
+                    !Files.isSymbolicLink(bakPath) && Files.isRegularFile(bakPath, LinkOption.NOFOLLOW_LINKS) ->
+                        "${entry.filename}.bak (verified fallback preserved)"
+                    else -> null
+                }
+            }
+            return ModelDownloadPreflightSpec(
+                title = title,
+                entries = entries,
+                totalBytes = totalBytes,
+                remainingBytesToDownload = remaining,
+                networkTransportLabel = networkTransportLabel,
+                freeStorageBytes = freeBytes,
+                requiredStorageBytesWithHeadroom = requiredWithHeadroom,
+                hasEnoughStorage = enough,
+                preservedBackupFiles = backups
+            )
+        }
+    }
+}
+
+private fun measureLiveNetworkTransportLabel(context: Context): String = runCatching {
+    val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        ?: return@runCatching "Unmeasured"
+    val net = cm.activeNetwork ?: return@runCatching "Offline / No Active Network"
+    val caps = cm.getNetworkCapabilities(net) ?: return@runCatching "Unmeasured"
+    val metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    when {
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ->
+            if (metered) "Wi-Fi (Metered Hotspot)" else "Wi-Fi (Unmetered)"
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Cellular (Metered)"
+        else -> if (metered) "Metered Network" else "Active Network"
+    }
+}.getOrDefault("Unmeasured")
 
 internal fun isExpectedSha256Matched(
     expectedSha256: String,
@@ -326,6 +542,28 @@ internal fun recoverInterruptedModelInstallIfNeeded(
     expectedMinBytes = expectedMinBytes,
     expectedSha256 = expectedSha256
 )
+
+internal fun hasGgufMagicHeader(path: Path): Boolean = runCatching {
+    if (Files.isSymbolicLink(path) || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+        return@runCatching false
+    }
+    if (Files.size(path) < 4L) {
+        return@runCatching false
+    }
+    Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS).use { stream ->
+        val header = ByteArray(4)
+        var offset = 0
+        while (offset < 4) {
+            val n = stream.read(header, offset, 4 - offset)
+            if (n <= 0) return@runCatching false
+            offset += n
+        }
+        header[0] == 'G'.code.toByte() &&
+            header[1] == 'G'.code.toByte() &&
+            header[2] == 'U'.code.toByte() &&
+            header[3] == 'F'.code.toByte()
+    }
+}.getOrDefault(false)
 
 internal fun recoverInterruptedModelInstallIfNeeded(
     dest: Path,
@@ -371,12 +609,31 @@ internal fun recoverInterruptedModelInstallIfNeeded(
 
     val minBytes = maxOf(1L, expectedMinBytes)
     val expectedTrimmed = expectedSha256?.trim().orEmpty()
+    val isGgufFile = destName.lowercase(Locale.US).endsWith(".gguf")
+    val bakHasGgufMagic = isGgufFile && hasGgufMagicHeader(backupPath)
+    val bakShaHex = runCatching { computeFileSha256Hex(backupPath) }.getOrNull()
+    if (bakShaHex == null) {
+        deleteRegularFileNoFollow(backupPath)
+        fsyncDirectoryBestEffort(parentPath)
+        return false
+    }
+
     val destIsRegular = destExists && !destIsSymlink && Files.isRegularFile(dest, LinkOption.NOFOLLOW_LINKS)
     val destSize = if (destIsRegular) Files.size(dest) else -1L
+    val destHasValidGgufMagic = isGgufFile && destIsRegular && hasGgufMagicHeader(dest)
     val destMatchesExpectedSha = destIsRegular &&
         destSize >= minBytes &&
         expectedTrimmed.isNotEmpty() &&
         runCatching { isExpectedSha256Matched(expectedTrimmed, computeFileSha256Hex(dest)) }.getOrDefault(false)
+
+    val bakMatchesExpectedSha = expectedTrimmed.isNotEmpty() && isExpectedSha256Matched(expectedTrimmed, bakShaHex)
+
+    // Never clobber a valid GGUF destination with a corrupt non-GGUF .bak file.
+    if (isGgufFile && destHasValidGgufMagic && !bakHasGgufMagic && (expectedTrimmed.isEmpty() || destMatchesExpectedSha)) {
+        deleteRegularFileNoFollow(backupPath)
+        fsyncDirectoryBestEffort(parentPath)
+        return false
+    }
 
     val needsRestore = when {
         !destExists -> true
@@ -384,10 +641,18 @@ internal fun recoverInterruptedModelInstallIfNeeded(
         destSize <= 0L -> true
         destSize < minBytes -> true
         expectedTrimmed.isNotEmpty() -> !destMatchesExpectedSha
+        isGgufFile && !destHasValidGgufMagic && bakHasGgufMagic -> true
         else -> destSize < backupBytes
     }
 
     if (!needsRestore) {
+        deleteRegularFileNoFollow(backupPath)
+        fsyncDirectoryBestEffort(parentPath)
+        return false
+    }
+
+    // Verify .bak integrity (expected SHA-256 or valid GGUF magic header when expectedSha256 is pinned) before restoring!
+    if (expectedTrimmed.isNotEmpty() && !bakMatchesExpectedSha && !bakHasGgufMagic) {
         deleteRegularFileNoFollow(backupPath)
         fsyncDirectoryBestEffort(parentPath)
         return false
@@ -410,6 +675,11 @@ internal fun recoverInterruptedModelInstallIfNeeded(
             dest,
             StandardCopyOption.REPLACE_EXISTING
         )
+    }
+    fsyncRegularFile(dest)
+    val restoredSha = computeFileSha256Hex(dest)
+    check(restoredSha.equals(bakShaHex, ignoreCase = true)) {
+        "Recovered backup SHA-256 mismatch for $destName: expected $bakShaHex, got $restoredSha"
     }
     fsyncDirectoryBestEffort(parentPath)
     return true
@@ -437,7 +707,8 @@ internal fun verifyAndInstallDownloadedPartFile(
             StandardCopyOption.REPLACE_EXISTING,
             StandardCopyOption.ATOMIC_MOVE
         )
-    }
+    },
+    finalFsyncer: (Path) -> Unit = ::fsyncRegularFile
 ): ModelDownloadState = MODEL_INSTALL_PROMOTION_LOCK.withLock {
     val partPath = partFile.toPath()
     val finalPath = finalFile.toPath()
@@ -505,11 +776,40 @@ internal fun verifyAndInstallDownloadedPartFile(
         deleteRegularFileNoFollow(stagedPath)
         throw IllegalStateException("Refusing symbolic link at backup path ${backupPath.fileName}")
     }
-    val hadExisting = Files.exists(finalPath, LinkOption.NOFOLLOW_LINKS)
-    if (hadExisting) {
-        if (!Files.isRegularFile(finalPath, LinkOption.NOFOLLOW_LINKS)) {
+    val hadExistingFinal = Files.exists(finalPath, LinkOption.NOFOLLOW_LINKS)
+    if (hadExistingFinal && !Files.isRegularFile(finalPath, LinkOption.NOFOLLOW_LINKS)) {
+        deleteRegularFileNoFollow(stagedPath)
+        throw IllegalStateException("Refusing non-regular destination path ${finalPath.fileName}")
+    }
+    val isGgufTarget = finalFile.name.lowercase(Locale.US).endsWith(".gguf")
+    val preExistingValidBak = Files.exists(backupPath, LinkOption.NOFOLLOW_LINKS) &&
+        !Files.isSymbolicLink(backupPath) &&
+        Files.isRegularFile(backupPath, LinkOption.NOFOLLOW_LINKS) &&
+        Files.size(backupPath) > 0L &&
+        (!isGgufTarget || hasGgufMagicHeader(backupPath))
+    val finalSizeBeforeInstall = if (hadExistingFinal) runCatching { Files.size(finalPath) }.getOrDefault(0L) else 0L
+    val finalAppearsCorrupt = !hadExistingFinal ||
+        finalSizeBeforeInstall <= 0L ||
+        (isGgufTarget && preExistingValidBak && !hasGgufMagicHeader(finalPath))
+
+    val backupSha256: String?
+    val hasRestorableBackup: Boolean
+    if (preExistingValidBak && finalAppearsCorrupt) {
+        // P1 #6: Preserve pre-existing valid `.bak` when `finalPath` is missing or corrupt instead of clobbering `.bak`!
+        try {
+            fsyncRegularFile(backupPath)
+            backupSha256 = computeFileSha256Hex(backupPath)
+            hasRestorableBackup = true
+        } catch (bakErr: Throwable) {
             deleteRegularFileNoFollow(stagedPath)
-            throw IllegalStateException("Refusing non-regular destination path ${finalPath.fileName}")
+            throw IllegalStateException("Failed to verify preserved backup copy at ${backupPath.fileName}", bakErr)
+        }
+    } else if (hadExistingFinal && finalSizeBeforeInstall > 0L) {
+        val preCopyFinalSha = try {
+            computeFileSha256Hex(finalPath)
+        } catch (hashErr: Throwable) {
+            deleteRegularFileNoFollow(stagedPath)
+            throw IllegalStateException("Failed to hash existing ${entry.filename} before staging backup", hashErr)
         }
         if (Files.exists(backupPath, LinkOption.NOFOLLOW_LINKS)) {
             check(!Files.isSymbolicLink(backupPath)) {
@@ -528,16 +828,38 @@ internal fun verifyAndInstallDownloadedPartFile(
             check(!Files.isSameFile(finalPath, backupPath)) {
                 "Backup copy at ${backupPath.fileName} must not alias ${finalPath.fileName}"
             }
+            val copiedBakSha = computeFileSha256Hex(backupPath)
+            check(copiedBakSha.equals(preCopyFinalSha, ignoreCase = true)) {
+                "Backup copy SHA-256 mismatch at ${backupPath.fileName}: expected $preCopyFinalSha, got $copiedBakSha"
+            }
             fsyncDirectoryBestEffort(parentPath)
+            backupSha256 = preCopyFinalSha
+            hasRestorableBackup = true
         } catch (copyErr: Throwable) {
             deleteRegularFileNoFollow(backupPath)
             deleteRegularFileNoFollow(stagedPath)
             throw IllegalStateException("Failed to stage durable backup copy of existing ${entry.filename}", copyErr)
         }
+    } else {
+        if (Files.exists(backupPath, LinkOption.NOFOLLOW_LINKS)) {
+            deleteRegularFileNoFollow(backupPath)
+        }
+        backupSha256 = null
+        hasRestorableBackup = false
     }
 
+    fun isLiveFinalIntactWithBackup(): Boolean =
+        backupSha256 != null &&
+            !Files.isSymbolicLink(finalPath) &&
+            Files.isRegularFile(finalPath, LinkOption.NOFOLLOW_LINKS) &&
+            runCatching {
+                Files.size(finalPath) == Files.size(backupPath) &&
+                    computeFileSha256Hex(finalPath).equals(backupSha256, ignoreCase = true)
+            }.getOrDefault(false)
+
     fun restoreBackupToFinalOnFailure() {
-        if (hadExisting &&
+        if (hasRestorableBackup &&
+            backupSha256 != null &&
             !Files.isSymbolicLink(backupPath) &&
             Files.isRegularFile(backupPath, LinkOption.NOFOLLOW_LINKS)
         ) {
@@ -570,6 +892,10 @@ internal fun verifyAndInstallDownloadedPartFile(
                 )
             }
             fsyncRegularFile(finalPath)
+            val restoredSha = computeFileSha256Hex(finalPath)
+            check(restoredSha.equals(backupSha256, ignoreCase = true)) {
+                "Restored backup SHA-256 mismatch for ${finalPath.fileName}: expected $backupSha256, got $restoredSha"
+            }
             fsyncDirectoryBestEffort(parentPath)
         }
     }
@@ -588,17 +914,11 @@ internal fun verifyAndInstallDownloadedPartFile(
         val siblingTmpPath = finalPath.resolveSibling("${finalPath.fileName}.install-${UUID.randomUUID()}.tmp")
         if (Files.isSymbolicLink(siblingTmpPath) || Files.exists(siblingTmpPath, LinkOption.NOFOLLOW_LINKS)) {
             deleteRegularFileNoFollow(stagedPath)
-            if (hadExisting &&
+            if (hasRestorableBackup &&
                 !Files.isSymbolicLink(backupPath) &&
                 Files.isRegularFile(backupPath, LinkOption.NOFOLLOW_LINKS)
             ) {
-                val liveIntact = !Files.isSymbolicLink(finalPath) &&
-                    Files.isRegularFile(finalPath, LinkOption.NOFOLLOW_LINKS) &&
-                    Files.size(finalPath) == Files.size(backupPath) &&
-                    runCatching {
-                        computeFileSha256Hex(finalPath).equals(computeFileSha256Hex(backupPath), ignoreCase = true)
-                    }.getOrDefault(false)
-                if (liveIntact) {
+                if (isLiveFinalIntactWithBackup()) {
                     deleteRegularFileNoFollow(backupPath)
                 } else {
                     restoreBackupToFinalOnFailure()
@@ -621,7 +941,7 @@ internal fun verifyAndInstallDownloadedPartFile(
             FileChannel.open(siblingTmpPath, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS).use { ch ->
                 ch.force(true)
             }
-            if (hadExisting && Files.exists(backupPath, LinkOption.NOFOLLOW_LINKS)) {
+            if (hasRestorableBackup && Files.exists(backupPath, LinkOption.NOFOLLOW_LINKS)) {
                 fsyncRegularFile(backupPath)
             }
             check(!Files.isSymbolicLink(finalPath)) {
@@ -636,15 +956,11 @@ internal fun verifyAndInstallDownloadedPartFile(
             }
         } catch (t: Throwable) {
             deleteRegularFileNoFollow(siblingTmpPath)
-            if (hadExisting &&
+            if (hasRestorableBackup &&
                 !Files.isSymbolicLink(backupPath) &&
                 Files.isRegularFile(backupPath, LinkOption.NOFOLLOW_LINKS)
             ) {
-                val liveIntact = !Files.isSymbolicLink(finalPath) &&
-                    Files.isRegularFile(finalPath, LinkOption.NOFOLLOW_LINKS) &&
-                    Files.size(finalPath) == Files.size(backupPath) &&
-                    computeFileSha256Hex(finalPath).equals(computeFileSha256Hex(backupPath), ignoreCase = true)
-                if (liveIntact) {
+                if (isLiveFinalIntactWithBackup()) {
                     deleteRegularFileNoFollow(backupPath)
                 } else {
                     restoreBackupToFinalOnFailure()
@@ -658,15 +974,11 @@ internal fun verifyAndInstallDownloadedPartFile(
         fsyncDirectoryBestEffort(parentPath)
     } catch (t: Throwable) {
         deleteRegularFileNoFollow(stagedPath)
-        if (hadExisting &&
+        if (hasRestorableBackup &&
             !Files.isSymbolicLink(backupPath) &&
             Files.isRegularFile(backupPath, LinkOption.NOFOLLOW_LINKS)
         ) {
-            val liveIntact = !Files.isSymbolicLink(finalPath) &&
-                Files.isRegularFile(finalPath, LinkOption.NOFOLLOW_LINKS) &&
-                Files.size(finalPath) == Files.size(backupPath) &&
-                computeFileSha256Hex(finalPath).equals(computeFileSha256Hex(backupPath), ignoreCase = true)
-            if (liveIntact) {
+            if (isLiveFinalIntactWithBackup()) {
                 deleteRegularFileNoFollow(backupPath)
             } else {
                 restoreBackupToFinalOnFailure()
@@ -675,8 +987,8 @@ internal fun verifyAndInstallDownloadedPartFile(
         throw t
     }
 
-    // Re-verify regular file, exact expectedSizeBytes, and SHA-256 over the relocated destination file (`P0 #3`, `P1 #7`, `P1 #8c`),
-    // keeping `backupPath` intact on disk until post-relocation size + SHA-256 verification 100% succeeds!
+    // Re-verify regular file, exact expectedSizeBytes, SHA-256, and durable fsync over the relocated destination (`P0 #3`, `P1 #6`),
+    // keeping `backupPath` intact on disk until post-relocation size + SHA-256 + finalFsyncer verification 100% succeeds!
     val relocatedSha256Hex = try {
         if (Files.isSymbolicLink(finalPath) || !Files.isRegularFile(finalPath, LinkOption.NOFOLLOW_LINKS)) {
             if (Files.isSymbolicLink(finalPath) || !Files.isDirectory(finalPath, LinkOption.NOFOLLOW_LINKS)) {
@@ -701,18 +1013,20 @@ internal fun verifyAndInstallDownloadedPartFile(
                 "Post-relocation SHA-256 verification failed on destination ${entry.filename}; file rejected and prior model restored."
             )
         }
+        finalFsyncer(finalPath)
+        fsyncDirectoryBestEffort(parentPath)
         computedSha
     } catch (verifyErr: Throwable) {
         if (Files.isSymbolicLink(finalPath) || !Files.isDirectory(finalPath, LinkOption.NOFOLLOW_LINKS)) {
             runCatching { Files.deleteIfExists(finalPath) }
         }
-        runCatching { restoreBackupToFinalOnFailure() }
+        restoreBackupToFinalOnFailure()
         return@withLock ModelDownloadState.Failed(
-            "Post-relocation verification threw ${verifyErr.javaClass.simpleName}: ${verifyErr.message}"
+            "Post-relocation verification/fsync failed (${verifyErr.javaClass.simpleName}: ${verifyErr.message}); prior model restored."
         )
     }
 
-    if (hadExisting && !Files.isSymbolicLink(backupPath)) {
+    if (hasRestorableBackup && !Files.isSymbolicLink(backupPath)) {
         Files.deleteIfExists(backupPath)
         fsyncDirectoryBestEffort(parentPath)
     }
@@ -1219,7 +1533,7 @@ fun purgeInstalledModelFile(
     }
 
     if (cleanFileName.lowercase(Locale.US).endsWith(".gguf")) {
-        for (suffix in listOf(".part", ".bak")) {
+        for (suffix in listOf(".part", ".part.meta.json", ".bak")) {
             val sibling = realModelsDir.resolve("$cleanFileName$suffix").normalize()
             if (sibling.parent == realModelsDir &&
                 !Files.isSymbolicLink(sibling) &&
@@ -1267,13 +1581,17 @@ fun ModelManagerScreen(
     onPairDesktopUri: ((String) -> Result<String>)? = null,
     onPairDesktopUriSuspend: (suspend (String) -> Result<String>)? = null,
     networkController: AirGapNetworkController = AirGapNetworkController.shared,
-    transferPolicyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global
+    transferPolicyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global,
+    onApprovePublicDownloadConsent: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val view = LocalView.current
     val scope = rememberCoroutineScope()
     val states = remember { mutableStateMapOf<String, ModelDownloadState>() }
-    var selectedRecipeId by remember { mutableStateOf("balanced-builder") }
+    val activeDownloadJobs = remember { mutableStateMapOf<String, Job>() }
+    val userPausedModelIds = remember { mutableStateMapOf<String, Boolean>() }
+    var selectedRecipeId by rememberSaveable { mutableStateOf("balanced-builder") }
+    var pendingDownloadPreflight by remember { mutableStateOf<ModelDownloadPreflightSpec?>(null) }
     var showLanPairingSheet by remember { mutableStateOf(false) }
     var pairingUriInput by remember { mutableStateOf("") }
     var pairingStatusMessage by remember { mutableStateOf<String?>(null) }
@@ -1288,9 +1606,11 @@ fun ModelManagerScreen(
     var pendingPurgeTarget by remember { mutableStateOf<PendingModelPurgeTarget?>(null) }
     var localScanGeneration by remember { mutableStateOf(0) }
 
-    // P0 #2: Authoritatively synchronize both AirGapNetworkController and AirGapTransferPolicyController.
+    // P0 #2 & Pass-2 P0 #4: When Air-Gap Hard Lock engages, abort active transfers & await quiescence.
+    // NEVER auto-unlock public WAN downloads merely because `!airGapHardLock` (e.g. when LAN pairing is enabled)!
     LaunchedEffect(airGapHardLock) {
         if (airGapHardLock) {
+            pendingDownloadPreflight = null
             withContext(Dispatchers.IO) {
                 networkController.engageHardLock()
                 val receipt = transferPolicyController.engageHardLockAndAwaitQuiescence()
@@ -1301,24 +1621,32 @@ fun ModelManagerScreen(
                     }
                 }
             }
-        } else {
-            networkController.unlockPrivateLanWindow()
-            transferPolicyController.setAirGapMode(hardLock = false, allowDownloadsOrLan = true)
         }
     }
 
-    val memInfo = remember {
-        ActivityManager.MemoryInfo().also { info ->
-            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-            am.getMemoryInfo(info)
+    // Pass-2 P1: Probe MemoryInfo & StatFs off the Main thread (`Dispatchers.IO`) so UI composition never blocks on disk/OS I/O.
+    var totalRamBytesMeasured by remember { mutableStateOf(compatibilityReport?.deviceMetrics?.totalRamMb?.times(1024L * 1024L) ?: 0L) }
+    var availRamBytesMeasured by remember { mutableStateOf(compatibilityReport?.deviceMetrics?.availableRamMb?.times(1024L * 1024L) ?: 0L) }
+    var liveFreeStorageMb by remember(compatibilityReport) { mutableStateOf<Long?>(compatibilityReport?.deviceMetrics?.freeStorageMb) }
+
+    LaunchedEffect(modelsDir, compatibilityReport) {
+        val (totBytes, avBytes, freeMb) = withContext(Dispatchers.IO) {
+            val info = ActivityManager.MemoryInfo()
+            runCatching {
+                val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                am?.getMemoryInfo(info)
+            }
+            val freeStorage = compatibilityReport?.deviceMetrics?.freeStorageMb
+                ?: AndroidPeripheralBridge.probeModelsDirFreeStorageMb(modelsDir)
+            Triple(info.totalMem, info.availMem, freeStorage)
         }
+        if (totBytes > 0L) totalRamBytesMeasured = totBytes
+        if (avBytes > 0L) availRamBytesMeasured = avBytes
+        liveFreeStorageMb = freeMb
     }
-    val totalRamGiB = memInfo.totalMem.toDouble() / (1024.0 * 1024.0 * 1024.0)
-    val availRamGiB = memInfo.availMem.toDouble() / (1024.0 * 1024.0 * 1024.0)
-    val liveFreeStorageMb = remember(modelsDir, compatibilityReport) {
-        compatibilityReport?.deviceMetrics?.freeStorageMb
-            ?: AndroidPeripheralBridge.probeModelsDirFreeStorageMb(modelsDir)
-    }
+
+    val totalRamGiB = totalRamBytesMeasured.toDouble() / (1024.0 * 1024.0 * 1024.0)
+    val availRamGiB = availRamBytesMeasured.toDouble() / (1024.0 * 1024.0 * 1024.0)
 
     val (tierLabel, tierLevel, tierNotes) = when {
         totalRamGiB >= 11.2 -> Triple(
@@ -1367,7 +1695,8 @@ fun ModelManagerScreen(
                         val matched = isExpectedSha256Matched(entry.expectedSha256, hex)
                         ModelDownloadState.Installed(hex, matched)
                     }
-                    else -> ModelDownloadState.NotInstalled
+                    else -> PartDownloadMetaStore.inspectResumablePausedState(modelsDir, entry)
+                        ?: ModelDownloadState.NotInstalled
                 }
                 entry.id to nextState
             }
@@ -1389,12 +1718,18 @@ fun ModelManagerScreen(
                                 continue
                             }
                             val size = runCatching { Files.size(candidate) }.getOrDefault(0L)
+                            if (size < 4L || !hasGgufMagicHeader(candidate)) {
+                                continue
+                            }
                             val sha = runCatching { computeFileSha256Hex(candidate) }.getOrDefault("")
+                            if (sha.length != 64 || !sha.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+                                continue
+                            }
                             customEntries.add(
                                 LocalSideloadedGgufSummary(
                                     fileName = name,
                                     sizeBytes = size,
-                                    sha256Hex = sha
+                                    sha256Hex = sha.lowercase(Locale.US)
                                 )
                             )
                         }
@@ -1468,24 +1803,81 @@ fun ModelManagerScreen(
     val compatById = remember(compatibilityReport) {
         compatibilityReport?.models?.associateBy { it.modelId }.orEmpty()
     }
-    val effectivePairedEndpoint = pairedEndpoint ?: localPairedEndpoint
+    val effectivePairedEndpoint = sanitizePairedDesktopEndpointOrNull(pairedEndpoint ?: localPairedEndpoint)
 
-    fun launchControlledModelDownload(entry: AndroidModelCatalogEntry) {
-        if (!airGapHardLock && AirGapNetworkController.isAllowedModelDownloadUrl(entry.downloadUrl)) {
+    fun launchControlledModelDownload(entry: AndroidModelCatalogEntry, explicitUserApproved: Boolean = true) {
+        if (airGapHardLock) {
+            states[entry.id] = ModelDownloadState.Failed("Blocked by Air-Gap Hard Lock (0 B egress).")
+            return
+        }
+        if (explicitUserApproved && AirGapNetworkController.isAllowedModelDownloadUrl(entry.downloadUrl)) {
+            onApprovePublicDownloadConsent?.invoke()
+            transferPolicyController.unlockDownloadWindow()
             networkController.unlockVerifiedDownloadWindow()
         }
-        scope.launch {
-            downloadResumableSha256(
-                entry = entry,
-                modelsDir = modelsDir,
-                networkController = networkController,
-                transferPolicyController = transferPolicyController
-            ) { next ->
-                states[entry.id] = next
-                if (next is ModelDownloadState.Installed && next.verified) {
-                    SelfwareHaptics.milestoneVerified(view)
-                    onModelsChanged()
+        userPausedModelIds.remove(entry.id)
+        activeDownloadJobs[entry.id]?.cancel()
+        val job = scope.launch {
+            try {
+                downloadResumableSha256(
+                    entry = entry,
+                    modelsDir = modelsDir,
+                    networkController = networkController,
+                    transferPolicyController = transferPolicyController,
+                    isPausedByUser = { userPausedModelIds[entry.id] == true }
+                ) { next ->
+                    states[entry.id] = next
+                    if (next is ModelDownloadState.Installed && next.verified) {
+                        SelfwareHaptics.milestoneVerified(view)
+                        onModelsChanged()
+                    }
                 }
+            } finally {
+                activeDownloadJobs.remove(entry.id)
+            }
+        }
+        activeDownloadJobs[entry.id] = job
+    }
+
+    fun requestDownloadPreflight(title: String, entries: List<AndroidModelCatalogEntry>) {
+        if (entries.isEmpty()) return
+        scope.launch {
+            val spec = withContext(Dispatchers.IO) {
+                val netLabel = measureLiveNetworkTransportLabel(context)
+                val freeMb = liveFreeStorageMb ?: AndroidPeripheralBridge.probeModelsDirFreeStorageMb(modelsDir)
+                ModelDownloadPreflightSpec.build(
+                    title = title,
+                    entries = entries,
+                    modelsDir = modelsDir,
+                    freeStorageMb = freeMb,
+                    networkTransportLabel = netLabel
+                )
+            }
+            pendingDownloadPreflight = spec
+        }
+    }
+
+    fun pauseActiveModelDownload(entry: AndroidModelCatalogEntry) {
+        userPausedModelIds[entry.id] = true
+        activeDownloadJobs[entry.id]?.cancel(CancellationException("Paused by user"))
+        scope.launch(Dispatchers.IO) {
+            val partBytes = PartDownloadMetaStore.partFileFor(modelsDir, entry)
+                .takeIf { it.isFile }?.length() ?: 0L
+            PartDownloadMetaStore.writeMetadata(modelsDir, entry, downloadedBytes = partBytes, paused = true)
+            val total = (entry.expectedSizeBytes.takeIf { it > 0L } ?: entry.approxSizeBytes).coerceAtLeast(1L)
+            withContext(Dispatchers.Main) {
+                states[entry.id] = ModelDownloadState.Paused(downloadedBytes = partBytes, totalBytes = total)
+            }
+        }
+    }
+
+    fun cancelAndCleanModelDownload(entry: AndroidModelCatalogEntry) {
+        userPausedModelIds.remove(entry.id)
+        activeDownloadJobs.remove(entry.id)?.cancel(CancellationException("Cancelled by user"))
+        scope.launch(Dispatchers.IO) {
+            PartDownloadMetaStore.cancelAndDeletePart(modelsDir, entry)
+            withContext(Dispatchers.Main) {
+                states[entry.id] = ModelDownloadState.NotInstalled
             }
         }
     }
@@ -1614,7 +2006,7 @@ fun ModelManagerScreen(
 
         DefaultBootRecipes.forEach { recipe ->
             val isSelected = selectedRecipeId == recipe.id
-            val fits = recipe.isLanOffload || totalRamGiB >= (recipe.minRamGiB - 0.8)
+            val fits = recipe.isLanOffload || (totalRamGiB > 0.0 && totalRamGiB >= (recipe.minRamGiB - 0.8))
             Card(
                 colors = CardDefaults.cardColors(
                     containerColor = if (isSelected) SelfwareColors.PanelAlt else SelfwareColors.Panel
@@ -1634,7 +2026,7 @@ fun ModelManagerScreen(
                         recipeHintMessage = null
                         val effectiveLocked = airGapHardLock || transferPolicyController.isHardLocked || networkController.isHardLocked
                         if (recipe.isLanOffload) {
-                            if (airGapHardLock) {
+                            if (effectiveLocked) {
                                 SelfwareHaptics.milestoneGuardrail(view)
                                 recipeHintMessage =
                                     "Air-Gap Hard Lock active — unlock in Privacy Ledger before pairing a Desktop LAN node."
@@ -1646,16 +2038,25 @@ fun ModelManagerScreen(
                             recipeHintMessage =
                                 "Selected ${recipe.title}. Air-Gap Hard Lock blocks network download — unlock in Privacy or sideload GGUF."
                         } else {
-                            recipe.modelIds.forEach { modelId ->
+                            // Pass-2 P1: Separate recipe selection from download execution via explicit Preflight Card!
+                            val candidates = recipe.modelIds.mapNotNull { modelId ->
                                 val catalogEntry = DefaultAndroidModelCohort.firstOrNull { it.id == modelId }
                                 val current = states[modelId] ?: ModelDownloadState.NotInstalled
                                 val compat = compatById[modelId]
                                 if (catalogEntry != null &&
-                                    current is ModelDownloadState.NotInstalled &&
+                                    (current is ModelDownloadState.NotInstalled || current is ModelDownloadState.Paused) &&
                                     compat?.status != ModelCompatibilityStatus.INCOMPATIBLE
                                 ) {
-                                    launchControlledModelDownload(catalogEntry)
+                                    catalogEntry
+                                } else {
+                                    null
                                 }
+                            }
+                            if (candidates.isEmpty()) {
+                                recipeHintMessage = "Selected ${recipe.title} (all compatible weights already installed)."
+                            } else {
+                                recipeHintMessage = "Selected ${recipe.title} — review preflight size & storage below to start download."
+                                requestDownloadPreflight(recipe.title, candidates)
                             }
                         }
                     }
@@ -1735,7 +2136,7 @@ fun ModelManagerScreen(
         DefaultAndroidModelCohort.forEach { entry ->
             val state = states[entry.id] ?: ModelDownloadState.NotInstalled
             val compat = compatById[entry.id]
-            val effectiveLocked = airGapHardLock || transferPolicyController.isHardLocked || networkController.isHardLocked
+            val effectiveLocked = airGapHardLock
             val downloadBlocked = effectiveLocked || compat?.status == ModelCompatibilityStatus.INCOMPATIBLE
             val (badgeLabel, badgeLevel) = when (compat?.status) {
                 ModelCompatibilityStatus.COMPATIBLE -> "COMPATIBLE" to HonestStatusLevel.VERIFIED
@@ -1784,7 +2185,10 @@ fun ModelManagerScreen(
                         compat = compat,
                         downloadBlocked = downloadBlocked,
                         modelsDir = modelsDir,
-                        onLaunchDownload = { launchControlledModelDownload(entry) },
+                        onLaunchDownload = { requestDownloadPreflight(entry.displayName, listOf(entry)) },
+                        onResumePausedDownload = { launchControlledModelDownload(entry, explicitUserApproved = true) },
+                        onPauseDownload = { pauseActiveModelDownload(entry) },
+                        onCancelDownload = { cancelAndCleanModelDownload(entry) },
                         onBlockedFailure = { reason ->
                             SelfwareHaptics.milestoneGuardrail(view)
                             states[entry.id] = ModelDownloadState.Failed(reason)
@@ -2000,13 +2404,14 @@ fun ModelManagerScreen(
                         modifier = Modifier.align(Alignment.CenterVertically)
                     )
                 }
-                val totalRamMb = metrics?.totalRamMb ?: (memInfo.totalMem / (1024L * 1024L))
-                val availRamMb = metrics?.availableRamMb ?: (memInfo.availMem / (1024L * 1024L))
-                val thermal = metrics?.thermalState ?: "nominal"
-                val socLabel = metrics?.soc ?: android.os.Build.HARDWARE ?: "unknown"
+                val totalRamMb = metrics?.totalRamMb ?: (totalRamBytesMeasured / (1024L * 1024L))
+                val availRamMb = metrics?.availableRamMb ?: (availRamBytesMeasured / (1024L * 1024L))
+                val thermal = metrics?.thermalState?.takeIf { it.isNotBlank() } ?: "Unmeasured"
+                val socLabel = metrics?.soc ?: android.os.Build.HARDWARE ?: "Unmeasured"
                 val accelLabel = metrics?.accelerators?.takeIf { it.isNotEmpty() }?.joinToString(", ") ?: "aarch64"
+                val freeStorageLabel = liveFreeStorageMb?.let { "$it MiB" } ?: "Unmeasured"
                 Text(
-                    text = "Total RAM: $totalRamMb MiB · Available RAM: $availRamMb MiB · Free Storage (StatFs): $liveFreeStorageMb MiB",
+                    text = "Total RAM: ${if (totalRamMb > 0L) "$totalRamMb MiB" else "Unmeasured"} · Available RAM: ${if (availRamMb > 0L) "$availRamMb MiB" else "Unmeasured"} · Free Storage (StatFs): $freeStorageLabel",
                     style = SelfwareTypography.MonoCode,
                     color = SelfwareColors.TextPrimary
                 )
@@ -2034,7 +2439,7 @@ fun ModelManagerScreen(
         (MedGemmaPinnedModelCohort + ExtendedBenchmarkModelCohort).forEach { entry ->
             val state = states[entry.id] ?: ModelDownloadState.NotInstalled
             val compat = compatById[entry.id]
-            val effectiveLocked = airGapHardLock || transferPolicyController.isHardLocked || networkController.isHardLocked
+            val effectiveLocked = airGapHardLock
             val downloadBlocked = effectiveLocked || compat?.status == ModelCompatibilityStatus.INCOMPATIBLE
             Card(
                 colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
@@ -2086,7 +2491,10 @@ fun ModelManagerScreen(
                             compat = compat,
                             downloadBlocked = downloadBlocked,
                             modelsDir = modelsDir,
-                            onLaunchDownload = { launchControlledModelDownload(entry) },
+                            onLaunchDownload = { requestDownloadPreflight(entry.displayName, listOf(entry)) },
+                            onResumePausedDownload = { launchControlledModelDownload(entry, explicitUserApproved = true) },
+                            onPauseDownload = { pauseActiveModelDownload(entry) },
+                            onCancelDownload = { cancelAndCleanModelDownload(entry) },
                             onBlockedFailure = { reason ->
                                 SelfwareHaptics.milestoneGuardrail(view)
                                 states[entry.id] = ModelDownloadState.Failed(reason)
@@ -2115,6 +2523,100 @@ fun ModelManagerScreen(
             }
         }
     }
+    }
+
+    // Pass-2 P1: Download Consent Preflight Confirmation Dialog (separates recipe/model selection from WAN download!)
+    pendingDownloadPreflight?.let { preflight ->
+        AlertDialog(
+            onDismissRequest = { pendingDownloadPreflight = null },
+            containerColor = SelfwareColors.Panel,
+            titleContentColor = SelfwareColors.TextPrimary,
+            textContentColor = SelfwareColors.TextSecondary,
+            modifier = Modifier.testTag("models_download_preflight_dialog"),
+            title = {
+                Text(
+                    text = "Confirm Verified Model Download",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = preflight.title,
+                        color = SelfwareColors.TextPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Pinned Size: ${formatBytes(preflight.totalBytes)} (Remaining: ${formatBytes(preflight.remainingBytesToDownload)})",
+                        style = SelfwareTypography.MonoCode,
+                        color = SelfwareColors.TextPrimary
+                    )
+                    Text(
+                        text = "Network: ${preflight.networkTransportLabel}",
+                        style = SelfwareTypography.MonoCode,
+                        color = SelfwareColors.TextSecondary
+                    )
+                    val freeLabel = preflight.freeStorageBytes?.let(::formatBytes) ?: "Unmeasured"
+                    Text(
+                        text = "Free Storage (StatFs): $freeLabel · Required (+64 MiB headroom): ${formatBytes(preflight.requiredStorageBytesWithHeadroom)}",
+                        style = SelfwareTypography.MonoCode,
+                        color = if (preflight.hasEnoughStorage) {
+                            HonestStatusLevel.VERIFIED.textColor()
+                        } else {
+                            HonestStatusLevel.BLOCKED.textColor()
+                        }
+                    )
+                    Text(
+                        text = if (preflight.preservedBackupFiles.isNotEmpty()) {
+                            "Rollback Safety: ${preflight.preservedBackupFiles.joinToString("; ")}."
+                        } else {
+                            "Rollback Safety: Streams to confined .part + .part.meta.json (resumable Pause/Resume) and preserves any existing verified .bak weights until SHA-256 passes."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SelfwareColors.TextSecondary
+                    )
+                    if (!preflight.hasEnoughStorage) {
+                        Text(
+                            text = "Insufficient free storage to safely stage & verify this download.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = HonestStatusLevel.BLOCKED.textColor()
+                        )
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingDownloadPreflight = null },
+                    modifier = Modifier
+                        .m3TouchTarget()
+                        .testTag("models_preflight_cancel_btn")
+                ) {
+                    Text("Cancel", color = SelfwareColors.TextSecondary)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val approvedEntries = preflight.entries
+                        pendingDownloadPreflight = null
+                        approvedEntries.forEach { entry ->
+                            launchControlledModelDownload(entry, explicitUserApproved = true)
+                        }
+                    },
+                    enabled = !airGapHardLock && preflight.hasEnoughStorage,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SelfwareColors.PhiAmber,
+                        contentColor = contrastContentColor(SelfwareColors.PhiAmber)
+                    ),
+                    modifier = Modifier
+                        .m3TouchTarget()
+                        .testTag("models_preflight_approve_btn")
+                ) {
+                    Text("Approve & Download")
+                }
+            }
+        )
     }
 
     // P1-2: Delete / Purge Model Confirmation Dialog
@@ -2344,7 +2846,10 @@ private fun ModelDownloadActionArea(
     modelsDir: File,
     onLaunchDownload: () -> Unit,
     onBlockedFailure: (String) -> Unit,
-    onRequestPurge: (() -> Unit)? = null
+    onRequestPurge: (() -> Unit)? = null,
+    onResumePausedDownload: (() -> Unit)? = null,
+    onPauseDownload: (() -> Unit)? = null,
+    onCancelDownload: (() -> Unit)? = null
 ) {
     when (state) {
         ModelDownloadState.NotInstalled -> {
@@ -2394,6 +2899,84 @@ private fun ModelDownloadActionArea(
                 style = SelfwareTypography.MonoCode,
                 color = SelfwareColors.TextSecondary
             )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (onPauseDownload != null) {
+                    OutlinedButton(
+                        onClick = onPauseDownload,
+                        modifier = Modifier
+                            .weight(1f)
+                            .m3TouchTarget()
+                            .testTag("models_pause_btn_${entry.id}")
+                    ) {
+                        Text("Pause")
+                    }
+                }
+                if (onCancelDownload != null) {
+                    OutlinedButton(
+                        onClick = onCancelDownload,
+                        border = BorderStroke(1.dp, SelfwareColors.StatusBlocked.copy(alpha = 0.75f)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .m3TouchTarget()
+                            .testTag("models_cancel_btn_${entry.id}")
+                    ) {
+                        Text("Cancel", color = HonestStatusLevel.BLOCKED.textColor())
+                    }
+                }
+            }
+        }
+
+        is ModelDownloadState.Paused -> {
+            LinearProgressIndicator(
+                progress = { state.progress },
+                modifier = Modifier.fillMaxWidth(),
+                color = SelfwareColors.StatusInfo
+            )
+            Text(
+                text = "Paused at ${formatBytes(state.downloadedBytes)} / ${formatBytes(state.totalBytes)} (.part + .part.meta.json saved)",
+                style = SelfwareTypography.MonoCode,
+                color = SelfwareColors.TextSecondary
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = {
+                        if (effectiveLocked) {
+                            onBlockedFailure("Blocked by Air-Gap Hard Lock (0 B egress).")
+                        } else {
+                            (onResumePausedDownload ?: onLaunchDownload).invoke()
+                        }
+                    },
+                    enabled = !downloadBlocked,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SelfwareColors.PhiAmber,
+                        contentColor = contrastContentColor(SelfwareColors.PhiAmber)
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .m3TouchTarget()
+                        .testTag("models_resume_btn_${entry.id}")
+                ) {
+                    Text("Resume")
+                }
+                if (onCancelDownload != null) {
+                    OutlinedButton(
+                        onClick = onCancelDownload,
+                        border = BorderStroke(1.dp, SelfwareColors.StatusBlocked.copy(alpha = 0.75f)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .m3TouchTarget()
+                            .testTag("models_cancel_btn_${entry.id}")
+                    ) {
+                        Text("Cancel", color = HonestStatusLevel.BLOCKED.textColor())
+                    }
+                }
+            }
         }
 
         ModelDownloadState.VerifyingSha256 -> {
@@ -2529,6 +3112,7 @@ internal suspend fun downloadResumableSha256(
     transferPolicyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global,
     requestHeaders: Map<String, String> = emptyMap(),
     maxHops: Int = AirGapNetworkController.MAX_HUGGING_FACE_REDIRECT_HOPS,
+    isPausedByUser: () -> Boolean = { false },
     onState: (ModelDownloadState) -> Unit
 ) = withContext(Dispatchers.IO) {
     MODEL_INSTALL_WRITER_MUTEX.withLock {
@@ -2547,6 +3131,8 @@ internal suspend fun downloadResumableSha256(
             return@withLock
         }
 
+        val partFile = File(modelsDir, "${entry.filename}.part")
+        val expectedTotal = (entry.expectedSizeBytes.takeIf { it > 0L } ?: entry.approxSizeBytes).coerceAtLeast(1L)
         try {
             policyHandle.executeTransfer { tx ->
                 if (entry.expectedSha256.trim().isEmpty()) {
@@ -2559,16 +3145,15 @@ internal suspend fun downloadResumableSha256(
                     return@executeTransfer
                 }
                 modelsDir.mkdirs()
-                val partFile = File(modelsDir, "${entry.filename}.part")
                 val finalFile = File(modelsDir, entry.filename)
                 if (Files.isSymbolicLink(partFile.toPath()) || Files.isSymbolicLink(finalFile.toPath())) {
                     emitDownloadState(ModelDownloadState.Failed("Refusing symbolic link at ${entry.filename}."), onState)
                     return@executeTransfer
                 }
 
-                if (!networkController.isHardLocked && AirGapNetworkController.isAllowedModelDownloadUrl(entry.downloadUrl)) {
-                    networkController.unlockVerifiedDownloadWindow()
-                }
+                val resumeOffset = if (partFile.isFile) partFile.length() else 0L
+                PartDownloadMetaStore.writeMetadata(modelsDir, entry, downloadedBytes = resumeOffset, paused = false)
+
                 tx.ensurePermittedOrThrow()
                 networkController.downloadPinnedModelToFile(
                     modelId = entry.id,
@@ -2588,10 +3173,24 @@ internal suspend fun downloadResumableSha256(
                 tx.ensurePermittedOrThrow()
                 emitDownloadState(ModelDownloadState.VerifyingSha256, onState)
                 val outcome = verifyAndInstallDownloadedPartFile(entry, partFile, finalFile)
+                if (outcome is ModelDownloadState.Installed && outcome.verified) {
+                    PartDownloadMetaStore.deleteMetaOnly(modelsDir, entry)
+                }
                 emitDownloadState(outcome, onState)
             }
         } catch (cancelled: CancellationException) {
-            emitDownloadState(ModelDownloadState.Failed("Aborted by Air-Gap Hard Lock."), onState)
+            val hardLockAborted = policyHandle.isCancelled ||
+                transferPolicyController.isHardLocked ||
+                networkController.isHardLocked
+            if (isPausedByUser() && !hardLockAborted) {
+                val savedBytes = if (partFile.isFile) partFile.length() else 0L
+                PartDownloadMetaStore.writeMetadata(modelsDir, entry, downloadedBytes = savedBytes, paused = true)
+                emitDownloadState(ModelDownloadState.Paused(savedBytes, expectedTotal), onState)
+            } else if (hardLockAborted) {
+                emitDownloadState(ModelDownloadState.Failed("Aborted by Air-Gap Hard Lock."), onState)
+            } else {
+                emitDownloadState(ModelDownloadState.Failed("Download cancelled."), onState)
+            }
             throw cancelled
         } catch (sec: SecurityException) {
             emitDownloadState(ModelDownloadState.Failed(sec.message ?: "Aborted by Air-Gap Hard Lock."), onState)
@@ -2710,7 +3309,6 @@ internal suspend fun downloadResumableSha256(
                     estimatedHeaderTxBytes = estimatedHeaderTx,
                     measuredBodyTxBytes = 0L,
                     txAccountingBasis = basis,
-                    osSocketMeasured = false,
                     unlockVerifiedDownloadWindow = authorizedPinnedDownload,
                     finalUrl = finalUrlForOutcome
                 )
@@ -2976,12 +3574,14 @@ internal suspend fun downloadResumableSha256(
                 emitDownloadState(outcome, onState)
             }
         } catch (cancelled: CancellationException) {
+            val hardLockedAbort = handle.isCancelled || policyController.isHardLocked
             emitSingleOutcome(
-                blocked = true,
-                blockReason = "cancelled_by_hard_lock",
-                hardLockedFlag = true
+                blocked = hardLockedAbort,
+                blockReason = if (hardLockedAbort) "cancelled_by_hard_lock" else "cancelled_by_user",
+                hardLockedFlag = hardLockedAbort
             )
-            emitDownloadState(ModelDownloadState.Failed("Aborted by Air-Gap Hard Lock."), onState)
+            val msg = if (hardLockedAbort) "Aborted by Air-Gap Hard Lock." else "Download cancelled."
+            emitDownloadState(ModelDownloadState.Failed(msg), onState)
             throw cancelled
         } catch (sec: SecurityException) {
             val hardLockedAbort = handle.isCancelled || policyController.isHardLocked
@@ -3008,7 +3608,7 @@ internal suspend fun downloadResumableSha256(
     }
 }
 
-private fun computeFileSha256Hex(path: Path): String {
+internal fun computeFileSha256Hex(path: Path): String {
     check(!Files.isSymbolicLink(path) && Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
         "Refusing to hash non-regular or symlink file: ${path.fileName}"
     }

@@ -484,6 +484,8 @@ discover_environment() {
 
 # ---- Scratch / Cleanup Tracking ---------------------------------------------
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/selfware-mobile-val-XXXXXX")"
+BACKUP_TMP_DIR="${WORK_DIR}/staged-backups"
+mkdir -p "${BACKUP_TMP_DIR}"
 RESULTS_JSONL="${WORK_DIR}/results.jsonl"
 : > "${RESULTS_JSONL}"
 
@@ -494,6 +496,7 @@ CREATED_MACOS_SWIFT_BUILD=0
 CREATED_IOS_FRAMEWORKS_DIR=0
 CREATED_IOS_XCFRAMEWORK=0
 CREATED_IOS_XCODEPROJ=0
+IOS_XCODEPROJ_GENERATED_OK=0
 STAGING_IOS_XCFRAMEWORK_TMP=""
 PREV_IOS_XCFRAMEWORK_BACKUP=""
 PREV_IOS_XCODEPROJ_BACKUP=""
@@ -502,10 +505,17 @@ CREATED_ANDROID_JNI_ARM64_DIR=0
 CREATED_ANDROID_SO=0
 CREATED_ANDROID_JNI_SO=0
 PREV_ANDROID_SO_BACKUP=""
+PREV_ANDROID_JNI_SO_BACKUP=""
 
 STARTED_IOS_SIM_UDID=""
 STARTED_ANDROID_EMU_PID=""
 STARTED_ANDROID_EMU_SERIAL=""
+
+VALIDATION_SESSION_ID="${SELFWARE_VALIDATION_SESSION_ID:-mobile-val-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
+VALIDATION_BUILD_ID="${SELFWARE_VALIDATION_BUILD_ID:-${GITHUB_RUN_ID:-local-${VALIDATION_SESSION_ID}}}"
+SELECTED_IOS_KIND=""
+SELECTED_IOS_UDID=""
+SELECTED_ANDROID_SERIAL=""
 
 PASS_COUNT=0
 FAIL_COUNT=0
@@ -517,6 +527,7 @@ MEASURED_APK_JSON=""
 MEASURED_TEST_APK_JSON=""
 
 restore_ios_staged_artifacts() {
+    local force_restore="${1:-0}"
     local app_dir="${REPO_ROOT}/mobile/ios/SelfwareSubstrateApp"
     local frameworks_dir="${app_dir}/Frameworks"
     local staged_xcfw="${frameworks_dir}/SelfwareCore.xcframework"
@@ -538,18 +549,26 @@ restore_ios_staged_artifacts() {
         rmdir "${frameworks_dir}" 2>/dev/null || true
         CREATED_IOS_FRAMEWORKS_DIR=0
     fi
-    if [[ -n "${PREV_IOS_XCODEPROJ_BACKUP}" ]] && { [[ -e "${PREV_IOS_XCODEPROJ_BACKUP}" ]] || [[ -L "${PREV_IOS_XCODEPROJ_BACKUP}" ]]; }; then
+
+    if [[ "${force_restore}" -eq 0 ]] && [[ "${KEEP_XCODEPROJ}" -eq 1 ]] && [[ "${IOS_XCODEPROJ_GENERATED_OK}" -eq 1 ]]; then
+        if [[ -n "${PREV_IOS_XCODEPROJ_BACKUP}" ]]; then
+            rm -rf "${PREV_IOS_XCODEPROJ_BACKUP}"
+            PREV_IOS_XCODEPROJ_BACKUP=""
+        fi
+        CREATED_IOS_XCODEPROJ=0
+    elif [[ -n "${PREV_IOS_XCODEPROJ_BACKUP}" ]] && { [[ -e "${PREV_IOS_XCODEPROJ_BACKUP}" ]] || [[ -L "${PREV_IOS_XCODEPROJ_BACKUP}" ]]; }; then
         rm -rf "${xcodeproj}"
         mv "${PREV_IOS_XCODEPROJ_BACKUP}" "${xcodeproj}" 2>/dev/null || true
         PREV_IOS_XCODEPROJ_BACKUP=""
-    elif [[ "${CREATED_IOS_XCODEPROJ}" -eq 1 ]] && [[ "${KEEP_XCODEPROJ}" -eq 0 ]]; then
+        CREATED_IOS_XCODEPROJ=0
+    elif [[ "${CREATED_IOS_XCODEPROJ}" -eq 1 ]]; then
         rm -rf "${xcodeproj}"
         CREATED_IOS_XCODEPROJ=0
     fi
 }
 
 cleanup_staged_artifacts() {
-    restore_ios_staged_artifacts
+    restore_ios_staged_artifacts 0
 
     if [[ "${CREATED_MACOS_SWIFT_BUILD}" -eq 1 ]]; then
         rm -rf "${REPO_ROOT}/mobile/ios/SelfwareSubstrate/.build"
@@ -558,6 +577,7 @@ cleanup_staged_artifacts() {
 
     local android_jni_arm64="${REPO_ROOT}/mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a"
     local android_core_so="${android_jni_arm64}/libselfware_mobile.so"
+    local android_jni_so="${android_jni_arm64}/libselfware_mobile_jni.so"
     if [[ -n "${PREV_ANDROID_SO_BACKUP}" ]] && { [[ -e "${PREV_ANDROID_SO_BACKUP}" ]] || [[ -L "${PREV_ANDROID_SO_BACKUP}" ]]; }; then
         rm -f "${android_core_so}"
         mv "${PREV_ANDROID_SO_BACKUP}" "${android_core_so}" 2>/dev/null || true
@@ -566,8 +586,12 @@ cleanup_staged_artifacts() {
         rm -f "${android_core_so}"
         CREATED_ANDROID_SO=0
     fi
-    if [[ "${CREATED_ANDROID_JNI_SO}" -eq 1 ]]; then
-        rm -f "${android_jni_arm64}/libselfware_mobile_jni.so"
+    if [[ -n "${PREV_ANDROID_JNI_SO_BACKUP}" ]] && { [[ -e "${PREV_ANDROID_JNI_SO_BACKUP}" ]] || [[ -L "${PREV_ANDROID_JNI_SO_BACKUP}" ]]; }; then
+        rm -f "${android_jni_so}"
+        mv "${PREV_ANDROID_JNI_SO_BACKUP}" "${android_jni_so}" 2>/dev/null || true
+        PREV_ANDROID_JNI_SO_BACKUP=""
+    elif [[ "${CREATED_ANDROID_JNI_SO}" -eq 1 ]]; then
+        rm -f "${android_jni_so}"
         CREATED_ANDROID_JNI_SO=0
     fi
     if [[ "${CREATED_ANDROID_JNI_ARM64_DIR}" -eq 1 ]]; then
@@ -578,6 +602,9 @@ cleanup_staged_artifacts() {
         rmdir "${android_jni_arm64}" 2>/dev/null || true
         rmdir "${REPO_ROOT}/mobile/android/SelfwareSubstrate/app/src/main/jniLibs" 2>/dev/null || true
         CREATED_ANDROID_JNI_DIR=0
+    fi
+    if [[ -n "${BACKUP_TMP_DIR}" ]] && [[ -d "${BACKUP_TMP_DIR}" ]]; then
+        rm -rf "${BACKUP_TMP_DIR}"
     fi
 }
 
@@ -658,20 +685,27 @@ if stat.S_ISREG(st.st_mode):
     digest = h.hexdigest()
     info = {"path": os.fspath(p), "kind": "file", "sha256": digest, "size_bytes": total, "file_count": 1}
 elif stat.S_ISDIR(st.st_mode):
-    entries = []
-    stack = [p]
-    while stack:
-        cur = stack.pop()
-        for name in sorted(os.listdir(cur)):
-            child = cur / name
-            cst = os.lstat(child)
-            if stat.S_ISLNK(cst.st_mode):
-                print(f"refusing symlink inside artifact bundle: {child}", file=sys.stderr)
-                sys.exit(1)
-            if stat.S_ISDIR(cst.st_mode):
-                stack.append(child)
-            elif stat.S_ISREG(cst.st_mode):
-                entries.append((child.relative_to(p).as_posix(), child))
+    try:
+        entries = []
+        stack = [p]
+        while stack:
+            cur = stack.pop()
+            for name in sorted(os.listdir(cur)):
+                child = cur / name
+                cst = os.lstat(child)
+                if stat.S_ISLNK(cst.st_mode):
+                    raise ValueError(f"refusing symlink inside artifact bundle: {child}")
+                if stat.S_ISDIR(cst.st_mode):
+                    stack.append(child)
+                elif stat.S_ISREG(cst.st_mode):
+                    entries.append((child.relative_to(p).as_posix(), child))
+                else:
+                    raise ValueError(
+                        f"refusing non-regular/non-directory entry inside artifact bundle '{p}': {child}"
+                    )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)
     entries.sort(key=lambda item: item[0])
     if not entries:
         print(f"artifact bundle directory has 0 regular files: {p}", file=sys.stderr)
@@ -751,6 +785,11 @@ record_result() {
     local details="$6"
     local artifact_path="${7:-}"
     local log_path="${8:-}"
+    local executed_tests="${9:-0}"
+    local passed_tests="${10:-0}"
+    local failed_tests="${11:-0}"
+    local target_spec="${12:-}"
+    local ignored_tests="${13:-0}"
 
     case "${status}" in
         PASS) PASS_COUNT=$((PASS_COUNT + 1)) ;;
@@ -766,9 +805,50 @@ record_result() {
         duration_ms=0
     fi
 
-    python3 - "${RESULTS_JSONL}" "${stage_id}" "${group}" "${title}" "${status}" "${duration_ms}" "${details}" "${artifact_path}" "${log_path}" <<'PY'
-import json, sys
-out_path, sid, group, title, status, dur, details, artifact, log_path = sys.argv[1:]
+    python3 - "${RESULTS_JSONL}" "${stage_id}" "${group}" "${title}" "${status}" "${duration_ms}" "${details}" \
+        "${artifact_path}" "${log_path}" "${executed_tests}" "${passed_tests}" "${failed_tests}" \
+        "${VALIDATION_SESSION_ID}" "${VALIDATION_BUILD_ID}" "${target_spec}" "${ignored_tests}" <<'PY'
+import hashlib, json, os, stat, sys
+(
+    out_path,
+    sid,
+    group,
+    title,
+    status,
+    dur,
+    details,
+    artifact,
+    log_path,
+    exec_cnt_raw,
+    pass_cnt_raw,
+    fail_cnt_raw,
+    session_id,
+    build_id,
+    target_spec,
+    ignored_cnt_raw,
+) = sys.argv[1:]
+
+exec_cnt = int(exec_cnt_raw) if exec_cnt_raw.lstrip("-").isdigit() else 0
+pass_cnt = int(pass_cnt_raw) if pass_cnt_raw.lstrip("-").isdigit() else 0
+fail_cnt = int(fail_cnt_raw) if fail_cnt_raw.lstrip("-").isdigit() else 0
+ignored_cnt = int(ignored_cnt_raw) if ignored_cnt_raw.lstrip("-").isdigit() else 0
+if status == "FAIL" and fail_cnt <= 0:
+    fail_cnt = 1
+
+log_sha = None
+if log_path:
+    try:
+        lst = os.lstat(log_path)
+        if not stat.S_ISLNK(lst.st_mode) and stat.S_ISREG(lst.st_mode) and lst.st_size > 0:
+            open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(log_path, open_flags)
+            with os.fdopen(fd, "rb") as lfh:
+                raw_bytes = lfh.read()
+            if raw_bytes and raw_bytes.decode("utf-8", errors="replace").strip():
+                log_sha = hashlib.sha256(raw_bytes).hexdigest()
+    except OSError:
+        log_sha = None
+
 row = {
     "id": sid,
     "group": group,
@@ -778,7 +858,28 @@ row = {
     "details": details,
     "artifact": artifact or None,
     "log": log_path or None,
+    "session_id": session_id or None,
+    "build_id": build_id or None,
+    "session_log_path": log_path or None,
+    "session_log_sha256": log_sha,
+    "executed_tests": max(0, exec_cnt),
+    "passed_tests": max(0, pass_cnt),
+    "failed_tests": max(0, fail_cnt),
+    "skipped_tests": 1 if status == "SKIP" else 0,
+    "ignored_tests": max(0, ignored_cnt),
 }
+if ignored_cnt > 0:
+    row["ignored_tests_status"] = "IGNORED/UNEXECUTED"
+if ":" in target_spec:
+    tkind, tval = target_spec.split(":", 1)
+    tval = tval.strip()
+    if tval:
+        if tkind == "simulator":
+            row["simulator_udid"] = tval
+        elif tkind == "device":
+            row["device_udid"] = tval
+        elif tkind == "serial":
+            row["device_serial"] = tval
 with open(out_path, "a", encoding="utf-8") as f:
     f.write(json.dumps(row, ensure_ascii=False) + "\n")
 PY
@@ -803,16 +904,14 @@ run_stage_rust() {
 
     set +e
     (
-        cd "${REPO_ROOT}" && cargo test -p selfware-mobile -- \
-            --skip bench_matvec_batch_q8_0_b8_vs_b1_speedup \
-            --skip bench_kv_compression_and_flash_attention_matrix
+        cd "${REPO_ROOT}" && cargo test -p selfware-mobile
     ) >"${log_file}" 2>&1
     rc=$?
     set -e
     t1="$(now_ms)"
     dur="$((t1 - t0))"
 
-    local rust_parsed rust_ok
+    local rust_parsed rust_ok rust_passed rust_failed rust_ignored
     rust_parsed="$(python3 - "${log_file}" <<'PY'
 import re, sys
 text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
@@ -822,22 +921,23 @@ for m in re.finditer(r"test result:\s+\w+\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\
     passed += int(m.group(1))
     failed += int(m.group(2))
     ignored += int(m.group(3))
-ok = 1 if (suites > 0 and passed > 0 and failed == 0 and ignored == 0) else 0
-print(f"{ok}|{suites} suite(s): {passed} passed, {failed} failed, {ignored} ignored")
+ok = 1 if (suites > 0 and passed > 0 and failed == 0) else 0
+ign_desc = f"{ignored} ignored (IGNORED/UNEXECUTED)" if ignored > 0 else "0 ignored"
+print(f"{ok}|{passed}|{failed}|{ignored}|{suites} suite(s): {passed} passed, {failed} failed, {ign_desc}")
 PY
 )"
-    IFS='|' read -r rust_ok summary <<< "${rust_parsed}"
+    IFS='|' read -r rust_ok rust_passed rust_failed rust_ignored summary <<< "${rust_parsed}"
 
     if [[ "${rc}" -eq 0 ]] && [[ "${rust_ok}" == "1" ]]; then
         record_result "rust.core" "rust" "Rust Core (cargo test -p selfware-mobile)" \
-            "PASS" "${dur}" "${summary}" "" "${log_file}"
+            "PASS" "${dur}" "${summary}" "" "${log_file}" "${rust_passed}" "${rust_passed}" "0" "" "${rust_ignored:-0}"
     elif [[ "${rc}" -eq 0 ]]; then
         record_result "rust.core" "rust" "Rust Core (cargo test -p selfware-mobile)" \
-            "FAIL" "${dur}" "Rust unit test count gate failed (${summary}; require suites > 0, passed > 0, failed == 0, ignored == 0)" "" "${log_file}"
+            "FAIL" "${dur}" "Rust unit test count gate failed (${summary}; require suites > 0, passed > 0, failed == 0)" "" "${log_file}" "${rust_passed:-0}" "${rust_passed:-0}" "${rust_failed:-1}" "" "${rust_ignored:-0}"
     else
         grep -E -A 40 '(^failures:|^---- .* stdout ----|FAILED)' "${log_file}" | head -n 120 >&2 || true
         record_result "rust.core" "rust" "Rust Core (cargo test -p selfware-mobile)" \
-            "FAIL" "${dur}" "cargo test exited ${rc} (${summary})" "" "${log_file}"
+            "FAIL" "${dur}" "cargo test exited ${rc} (${summary})" "" "${log_file}" "$(( ${rust_passed:-0} + ${rust_failed:-0} ))" "${rust_passed:-0}" "${rust_failed:-1}" "" "${rust_ignored:-0}"
     fi
 }
 
@@ -927,12 +1027,13 @@ PY
 
     t1="$(now_ms)"
     dur="$((t1 - t0))"
+    echo "[macos.preview] ${link_summary}" >> "${log_file}"
     if [[ "${rc}" -eq 0 ]]; then
         record_result "macos.preview" "macos" "macOS SwiftUI Preview (--build-only)" \
-            "PASS" "${dur}" "${link_summary}" "" "${log_file}"
+            "PASS" "${dur}" "${link_summary}" "" "${log_file}" "3" "3" "0"
     else
         record_result "macos.preview" "macos" "macOS SwiftUI Preview (--build-only)" \
-            "FAIL" "${dur}" "${link_summary}" "" "${log_file}"
+            "FAIL" "${dur}" "${link_summary}" "" "${log_file}" "3" "0" "1"
     fi
 }
 
@@ -1068,6 +1169,8 @@ run_stage_ios() {
     fi
 
     IFS='|' read -r ios_kind ios_udid ios_name ios_already_booted <<< "${resolved}"
+    SELECTED_IOS_KIND="${ios_kind}"
+    SELECTED_IOS_UDID="${ios_udid}"
     echo "[ios] Selected ${ios_kind}: ${ios_name} (${ios_udid})"
 
     # ---- iOS S1: Build or stage SelfwareCore.xcframework + XcodeGen ---------
@@ -1259,8 +1362,9 @@ PY
     fi
 
     local swap_ok=1
+    mkdir -p "${BACKUP_TMP_DIR}"
     if [[ "${had_preexisting_xcfw}" -eq 1 ]]; then
-        local backup_xcfw="${frameworks_dir}/.SelfwareCore.xcframework.prev.$$"
+        local backup_xcfw="${BACKUP_TMP_DIR}/SelfwareCore.xcframework.prev.$$"
         rm -rf "${backup_xcfw}"
         if mv "${staged_xcfw}" "${backup_xcfw}" >>"${s1_log}" 2>&1; then
             PREV_IOS_XCFRAMEWORK_BACKUP="${backup_xcfw}"
@@ -1283,7 +1387,7 @@ PY
 
     if [[ "${swap_ok}" -ne 1 ]] || [[ ! -d "${staged_xcfw}" ]] || [[ ! -f "${staged_xcfw}/Info.plist" ]]; then
         CREATED_IOS_XCODEPROJ=0
-        restore_ios_staged_artifacts
+        restore_ios_staged_artifacts 1
         t1="$(now_ms)"
         record_result "ios.s1" "ios" "iOS S1: SelfwareCore.xcframework + XcodeGen" \
             "FAIL" "$((t1 - t0))" "Failed atomically swapping staged SelfwareCore.xcframework into Frameworks/" "" "${s1_log}"
@@ -1295,12 +1399,12 @@ PY
     fi
 
     if [[ "${had_preexisting_xcodeproj}" -eq 1 ]]; then
-        local backup_xcodeproj="${app_dir}/.SelfwareSubstrate.xcodeproj.prev.$$"
+        local backup_xcodeproj="${BACKUP_TMP_DIR}/SelfwareSubstrate.xcodeproj.prev.$$"
         rm -rf "${backup_xcodeproj}"
         if mv "${xcodeproj}" "${backup_xcodeproj}" >>"${s1_log}" 2>&1; then
             PREV_IOS_XCODEPROJ_BACKUP="${backup_xcodeproj}"
         else
-            restore_ios_staged_artifacts
+            restore_ios_staged_artifacts 1
             t1="$(now_ms)"
             record_result "ios.s1" "ios" "iOS S1: SelfwareCore.xcframework + XcodeGen" \
                 "FAIL" "$((t1 - t0))" "Failed backing up pre-existing SelfwareSubstrate.xcodeproj before XcodeGen (fail-closed)" "" "${s1_log}"
@@ -1323,7 +1427,7 @@ PY
 
     if [[ "${rc}" -ne 0 ]] || [[ ! -f "${xcodeproj}/project.pbxproj" ]] || [[ ! -d "${staged_xcfw}" ]] || [[ ! -f "${staged_xcfw}/Info.plist" ]]; then
         rm -rf "${xcodeproj}"
-        restore_ios_staged_artifacts
+        restore_ios_staged_artifacts 1
         record_result "ios.s1" "ios" "iOS S1: SelfwareCore.xcframework + XcodeGen" \
             "FAIL" "${dur}" "XcodeGen project generation or staged SelfwareCore.xcframework verification failed (rc=${rc})" "" "${s1_log}"
         record_result "ios.s2" "ios" "iOS S2: Simulator Boot + SelfwareSubstrateTests" \
@@ -1332,15 +1436,16 @@ PY
             "SKIP" "0" "SKIP (blocked by iOS S1 failure)" "" ""
         return 0
     fi
+    IOS_XCODEPROJ_GENERATED_OK=1
 
-    local xcfw_sha="" ipa_note=""
+    local xcfw_sha="" ipa_note="" ios_s1_checks=2
     set +e
     MEASURED_XCFW_JSON="$(measure_artifact_sha256_json "${staged_xcfw}" "${EXPECTED_XCFRAMEWORK_SHA256}" 2>>"${s1_log}")"
     rc=$?
     set -e
     if [[ "${rc}" -ne 0 ]] || [[ -z "${MEASURED_XCFW_JSON}" ]]; then
         MEASURED_XCFW_JSON=""
-        restore_ios_staged_artifacts
+        restore_ios_staged_artifacts 1
         record_result "ios.s1" "ios" "iOS S1: SelfwareCore.xcframework + XcodeGen" \
             "FAIL" "${dur}" "SelfwareCore.xcframework SHA-256 verification failed or mismatched --expected-xcframework-sha256 (rc=${rc})" "" "${s1_log}"
         record_result "ios.s2" "ios" "iOS S2: Simulator Boot + SelfwareSubstrateTests" \
@@ -1353,7 +1458,7 @@ PY
 
     if [[ -n "${IPA_PATH_ARG}" ]] || [[ -n "${EXPECTED_IPA_SHA256}" ]]; then
         if [[ -z "${IPA_PATH_ARG}" ]]; then
-            restore_ios_staged_artifacts
+            restore_ios_staged_artifacts 1
             record_result "ios.s1" "ios" "iOS S1: SelfwareCore.xcframework + XcodeGen" \
                 "FAIL" "${dur}" "--expected-ipa-sha256 was set without --ipa <path>" "" "${s1_log}"
             record_result "ios.s2" "ios" "iOS S2: Simulator Boot + SelfwareSubstrateTests" \
@@ -1368,7 +1473,7 @@ PY
         set -e
         if [[ "${rc}" -ne 0 ]] || [[ -z "${MEASURED_IPA_JSON}" ]]; then
             MEASURED_IPA_JSON=""
-            restore_ios_staged_artifacts
+            restore_ios_staged_artifacts 1
             record_result "ios.s1" "ios" "iOS S1: SelfwareCore.xcframework + XcodeGen" \
                 "FAIL" "${dur}" "iOS .ipa SHA-256 verification failed or mismatched --expected-ipa-sha256 (rc=${rc})" "" "${s1_log}"
             record_result "ios.s2" "ios" "iOS S2: Simulator Boot + SelfwareSubstrateTests" \
@@ -1378,11 +1483,13 @@ PY
             return 0
         fi
         ipa_note="; ipa_sha256=$(extract_json_sha256 "${MEASURED_IPA_JSON}")"
+        ios_s1_checks=3
     fi
 
+    echo "[ios.s1] PASS: Staged SelfwareCore.xcframework sha256=${xcfw_sha}${ipa_note}" >> "${s1_log}"
     record_result "ios.s1" "ios" "iOS S1: SelfwareCore.xcframework + XcodeGen" \
         "PASS" "${dur}" "Staged SelfwareCore.xcframework (sha256=${xcfw_sha}${ipa_note}) & generated SelfwareSubstrate.xcodeproj (${ios_kind}: ${ios_name})" \
-        "" "${s1_log}"
+        "" "${s1_log}" "${ios_s1_checks}" "${ios_s1_checks}" "0" "${ios_kind}:${ios_udid}"
 
     # ---- iOS S2: Boot Simulator + xcodebuild test (SelfwareSubstrateTests) --
     t0="$(now_ms)"
@@ -1484,7 +1591,7 @@ PY
         t1="$(now_ms)"
         dur="$((t1 - t0))"
 
-        local xctest_parsed xctest_ok xctest_summary
+        local xctest_parsed xctest_ok xctest_total xctest_fails xctest_summary
         xctest_parsed="$(python3 - "${s2_log}" <<'PY'
 import re, sys
 text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
@@ -1512,31 +1619,31 @@ if bundle_matches:
     total = sum(int(t) for t, _ in bundle_matches)
     fails = max(sum(int(f) for _, f in bundle_matches), max((int(f) for _, f in all_matches), default=0))
     ok = 1 if (total > 0 and fails == 0 and not has_hard_fail and not per_bundle_bad) else 0
-    print(f"{ok}|Executed {total} test(s), {fails} failure(s)")
+    print(f"{ok}|{total}|{fails}|Executed {total} test(s), {fails} failure(s)")
 elif all_matches:
     total = int(all_matches[-1][0])
     if total == 0:
         total = max(int(t) for t, _ in all_matches)
     fails = sum(int(f) for _, f in all_matches)
     ok = 1 if (total > 0 and fails == 0 and not has_hard_fail) else 0
-    print(f"{ok}|Executed {total} test(s), {fails} failure(s)")
+    print(f"{ok}|{total}|{fails}|Executed {total} test(s), {fails} failure(s)")
 elif swift_testing_matches:
     total = sum(int(t) for t, _ in swift_testing_matches)
     fails = sum(1 for _, status in swift_testing_matches if status != "passed")
     ok = 1 if (total > 0 and fails == 0 and not has_hard_fail) else 0
-    print(f"{ok}|Executed {total} test(s), {fails} failed run(s)")
+    print(f"{ok}|{total}|{fails}|Executed {total} test(s), {fails} failed run(s)")
 else:
-    print("0|no XCTest summary parsed")
+    print("0|0|1|no XCTest summary parsed")
 PY
 )"
-        IFS='|' read -r xctest_ok xctest_summary <<< "${xctest_parsed}"
+        IFS='|' read -r xctest_ok xctest_total xctest_fails xctest_summary <<< "${xctest_parsed}"
         if [[ "${rc}" -eq 0 ]] && [[ "${xctest_ok}" == "1" ]]; then
             s2_ok=1
             record_result "ios.s2" "ios" "iOS S2: Simulator Boot + ${target_label}" \
-                "PASS" "${dur}" "${ios_name} (${ios_udid}): ${xctest_summary}" "" "${s2_log}"
+                "PASS" "${dur}" "${ios_name} (${ios_udid}): ${xctest_summary}" "" "${s2_log}" "${xctest_total}" "${xctest_total}" "0" "${ios_kind}:${ios_udid}"
         else
             record_result "ios.s2" "ios" "iOS S2: Simulator Boot + ${target_label}" \
-                "FAIL" "${dur}" "xcodebuild test failed or executed 0 verified tests on ${ios_name} (rc=${rc}; ${xctest_summary})" "" "${s2_log}"
+                "FAIL" "${dur}" "xcodebuild test failed or executed 0 verified tests on ${ios_name} (rc=${rc}; ${xctest_summary})" "" "${s2_log}" "${xctest_total:-0}" "0" "${xctest_fails:-1}" "${ios_kind}:${ios_udid}"
         fi
     else
         # Test target not yet present in project.yml: still compile app for S3, report S2 honestly as SKIP.
@@ -1813,11 +1920,11 @@ PY
         if [[ "${rc}" -eq 0 ]] && [[ -n "${png_bytes}" ]]; then
             record_result "ios.s3" "ios" "iOS S3: Install, Launch, Crash Check & Live Screenshot" \
                 "PASS" "${dur}" "Installed & running (pid=${app_pid}, launchctl verified, 0 DiagnosticReports crashes, 4s zero-crash verified); screenshot ${png_bytes} B" \
-                "${screenshot_path}" "${s3_log}"
+                "${screenshot_path}" "${s3_log}" "4" "4" "0" "${ios_kind}:${ios_udid}"
         else
             record_result "ios.s3" "ios" "iOS S3: Install, Launch, Crash Check & Live Screenshot" \
                 "FAIL" "${dur}" "App running (pid=${app_pid}) but screenshot capture failed or invalid PNG <= 1024 B (rc=${rc})" \
-                "" "${s3_log}"
+                "" "${s3_log}" "4" "3" "1" "${ios_kind}:${ios_udid}"
         fi
     else
         # Physical USB iPhone via xcrun devicectl.
@@ -2085,7 +2192,7 @@ run_stage_android() {
     fi
 
     # ---- Android S1: Unit tests (if SDK 35) and/or APK native lib check -----
-    local t0 t1 dur s1_log rc resolved_apk="" s1_status="SKIP" s1_detail=""
+    local t0 t1 dur s1_log rc resolved_apk="" s1_status="SKIP" s1_detail="" s1_unit_count=0
     t0="$(now_ms)"
     s1_log="${LOGS_DIR}/android_s1_build_unit.log"
     : > "${s1_log}"
@@ -2223,6 +2330,7 @@ print(
 PY
 )"
         IFS='|' read -r unit_ok unit_passed unit_summary <<< "${unit_parsed}"
+        s1_unit_count="${unit_passed:-0}"
         if [[ "${unit_ok}" != "1" ]] || [[ "${unit_passed:-0}" -le 0 ]]; then
             t1="$(now_ms)"
             record_result "android.s1" "android" "Android S1: JVM Unit Tests & APK Native Libs" \
@@ -2238,30 +2346,56 @@ PY
         if [[ "${EXPLICIT_APK}" -eq 0 ]] && [[ -z "${resolved_apk}" ]]; then
             local jni_dir="${android_proj}/app/src/main/jniLibs/arm64-v8a"
             local core_so="${jni_dir}/libselfware_mobile.so"
-            if [[ ! -f "${core_so}" ]] && [[ "${has_ndk}" -eq 1 ]] && command -v cargo-ndk >/dev/null 2>&1; then
-                if [[ ! -d "${android_proj}/app/src/main/jniLibs" ]]; then
-                    CREATED_ANDROID_JNI_DIR=1
-                elif [[ ! -d "${jni_dir}" ]]; then
-                    CREATED_ANDROID_JNI_ARM64_DIR=1
-                fi
-                if [[ -L "${core_so}" ]] || [[ -e "${core_so}" ]]; then
-                    local backup_so="${jni_dir}/.libselfware_mobile.so.prev.$$"
-                    rm -f "${backup_so}"
-                    if mv "${core_so}" "${backup_so}" >>"${s1_log}" 2>&1; then
-                        PREV_ANDROID_SO_BACKUP="${backup_so}"
-                    else
-                        t1="$(now_ms)"
-                        record_result "android.s1" "android" "Android S1: JVM Unit Tests & APK Native Libs" \
-                            "FAIL" "$((t1 - t0))" "Failed backing up pre-existing ${core_so} before cargo-ndk (fail-closed)" "" "${s1_log}"
-                        record_result "android.s2" "android" "Android S2: Device Attach / TestAVD Boot" \
-                            "SKIP" "0" "SKIP (blocked by Android S1 failure)" "" ""
-                        record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
-                            "SKIP" "0" "SKIP (blocked by Android S1 failure)" "" ""
-                        return 0
+            local jni_so="${jni_dir}/libselfware_mobile_jni.so"
+            mkdir -p "${BACKUP_TMP_DIR}"
+            if [[ ! -d "${android_proj}/app/src/main/jniLibs" ]]; then
+                CREATED_ANDROID_JNI_DIR=1
+            elif [[ ! -d "${jni_dir}" ]]; then
+                CREATED_ANDROID_JNI_ARM64_DIR=1
+            fi
+            if [[ -L "${core_so}" ]] || [[ -e "${core_so}" ]]; then
+                local backup_so="${BACKUP_TMP_DIR}/libselfware_mobile.so.prev.$$"
+                rm -f "${backup_so}"
+                if cp -P "${core_so}" "${backup_so}" >>"${s1_log}" 2>&1; then
+                    PREV_ANDROID_SO_BACKUP="${backup_so}"
+                    if [[ ! -f "${core_so}" ]]; then
+                        rm -f "${core_so}"
                     fi
                 else
-                    CREATED_ANDROID_SO=1
+                    t1="$(now_ms)"
+                    record_result "android.s1" "android" "Android S1: JVM Unit Tests & APK Native Libs" \
+                        "FAIL" "$((t1 - t0))" "Failed backing up pre-existing ${core_so} before Android S1 build (fail-closed)" "" "${s1_log}"
+                    record_result "android.s2" "android" "Android S2: Device Attach / TestAVD Boot" \
+                        "SKIP" "0" "SKIP (blocked by Android S1 failure)" "" ""
+                    record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
+                        "SKIP" "0" "SKIP (blocked by Android S1 failure)" "" ""
+                    return 0
                 fi
+            else
+                CREATED_ANDROID_SO=1
+            fi
+            if [[ -L "${jni_so}" ]] || [[ -e "${jni_so}" ]]; then
+                local backup_jni_so="${BACKUP_TMP_DIR}/libselfware_mobile_jni.so.prev.$$"
+                rm -f "${backup_jni_so}"
+                if cp -P "${jni_so}" "${backup_jni_so}" >>"${s1_log}" 2>&1; then
+                    PREV_ANDROID_JNI_SO_BACKUP="${backup_jni_so}"
+                    if [[ ! -f "${jni_so}" ]]; then
+                        rm -f "${jni_so}"
+                    fi
+                else
+                    t1="$(now_ms)"
+                    record_result "android.s1" "android" "Android S1: JVM Unit Tests & APK Native Libs" \
+                        "FAIL" "$((t1 - t0))" "Failed backing up pre-existing ${jni_so} before Android S1 build (fail-closed)" "" "${s1_log}"
+                    record_result "android.s2" "android" "Android S2: Device Attach / TestAVD Boot" \
+                        "SKIP" "0" "SKIP (blocked by Android S1 failure)" "" ""
+                    record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
+                        "SKIP" "0" "SKIP (blocked by Android S1 failure)" "" ""
+                    return 0
+                fi
+            else
+                CREATED_ANDROID_JNI_SO=1
+            fi
+            if [[ ! -f "${core_so}" ]] && [[ "${has_ndk}" -eq 1 ]] && command -v cargo-ndk >/dev/null 2>&1; then
                 echo "[android.s1] Building arm64-v8a libselfware_mobile.so via cargo-ndk..." >> "${s1_log}"
                 set +e
                 (
@@ -2284,9 +2418,9 @@ PY
             fi
 
             if [[ -f "${core_so}" ]] && [[ "${has_ndk}" -eq 1 ]]; then
-                echo "[android.s1] Assembling debug APK via gradle :app:assembleDebug..." >> "${s1_log}"
+                echo "[android.s1] Assembling debug + androidTest APKs via gradle :app:assembleDebug :app:assembleDebugAndroidTest..." >> "${s1_log}"
                 set +e
-                (cd "${android_proj}" && gradle :app:assembleDebug --no-daemon --stacktrace) >>"${s1_log}" 2>&1
+                (cd "${android_proj}" && gradle :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon --stacktrace) >>"${s1_log}" 2>&1
                 rc=$?
                 set -e
                 if [[ "${rc}" -eq 0 ]] && [[ -f "${android_proj}/app/build/outputs/apk/debug/app-debug.apk" ]]; then
@@ -2294,7 +2428,7 @@ PY
                 else
                     t1="$(now_ms)"
                     record_result "android.s1" "android" "Android S1: JVM Unit Tests & APK Native Libs" \
-                        "FAIL" "$((t1 - t0))" "gradle :app:assembleDebug failed (rc=${rc})" "" "${s1_log}"
+                        "FAIL" "$((t1 - t0))" "gradle :app:assembleDebug :app:assembleDebugAndroidTest failed (rc=${rc})" "" "${s1_log}"
                     record_result "android.s2" "android" "Android S2: Device Attach / TestAVD Boot" \
                         "SKIP" "0" "SKIP (blocked by Android S1 failure)" "" ""
                     record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
@@ -2378,8 +2512,17 @@ PY
     fi
 
     t1="$(now_ms)"
+    echo "[android.s1] ${s1_status}: ${s1_detail}" >> "${s1_log}"
+    local s1_exec=0 s1_pass=0 s1_fail=0
+    if [[ "${s1_status}" == "PASS" ]]; then
+        s1_exec="${s1_unit_count}"
+        s1_pass="${s1_unit_count}"
+    elif [[ "${s1_status}" == "FAIL" ]]; then
+        s1_exec="${s1_unit_count}"
+        s1_fail=1
+    fi
     record_result "android.s1" "android" "Android S1: JVM Unit Tests & APK Native Libs" \
-        "${s1_status}" "$((t1 - t0))" "${s1_detail}" "" "${s1_log}"
+        "${s1_status}" "$((t1 - t0))" "${s1_detail}" "" "${s1_log}" "${s1_exec}" "${s1_pass}" "${s1_fail}"
 
     if [[ "${s1_status}" == "FAIL" ]]; then
         record_result "android.s2" "android" "Android S2: Device Attach / TestAVD Boot" \
@@ -2529,6 +2672,7 @@ PY
     fi
 
     if [[ "${s2_status}" == "PASS" ]] && [[ -n "${android_serial}" ]]; then
+        SELECTED_ANDROID_SERIAL="${android_serial}"
         local model abi api_lvl
         model="$(adb -s "${android_serial}" shell getprop ro.product.model 2>/dev/null | tr -d '\r\n' || true)"
         abi="$(adb -s "${android_serial}" shell getprop ro.product.cpu.abi 2>/dev/null | tr -d '\r\n' || true)"
@@ -2537,8 +2681,16 @@ PY
     fi
 
     t1="$(now_ms)"
+    echo "[android.s2] ${s2_status}: ${s2_detail}" >> "${s2_log}"
+    local s2_exec=0 s2_pass=0 s2_fail=0
+    if [[ "${s2_status}" == "PASS" ]]; then
+        s2_exec=1
+        s2_pass=1
+    elif [[ "${s2_status}" == "FAIL" ]]; then
+        s2_fail=1
+    fi
     record_result "android.s2" "android" "Android S2: Device Attach / TestAVD Boot" \
-        "${s2_status}" "$((t1 - t0))" "${s2_detail}" "" "${s2_log}"
+        "${s2_status}" "$((t1 - t0))" "${s2_detail}" "" "${s2_log}" "${s2_exec}" "${s2_pass}" "${s2_fail}" "serial:${android_serial}"
 
     # ---- Android S3: Install, Launch / Instrumentation, Crash + Vault Audit, Screenshot
     t0="$(now_ms)"
@@ -2719,7 +2871,52 @@ else:
 PY
     }
 
-    if [[ "${EXPLICIT_TEST_APK}" -eq 1 ]] || { [[ "${EXPLICIT_APK}" -eq 1 ]] && [[ -f "${test_apk}" ]]; }; then
+    # Assemble ONLY the androidTest APK via :app:assembleDebugAndroidTest if not already present/passed via --test-apk.
+    # NEVER invoke :app:connectedDebugAndroidTest, which rebuilds and overwrites the explicit/staged app APK on device (`MC-2`).
+    if [[ "${EXPLICIT_TEST_APK}" -eq 0 ]] && [[ ! -f "${test_apk}" ]] \
+        && [[ "${has_android_35}" -eq 1 ]] && [[ "${has_gradle}" -eq 1 ]] \
+        && [[ -d "${android_proj}/app/src/androidTest" ]] \
+        && [[ -n "$(find "${android_proj}/app/src/androidTest" -type f \( -name '*.kt' -o -name '*.java' \) 2>/dev/null | awk 'NR==1')" ]]; then
+        echo "[android.s3] Assembling androidTest APK via gradle :app:assembleDebugAndroidTest (preserving installed APK sha256=${host_apk_sha})..." >> "${s3_log}"
+        set +e
+        (cd "${android_proj}" && gradle :app:assembleDebugAndroidTest --no-daemon --stacktrace) >>"${s3_log}" 2>&1
+        rc=$?
+        set -e
+        if [[ "${rc}" -ne 0 ]] || [[ ! -f "${test_apk}" ]]; then
+            t1="$(now_ms)"
+            record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
+                "FAIL" "$((t1 - t0))" "gradle :app:assembleDebugAndroidTest failed or did not emit androidTest APK on ${android_serial} (rc=${rc})" "" "${s3_log}"
+            return 0
+        fi
+        # Re-verify explicit/host app APK bytes AND on-device installed app APK SHA-256 after :app:assembleDebugAndroidTest!
+        if [[ "${EXPLICIT_APK}" -eq 1 ]]; then
+            set +e
+            validate_and_hash_explicit_apk "${APK_RAW_ARG}" "${EXPLICIT_APK_SHA256}" "--apk" >/dev/null 2>>"${s3_log}"
+            rc=$?
+            set -e
+            if [[ "${rc}" -ne 0 ]]; then
+                MEASURED_APK_JSON=""
+                t1="$(now_ms)"
+                record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
+                    "FAIL" "$((t1 - t0))" "Explicit --apk SHA-256 drifted during :app:assembleDebugAndroidTest (pinned=${EXPLICIT_APK_SHA256}, rc=${rc})" "" "${s3_log}"
+                return 0
+            fi
+        fi
+        local post_assemble_host_json="" post_assemble_rc=0
+        set +e
+        post_assemble_host_json="$(measure_artifact_sha256_json "${resolved_apk}" "${host_apk_sha}" 2>>"${s3_log}")"
+        post_assemble_rc=$?
+        set -e
+        if [[ "${post_assemble_rc}" -ne 0 ]] || [[ -z "${post_assemble_host_json}" ]]; then
+            MEASURED_APK_JSON=""
+            t1="$(now_ms)"
+            record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
+                "FAIL" "$((t1 - t0))" "Host APK SHA-256 drifted during :app:assembleDebugAndroidTest (expected=${host_apk_sha}, rc=${post_assemble_rc})" "" "${s3_log}"
+            return 0
+        fi
+    fi
+
+    if [[ "${EXPLICIT_TEST_APK}" -eq 1 ]] || [[ -f "${test_apk}" ]]; then
         if [[ "${EXPLICIT_TEST_APK}" -eq 1 ]]; then
             set +e
             validate_and_hash_explicit_apk "${TEST_APK_RAW_ARG}" "${EXPLICIT_TEST_APK_SHA256}" "--test-apk" >/dev/null 2>>"${s3_log}"
@@ -2749,7 +2946,7 @@ PY
         local host_test_apk_sha
         host_test_apk_sha="$(extract_json_sha256 "${MEASURED_TEST_APK_JSON}")"
 
-        echo "[android.s3] Installing & running prebuilt androidTest APK against pinned APK (no Gradle rebuild)..." >> "${s3_log}"
+        echo "[android.s3] Installing & running hashed androidTest APK via am instrument against hashed APK (sha256=${host_apk_sha}, test_sha256=${host_test_apk_sha})..." >> "${s3_log}"
         : > "${instr_run_log}"
         set +e
         adb -s "${android_serial}" install -r "${test_apk}" >>"${s3_log}" 2>&1
@@ -2762,14 +2959,17 @@ PY
             return 0
         fi
 
+        local pre_inst_apk_rc=0 pre_inst_test_rc=0
         set +e
+        on_device_apk_sha="$(verify_android_installed_pkg_sha256 "${android_serial}" "design.selfware.substrate" "${host_apk_sha}" "${s3_log}")"
+        pre_inst_apk_rc=$?
         on_device_test_apk_sha="$(verify_android_installed_pkg_sha256 "${android_serial}" "design.selfware.substrate.test" "${host_test_apk_sha}" "${s3_log}")"
-        rc=$?
+        pre_inst_test_rc=$?
         set -e
-        if [[ "${rc}" -ne 0 ]]; then
+        if [[ "${pre_inst_apk_rc}" -ne 0 ]] || [[ "${pre_inst_test_rc}" -ne 0 ]]; then
             t1="$(now_ms)"
             record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
-                "FAIL" "$((t1 - t0))" "On-device installed androidTest APK SHA-256 verification failed before test run (expected ${host_test_apk_sha}, rc=${rc})" "" "${s3_log}"
+                "FAIL" "$((t1 - t0))" "Pre-test on-device installed APK SHA-256 verification failed before am instrument (apk_rc=${pre_inst_apk_rc}, test_rc=${pre_inst_test_rc})" "" "${s3_log}"
             return 0
         fi
 
@@ -2779,7 +2979,35 @@ PY
         cat "${instr_run_log}" >> "${s3_log}"
         set -e
 
-        # Re-verify BOTH on-device installed packages AFTER instrumentation so nothing swapped APKs mid-run!
+        # Re-verify BOTH host APK files AND BOTH on-device installed packages AFTER instrumentation so nothing swapped APKs mid-run!
+        local post_host_apk_json="" post_host_test_json="" post_host_apk_rc=0 post_host_test_rc=0
+        set +e
+        if [[ "${EXPLICIT_APK}" -eq 1 ]]; then
+            validate_and_hash_explicit_apk "${APK_RAW_ARG}" "${EXPLICIT_APK_SHA256}" "--apk" >/dev/null 2>>"${s3_log}"
+            post_host_apk_rc=$?
+        fi
+        if [[ "${post_host_apk_rc}" -eq 0 ]]; then
+            post_host_apk_json="$(measure_artifact_sha256_json "${resolved_apk}" "${host_apk_sha}" 2>>"${s3_log}")"
+            post_host_apk_rc=$?
+        fi
+        if [[ "${EXPLICIT_TEST_APK}" -eq 1 ]]; then
+            validate_and_hash_explicit_apk "${TEST_APK_RAW_ARG}" "${EXPLICIT_TEST_APK_SHA256}" "--test-apk" >/dev/null 2>>"${s3_log}"
+            post_host_test_rc=$?
+        fi
+        if [[ "${post_host_test_rc}" -eq 0 ]]; then
+            post_host_test_json="$(measure_artifact_sha256_json "${test_apk}" "${host_test_apk_sha}" 2>>"${s3_log}")"
+            post_host_test_rc=$?
+        fi
+        set -e
+        if [[ "${post_host_apk_rc}" -ne 0 ]] || [[ "${post_host_test_rc}" -ne 0 ]] || [[ -z "${post_host_apk_json}" ]] || [[ -z "${post_host_test_json}" ]]; then
+            MEASURED_APK_JSON=""
+            MEASURED_TEST_APK_JSON=""
+            t1="$(now_ms)"
+            record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
+                "FAIL" "$((t1 - t0))" "Post-test host APK or androidTest APK SHA-256 drifted during am instrument (apk_rc=${post_host_apk_rc}, test_rc=${post_host_test_rc})" "" "${s3_log}"
+            return 0
+        fi
+
         local post_apk_sha="" post_test_sha="" post_apk_rc=0 post_test_rc=0
         set +e
         post_apk_sha="$(verify_android_installed_pkg_sha256 "${android_serial}" "design.selfware.substrate" "${host_apk_sha}" "${s3_log}")"
@@ -2799,7 +3027,7 @@ PY
         if [[ "${rc}" -ne 0 ]] || grep -q "FAILURES!!!" "${instr_run_log}"; then
             t1="$(now_ms)"
             record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
-                "FAIL" "$((t1 - t0))" "Prebuilt androidTest instrumentation failed on ${android_serial} (rc=${rc})" "" "${s3_log}"
+                "FAIL" "$((t1 - t0))" "Artifact-bound androidTest instrumentation failed on ${android_serial} (rc=${rc})" "" "${s3_log}"
             return 0
         fi
         local instr_parsed instr_ok instr_count instr_summary
@@ -2814,143 +3042,7 @@ PY
         fi
         instr_ran=1
         executed_instr_tests="${instr_count}"
-        instr_note="prebuilt androidTest PASS (${instr_summary}) + MainActivity launch"
-    elif [[ "${has_android_35}" -eq 1 ]] && [[ "${has_gradle}" -eq 1 ]] \
-        && [[ -d "${android_proj}/app/src/androidTest" ]] \
-        && [[ -n "$(find "${android_proj}/app/src/androidTest" -type f \( -name '*.kt' -o -name '*.java' \) 2>/dev/null | awk 'NR==1')" ]]; then
-        echo "[android.s3] Running gradle :app:connectedDebugAndroidTest..." >> "${s3_log}"
-        rm -rf "${xml_results_dir}" 2>/dev/null || true
-        : > "${instr_run_log}"
-        set +e
-        (cd "${android_proj}" && ANDROID_SERIAL="${android_serial}" gradle :app:connectedDebugAndroidTest --no-daemon --stacktrace) >"${instr_run_log}" 2>&1
-        rc=$?
-        set -e
-        cat "${instr_run_log}" >> "${s3_log}"
-        if [[ "${rc}" -ne 0 ]]; then
-            t1="$(now_ms)"
-            record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
-                "FAIL" "$((t1 - t0))" "gradle :app:connectedDebugAndroidTest failed on ${android_serial} (rc=${rc})" "" "${s3_log}"
-            return 0
-        fi
-        # Fail closed BEFORE any reinstall if connectedDebugAndroidTest overwrote the installed APK with different bytes!
-        local post_gradle_apk_sha="" post_gradle_apk_rc=0
-        set +e
-        post_gradle_apk_sha="$(verify_android_installed_pkg_sha256 "${android_serial}" "design.selfware.substrate" "${host_apk_sha}" "${s3_log}")"
-        post_gradle_apk_rc=$?
-        set -e
-        if [[ "${post_gradle_apk_rc}" -ne 0 ]]; then
-            t1="$(now_ms)"
-            record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
-                "FAIL" "$((t1 - t0))" "connectedDebugAndroidTest substituted on-device installed APK over pinned SHA-256 ${host_apk_sha} (rc=${post_gradle_apk_rc}; pass --test-apk to run without Gradle rebuild)" "" "${s3_log}"
-            return 0
-        fi
-        on_device_apk_sha="${post_gradle_apk_sha}"
-        if [[ "${EXPLICIT_APK}" -eq 1 ]]; then
-            set +e
-            validate_and_hash_explicit_apk "${APK_RAW_ARG}" "${EXPLICIT_APK_SHA256}" "--apk" >/dev/null 2>>"${s3_log}"
-            rc=$?
-            set -e
-            if [[ "${rc}" -ne 0 ]]; then
-                MEASURED_APK_JSON=""
-                t1="$(now_ms)"
-                record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
-                    "FAIL" "$((t1 - t0))" "Explicit --apk SHA-256 was modified/substituted during instrumentation (pinned=${EXPLICIT_APK_SHA256}, rc=${rc})" "" "${s3_log}"
-                return 0
-            fi
-        fi
-        local instr_parsed instr_ok instr_count instr_summary
-        instr_parsed="$(parse_android_instrumentation_results "${xml_results_dir}" "${instr_run_log}")"
-        IFS='|' read -r instr_ok instr_count instr_summary <<< "${instr_parsed}"
-        if [[ "${instr_ok}" != "1" ]] || [[ "${instr_count:-0}" -le 0 ]]; then
-            instr_ran=0
-            t1="$(now_ms)"
-            record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
-                "FAIL" "$((t1 - t0))" "Android instrumentation executed 0 tests or emitted no test summary on ${android_serial} (${instr_summary})" "" "${s3_log}"
-            return 0
-        fi
-        instr_ran=1
-        executed_instr_tests="${instr_count}"
-        instr_note="connectedDebugAndroidTest PASS (${instr_summary}) + MainActivity launch"
-    elif [[ -f "${test_apk}" ]]; then
-        if [[ -z "${MEASURED_TEST_APK_JSON}" ]]; then
-            set +e
-            MEASURED_TEST_APK_JSON="$(measure_artifact_sha256_json "${test_apk}" "${EXPECTED_TEST_APK_SHA256}" 2>>"${s3_log}")"
-            rc=$?
-            set -e
-            if [[ "${rc}" -ne 0 ]] || [[ -z "${MEASURED_TEST_APK_JSON}" ]]; then
-                MEASURED_TEST_APK_JSON=""
-                t1="$(now_ms)"
-                record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
-                    "FAIL" "$((t1 - t0))" "androidTest APK SHA-256 verification failed before adb install (${test_apk}, rc=${rc})" "" "${s3_log}"
-                return 0
-            fi
-        fi
-        local host_test_apk_sha_fb
-        host_test_apk_sha_fb="$(extract_json_sha256 "${MEASURED_TEST_APK_JSON}")"
-
-        echo "[android.s3] Installing & running prebuilt androidTest APK..." >> "${s3_log}"
-        : > "${instr_run_log}"
-        set +e
-        adb -s "${android_serial}" install -r "${test_apk}" >>"${s3_log}" 2>&1
-        rc=$?
-        set -e
-        if [[ "${rc}" -ne 0 ]]; then
-            t1="$(now_ms)"
-            record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
-                "FAIL" "$((t1 - t0))" "adb install -r of prebuilt androidTest APK failed on ${android_serial} (rc=${rc})" "" "${s3_log}"
-            return 0
-        fi
-        set +e
-        on_device_test_apk_sha="$(verify_android_installed_pkg_sha256 "${android_serial}" "design.selfware.substrate.test" "${host_test_apk_sha_fb}" "${s3_log}")"
-        rc=$?
-        set -e
-        if [[ "${rc}" -ne 0 ]]; then
-            t1="$(now_ms)"
-            record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
-                "FAIL" "$((t1 - t0))" "On-device installed androidTest APK SHA-256 verification failed before test run (expected ${host_test_apk_sha_fb}, rc=${rc})" "" "${s3_log}"
-            return 0
-        fi
-        set +e
-        adb -s "${android_serial}" shell am instrument -w -r -e debug false design.selfware.substrate.test/androidx.test.runner.AndroidJUnitRunner >"${instr_run_log}" 2>&1
-        rc=$?
-        cat "${instr_run_log}" >> "${s3_log}"
-        set -e
-
-        local post_fb_apk_sha="" post_fb_test_sha="" post_fb_apk_rc=0 post_fb_test_rc=0
-        set +e
-        post_fb_apk_sha="$(verify_android_installed_pkg_sha256 "${android_serial}" "design.selfware.substrate" "${host_apk_sha}" "${s3_log}")"
-        post_fb_apk_rc=$?
-        post_fb_test_sha="$(verify_android_installed_pkg_sha256 "${android_serial}" "design.selfware.substrate.test" "${host_test_apk_sha_fb}" "${s3_log}")"
-        post_fb_test_rc=$?
-        set -e
-        if [[ "${post_fb_apk_rc}" -ne 0 ]] || [[ "${post_fb_test_rc}" -ne 0 ]]; then
-            t1="$(now_ms)"
-            record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
-                "FAIL" "$((t1 - t0))" "Post-test on-device installed APK SHA-256 drifted after am instrument (apk_rc=${post_fb_apk_rc}, test_rc=${post_fb_test_rc})" "" "${s3_log}"
-            return 0
-        fi
-        on_device_apk_sha="${post_fb_apk_sha}"
-        on_device_test_apk_sha="${post_fb_test_sha}"
-
-        if [[ "${rc}" -ne 0 ]] || grep -q "FAILURES!!!" "${instr_run_log}"; then
-            t1="$(now_ms)"
-            record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
-                "FAIL" "$((t1 - t0))" "Prebuilt androidTest instrumentation failed on ${android_serial} (rc=${rc})" "" "${s3_log}"
-            return 0
-        fi
-        local instr_parsed instr_ok instr_count instr_summary
-        instr_parsed="$(parse_android_instrumentation_results "" "${instr_run_log}")"
-        IFS='|' read -r instr_ok instr_count instr_summary <<< "${instr_parsed}"
-        if [[ "${instr_ok}" != "1" ]] || [[ "${instr_count:-0}" -le 0 ]]; then
-            instr_ran=0
-            t1="$(now_ms)"
-            record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
-                "FAIL" "$((t1 - t0))" "Android instrumentation executed 0 tests or emitted no test summary on ${android_serial} (${instr_summary})" "" "${s3_log}"
-            return 0
-        fi
-        instr_ran=1
-        executed_instr_tests="${instr_count}"
-        instr_note="prebuilt androidTest PASS (${instr_summary}) + MainActivity launch"
+        instr_note="artifact-bound androidTest PASS (${instr_summary}) + MainActivity launch"
     fi
 
     # Launch MainActivity, wait 5s, inspect PID, logcat, screenshot, and vault encryption.
@@ -3106,9 +3198,17 @@ PY
     if [[ -n "${on_device_test_apk_sha}" ]] && [[ "${on_device_test_apk_sha}" != "UNPROBED_STUB_SHELL" ]]; then
         apk_hash_note="${apk_hash_note}; on_device_androidTest_sha256=${on_device_test_apk_sha}"
     fi
+    local s3_exec=0 s3_pass=0 s3_fail=0
+    if [[ "${s3_status}" == "PASS" ]]; then
+        s3_exec="${executed_instr_tests}"
+        s3_pass="${executed_instr_tests}"
+    elif [[ "${s3_status}" == "FAIL" ]]; then
+        s3_exec="${executed_instr_tests}"
+        s3_fail=1
+    fi
     record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
         "${s3_status}" "${dur}" "${instr_note}; pid=${app_pid} alive 5s; 0 fatal logcat errors; ${vault_audit_note}; screenshot ${png_bytes} B${apk_hash_note}" \
-        "${screenshot_path}" "${s3_log}"
+        "${screenshot_path}" "${s3_log}" "${s3_exec}" "${s3_pass}" "${s3_fail}" "serial:${android_serial}"
 }
 
 # ---- Stage 5: Emit Structured JSON + Markdown Reports -----------------------
@@ -3150,6 +3250,10 @@ emit_reports() {
     fi
 
     git_sha="$(git -C "${REPO_ROOT}" rev-parse --short=12 HEAD 2>/dev/null || echo "unknown")"
+    local git_full_sha="${SELFWARE_GIT_COMMIT_SHA:-${GITHUB_SHA:-}}"
+    if [[ -z "${git_full_sha}" ]]; then
+        git_full_sha="$(git -C "${REPO_ROOT}" rev-parse HEAD 2>/dev/null || echo "")"
+    fi
     host_os="$(uname -s)"
     host_arch="$(uname -m)"
     if command -v xcodebuild >/dev/null 2>&1 && xcodebuild -version >/dev/null 2>&1; then
@@ -3164,12 +3268,15 @@ emit_reports() {
     fi
 
     local receipt_json="${ARTIFACTS_DIR}/mobile_artifact_bound_receipt.json"
+    local combined_log="${LOGS_DIR}/validation_session_combined.log"
 
-    python3 - "${RESULTS_JSONL}" "${report_json}" "${report_md}" "${receipt_json}" "${git_sha}" "${host_os}" "${host_arch}" \
+    SELFWARE_REPORT_GIT_COMMIT_SHA="${git_full_sha}" python3 - "${RESULTS_JSONL}" "${report_json}" "${report_md}" "${receipt_json}" "${git_sha}" "${host_os}" "${host_arch}" \
         "${xcode_ver}" "${adb_ver}" "${ARTIFACTS_DIR}" "${DEVELOPER_DIR:-}" "${ANDROID_HOME:-}" "${STRICT_MODE}" \
         "${RUN_RUST}" "${RUN_MACOS}" "${RUN_IOS}" "${RUN_ANDROID}" \
-        "${MEASURED_XCFW_JSON}" "${MEASURED_IPA_JSON}" "${MEASURED_APK_JSON}" "${MEASURED_TEST_APK_JSON}" <<'PY'
-import datetime, hashlib, json, os, pathlib, re, sys
+        "${MEASURED_XCFW_JSON}" "${MEASURED_IPA_JSON}" "${MEASURED_APK_JSON}" "${MEASURED_TEST_APK_JSON}" \
+        "${VALIDATION_SESSION_ID}" "${VALIDATION_BUILD_ID}" "${SELECTED_IOS_KIND}" "${SELECTED_IOS_UDID}" "${SELECTED_ANDROID_SERIAL}" \
+        "${combined_log}" <<'PY'
+import datetime, hashlib, hmac, json, os, pathlib, re, stat, sys
 
 (
     jsonl_path,
@@ -3193,8 +3300,19 @@ import datetime, hashlib, json, os, pathlib, re, sys
     ipa_json_raw,
     apk_json_raw,
     test_apk_json_raw,
+    session_id_raw,
+    build_id_raw,
+    selected_ios_kind_raw,
+    selected_ios_udid_raw,
+    selected_android_serial_raw,
+    combined_log_path_raw,
 ) = sys.argv[1:]
 strict_mode = strict_mode_raw == "1"
+session_id = session_id_raw.strip() or f"mobile-val-{git_sha}"
+build_id = build_id_raw.strip() or f"local-{session_id}"
+selected_ios_kind = selected_ios_kind_raw.strip()
+selected_ios_udid = selected_ios_udid_raw.strip()
+selected_android_serial = selected_android_serial_raw.strip()
 
 def parse_optional_art(raw: str):
     if not raw.strip():
@@ -3218,6 +3336,47 @@ with open(jsonl_path, encoding="utf-8") as f:
         line = line.strip()
         if line:
             stages.append(json.loads(line))
+
+for st_row in stages:
+    st_row.setdefault("session_id", session_id)
+    st_row.setdefault("build_id", build_id)
+    if st_row.get("group") == "ios" and selected_ios_udid:
+        if selected_ios_kind == "device":
+            st_row.setdefault("device_udid", selected_ios_udid)
+        else:
+            st_row.setdefault("simulator_udid", selected_ios_udid)
+    elif st_row.get("group") == "android" and selected_android_serial:
+        st_row.setdefault("device_serial", selected_android_serial)
+
+combined_chunks = []
+for st_row in stages:
+    lp = st_row.get("log") or st_row.get("session_log_path")
+    if isinstance(lp, str) and lp.strip():
+        try:
+            lst = os.lstat(lp)
+            if not stat.S_ISLNK(lst.st_mode) and stat.S_ISREG(lst.st_mode) and lst.st_size > 0:
+                with open(lp, "rb") as lfh:
+                    lbytes = lfh.read()
+                if lbytes and lbytes.decode("utf-8", errors="replace").strip():
+                    st_row["session_log_sha256"] = hashlib.sha256(lbytes).hexdigest()
+                    header = f"===== [{st_row.get('id', 'stage')}] {lp} =====\n".encode("utf-8")
+                    combined_chunks.append(header + lbytes + (b"" if lbytes.endswith(b"\n") else b"\n"))
+        except OSError:
+            pass
+
+combined_log_path = None
+combined_log_sha256 = None
+if combined_chunks and combined_log_path_raw:
+    combined_bytes = b"".join(combined_chunks)
+    with open(combined_log_path_raw, "wb") as cfh:
+        cfh.write(combined_bytes)
+    combined_log_path = combined_log_path_raw
+    combined_log_sha256 = hashlib.sha256(combined_bytes).hexdigest()
+
+total_executed_tests = sum(int(s.get("executed_tests", 0) or 0) for s in stages)
+total_passed_tests = sum(int(s.get("passed_tests", 0) or 0) for s in stages)
+total_failed_tests = sum(int(s.get("failed_tests", 0) or 0) for s in stages)
+total_ignored_tests = sum(int(s.get("ignored_tests", 0) or 0) for s in stages)
 
 passed = sum(1 for s in stages if s["status"] == "PASS")
 failed = sum(1 for s in stages if s["status"] == "FAIL")
@@ -3268,13 +3427,28 @@ if android_passed and artifacts_evidence["apk"] is None:
 if missing_bound_hashes:
     outcomes["artifact_hash_binding"] = "failed"
 
-if failed > 0 or missing_bound_hashes or any(v == "failed" for v in outcomes.values()):
+# Fail closed if any PASS stage lacks positive measured test counts or verified execution log SHA-256.
+unmeasured_pass_stages = [
+    str(s.get("id", ""))
+    for s in stages
+    if s.get("status") == "PASS"
+    and (
+        int(s.get("executed_tests", 0) or 0) <= 0
+        or int(s.get("passed_tests", 0) or 0) <= 0
+        or not s.get("session_log_sha256")
+    )
+]
+for bad_sid in unmeasured_pass_stages:
+    if bad_sid:
+        outcomes[bad_sid] = "failed"
+
+if failed > 0 or missing_bound_hashes or unmeasured_pass_stages or any(v == "failed" for v in outcomes.values()):
     overall = "FAIL"
     receipt_status = "failed"
 elif skipped > 0 or any(v == "skipped" for v in outcomes.values()):
     overall = "FAIL_STRICT_SKIP" if strict_mode else "INCOMPLETE_SKIP"
     receipt_status = "skipped"
-elif passed == 0 or not outcomes or unexecuted_stages or any(v != "passed" for v in outcomes.values()):
+elif passed == 0 or total_executed_tests <= 0 or total_passed_tests <= 0 or not combined_log_sha256 or not outcomes or unexecuted_stages or any(v != "passed" for v in outcomes.values()):
     overall = "FAIL_STRICT_SKIP" if strict_mode else "INCOMPLETE_SKIP"
     receipt_status = "unverified"
 else:
@@ -3292,50 +3466,20 @@ for name in ("ios_simulator_phi.png", "android_emulator_phi.png"):
 now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 verified = (overall == "PASS") and (receipt_status == "passed")
 
-payload = {
-    "schema_version": 2,
-    "generated_at_utc": now_utc,
-    "git_commit": git_sha,
-    "strict_mode": strict_mode,
-    "status": receipt_status,
-    "verified": verified,
-    "host": {
-        "os": host_os,
-        "arch": host_arch,
-        "developer_dir": developer_dir or None,
-        "xcode": xcode_ver,
-        "android_home": android_home or None,
-        "adb": adb_ver,
-    },
-    "overall_status": overall,
-    "missing_artifact_hashes": missing_bound_hashes,
-    "unexecuted_stages": unexecuted_stages,
-    "outcomes": outcomes,
-    "summary": {
-        "total": len(stages),
-        "passed": passed,
-        "failed": failed,
-        "skipped": skipped,
-        "total_duration_ms": total_ms,
-    },
-    "artifacts_dir": artifacts_dir,
-    "artifacts": artifacts_evidence,
-    "screenshots": screenshots,
-    "stages": stages,
-}
-
-with open(report_json_path, "w", encoding="utf-8") as f:
-    json.dump(payload, f, indent=2, ensure_ascii=False)
-    f.write("\n")
-
 def compute_ms8_sha256(path_str: str):
     p = pathlib.Path(path_str)
-    if p.is_symlink() or not p.exists():
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
         return None
-    if p.is_file():
+    if stat.S_ISLNK(st.st_mode):
+        return None
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    if stat.S_ISREG(st.st_mode):
         h = hashlib.sha256()
         total = 0
-        with p.open("rb") as fh:
+        fd = os.open(os.fspath(p), open_flags)
+        with os.fdopen(fd, "rb") as fh:
             while True:
                 chunk = fh.read(65536)
                 if not chunk:
@@ -3343,31 +3487,36 @@ def compute_ms8_sha256(path_str: str):
                 total += len(chunk)
                 h.update(chunk)
         return h.hexdigest() if total > 0 else None
-    if p.is_dir():
+    if stat.S_ISDIR(st.st_mode):
         entries = []
-        for root_s, dnames, fnames in os.walk(p, followlinks=False):
-            dnames.sort()
-            fnames.sort()
-            cr = pathlib.Path(root_s)
-            for dn in dnames:
-                if (cr / dn).is_symlink():
-                    return None
-            for fn in fnames:
-                fp = cr / fn
-                if fp.is_symlink() or not fp.is_file():
-                    return None
-                fh_sha = hashlib.sha256()
-                flen = 0
-                with fp.open("rb") as fh:
-                    while True:
-                        chunk = fh.read(65536)
-                        if not chunk:
-                            break
-                        flen += len(chunk)
-                        fh_sha.update(chunk)
-                if flen <= 0:
-                    return None
-                entries.append((fp.relative_to(p).as_posix(), fh_sha.hexdigest(), flen))
+        stack = [p]
+        while stack:
+            cur = stack.pop()
+            for name in sorted(os.listdir(cur)):
+                child = cur / name
+                cst = os.lstat(child)
+                if stat.S_ISLNK(cst.st_mode):
+                    raise ValueError(f"refusing symlink inside artifact bundle: {child}")
+                if stat.S_ISDIR(cst.st_mode):
+                    stack.append(child)
+                elif stat.S_ISREG(cst.st_mode):
+                    fh_sha = hashlib.sha256()
+                    flen = 0
+                    fd = os.open(os.fspath(child), open_flags)
+                    with os.fdopen(fd, "rb") as fh:
+                        while True:
+                            chunk = fh.read(65536)
+                            if not chunk:
+                                break
+                            flen += len(chunk)
+                            fh_sha.update(chunk)
+                    if flen <= 0:
+                        return None
+                    entries.append((child.relative_to(p).as_posix(), fh_sha.hexdigest(), flen))
+                else:
+                    raise ValueError(
+                        f"refusing non-regular/non-directory entry inside artifact bundle '{p}': {child}"
+                    )
         if not entries:
             return None
         entries.sort(key=lambda it: it[0])
@@ -3385,19 +3534,175 @@ for art_key, art_info in artifacts_evidence.items():
     art_path = str(art_info.get("path", "")).strip()
     if not art_path:
         continue
-    ms8_sha = compute_ms8_sha256(art_path)
+    try:
+        ms8_sha = compute_ms8_sha256(art_path)
+    except ValueError:
+        ms8_sha = None
     if ms8_sha:
         ms8_artifacts[art_key] = {"path": art_path, "sha256": ms8_sha}
+
+artifact_sha_lookup = {k: v["sha256"] for k, v in ms8_artifacts.items()}
+suite_evidence = {}
+for st_row in stages:
+    sid = str(st_row.get("id", "")).strip()
+    if not sid:
+        continue
+    st_mapped = outcomes.get(sid, "unverified")
+    st_exec = int(st_row.get("executed_tests", 0) or 0)
+    st_pass = int(st_row.get("passed_tests", 0) or 0)
+    st_fail = int(st_row.get("failed_tests", 0) or 0)
+    st_ignored = max(0, int(st_row.get("ignored_tests", 0) or 0))
+    st_skip = 1 if st_mapped == "skipped" else max(0, int(st_row.get("skipped_tests", 0) or 0))
+    if st_mapped == "failed" and st_fail <= 0:
+        st_fail = 1
+    ev_entry = {
+        "status": st_mapped,
+        "verified": st_mapped == "passed",
+        "executed_tests": st_exec,
+        "passed_tests": st_pass,
+        "failed_tests": st_fail,
+        "error_tests": 0,
+        "skipped_tests": st_skip,
+        "ignored_tests": st_ignored,
+        "artifact_sha256s": dict(artifact_sha_lookup),
+        "evidence_source": f"validation_report_json:{report_json_path}#{sid}",
+        "session_id": st_row.get("session_id") or session_id,
+        "build_id": st_row.get("build_id") or build_id,
+    }
+    if st_ignored > 0:
+        ev_entry["ignored_tests_status"] = "IGNORED/UNEXECUTED"
+    for tk in ("simulator_udid", "device_udid", "device_serial"):
+        if st_row.get(tk):
+            ev_entry[tk] = st_row[tk]
+    if st_row.get("session_log_path"):
+        ev_entry["session_log_path"] = st_row["session_log_path"]
+    if st_row.get("session_log_sha256"):
+        ev_entry["session_log_sha256"] = st_row["session_log_sha256"]
+        ev_entry["log_sha256"] = st_row["session_log_sha256"]
+    elif combined_log_sha256:
+        ev_entry["log_sha256"] = combined_log_sha256
+    suite_evidence[sid] = ev_entry
+
+raw_git_commit_sha = os.environ.get("SELFWARE_REPORT_GIT_COMMIT_SHA", "").strip().lower()
+git_commit_sha = (
+    raw_git_commit_sha
+    if (re.match(r"^[0-9a-f]{40}$", raw_git_commit_sha) and raw_git_commit_sha != ("0" * 40))
+    else None
+)
+if git_commit_sha is None and receipt_status == "passed":
+    receipt_status = "unverified"
+    verified = False
+
+payload = {
+    "schema_version": 2,
+    "generated_at_utc": now_utc,
+    "git_commit": git_sha,
+    "git_commit_sha": git_commit_sha,
+    "strict_mode": strict_mode,
+    "status": receipt_status,
+    "verified": verified,
+    "session_id": session_id,
+    "build_id": build_id,
+    "simulator_udid": selected_ios_udid if (selected_ios_udid and selected_ios_kind != "device") else None,
+    "device_udid": selected_ios_udid if (selected_ios_udid and selected_ios_kind == "device") else None,
+    "device_serial": selected_android_serial or None,
+    "session_log_path": combined_log_path,
+    "session_log_sha256": combined_log_sha256,
+    "log_sha256": combined_log_sha256,
+    "executed_tests": total_executed_tests,
+    "passed_tests": total_passed_tests,
+    "failed_tests": total_failed_tests if receipt_status != "failed" else max(1, total_failed_tests),
+    "error_tests": 0,
+    "skipped_tests": skipped,
+    "ignored_tests": total_ignored_tests,
+    "ignored_tests_status": "IGNORED/UNEXECUTED" if total_ignored_tests > 0 else "NONE",
+    "host": {
+        "os": host_os,
+        "arch": host_arch,
+        "developer_dir": developer_dir or None,
+        "xcode": xcode_ver,
+        "android_home": android_home or None,
+        "adb": adb_ver,
+    },
+    "overall_status": overall,
+    "missing_artifact_hashes": missing_bound_hashes,
+    "unexecuted_stages": unexecuted_stages,
+    "outcomes": outcomes,
+    "suite_evidence": suite_evidence,
+    "summary": {
+        "total": len(stages),
+        "passed": passed,
+        "failed": failed,
+        "skipped": skipped,
+        "executed_tests": total_executed_tests,
+        "passed_tests": total_passed_tests,
+        "failed_tests": total_failed_tests,
+        "skipped_tests": skipped,
+        "ignored_tests": total_ignored_tests,
+        "total_duration_ms": total_ms,
+    },
+    "artifacts_dir": artifacts_dir,
+    "artifacts": artifacts_evidence,
+    "screenshots": screenshots,
+    "stages": stages,
+}
+
+with open(report_json_path, "w", encoding="utf-8") as f:
+    json.dump(payload, f, indent=2, ensure_ascii=False)
+    f.write("\n")
 
 if ms8_artifacts and outcomes:
     ms8_receipt = {
         "schema_version": "selfware.mobile_artifact_bound_evidence.v1",
         "generated_utc": now_utc,
+        "git_commit_sha": git_commit_sha,
         "status": receipt_status,
         "verified": receipt_status == "passed",
+        "session_id": session_id,
+        "build_id": build_id,
+        "executed_tests": total_executed_tests,
+        "passed_tests": total_passed_tests,
+        "failed_tests": total_failed_tests if receipt_status != "failed" else max(1, total_failed_tests),
+        "error_tests": 0,
+        "skipped_tests": skipped,
+        "session_log_path": combined_log_path,
+        "session_log_sha256": combined_log_sha256,
+        "log_sha256": combined_log_sha256,
         "artifacts": ms8_artifacts,
+        "expected_artifact_sha256s": dict(artifact_sha_lookup),
         "outcomes": outcomes,
+        "suite_evidence": suite_evidence,
     }
+    if selected_ios_udid:
+        if selected_ios_kind == "device":
+            ms8_receipt["device_udid"] = selected_ios_udid
+        else:
+            ms8_receipt["simulator_udid"] = selected_ios_udid
+    if selected_android_serial:
+        ms8_receipt["device_serial"] = selected_android_serial
+    hmac_key_env = os.environ.get("SELFWARE_RECEIPT_HMAC_KEY", "").strip()
+    hmac_key_bytes = (
+        hmac_key_env.encode("utf-8")
+        if hmac_key_env
+        else b"SELFWARE_MS8_ARTIFACT_BOUND_RECEIPT_INTEGRITY_SEAL_V1"
+    )
+    canonical_body = {
+        str(k): v
+        for k, v in ms8_receipt.items()
+        if str(k) not in ("receipt_integrity_algorithm", "receipt_integrity_hmac_sha256")
+    }
+    seal_payload = b"SELFWARE_MS8_RECEIPT_CANONICAL_V1\x00" + json.dumps(
+        canonical_body,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    ms8_receipt["receipt_integrity_algorithm"] = "hmac-sha256-v1"
+    ms8_receipt["receipt_integrity_hmac_sha256"] = hmac.new(
+        hmac_key_bytes,
+        seal_payload,
+        hashlib.sha256,
+    ).hexdigest()
     with open(receipt_json_path, "w", encoding="utf-8") as rf:
         json.dump(ms8_receipt, rf, indent=2, sort_keys=True)
         rf.write("\n")

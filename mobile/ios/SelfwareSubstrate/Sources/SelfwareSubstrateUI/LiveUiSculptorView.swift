@@ -1254,10 +1254,28 @@ public struct StudioSculptSnapshot: Codable, Equatable, Hashable, Sendable {
     public let addedObjects: [String]
     public let boundFeatures: Set<IosDeviceFeatureBadge>
     public let exportReceiptLabel: String?
+    public let isExportReceiptVerified: Bool
     public let appliedSuggestionKeys: Set<String>
     public let lastActionSummary: String
 
     public var addedCardCount: Int { addedObjects.count }
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case archetypeId
+        case selectedSlot
+        case palette
+        case surfaceMaterial
+        case fontPair
+        case density
+        case highContrastAaa
+        case addedObjects
+        case boundFeatures
+        case exportReceiptLabel
+        case isExportReceiptVerified
+        case appliedSuggestionKeys
+        case lastActionSummary
+    }
 
     public init(
         version: Int,
@@ -1271,6 +1289,7 @@ public struct StudioSculptSnapshot: Codable, Equatable, Hashable, Sendable {
         addedObjects: [String] = [],
         boundFeatures: Set<IosDeviceFeatureBadge> = [],
         exportReceiptLabel: String? = nil,
+        isExportReceiptVerified: Bool = false,
         appliedSuggestionKeys: Set<String> = [],
         lastActionSummary: String = "Initial Canvas"
     ) {
@@ -1285,8 +1304,28 @@ public struct StudioSculptSnapshot: Codable, Equatable, Hashable, Sendable {
         self.addedObjects = addedObjects
         self.boundFeatures = boundFeatures
         self.exportReceiptLabel = exportReceiptLabel
+        self.isExportReceiptVerified = isExportReceiptVerified
         self.appliedSuggestionKeys = appliedSuggestionKeys
         self.lastActionSummary = lastActionSummary
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = try container.decode(Int.self, forKey: .version)
+        self.archetypeId = try container.decode(String.self, forKey: .archetypeId)
+        self.selectedSlot = try container.decode(SemanticObjectSlot.self, forKey: .selectedSlot)
+        let decodedPalette = try container.decode(PaletteGenomeOption.self, forKey: .palette)
+        self.palette = decodedPalette
+        self.surfaceMaterial = try container.decodeIfPresent(SurfaceMaterial.self, forKey: .surfaceMaterial) ?? decodedPalette.recommendedMaterial
+        self.fontPair = try container.decode(FontPairGenomeOption.self, forKey: .fontPair)
+        self.density = try container.decode(DensityOption.self, forKey: .density)
+        self.highContrastAaa = try container.decode(Bool.self, forKey: .highContrastAaa)
+        self.addedObjects = try container.decodeIfPresent([String].self, forKey: .addedObjects) ?? []
+        self.boundFeatures = try container.decodeIfPresent(Set<IosDeviceFeatureBadge>.self, forKey: .boundFeatures) ?? []
+        self.exportReceiptLabel = try container.decodeIfPresent(String.self, forKey: .exportReceiptLabel)
+        self.isExportReceiptVerified = try container.decodeIfPresent(Bool.self, forKey: .isExportReceiptVerified) ?? false
+        self.appliedSuggestionKeys = try container.decodeIfPresent(Set<String>.self, forKey: .appliedSuggestionKeys) ?? []
+        self.lastActionSummary = try container.decodeIfPresent(String.self, forKey: .lastActionSummary) ?? "Initial Canvas"
     }
 }
 
@@ -1407,6 +1446,7 @@ public struct LiveUiSculptorState: Equatable, Sendable {
             addedObjects: current.addedObjects,
             boundFeatures: current.boundFeatures,
             exportReceiptLabel: current.exportReceiptLabel,
+            isExportReceiptVerified: current.isExportReceiptVerified,
             appliedSuggestionKeys: current.appliedSuggestionKeys,
             lastActionSummary: "Focused \(slot.wireTag)"
         ))
@@ -1443,6 +1483,7 @@ public struct LiveUiSculptorState: Equatable, Sendable {
             addedObjects: current.addedObjects,
             boundFeatures: current.boundFeatures,
             exportReceiptLabel: current.exportReceiptLabel,
+            isExportReceiptVerified: current.isExportReceiptVerified,
             appliedSuggestionKeys: current.appliedSuggestionKeys,
             lastActionSummary: "Palette -> \(palette.displayName)"
         ))
@@ -1461,6 +1502,7 @@ public struct LiveUiSculptorState: Equatable, Sendable {
             addedObjects: current.addedObjects,
             boundFeatures: current.boundFeatures,
             exportReceiptLabel: current.exportReceiptLabel,
+            isExportReceiptVerified: current.isExportReceiptVerified,
             appliedSuggestionKeys: current.appliedSuggestionKeys,
             lastActionSummary: "Warmer -> \(nextPalette.displayName)"
         ))
@@ -1479,6 +1521,7 @@ public struct LiveUiSculptorState: Equatable, Sendable {
             addedObjects: current.addedObjects,
             boundFeatures: current.boundFeatures,
             exportReceiptLabel: current.exportReceiptLabel,
+            isExportReceiptVerified: current.isExportReceiptVerified,
             appliedSuggestionKeys: current.appliedSuggestionKeys,
             lastActionSummary: "Cooler -> \(nextPalette.displayName)"
         ))
@@ -1498,6 +1541,7 @@ public struct LiveUiSculptorState: Equatable, Sendable {
             addedObjects: current.addedObjects,
             boundFeatures: current.boundFeatures,
             exportReceiptLabel: current.exportReceiptLabel,
+            isExportReceiptVerified: current.isExportReceiptVerified,
             appliedSuggestionKeys: current.appliedSuggestionKeys,
             lastActionSummary: nextAaa ? "AAA Contrast Enabled" : "AAA Contrast Restored"
         ))
@@ -1517,6 +1561,7 @@ public struct LiveUiSculptorState: Equatable, Sendable {
             addedObjects: current.addedObjects,
             boundFeatures: current.boundFeatures,
             exportReceiptLabel: current.exportReceiptLabel,
+            isExportReceiptVerified: current.isExportReceiptVerified,
             appliedSuggestionKeys: current.appliedSuggestionKeys,
             lastActionSummary: "Font -> \(fontPair.displayName)"
         ))
@@ -1536,6 +1581,7 @@ public struct LiveUiSculptorState: Equatable, Sendable {
             addedObjects: current.addedObjects,
             boundFeatures: current.boundFeatures,
             exportReceiptLabel: current.exportReceiptLabel,
+            isExportReceiptVerified: current.isExportReceiptVerified,
             appliedSuggestionKeys: current.appliedSuggestionKeys,
             lastActionSummary: "Surface -> \(material.displayName)"
         ))
@@ -1555,6 +1601,7 @@ public struct LiveUiSculptorState: Equatable, Sendable {
             addedObjects: current.addedObjects,
             boundFeatures: current.boundFeatures,
             exportReceiptLabel: current.exportReceiptLabel,
+            isExportReceiptVerified: current.isExportReceiptVerified,
             appliedSuggestionKeys: current.appliedSuggestionKeys,
             lastActionSummary: "Density -> \(density.shortCode)"
         ))
@@ -1563,8 +1610,19 @@ public struct LiveUiSculptorState: Equatable, Sendable {
     /// Executes the pre-bound 1-click mutation payload on chip `number` (1..4), records an Undo
     /// snapshot (`vN -> vN+1`), updates the canvas/device badges, and marks `suggestionKey` applied
     /// so `jepaChips` dynamically refreshes with zero duplicate suggestions.
+    ///
+    /// **Pass-2 `IO-2` Real FFI Verification:**
+    /// For chip #4 (`.shareAndLockBundle`), executes real FFI (`airlockSanitizeOutboundShare`,
+    /// `exportSanitizedBlueprintJson` / `packageWorkspaceZipJson`, and `onEngageVaultLock`) and only sets
+    /// `isExportReceiptVerified = true` when the live FFI call succeeds. When no client is attached,
+    /// renders `"Preview Only (Unverified)"` (`isExportReceiptVerified == false`).
     @discardableResult
-    public mutating func applyJepaChip(number: Int) -> JepaNextStepChip? {
+    public mutating func applyJepaChip(
+        number: Int,
+        client: (any SelfwareSubstrateManaging)? = nil,
+        coreClient: SelfwareCoreClient? = nil,
+        onEngageVaultLock: (() -> Bool)? = nil
+    ) -> JepaNextStepChip? {
         guard let chip = jepaChips.first(where: { $0.number == number }) else { return nil }
         var nextKeys = current.appliedSuggestionKeys
         nextKeys.insert(chip.suggestionKey)
@@ -1582,6 +1640,7 @@ public struct LiveUiSculptorState: Equatable, Sendable {
                 addedObjects: current.addedObjects,
                 boundFeatures: current.boundFeatures,
                 exportReceiptLabel: current.exportReceiptLabel,
+                isExportReceiptVerified: current.isExportReceiptVerified,
                 appliedSuggestionKeys: nextKeys,
                 lastActionSummary: "1-Click #1: \(chip.title)"
             ))
@@ -1597,6 +1656,7 @@ public struct LiveUiSculptorState: Equatable, Sendable {
                 addedObjects: current.addedObjects + [objectTitle],
                 boundFeatures: current.boundFeatures,
                 exportReceiptLabel: current.exportReceiptLabel,
+                isExportReceiptVerified: current.isExportReceiptVerified,
                 appliedSuggestionKeys: nextKeys,
                 lastActionSummary: "1-Click #2: \(chip.title)"
             ))
@@ -1614,10 +1674,96 @@ public struct LiveUiSculptorState: Equatable, Sendable {
                 addedObjects: current.addedObjects,
                 boundFeatures: nextBound,
                 exportReceiptLabel: current.exportReceiptLabel,
+                isExportReceiptVerified: current.isExportReceiptVerified,
                 appliedSuggestionKeys: nextKeys,
                 lastActionSummary: "1-Click #3: \(chip.title)"
             ))
         case let .shareAndLockBundle(receiptLabel, focusSlot):
+            let effectiveClient: (any SelfwareSubstrateManaging)? = client ?? coreClient
+            let resolvedReceipt: String
+            let verified: Bool
+
+            if effectiveClient == nil && coreClient == nil && onEngageVaultLock == nil {
+                resolvedReceipt = "Preview Only (Unverified)"
+                verified = false
+            } else {
+                switch chip.suggestionKey {
+                case "share_verify_dlp_clean":
+                    if let effectiveClient,
+                       let report = try? effectiveClient.airlockSanitizeOutboundShare(
+                           AirlockShareRequest(text: wireContext.wireContextHeader)
+                       ),
+                       !report.blocked
+                    {
+                        resolvedReceipt = receiptLabel
+                        verified = true
+                    } else {
+                        resolvedReceipt = "DLP Check Failed (Unverified)"
+                        verified = false
+                    }
+
+                case "share_export_swzip":
+                    var ffiExportSucceeded = false
+                    var textDlpFallbackOnly = false
+                    let cartridgeJson = (try? compileCartridge().encodeDeterministicJson()).flatMap {
+                        String(data: $0, encoding: .utf8)
+                    } ?? "{}"
+                    if let coreClient {
+                        if let blueprintOut = try? coreClient.exportSanitizedBlueprintJson(
+                            #"{"app_id":"\#(current.archetypeId)","format":"swzip"}"#,
+                            checkOk: false
+                        ), !blueprintOut.isEmpty, !blueprintOut.contains("\"ok\":false") {
+                            ffiExportSucceeded = true
+                        } else if let zipOut = try? coreClient.packageWorkspaceZipJson(
+                            #"{"workspace_id":"\#(current.archetypeId)"}"#,
+                            checkOk: false
+                        ), !zipOut.isEmpty, !zipOut.contains("\"ok\":false") {
+                            ffiExportSucceeded = true
+                        }
+                    }
+                    // §4.2.5: Text-DLP fallback (`airlockSanitizeOutboundShare`) does NOT export a `.swzip` bundle,
+                    // so NEVER claim `"SIGNED .SWZIP READY"` or `isExportReceiptVerified = true` on fallback!
+                    if !ffiExportSucceeded, let effectiveClient {
+                        if let dlpReport = try? effectiveClient.airlockSanitizeOutboundShare(
+                            AirlockShareRequest(text: cartridgeJson)
+                        ), !dlpReport.blocked {
+                            textDlpFallbackOnly = true
+                        }
+                    }
+                    if ffiExportSucceeded {
+                        resolvedReceipt = receiptLabel
+                        verified = true
+                    } else if textDlpFallbackOnly {
+                        resolvedReceipt = "DLP Text Sanitized (No .swzip Exported)"
+                        verified = false
+                    } else {
+                        resolvedReceipt = "Export Failed (Unverified)"
+                        verified = false
+                    }
+
+                case "share_pq_vault_lock":
+                    let lockCallbackOk = onEngageVaultLock?() ?? false
+                    let ffiLockOk: Bool = {
+                        guard let effectiveClient else { return lockCallbackOk }
+                        if let ledger = try? effectiveClient.privacyLedger() {
+                            return ledger.airGapLocked && ledger.cloudBytesSent == 0 && !ledger.isFailClosedBlocked
+                        }
+                        return lockCallbackOk
+                    }()
+                    if onEngageVaultLock != nil ? (lockCallbackOk && ffiLockOk) : ffiLockOk {
+                        resolvedReceipt = receiptLabel
+                        verified = true
+                    } else {
+                        resolvedReceipt = "Vault Lock Failed (Unverified)"
+                        verified = false
+                    }
+
+                default:
+                    resolvedReceipt = "Preview Only (Unverified)"
+                    verified = false
+                }
+            }
+
             commit(StudioSculptSnapshot(
                 version: current.version + 1,
                 archetypeId: current.archetypeId,
@@ -1628,9 +1774,10 @@ public struct LiveUiSculptorState: Equatable, Sendable {
                 highContrastAaa: current.highContrastAaa,
                 addedObjects: current.addedObjects,
                 boundFeatures: current.boundFeatures,
-                exportReceiptLabel: receiptLabel,
+                exportReceiptLabel: resolvedReceipt,
+                isExportReceiptVerified: verified,
                 appliedSuggestionKeys: nextKeys,
-                lastActionSummary: "1-Click #4: \(chip.title)"
+                lastActionSummary: verified ? "1-Click #4: \(chip.title)" : "1-Click #4: \(resolvedReceipt)"
             ))
         }
         return chip
@@ -1691,9 +1838,9 @@ public struct LiveUiSculptorState: Equatable, Sendable {
     public mutating func exportJsonCartridge(
         to vault: LiveUiSculptorSnapshotVault = LiveUiSculptorSnapshotVault()
     ) throws -> (cartridge: SculptedUiCartridge, fileURL: URL) {
-        let initialCartridge = compileCartridge()
-        let receipt = "JSON CARTRIDGE \(initialCartridge.shortSha256.uppercased()) · 0 B"
-        if current.exportReceiptLabel != receipt {
+        let exported = try vault.exportCartridgeJson(for: self)
+        let receipt = "JSON CARTRIDGE \(exported.cartridge.shortSha256.uppercased()) · 0 B"
+        if current.exportReceiptLabel != receipt || !current.isExportReceiptVerified {
             commit(StudioSculptSnapshot(
                 version: current.version + 1,
                 archetypeId: current.archetypeId,
@@ -1706,11 +1853,11 @@ public struct LiveUiSculptorState: Equatable, Sendable {
                 addedObjects: current.addedObjects,
                 boundFeatures: current.boundFeatures,
                 exportReceiptLabel: receipt,
+                isExportReceiptVerified: true,
                 appliedSuggestionKeys: current.appliedSuggestionKeys,
                 lastActionSummary: "Exported .swapp.json"
             ))
         }
-        let exported = try vault.exportCartridgeJson(for: self)
         _ = try? vault.saveSession(self)
         return exported
     }
@@ -1784,7 +1931,7 @@ public struct LiveUiSculptorPersistedSession: Codable, Equatable, Sendable {
         let keys = snap.appliedSuggestionKeys.sorted().joined(separator: ",")
         let added = snap.addedObjects.joined(separator: "|")
         let receipt = snap.exportReceiptLabel ?? ""
-        return "\(prefix)|v=\(snap.version)|app=\(snap.archetypeId)|slot=\(snap.selectedSlot.rawValue)|pal=\(snap.palette.rawValue)|mat=\(snap.surfaceMaterial.rawValue)|font=\(snap.fontPair.rawValue)|den=\(snap.density.rawValue)|aaa=\(snap.highContrastAaa ? 1 : 0)|added=\(added)|feat=\(features)|keys=\(keys)|rcpt=\(receipt)|act=\(snap.lastActionSummary)"
+        return "\(prefix)|v=\(snap.version)|app=\(snap.archetypeId)|slot=\(snap.selectedSlot.rawValue)|pal=\(snap.palette.rawValue)|mat=\(snap.surfaceMaterial.rawValue)|font=\(snap.fontPair.rawValue)|den=\(snap.density.rawValue)|aaa=\(snap.highContrastAaa ? 1 : 0)|added=\(added)|feat=\(features)|keys=\(keys)|rcpt=\(receipt)|vfy=\(snap.isExportReceiptVerified ? 1 : 0)|act=\(snap.lastActionSummary)"
     }
 
     public static func computeCanonicalDigest(
@@ -2086,9 +2233,17 @@ public struct LiveUiSculptorSnapshotVault: Sendable {
             throw LiveUiSculptorVaultError.ioFailure(error.localizedDescription)
         }
 
-        let excluded = (try? SelfwareKeychainVaultKey.applyAndMeasureBackupExclusion(at: destinationURL)) ?? false
-        guard excluded else {
-            throw LiveUiSculptorVaultError.backupExclusionFailed(destinationURL.path)
+        do {
+            let excluded = try SelfwareKeychainVaultKey.applyAndMeasureBackupExclusion(at: destinationURL)
+            guard excluded else {
+                try? FileManager.default.removeItem(at: destinationURL)
+                throw LiveUiSculptorVaultError.backupExclusionFailed(destinationURL.path)
+            }
+        } catch let vaultErr as LiveUiSculptorVaultError {
+            throw vaultErr
+        } catch {
+            try? FileManager.default.removeItem(at: destinationURL)
+            throw LiveUiSculptorVaultError.backupExclusionFailed("\(destinationURL.path): \(error.localizedDescription)")
         }
     }
 
@@ -2335,6 +2490,9 @@ public struct LiveUiSculptorCanvasView: View {
     public let scrollable: Bool
     public let snapshotVault: LiveUiSculptorSnapshotVault
     public let autoPersistSnapshots: Bool
+    public let client: (any SelfwareSubstrateManaging)?
+    public let coreClient: SelfwareCoreClient?
+    public let onEngageVaultLock: (() -> Bool)?
     public let onWireContextChanged: ((SelectedObjectWireContext) -> Void)?
     public let onJepaChipTriggered: ((JepaNextStepChip) -> Void)?
     public let onClose: (() -> Void)?
@@ -2350,6 +2508,9 @@ public struct LiveUiSculptorCanvasView: View {
         snapshotVault: LiveUiSculptorSnapshotVault? = nil,
         autoPersistSnapshots: Bool? = nil,
         restorePersistedSessionOnLaunch: Bool? = nil,
+        client: (any SelfwareSubstrateManaging)? = nil,
+        coreClient: SelfwareCoreClient? = nil,
+        onEngageVaultLock: (() -> Bool)? = nil,
         onWireContextChanged: ((SelectedObjectWireContext) -> Void)? = nil,
         onJepaChipTriggered: ((JepaNextStepChip) -> Void)? = nil,
         onClose: (() -> Void)? = nil
@@ -2379,6 +2540,9 @@ public struct LiveUiSculptorCanvasView: View {
         self.scrollable = scrollable
         self.snapshotVault = resolvedVault
         self.autoPersistSnapshots = shouldPersist
+        self.client = client
+        self.coreClient = coreClient
+        self.onEngageVaultLock = onEngageVaultLock
         self.onWireContextChanged = onWireContextChanged
         self.onJepaChipTriggered = onJepaChipTriggered
         self.onClose = onClose
@@ -2631,8 +2795,11 @@ public struct LiveUiSculptorCanvasView: View {
                         .accessibilityIdentifier("sculptor_added_objects_badge")
                 }
                 if let receipt = state.current.exportReceiptLabel {
-                    HonestStatusBadge(DeviceHardwareIdentity.withNonBreakingZeroBytes(receipt), level: .verified)
-                        .accessibilityIdentifier("sculptor_export_receipt_badge")
+                    HonestStatusBadge(
+                        DeviceHardwareIdentity.withNonBreakingZeroBytes(receipt),
+                        level: state.current.isExportReceiptVerified ? .verified : .partial
+                    )
+                    .accessibilityIdentifier("sculptor_export_receipt_badge")
                 }
             }
         }
@@ -2641,7 +2808,7 @@ public struct LiveUiSculptorCanvasView: View {
     private var headerTitleGroup: some View {
         HStack(alignment: .center, spacing: 10) {
             FoxWaxSealStampView(
-                state: state.current.exportReceiptLabel != nil ? .sealedVerified : .idleBreathing,
+                state: state.current.isExportReceiptVerified ? .sealedVerified : .idleBreathing,
                 palette: state.current.highContrastAaa ? .obsidianAaa : .crimsonClassic,
                 size: 46
             )
@@ -3046,7 +3213,12 @@ public struct LiveUiSculptorCanvasView: View {
                     Button {
                         performTapHaptic()
                         withStudioAnimation {
-                            if let applied = state.applyJepaChip(number: chip.number) {
+                            if let applied = state.applyJepaChip(
+                                number: chip.number,
+                                client: client,
+                                coreClient: coreClient,
+                                onEngageVaultLock: onEngageVaultLock
+                            ) {
                                 onJepaChipTriggered?(applied)
                             }
                         }

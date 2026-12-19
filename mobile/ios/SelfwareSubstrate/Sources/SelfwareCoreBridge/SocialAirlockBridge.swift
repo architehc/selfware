@@ -204,10 +204,14 @@ public extension SelfwareSubstrateClient {
             guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
             return sw_mobile_social_strip_image_metadata(base, imageData.count, &outPtr, &outLen)
         }
+        defer {
+            if let ptr = outPtr {
+                sw_mobile_free_bytes(ptr, outLen)
+            }
+        }
         guard strippedCount >= 0, let ptr = outPtr, outLen > 0 else {
             throw SelfwareCoreError.backendError("Image metadata scrubber rejected payload (code \(strippedCount))")
         }
-        defer { sw_mobile_free_bytes(ptr, outLen) }
         return (Data(bytes: ptr, count: outLen), Int(strippedCount))
     }
 
@@ -302,16 +306,29 @@ public final class SocialAirlockKeychainTokenStore: Sendable {
         guard let data = token.data(using: .utf8), !data.isEmpty else {
             throw SelfwareCoreError.backendError("BYO Bearer token must not be empty")
         }
-        _ = deleteAllTokens()
-        let query: [String: Any] = [
+        let matchQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+        ]
+        let updateAttrs: [String: Any] = [
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
             kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
         ]
-        let status = SecItemAdd(query as CFDictionary, nil)
+        var status = SecItemUpdate(matchQuery as CFDictionary, updateAttrs as CFDictionary)
+        if status == errSecItemNotFound {
+            let addQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account,
+                kSecValueData as String: data,
+                kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+                kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+            ]
+            status = SecItemAdd(addQuery as CFDictionary, nil)
+        }
         guard status == errSecSuccess else {
             throw SelfwareCoreError.keychainFailure(status)
         }
@@ -348,9 +365,12 @@ public final class SocialAirlockKeychainTokenStore: Sendable {
 
 // MARK: - Ephemeral, Cookie-Free, Redirect-Blocking Social Airlock Bridge
 
+private typealias SocialAirlockRedirectBlockerDelegate = NoRedirectSessionDelegate
+
 private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let policyController: AirGapPolicyController
     private let lock = NSLock()
+    private var authorizedCanonicalIpsByTaskId: [Int: Set<String>] = [:]
     private var measuredRemoteIpByTaskId: [Int: String] = [:]
     private var peerViolationByTaskId: [Int: Error] = [:]
 
@@ -359,9 +379,16 @@ private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate,
         super.init()
     }
 
+    func registerAuthorizedCanonicalIps(_ ips: Set<String>, forTaskIdentifier taskIdentifier: Int) {
+        lock.lock()
+        authorizedCanonicalIpsByTaskId[taskIdentifier] = ips
+        lock.unlock()
+    }
+
     func consumeTaskTelemetry(taskIdentifier: Int) -> (remoteIp: String?, violation: Error?) {
         lock.lock()
         defer { lock.unlock() }
+        _ = authorizedCanonicalIpsByTaskId.removeValue(forKey: taskIdentifier)
         let ip = measuredRemoteIpByTaskId.removeValue(forKey: taskIdentifier)
         let err = peerViolationByTaskId.removeValue(forKey: taskIdentifier)
         return (ip, err)
@@ -405,26 +432,37 @@ private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate,
         task: URLSessionTask,
         didFinishCollecting metrics: URLSessionTaskMetrics
     ) {
+        lock.lock()
+        let authorizedIps = authorizedCanonicalIpsByTaskId[task.taskIdentifier] ?? []
+        lock.unlock()
+
         for tx in metrics.transactionMetrics where tx.resourceFetchType == .networkLoad {
-            guard let rawIp = tx.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !rawIp.isEmpty
-            else {
-                continue
-            }
-            if let canonical = AirGapNetworkController.canonicalizeIpAddress(rawIp) {
-                // Reject link-local cloud IMDS endpoints on all social airlock pulls
-                if canonical == "169.254.169.254" || canonical == "100.100.100.200" || canonical == "fd00:ec2::254" {
-                    lock.lock()
-                    peerViolationByTaskId[task.taskIdentifier] = AirGapNetworkError.disallowedResolvedIp(
-                        host: tx.request.url?.host ?? "social",
-                        ip: canonical
-                    )
-                    lock.unlock()
-                } else {
+            let isRealSocket = (tx.remoteAddress != nil)
+                || (tx.connectEndDate != nil)
+                || (tx.localAddress != nil)
+                || (tx.remotePort != nil)
+            let txHost = (tx.request.url?.host ?? task.originalRequest?.url?.host ?? "social")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            switch AirGapNetworkController.validateConnectedPeerIp(
+                remoteAddress: tx.remoteAddress,
+                isRealSocketTransaction: isRealSocket,
+                authorizedCanonicalIps: authorizedIps,
+                requireMeshBoundary: false,
+                host: txHost
+            ) {
+            case .success(let canonical):
+                if let canonical {
                     lock.lock()
                     measuredRemoteIpByTaskId[task.taskIdentifier] = canonical
                     lock.unlock()
                 }
+            case .failure(let err):
+                lock.lock()
+                if peerViolationByTaskId[task.taskIdentifier] == nil {
+                    peerViolationByTaskId[task.taskIdentifier] = err
+                }
+                lock.unlock()
             }
         }
     }
@@ -523,6 +561,7 @@ public final class SocialAirlockBridge: @unchecked Sendable {
         config.httpCookieStorage = nil
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.connectionProxyDictionary = [:]
         config.timeoutIntervalForRequest = 12
         config.timeoutIntervalForResource = 20
         let usesIpPin: Bool
@@ -643,7 +682,7 @@ public final class SocialAirlockBridge: @unchecked Sendable {
         try await executeAuthorizedPull(client: client, grantId: grantId, url: url)
     }
 
-    private func validateAndPinPublicHttpsUrl(_ rawCandidateUrl: String) throws -> (url: URL, host: String, pinnedIp: String) {
+    private static func parseStrictHttpsCandidateUrl(_ rawCandidateUrl: String) throws -> (url: URL, host: String) {
         let rawAuthUrl = rawCandidateUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawAuthUrl.contains("@"),
               let targetURL = URL(string: rawAuthUrl),
@@ -663,6 +702,15 @@ public final class SocialAirlockBridge: @unchecked Sendable {
         if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") && cleanHost.count >= 2 {
             cleanHost = String(cleanHost.dropFirst().dropLast())
         }
+        return (url: targetURL, host: cleanHost)
+    }
+
+    private func validateAndPinPublicHttpsUrl(
+        _ rawCandidateUrl: String
+    ) throws -> (url: URL, host: String, pinnedIp: String, authorizedCanonicalIps: Set<String>) {
+        let parsed = try Self.parseStrictHttpsCandidateUrl(rawCandidateUrl)
+        let targetURL = parsed.url
+        let cleanHost = parsed.host
         let resolvedIps: [String]
         if SovereignIpPinnedHttpsURLProtocol.isNumericIpLiteral(cleanHost) {
             resolvedIps = [cleanHost]
@@ -672,22 +720,25 @@ public final class SocialAirlockBridge: @unchecked Sendable {
         guard !resolvedIps.isEmpty else {
             throw AirGapNetworkError.dnsResolutionFailed(host: cleanHost, detail: "Zero IPv4/IPv6 records")
         }
+        var authorizedSet: Set<String> = []
         for ip in resolvedIps {
-            guard HuggingFaceRedirectValidator.isGloballyRoutablePublicIp(ip) else {
+            guard HuggingFaceRedirectValidator.isGloballyRoutablePublicIp(ip),
+                  let canonical = AirGapNetworkController.canonicalizeIpAddress(ip)
+            else {
                 throw AirGapNetworkError.disallowedResolvedIp(host: cleanHost, ip: ip)
             }
+            authorizedSet.insert(canonical)
         }
         guard let primaryIp = resolvedIps.first,
               let canonicalPinnedIp = AirGapNetworkController.canonicalizeIpAddress(primaryIp)
         else {
             throw AirGapNetworkError.dnsResolutionFailed(host: cleanHost, detail: "Unable to canonicalize public IP")
         }
-        return (url: targetURL, host: cleanHost, pinnedIp: canonicalPinnedIp)
+        return (url: targetURL, host: cleanHost, pinnedIp: canonicalPinnedIp, authorizedCanonicalIps: authorizedSet)
     }
 
     /// Tier 2: Execute a Rust-authorized strict `GET` pull over IP-pinned ephemeral zero-cookie `URLSession`
-    /// gated through `AirGapPolicyController` (public-unicast IP pinning + redirect-blocking delegate + hard response byte cap)
-    /// and ingest into `tools = []` quarantine (`P1 #9a` & `P1 #9b`).
+    /// gated through `AirGapPolicyController.canAuthorize` BEFORE any DNS `getaddrinfo` or `task.resume()` (`P1 #7`).
     public func executeAuthorizedPull(
         client: SelfwareSubstrateClient,
         grantId: String,
@@ -711,6 +762,54 @@ public final class SocialAirlockBridge: @unchecked Sendable {
                 )
             )
             throw AirGapNetworkError.hardLockEngaged
+        }
+
+        let candidateParsed: (url: URL, host: String)
+        do {
+            candidateParsed = try Self.parseStrictHttpsCandidateUrl(url)
+        } catch {
+            Self.recordOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
+                    purpose: "social_airlock_pull",
+                    url: url,
+                    method: "GET",
+                    txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                    blocked: true,
+                    blockReason: error.localizedDescription,
+                    hardLocked: policyController.airGapHardLocked
+                )
+            )
+            throw error
+        }
+
+        // Gate via `canAuthorize` BEFORE any `getaddrinfo` DNS resolution or FFI fetch authorization (`P1 #7`)!
+        if !policyController.canAuthorize(purpose: .authorizedSocialAirlockPull, url: candidateParsed.url) {
+            let isHard = policyController.airGapHardLocked
+            let reason = isHard ? "air_gap_hard_locked" : "transfer_window_locked"
+            Self.recordOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
+                    purpose: "social_airlock_pull",
+                    url: url,
+                    method: "GET",
+                    txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                    blocked: true,
+                    blockReason: reason,
+                    hardLocked: isHard
+                )
+            )
+            throw isHard
+                ? AirGapNetworkError.hardLockEngaged
+                : AirGapNetworkError.transportFailed("Blocked by Air-Gap Transfer Policy (\(reason)).")
         }
 
         // Pre-flight HTTPS + public-unicast DNS SSRF check BEFORE invoking FFI authorization (`P1 #9b`).
@@ -741,7 +840,53 @@ public final class SocialAirlockBridge: @unchecked Sendable {
             throw SelfwareCoreError.backendError("Social fetch failed strict read-only contract")
         }
 
-        let pinnedTarget: (url: URL, host: String, pinnedIp: String)
+        let authParsed: (url: URL, host: String)
+        do {
+            authParsed = try Self.parseStrictHttpsCandidateUrl(auth.url)
+        } catch {
+            Self.recordOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
+                    purpose: auth.egress_purpose,
+                    url: auth.url,
+                    method: "GET",
+                    txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                    blocked: true,
+                    blockReason: error.localizedDescription,
+                    hardLocked: policyController.airGapHardLocked
+                )
+            )
+            throw error
+        }
+        if !policyController.canAuthorize(purpose: .authorizedSocialAirlockPull, url: authParsed.url) {
+            let isHard = policyController.airGapHardLocked
+            let reason = isHard ? "air_gap_hard_locked" : "transfer_window_locked"
+            Self.recordOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
+                    purpose: auth.egress_purpose,
+                    url: auth.url,
+                    method: "GET",
+                    txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                    blocked: true,
+                    blockReason: reason,
+                    hardLocked: isHard
+                )
+            )
+            throw isHard
+                ? AirGapNetworkError.hardLockEngaged
+                : AirGapNetworkError.transportFailed("Blocked by Air-Gap Transfer Policy (\(reason)).")
+        }
+
+        let pinnedTarget: (url: URL, host: String, pinnedIp: String, authorizedCanonicalIps: Set<String>)
         do {
             pinnedTarget = try validateAndPinPublicHttpsUrl(auth.url)
         } catch {
@@ -766,6 +911,7 @@ public final class SocialAirlockBridge: @unchecked Sendable {
         let targetURL = pinnedTarget.url
         let cleanHost = pinnedTarget.host
         let canonicalPinnedIp = pinnedTarget.pinnedIp
+        let authorizedIps = pinnedTarget.authorizedCanonicalIps
 
         var req = URLRequest(url: targetURL)
         req.httpMethod = "GET"
@@ -790,13 +936,18 @@ public final class SocialAirlockBridge: @unchecked Sendable {
                 }
                 return 443
             }()
+            let policyRef = self.policyController
             SovereignIpPinnedHttpsURLProtocol.pin(
                 &req,
                 validatedIp: canonicalPinnedIp,
+                authorizedCanonicalIps: authorizedIps,
                 originalHostname: cleanHost,
                 port: resolvedPort,
+                useTls: true,
+                requireMeshBoundary: false,
                 allowRedirects: false,
-                enforceGlobalHardLock: false
+                enforceGlobalHardLock: policyRef === AirGapPolicyController.shared,
+                isHardLockedCheck: { [weak policyRef] in policyRef?.airGapHardLocked ?? true }
             )
         }
 
@@ -806,7 +957,7 @@ public final class SocialAirlockBridge: @unchecked Sendable {
                 var taskId: Int = -1
             }
             let box = PullTokenBox()
-            let sessionDelegate = self.delegate
+            let sessionDelegate: SocialAirlockRedirectBlockerDelegate = self.delegate
             let policy = self.policyController
 
             let task = activeSession.dataTask(with: req) { data, response, error in
@@ -838,14 +989,20 @@ public final class SocialAirlockBridge: @unchecked Sendable {
                 cont.resume(returning: (data ?? Data(), response, telemetry.remoteIp ?? pinnedHeaderIp ?? canonicalPinnedIp))
             }
             box.taskId = task.taskIdentifier
-            guard let token = policy.authorizeAndRegisterTask(
-                task: task,
-                purpose: .authorizedSocialAirlockPull,
-                url: targetURL,
-                session: activeSession,
-                ownerKey: ownerKey
-            ) else {
+            sessionDelegate.registerAuthorizedCanonicalIps(authorizedIps, forTaskIdentifier: task.taskIdentifier)
+            guard policy.canAuthorize(purpose: .authorizedSocialAirlockPull, url: targetURL),
+                  let token = policy.authorizeAndRegisterTask(
+                      task: task,
+                      purpose: .authorizedSocialAirlockPull,
+                      url: targetURL,
+                      session: activeSession,
+                      ownerKey: ownerKey
+                  )
+            else {
+                _ = sessionDelegate.consumeTaskTelemetry(taskIdentifier: task.taskIdentifier)
                 task.cancel()
+                let isHard = policy.airGapHardLocked
+                let reason = isHard ? "air_gap_hard_locked" : "transfer_window_locked"
                 Self.recordOutcomeHonest(
                     client: client,
                     outcome: NetworkSocketOutcome(
@@ -858,11 +1015,15 @@ public final class SocialAirlockBridge: @unchecked Sendable {
                         rxBytes: 0,
                         txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
                         blocked: true,
-                        blockReason: "air_gap_hard_locked",
-                        hardLocked: true
+                        blockReason: reason,
+                        hardLocked: isHard
                     )
                 )
-                cont.resume(throwing: AirGapNetworkError.hardLockEngaged)
+                cont.resume(
+                    throwing: isHard
+                        ? AirGapNetworkError.hardLockEngaged
+                        : AirGapNetworkError.transportFailed("Blocked by Air-Gap Transfer Policy (\(reason)).")
+                )
                 return
             }
             box.token = token

@@ -230,6 +230,22 @@ public struct DeviceLibraryAndEndpointProbeView: View {
             return ["reachable": false, "blocked": true, "tx_bytes": 0, "error": "invalid_loopback_url"]
         }
         if let port = components.port, port <= 0 || port > 65535 {
+            recordProbeOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
+                    purpose: "endpoint_probe",
+                    url: urlString,
+                    method: "GET",
+                    txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                    blocked: true,
+                    blockReason: "invalid_loopback_port",
+                    hardLocked: policyController.airGapHardLocked
+                )
+            )
             return ["reachable": false, "blocked": true, "tx_bytes": 0, "error": "invalid_loopback_port"]
         }
         var cleanHost = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -256,7 +272,7 @@ public struct DeviceLibraryAndEndpointProbeView: View {
             return ["reachable": false, "blocked": true, "tx_bytes": 0, "error": "disallowed_loopback_host"]
         }
 
-        if policyController.airGapHardLocked {
+        guard let preflightLoopbackUrl = components.url else {
             recordProbeOutcomeHonest(
                 client: client,
                 outcome: NetworkSocketOutcome(
@@ -269,11 +285,34 @@ public struct DeviceLibraryAndEndpointProbeView: View {
                     rxBytes: 0,
                     txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
                     blocked: true,
-                    blockReason: "air_gap_hard_locked",
-                    hardLocked: true
+                    blockReason: "invalid_loopback_url",
+                    hardLocked: policyController.airGapHardLocked
                 )
             )
-            return ["reachable": false, "blocked": true, "tx_bytes": 0, "error": "air_gap_hard_locked"]
+            return ["reachable": false, "blocked": true, "tx_bytes": 0, "error": "invalid_loopback_url"]
+        }
+
+        // Gate via `canAuthorize` BEFORE `Darwin.socket(...)` or `task.resume()` (`P1 #7`)!
+        if !policyController.canAuthorize(purpose: .authorizedEndpointProbe, url: preflightLoopbackUrl) {
+            let isHard = policyController.airGapHardLocked
+            let reason = isHard ? "air_gap_hard_locked" : "transfer_window_locked"
+            recordProbeOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
+                    purpose: "endpoint_probe",
+                    url: urlString,
+                    method: "GET",
+                    txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                    blocked: true,
+                    blockReason: reason,
+                    hardLocked: isHard
+                )
+            )
+            return ["reachable": false, "blocked": true, "tx_bytes": 0, "error": reason]
         }
 
         let t0 = CFAbsoluteTimeGetCurrent()
@@ -281,7 +320,25 @@ public struct DeviceLibraryAndEndpointProbeView: View {
         var boundSelfPort: Int?
         if components.port == nil && scheme == "http" && cleanHost != "::1" {
             let sfd = socket(AF_INET, SOCK_STREAM, 0)
-            guard sfd >= 0 else { return ["reachable": false, "error": "socket_failed"] }
+            guard sfd >= 0 else {
+                recordProbeOutcomeHonest(
+                    client: client,
+                    outcome: NetworkSocketOutcome(
+                        purpose: "endpoint_probe",
+                        url: urlString,
+                        method: "GET",
+                        txBytes: 0,
+                        estimatedHeaderTxBytes: 0,
+                        measuredBodyTxBytes: 0,
+                        rxBytes: 0,
+                        txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                        blocked: false,
+                        blockReason: "socket_failed",
+                        hardLocked: policyController.airGapHardLocked
+                    )
+                )
+                return ["reachable": false, "error": "socket_failed"]
+            }
             var addr = sockaddr_in()
             addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             addr.sin_family = sa_family_t(AF_INET)
@@ -294,6 +351,22 @@ public struct DeviceLibraryAndEndpointProbeView: View {
             }
             guard bindOk, listen(sfd, 1) == 0 else {
                 close(sfd)
+                recordProbeOutcomeHonest(
+                    client: client,
+                    outcome: NetworkSocketOutcome(
+                        purpose: "endpoint_probe",
+                        url: urlString,
+                        method: "GET",
+                        txBytes: 0,
+                        estimatedHeaderTxBytes: 0,
+                        measuredBodyTxBytes: 0,
+                        rxBytes: 0,
+                        txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                        blocked: false,
+                        blockReason: "bind_or_listen_failed",
+                        hardLocked: policyController.airGapHardLocked
+                    )
+                )
                 return ["reachable": false, "error": "bind_or_listen_failed"]
             }
             var bound = sockaddr_in()
@@ -334,6 +407,22 @@ public struct DeviceLibraryAndEndpointProbeView: View {
         }
 
         guard let targetUrl = components.url else {
+            recordProbeOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
+                    purpose: "endpoint_probe",
+                    url: urlString,
+                    method: "GET",
+                    txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                    blocked: true,
+                    blockReason: "invalid_loopback_url",
+                    hardLocked: policyController.airGapHardLocked
+                )
+            )
             return ["reachable": false, "blocked": true, "tx_bytes": 0, "error": "invalid_loopback_url"]
         }
 
@@ -344,6 +433,7 @@ public struct DeviceLibraryAndEndpointProbeView: View {
         cfg.httpShouldSetCookies = false
         cfg.httpCookieAcceptPolicy = .never
         cfg.urlCache = nil
+        cfg.connectionProxyDictionary = [:]
         let delegate = ProbeNoRedirectDelegate()
         let ownerKey = "DeviceLoopbackProbe.\(UUID().uuidString)"
         let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
@@ -361,11 +451,24 @@ public struct DeviceLibraryAndEndpointProbeView: View {
         let sem = DispatchSemaphore(value: 0)
         var out: [String: Any] = ["reachable": false, "error": "timeout"]
         final class LoopbackTokenBox: @unchecked Sendable {
+            let lock = NSLock()
             var token: UUID?
+            var recorded = false
+            func markRecordedOnce() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if recorded { return false }
+                recorded = true
+                return true
+            }
         }
         let tokenBox = LoopbackTokenBox()
 
         let task = session.dataTask(with: req) { data, response, error in
+            guard tokenBox.markRecordedOnce() else {
+                sem.signal()
+                return
+            }
             policyController.completeTask(tokenBox.token)
             let ms = ((CFAbsoluteTimeGetCurrent() - t0) * 1000.0 * 10.0).rounded() / 10.0
             let rxBytes = UInt64(data?.count ?? 0)
@@ -483,14 +586,18 @@ public struct DeviceLibraryAndEndpointProbeView: View {
             sem.signal()
         }
 
-        guard let token = policyController.authorizeAndRegisterTask(
-            task: task,
-            purpose: .authorizedEndpointProbe,
-            url: targetUrl,
-            session: session,
-            ownerKey: ownerKey
-        ) else {
+        guard policyController.canAuthorize(purpose: .authorizedEndpointProbe, url: targetUrl),
+              let token = policyController.authorizeAndRegisterTask(
+                  task: task,
+                  purpose: .authorizedEndpointProbe,
+                  url: targetUrl,
+                  session: session,
+                  ownerKey: ownerKey
+              )
+        else {
             task.cancel()
+            let isHard = policyController.airGapHardLocked
+            let reason = isHard ? "air_gap_hard_locked" : "transfer_window_locked"
             recordProbeOutcomeHonest(
                 client: client,
                 outcome: NetworkSocketOutcome(
@@ -503,15 +610,35 @@ public struct DeviceLibraryAndEndpointProbeView: View {
                     rxBytes: 0,
                     txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
                     blocked: true,
-                    blockReason: "air_gap_hard_locked",
-                    hardLocked: true
+                    blockReason: reason,
+                    hardLocked: isHard
                 )
             )
-            return ["reachable": false, "blocked": true, "tx_bytes": 0, "error": "air_gap_hard_locked"]
+            return ["reachable": false, "blocked": true, "tx_bytes": 0, "error": reason]
         }
         tokenBox.token = token
         task.resume()
-        _ = sem.wait(timeout: .now() + 2.5)
+        let waitResult = sem.wait(timeout: .now() + 2.5)
+        if waitResult == .timedOut, tokenBox.markRecordedOnce() {
+            task.cancel()
+            recordProbeOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
+                    purpose: "endpoint_probe",
+                    url: targetUrl.absoluteString,
+                    resolvedIp: cleanHost == "localhost" ? "127.0.0.1" : cleanHost,
+                    method: "GET",
+                    txBytes: txBreakdown.totalBytes,
+                    estimatedHeaderTxBytes: txBreakdown.headerBytes,
+                    measuredBodyTxBytes: txBreakdown.bodyBytes,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                    blocked: false,
+                    blockReason: "timeout",
+                    hardLocked: policyController.airGapHardLocked
+                )
+            )
+        }
         policyController.completeTask(token)
         return out
     }
@@ -552,10 +679,6 @@ public struct DeviceLibraryAndEndpointProbeView: View {
             return ["reachable": false, "blocked": true, "error": "bad_url"]
         }
         if let port = components.port, port <= 0 || port > 65535 {
-            return ["reachable": false, "blocked": true, "error": "bad_url"]
-        }
-
-        if policyController.airGapHardLocked {
             recordProbeOutcomeHonest(
                 client: client,
                 outcome: NetworkSocketOutcome(
@@ -568,11 +691,34 @@ public struct DeviceLibraryAndEndpointProbeView: View {
                     rxBytes: 0,
                     txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
                     blocked: true,
-                    blockReason: "air_gap_hard_locked",
-                    hardLocked: true
+                    blockReason: "bad_url",
+                    hardLocked: policyController.airGapHardLocked
                 )
             )
-            return ["reachable": false, "blocked": true, "error": "air_gap_hard_locked"]
+            return ["reachable": false, "blocked": true, "error": "bad_url"]
+        }
+
+        // Gate via `canAuthorize` BEFORE `getaddrinfo` DNS resolution or `task.resume()` (`P1 #7`)!
+        if !policyController.canAuthorize(purpose: .authorizedEndpointProbe, url: url) {
+            let isHard = policyController.airGapHardLocked
+            let reason = isHard ? "air_gap_hard_locked" : "transfer_window_locked"
+            recordProbeOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
+                    purpose: "endpoint_probe",
+                    url: urlString,
+                    method: "HEAD",
+                    txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                    blocked: true,
+                    blockReason: reason,
+                    hardLocked: isHard
+                )
+            )
+            return ["reachable": false, "blocked": true, "tx_bytes": 0, "error": reason]
         }
 
         var cleanHost = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -622,6 +768,22 @@ public struct DeviceLibraryAndEndpointProbeView: View {
         guard let firstIp = resolvedIps.first,
               let canonicalPinnedIp = AirGapNetworkController.canonicalizeIpAddress(firstIp)
         else {
+            recordProbeOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
+                    purpose: "endpoint_probe",
+                    url: urlString,
+                    method: "HEAD",
+                    txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                    blocked: true,
+                    blockReason: "dns_canonicalization_failed",
+                    hardLocked: policyController.airGapHardLocked
+                )
+            )
             return ["reachable": false, "blocked": true, "error": "dns_canonicalization_failed"]
         }
 
@@ -629,10 +791,12 @@ public struct DeviceLibraryAndEndpointProbeView: View {
         var out: [String: Any] = ["reachable": false, "error": "timeout"]
         let t0 = CFAbsoluteTimeGetCurrent()
 
+        let authorizedCanonicalIps = Set(resolvedIps.compactMap { AirGapNetworkController.canonicalizeIpAddress($0) })
         let cfg = SovereignIpPinnedHttpsURLProtocol.makePinnedSessionConfiguration(
             timeoutIntervalForRequest: 3.5,
             timeoutIntervalForResource: 4.0
         )
+        cfg.connectionProxyDictionary = [:]
         let delegate = ProbeNoRedirectDelegate()
         let ownerKey = "DeviceEndpointProbe.\(UUID().uuidString)"
         let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
@@ -656,17 +820,35 @@ public struct DeviceLibraryAndEndpointProbeView: View {
         SovereignIpPinnedHttpsURLProtocol.pin(
             &req,
             validatedIp: canonicalPinnedIp,
+            authorizedCanonicalIps: authorizedCanonicalIps,
             originalHostname: cleanHost,
             port: resolvedPort,
-            allowRedirects: false
+            useTls: true,
+            requireMeshBoundary: false,
+            allowRedirects: false,
+            enforceGlobalHardLock: policyController === AirGapPolicyController.shared,
+            isHardLockedCheck: { [weak policyController] in policyController?.airGapHardLocked ?? true }
         )
 
         final class ProbeTokenBox: @unchecked Sendable {
+            let lock = NSLock()
             var token: UUID?
+            var recorded = false
+            func markRecordedOnce() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if recorded { return false }
+                recorded = true
+                return true
+            }
         }
         let tokenBox = ProbeTokenBox()
 
         let task = session.dataTask(with: req) { data, response, error in
+            guard tokenBox.markRecordedOnce() else {
+                sem.signal()
+                return
+            }
             policyController.completeTask(tokenBox.token)
             let ms = ((CFAbsoluteTimeGetCurrent() - t0) * 1000.0 * 10.0).rounded() / 10.0
             let rxBytes = UInt64(data?.count ?? 0)
@@ -776,14 +958,18 @@ public struct DeviceLibraryAndEndpointProbeView: View {
             sem.signal()
         }
 
-        guard let token = policyController.authorizeAndRegisterTask(
-            task: task,
-            purpose: .authorizedEndpointProbe,
-            url: url,
-            session: session,
-            ownerKey: ownerKey
-        ) else {
+        guard policyController.canAuthorize(purpose: .authorizedEndpointProbe, url: url),
+              let token = policyController.authorizeAndRegisterTask(
+                  task: task,
+                  purpose: .authorizedEndpointProbe,
+                  url: url,
+                  session: session,
+                  ownerKey: ownerKey
+              )
+        else {
             task.cancel()
+            let isHard = policyController.airGapHardLocked
+            let reason = isHard ? "air_gap_hard_locked" : "transfer_window_locked"
             recordProbeOutcomeHonest(
                 client: client,
                 outcome: NetworkSocketOutcome(
@@ -796,15 +982,35 @@ public struct DeviceLibraryAndEndpointProbeView: View {
                     rxBytes: 0,
                     txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
                     blocked: true,
-                    blockReason: "air_gap_hard_locked",
-                    hardLocked: true
+                    blockReason: reason,
+                    hardLocked: isHard
                 )
             )
-            return ["reachable": false, "blocked": true, "error": "air_gap_hard_locked"]
+            return ["reachable": false, "blocked": true, "tx_bytes": 0, "error": reason]
         }
         tokenBox.token = token
         task.resume()
-        _ = sem.wait(timeout: .now() + 4.5)
+        let httpsWaitResult = sem.wait(timeout: .now() + 4.5)
+        if httpsWaitResult == .timedOut, tokenBox.markRecordedOnce() {
+            task.cancel()
+            recordProbeOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
+                    purpose: "endpoint_probe",
+                    url: urlString,
+                    resolvedIp: canonicalPinnedIp,
+                    method: "HEAD",
+                    txBytes: txBreakdown.totalBytes,
+                    estimatedHeaderTxBytes: txBreakdown.headerBytes,
+                    measuredBodyTxBytes: txBreakdown.bodyBytes,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                    blocked: false,
+                    blockReason: "timeout",
+                    hardLocked: policyController.airGapHardLocked
+                )
+            )
+        }
         policyController.completeTask(token)
         return out
     }
@@ -1083,6 +1289,7 @@ public struct DeviceLibraryAndEndpointProbeView: View {
             ],
             "rust_engine": rustSection,
             "network_endpoints": networkSection,
+            "release_preflight": SovereignExportComplianceDiagnostics.diagnosticPayload(),
         ]
 
         let jsonData = (try? JSONSerialization.data(withJSONObject: rootObj, options: [.sortedKeys])) ?? Data("{}".utf8)
@@ -1096,6 +1303,15 @@ public struct DeviceLibraryAndEndpointProbeView: View {
         let osLabel = osMeta.osVersion.lowercased().hasPrefix(osMeta.osType.lowercased())
             ? osMeta.osVersion
             : "\(osMeta.osType) \(osMeta.osVersion)"
+        let measuredCloudSummary: String = {
+            guard let ledger = try? probeClientForNetworkAccounting?.privacyLedger() else {
+                return "Unmeasured Cloud"
+            }
+            if ledger.ledgerDegraded || ledger.isFailClosedBlocked {
+                return "Degraded Ledger (\(ledger.cloudBytesSent) B Cloud)"
+            }
+            return "\(ledger.cloudBytesSent) B Cloud (measured)"
+        }()
         let summary: [(String, String)] = [
             ("Hardware", "\(hwMachine) (\(osLabel))"),
             ("CPU / Page", "\(ncpu)c (\(pCores)P+\(eCores)E) · \(pageSize) B page"),
@@ -1105,7 +1321,8 @@ public struct DeviceLibraryAndEndpointProbeView: View {
             ("FoundationModels", fmLoaded ? "LOADED (iOS 26 on-device LLM)" : "not present on this OS"),
             ("Biometric / NFC", "\(bioType) · NFC=\(nfcAvailable) · Haptics=\(hapticsAvailable)"),
             ("Speech / Voices", "On-device=\(speechRec?.supportsOnDeviceRecognition ?? false) · \(voices.count) TTS (\(enhancedVoices) enhanced)"),
-            ("Air-Gap Vault", "0 B Cloud · KV=\(rustSection["recommended_kv_precision"] ?? "?")"),
+            ("Air-Gap Vault", "\(measuredCloudSummary) · KV=\(rustSection["recommended_kv_precision"] ?? "?")"),
+            ("Export Compliance", SovereignExportComplianceDiagnostics.releasePreflightStatus),
             ("Endpoints", "HF=\(hfOk) · HubSpot=\(hsOk) · Loopback=\((networkSection["loopback_127_0_0_1"] as? [String: Any])?["reachable"] ?? false)"),
         ]
 

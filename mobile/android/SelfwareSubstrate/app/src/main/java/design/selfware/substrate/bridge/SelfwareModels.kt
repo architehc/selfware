@@ -1,5 +1,12 @@
 package design.selfware.substrate.bridge
 
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.charset.StandardCharsets
@@ -8,6 +15,10 @@ import java.security.MessageDigest
 import java.security.Signature
 import java.security.spec.X509EncodedKeySpec
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /** Safe `#RRGGBB` hex parser falling back deterministically to Selfware Amber (`#E07A24`). */
 object HexColor {
@@ -680,7 +691,11 @@ data class PrivacyLedger(
     val verifiedDownloadBytesReceived: Long = 0L,
     val ledgerDegraded: Boolean = false,
     val ledgerDegradedReason: String? = null,
-    val pairedMeshSession: NativePairedMeshSessionInfo? = null
+    val pairedMeshSession: NativePairedMeshSessionInfo? = null,
+    val decideAckVerified: Boolean? = null,
+    val pollAckVerified: Boolean? = null,
+    val pairedAckVerified: Boolean? = null,
+    val idempotentReplay: Boolean? = null
 ) {
     val isFailClosedBlocked: Boolean
         get() = securityStatus == LedgerSecurityStatus.UNKNOWN_BLOCKED ||
@@ -888,11 +903,12 @@ data class ModelBenchmarkRecord(
     val kvPrecision: String? = null
 )
 
-/** Completion fence token preventing stale async/widget completions from clobbering newer app/version state (`P1 #7`). */
+/** Completion fence token preventing stale async/widget completions from clobbering newer app/version state (`P1 #7`, Pass-2 `P0 #2`). */
 data class WidgetOperationFence(
     val opGeneration: Long,
     val appId: String,
-    val expectedVersion: Int
+    val expectedVersion: Int,
+    val clientOpId: Long? = null
 ) {
     fun acceptsCompletion(
         currentGeneration: Long,
@@ -917,7 +933,8 @@ data class ActionDispatchResult(
     val exportPath: String? = null,
     val error: String? = null,
     val expectedVersion: Int? = null,
-    val opGeneration: Long? = null
+    val opGeneration: Long? = null,
+    val clientOpId: Long? = null
 )
 
 /** Prosody-planned spoken clause emitted by the encoder-only JEPA voice planner. */
@@ -1041,50 +1058,94 @@ enum class PreflightSecurityVerdict(val wireValue: String, val displayBadge: Str
             return clean !in KNOWN_NON_BLOCKING_RISK_LEVELS
         }
 
+        private val KNOWN_SAFE_FINDING_SEVERITIES = setOf(
+            "safe",
+            "allow",
+            "low",
+            "none",
+            "nominal",
+            "info"
+        )
+
+        private val KNOWN_WARN_FINDING_SEVERITIES = setOf(
+            "warn",
+            "warning",
+            "medium",
+            "moderate"
+        )
+
+        private val BLOCKING_FINDING_CODE_TOKENS = listOf(
+            "unknown",
+            "unrecognized",
+            "raw",
+            "malformed",
+            "undecodable",
+            "truncated",
+            "corrupt",
+            "hijack",
+            "set_authority",
+            "setauthority",
+            "system_assign",
+            "assign",
+            "unlimited",
+            "drainer",
+            "drain",
+            "poison"
+        )
+
+        private fun isBlockingOrUnknownFinding(finding: PreflightFinding): Boolean {
+            val cleanSeverity = finding.severity.trim().lowercase(Locale.US)
+            if (cleanSeverity.isEmpty() ||
+                (cleanSeverity !in KNOWN_SAFE_FINDING_SEVERITIES && cleanSeverity !in KNOWN_WARN_FINDING_SEVERITIES)
+            ) {
+                return true
+            }
+            val cleanCode = finding.code.trim().lowercase(Locale.US)
+            if (cleanCode.isEmpty()) {
+                return true
+            }
+            return BLOCKING_FINDING_CODE_TOKENS.any { token -> cleanCode.contains(token) }
+        }
+
         /**
-         * Enforces consistent preflight verdict invariants (`P1 #7` & `P1 #8d`):
+         * Enforces consistent preflight verdict invariants (`P1 #6`, `P1 #7` & `P1 #8d`):
          * - Normalizes `"medium"` / `"moderate"` risk levels (never allowing `SAFE` / `ALLOW`!).
-         * - Rejects `SAFE` / `ALLOW` (and `WARN`) if any finding severity is `"high"`, `"critical"`,
-         *   `"severe"`, `"block"`, `"blocked"`, or `"deny"`, or if `requiresExplicitBlock == true`
-         *   or `riskLevel` is elevated/unknown — coercing fail-closed to `UNKNOWN_BLOCKED` (or preserving explicit `BLOCK`).
+         * - Requires `decodedInstructionCount > 0` (when supplied) for `SAFE` / `WARN`.
+         * - Coerces contradictory `BLOCK + requiresExplicitBlock == false` to `UNKNOWN_BLOCKED`.
+         * - Treats missing/unrecognized finding severities and unknown/raw/malformed/hijack/drainer
+         *   finding codes as blocking (`-> UNKNOWN_BLOCKED` if raw verdict claims `SAFE` / `WARN`).
          */
         fun reconcileConsistentVerdict(
             rawVerdict: String?,
             rawRiskLevel: String?,
             requiresExplicitBlock: Boolean?,
-            findings: List<PreflightFinding> = emptyList()
+            findings: List<PreflightFinding> = emptyList(),
+            decodedInstructionCount: Int? = null
         ): PreflightSecurityVerdict {
             val parsed = fromStrictWire(rawVerdict) ?: return UNKNOWN_BLOCKED
             if (rawRiskLevel.isNullOrBlank() || requiresExplicitBlock == null) {
                 return UNKNOWN_BLOCKED
             }
             val cleanRisk = rawRiskLevel.trim().lowercase(Locale.US)
-            val hasHighOrBlockFinding = findings.any { finding ->
-                finding.severity.trim().lowercase(Locale.US) in setOf(
-                    "high",
-                    "critical",
-                    "severe",
-                    "block",
-                    "blocked",
-                    "deny"
-                )
-            }
+            val hasBlockingOrUnknownFinding = findings.any(::isBlockingOrUnknownFinding)
             val hasMediumOrWarnFinding = findings.any { finding ->
-                finding.severity.trim().lowercase(Locale.US) in setOf(
-                    "warn",
-                    "warning",
-                    "medium",
-                    "moderate"
-                )
+                finding.severity.trim().lowercase(Locale.US) in KNOWN_WARN_FINDING_SEVERITIES
             }
             if (parsed == UNKNOWN_BLOCKED) return UNKNOWN_BLOCKED
-            if (parsed == BLOCK) return BLOCK
+            if (parsed == BLOCK) {
+                return if (!requiresExplicitBlock) UNKNOWN_BLOCKED else BLOCK
+            }
             // parsed is SAFE ("safe"/"allow") or WARN:
-            if (requiresExplicitBlock || isHighOrUnknownRiskLevel(cleanRisk) || hasHighOrBlockFinding) {
+            if (decodedInstructionCount != null && decodedInstructionCount <= 0) {
+                return UNKNOWN_BLOCKED
+            }
+            if (requiresExplicitBlock || isHighOrUnknownRiskLevel(cleanRisk) || hasBlockingOrUnknownFinding) {
                 return UNKNOWN_BLOCKED
             }
             // Disallow SAFE/"allow" when riskLevel is warn/warning/medium/moderate or findings have medium/warn severity:
-            if (parsed == SAFE && (cleanRisk in setOf("warn", "warning", "medium", "moderate") || hasMediumOrWarnFinding)) {
+            if (parsed == SAFE &&
+                (cleanRisk in KNOWN_WARN_FINDING_SEVERITIES || hasMediumOrWarnFinding || findings.isNotEmpty())
+            ) {
                 return WARN
             }
             return parsed
@@ -1108,7 +1169,8 @@ data class SeekerTxPreflightReport(
             rawVerdict = rawVerdict.ifBlank { requestedSecurityVerdict?.wireValue },
             rawRiskLevel = rawRiskLevel,
             requiresExplicitBlock = rawRequiresExplicitBlock,
-            findings = findings
+            findings = findings,
+            decodedInstructionCount = decodedInstructionCount
         )
         if (requestedSecurityVerdict == PreflightSecurityVerdict.UNKNOWN_BLOCKED ||
             requestedSecurityVerdict == PreflightSecurityVerdict.BLOCK
@@ -1309,11 +1371,16 @@ object MeshWireValidator {
         decision: String,
         permissionAnswer: String,
         payloadSha256: String,
+        toctouMode: String = "workspace_files",
         toctouVerified: Boolean,
+        workspaceToctouVerified: Boolean = (toctouMode.trim().equals("workspace_files", ignoreCase = true) && toctouVerified),
+        closureToctouVerified: Boolean = (toctouMode.trim().equals("closure", ignoreCase = true) && toctouVerified),
+        idempotentReplay: Boolean = false,
         hardwareAttestationVerified: Boolean,
-        decidedAtUnixMs: Long
+        decidedAtUnixMs: Long,
+        cloudBytesSent: Long = 0L
     ): String =
-        "selfware-mesh-decide-ack:v1:${approvalId.trim()}:${deviceId.trim()}:${decision.trim().lowercase(Locale.US)}:${permissionAnswer.trim().lowercase(Locale.US)}:${payloadSha256.trim().lowercase(Locale.US)}:$toctouVerified:$hardwareAttestationVerified:$decidedAtUnixMs"
+        "selfware-mesh-decide-ack:v2:${approvalId.trim()}:${deviceId.trim()}:${decision.trim().lowercase(Locale.US)}:${permissionAnswer.trim().lowercase(Locale.US)}:${payloadSha256.trim().lowercase(Locale.US)}:${toctouMode.trim().lowercase(Locale.US)}:$toctouVerified:$workspaceToctouVerified:$closureToctouVerified:$idempotentReplay:$hardwareAttestationVerified:$decidedAtUnixMs:$cloudBytesSent"
 
     fun buildBiometricAssertionTranscript(
         deviceId: String,
@@ -1645,7 +1712,8 @@ data class MeshRemoteApprovalCard(
         get() = MeshWireValidator.isValidMeshSlug(approvalId, 4, 64) &&
             toolName.isNotBlank() &&
             MeshWireValidator.isValidHex(payloadSha256, 32) &&
-            MeshWireValidator.isValidMeshSlug(biometricChallengeNonce, 8, 128)
+            MeshWireValidator.isValidMeshSlug(biometricChallengeNonce, 8, 128) &&
+            expiresAtUnixMs > 0L
 }
 
 /** Decoded `{ approvals: [...], count: Int, cloud_bytes_sent: 0 }` envelope from `GET /api/mesh/approvals`. */
@@ -1703,7 +1771,9 @@ data class MeshDecideAckEnvelope(
     val decidedByDeviceId: String? = deviceId,
     val serverCommitTimestampMs: Long? = decidedAtUnixMs,
     val workspaceToctouVerified: Boolean? = null,
-    val closureToctouVerified: Boolean? = null
+    val closureToctouVerified: Boolean? = null,
+    val toctouMode: String = "workspace_files",
+    val idempotentReplay: Boolean = false
 ) {
     private fun canonicalizeApprovalDecisionOrThrow(raw: String, fieldLabel: String): String =
         when (raw.trim().lowercase(Locale.US)) {
@@ -1777,7 +1847,12 @@ data class MeshDecideAckEnvelope(
                 "Desktop decide ack server_commit_timestamp_ms ($decidedAt) exceeded future clock skew (${decidedAt - nowUnixMs} ms > $maxFutureSkewMs ms)"
             )
         }
-        if (approvalExpiresAtUnixMs != null && approvalExpiresAtUnixMs > 0L && decidedAt >= approvalExpiresAtUnixMs) {
+        if (approvalExpiresAtUnixMs == null || approvalExpiresAtUnixMs <= 0L) {
+            throw IllegalStateException(
+                "Desktop decide ack requires positive approvalExpiresAtUnixMs (got $approvalExpiresAtUnixMs); keeping approval pending"
+            )
+        }
+        if (decidedAt >= approvalExpiresAtUnixMs) {
             throw IllegalStateException(
                 "Desktop decide ack server_commit_timestamp_ms ($decidedAt) >= approval expires_at_ms ($approvalExpiresAtUnixMs); keeping approval pending"
             )
@@ -1796,8 +1871,35 @@ data class MeshDecideAckEnvelope(
             )
         }
 
-        val resolvedAckDeviceId = (decidedByDeviceId ?: deviceId)?.trim().orEmpty()
-        if (!expectedDeviceId.isNullOrBlank() && resolvedAckDeviceId.isNotEmpty() &&
+        val cleanToctouMode = toctouMode.trim().lowercase(Locale.US)
+        if (cleanToctouMode !in setOf("workspace_files", "closure", "none")) {
+            throw IllegalStateException("Unsupported desktop decide ack toctou_mode '$toctouMode'")
+        }
+        if (cleanToctouMode == "closure" && workspaceToctouVerified == true) {
+            throw IllegalStateException(
+                "Dishonest desktop decide ack: toctou_mode 'closure' must not claim workspace_toctou_verified == true"
+            )
+        }
+        if (cleanToctouMode == "none" &&
+            (toctouVerified || workspaceToctouVerified == true || closureToctouVerified == true)
+        ) {
+            throw IllegalStateException(
+                "Dishonest desktop decide ack: toctou_mode 'none' must not claim verified TOCTOU flags"
+            )
+        }
+        if (canonicalRequested == "once" && cleanToctouMode == "none") {
+            throw IllegalStateException(
+                "Desktop decide ack reported toctou_mode 'none' on 'once'; refusing unverified decision"
+            )
+        }
+
+        val resolvedAckDeviceId = decidedByDeviceId?.trim().orEmpty()
+        if (resolvedAckDeviceId.isEmpty()) {
+            throw IllegalStateException(
+                "Desktop decide ack missing required non-empty decided_by_device_id"
+            )
+        }
+        if (!expectedDeviceId.isNullOrBlank() &&
             resolvedAckDeviceId != expectedDeviceId.trim()
         ) {
             throw IllegalStateException(
@@ -1805,17 +1907,15 @@ data class MeshDecideAckEnvelope(
             )
         }
 
+        val effectiveWorkspaceToctou = workspaceToctouVerified ?: (cleanToctouMode == "workspace_files" && toctouVerified)
+        val effectiveClosureToctou = closureToctouVerified ?: (cleanToctouMode == "closure" && toctouVerified)
+
         var desktopSigVerified = false
         val mustVerifyDesktopSig = requireDesktopSignature ||
             (canonicalRequested == "deny" && !toctouVerified) ||
             !desktopSignatureHex.isNullOrBlank()
         if (mustVerifyDesktopSig) {
-            val cleanDeviceId = resolvedAckDeviceId.ifEmpty { expectedDeviceId?.trim().orEmpty() }
-            if (cleanDeviceId.isEmpty()) {
-                throw IllegalStateException(
-                    "Desktop decide ack requires decided_by_device_id / expectedDeviceId for Ed25519 desktop_signature_hex verification"
-                )
-            }
+            val cleanDeviceId = resolvedAckDeviceId
             if (!expectedDeviceId.isNullOrBlank() && cleanDeviceId != expectedDeviceId.trim()) {
                 throw IllegalStateException(
                     "Desktop decide ack decided_by_device_id '$cleanDeviceId' != expected '${expectedDeviceId.trim()}'"
@@ -1847,9 +1947,14 @@ data class MeshDecideAckEnvelope(
                 decision = cleanDecisionRaw,
                 permissionAnswer = cleanPermissionAnswerRaw,
                 payloadSha256 = payloadSha256.lowercase(Locale.US),
+                toctouMode = cleanToctouMode,
                 toctouVerified = toctouVerified,
+                workspaceToctouVerified = effectiveWorkspaceToctou,
+                closureToctouVerified = effectiveClosureToctou,
+                idempotentReplay = idempotentReplay,
                 hardwareAttestationVerified = hardwareAttestationVerified,
-                decidedAtUnixMs = decidedAt
+                decidedAtUnixMs = decidedAt,
+                cloudBytesSent = cloudBytesSent
             )
             val validSig = MeshWireValidator.verifyEd25519Signature(
                 publicKey32 = pkBytes,
@@ -1866,6 +1971,16 @@ data class MeshDecideAckEnvelope(
             if (!toctouVerified) {
                 throw IllegalStateException(
                     "Desktop hub reported toctou_verified == false for 'once' decision; keeping approval pending"
+                )
+            }
+            if (cleanToctouMode == "workspace_files" && !effectiveWorkspaceToctou) {
+                throw IllegalStateException(
+                    "Desktop decide ack toctou_mode 'workspace_files' requires workspace_toctou_verified == true; keeping approval pending"
+                )
+            }
+            if (cleanToctouMode == "closure" && !effectiveClosureToctou) {
+                throw IllegalStateException(
+                    "Desktop decide ack toctou_mode 'closure' requires closure_toctou_verified == true; keeping approval pending"
                 )
             }
             if (closureToctouVerified == false && workspaceToctouVerified == false) {
@@ -1926,9 +2041,17 @@ data class NetworkSocketOutcome(
     val estimatedHeaderTxBytes: Long = 0L,
     val measuredBodyTxBytes: Long = 0L,
     val txAccountingBasis: String = TX_ACCOUNTING_BASIS_ESTIMATED_HEADERS_MEASURED_BODY,
-    val osSocketMeasured: Boolean = false,
+    val osSocketMeasured: Boolean? = null,
     val unlockVerifiedDownloadWindow: Boolean = false,
-    val finalUrl: String? = null
+    val finalUrl: String? = null,
+    val decideResponseJson: String? = null,
+    val expectedApprovalId: String? = null,
+    val expectedDecision: String? = null,
+    val expectedPayloadSha256: String? = null,
+    val expectedApprovalExpiresAtMs: Long? = null,
+    val clientNowUnixMs: Long? = null,
+    val pollResponseJson: String? = null,
+    val expectedPollRequestTimestampMs: Long? = null
 ) {
     val isLanTransferPurpose: Boolean
         get() {
@@ -1965,10 +2088,17 @@ data class NetworkSocketOutcome(
             put("lan_bytes_sent", effectiveTx)
             put("lan_bytes_received", effectiveRx)
         }
+        val resolvedBasis = if (blocked && effectiveTx == 0L) {
+            TX_ACCOUNTING_BASIS_ZERO_BLOCKED
+        } else {
+            txAccountingBasis
+        }
         put("estimated_header_tx_bytes", safeHeaderTx)
         put("measured_body_tx_bytes", safeBodyTx)
-        put("tx_accounting_basis", txAccountingBasis)
-        put("os_socket_measured", osSocketMeasured)
+        put("tx_accounting_basis", resolvedBasis)
+        if (osSocketMeasured != null) {
+            put("os_socket_measured", osSocketMeasured)
+        }
         if (unlockVerifiedDownloadWindow) {
             put("unlock_verified_download_window", true)
         }
@@ -1987,6 +2117,24 @@ data class NetworkSocketOutcome(
         if (!desktopPublicKeyHex.isNullOrBlank()) put("desktop_public_key_hex", desktopPublicKeyHex)
         if (!desktopFingerprintHex.isNullOrBlank()) put("desktop_fingerprint_hex", desktopFingerprintHex)
         if (!desktopSignatureHex.isNullOrBlank()) put("desktop_signature_hex", desktopSignatureHex)
+        if (!decideResponseJson.isNullOrBlank()) {
+            put("decide_response_json", runCatching { JSONObject(decideResponseJson) }.getOrElse { decideResponseJson })
+        }
+        if (!expectedApprovalId.isNullOrBlank()) put("expected_approval_id", expectedApprovalId)
+        if (!expectedDecision.isNullOrBlank()) put("expected_decision", expectedDecision)
+        if (!expectedPayloadSha256.isNullOrBlank()) put("expected_payload_sha256", expectedPayloadSha256)
+        if (expectedApprovalExpiresAtMs != null && expectedApprovalExpiresAtMs > 0L) {
+            put("expected_approval_expires_at_ms", expectedApprovalExpiresAtMs)
+        }
+        if (clientNowUnixMs != null && clientNowUnixMs > 0L) {
+            put("client_now_unix_ms", clientNowUnixMs)
+        }
+        if (!pollResponseJson.isNullOrBlank()) {
+            put("poll_response_json", runCatching { JSONObject(pollResponseJson) }.getOrElse { pollResponseJson })
+        }
+        if (expectedPollRequestTimestampMs != null && expectedPollRequestTimestampMs > 0L) {
+            put("expected_poll_request_timestamp_ms", expectedPollRequestTimestampMs)
+        }
     }.toString()
 
     companion object {
@@ -3517,7 +3665,9 @@ object SelfwareJsonParser {
             expectedVersion = obj.firstNullableInt("expected_version", "expectedVersion")
                 ?: inner?.firstNullableInt("expected_version", "expectedVersion"),
             opGeneration = obj.firstNullableLong("op_generation", "opGeneration")
-                ?: inner?.firstNullableLong("op_generation", "opGeneration")
+                ?: inner?.firstNullableLong("op_generation", "opGeneration"),
+            clientOpId = obj.firstNullableLong("client_op_id", "clientOpId")
+                ?: inner?.firstNullableLong("client_op_id", "clientOpId")
         )
     }
 
@@ -3660,6 +3810,14 @@ object SelfwareJsonParser {
             ?: root.firstNonBlankString("ledger_degraded_reason", "degraded_reason", "ledgerDegradedReason")
             ?: if (degradedFlag) "native privacy ledger reported ledger_degraded=true" else null
         val pairedMeshSession = parseNativePairedMeshSessionOrNull(root, obj)
+        val decideAckVerified = root.firstNullableBool("decide_ack_verified", "decideAckVerified")
+            ?: obj.firstNullableBool("decide_ack_verified", "decideAckVerified")
+        val pollAckVerified = root.firstNullableBool("poll_ack_verified", "pollAckVerified")
+            ?: obj.firstNullableBool("poll_ack_verified", "pollAckVerified")
+        val pairedAckVerified = root.firstNullableBool("paired_ack_verified", "pairedAckVerified")
+            ?: obj.firstNullableBool("paired_ack_verified", "pairedAckVerified")
+        val idempotentReplay = root.firstNullableBool("idempotent_replay", "idempotentReplay")
+            ?: obj.firstNullableBool("idempotent_replay", "idempotentReplay")
 
         val models = mutableListOf<VerifiedModelEntry>()
         (obj.optJSONArray("verified_models") ?: obj.optJSONArray("active_models") ?: obj.optJSONArray("activeModels"))?.let { arr ->
@@ -3698,7 +3856,11 @@ object SelfwareJsonParser {
                 verifiedDownloadBytesReceived = verifiedDlReceived,
                 ledgerDegraded = true,
                 ledgerDegradedReason = degradedReason ?: "missing mandatory privacy ledger security fields",
-                pairedMeshSession = pairedMeshSession
+                pairedMeshSession = pairedMeshSession,
+                decideAckVerified = decideAckVerified,
+                pollAckVerified = pollAckVerified,
+                pairedAckVerified = pairedAckVerified,
+                idempotentReplay = idempotentReplay
             )
         }
 
@@ -3728,7 +3890,11 @@ object SelfwareJsonParser {
             verifiedDownloadBytesReceived = verifiedDlReceived,
             ledgerDegraded = degradedFlag,
             ledgerDegradedReason = degradedReason,
-            pairedMeshSession = pairedMeshSession
+            pairedMeshSession = pairedMeshSession,
+            decideAckVerified = decideAckVerified,
+            pollAckVerified = pollAckVerified,
+            pairedAckVerified = pairedAckVerified,
+            idempotentReplay = idempotentReplay
         )
     }
 
@@ -3758,7 +3924,12 @@ object SelfwareJsonParser {
     }
 
     fun parseVoiceIntentResult(json: String): VoiceIntentResult {
+        require(json.isNotBlank()) { "sw_mobile_route_voice_intent returned blank JSON" }
         val root = JSONObject(json)
+        val explicitErr = root.firstNonBlankString("error")
+        if ((root.has("ok") && !root.optBoolean("ok", false)) || explicitErr != null) {
+            throw IllegalStateException("sw_mobile_route_voice_intent failed: ${explicitErr ?: "ok=false"}")
+        }
         val obj = root.optJSONObject("command") ?: root
         val args = obj.optJSONObject("arguments")
         return VoiceIntentResult(
@@ -3773,7 +3944,12 @@ object SelfwareJsonParser {
     }
 
     fun parseDeviceProbeReport(json: String): DeviceProbeReport {
+        require(json.isNotBlank()) { "sw_mobile_probe_device_json returned blank JSON" }
         val obj = JSONObject(json)
+        val explicitErr = obj.firstNonBlankString("error")
+        if ((obj.has("ok") && !obj.optBoolean("ok", false)) || explicitErr != null) {
+            throw IllegalStateException("sw_mobile_probe_device_json failed: ${explicitErr ?: "ok=false"}")
+        }
         val hardware = obj.optJSONObject("hardware")
         val profile = obj.optJSONObject("profile")
         val plan = obj.optJSONObject("plan")
@@ -4093,8 +4269,8 @@ object SelfwareJsonParser {
                 val f = findingsArr.optJSONObject(idx) ?: continue
                 add(
                     PreflightFinding(
-                        code = f.firstString("code") ?: "unknown",
-                        severity = f.firstString("severity") ?: "warn",
+                        code = f.firstNonBlankString("code") ?: "unknown",
+                        severity = f.firstNonBlankString("severity") ?: "unknown",
                         summary = f.firstString("summary") ?: "",
                         instructionIndex = f.firstNullableInt("instruction_index", "instructionIndex"),
                         programId = f.firstNonBlankString("program_id", "programId"),
@@ -4109,14 +4285,16 @@ object SelfwareJsonParser {
         val rawVerdict = obj.firstNonBlankString("verdict")?.lowercase(Locale.US)
         val rawRiskLevel = obj.firstNonBlankString("risk_level", "riskLevel")?.lowercase(Locale.US)
         val rawExplicitBlock = obj.firstNullableBool("requires_explicit_block", "requiresExplicitBlock")
+        val decodedInstructionCount = obj.firstInt("decoded_instruction_count", "decodedInstructionCount", defaultValue = 0)
         val reconciledVerdict = PreflightSecurityVerdict.reconcileConsistentVerdict(
             rawVerdict = rawVerdict,
             rawRiskLevel = rawRiskLevel,
             requiresExplicitBlock = rawExplicitBlock,
-            findings = findings
+            findings = findings,
+            decodedInstructionCount = decodedInstructionCount
         )
 
-        // Fail closed (`P1 #7` & `P1 #8d`): missing, unrecognized, or inconsistent verdict/risk_level/requires_explicit_block -> UNKNOWN_BLOCKED!
+        // Fail closed (`P1 #6`, `P1 #7` & `P1 #8d`): missing, unrecognized, or inconsistent verdict/risk_level/requires_explicit_block -> UNKNOWN_BLOCKED!
         if (reconciledVerdict == PreflightSecurityVerdict.UNKNOWN_BLOCKED ||
             rawRiskLevel.isNullOrEmpty() ||
             rawExplicitBlock == null
@@ -4131,7 +4309,7 @@ object SelfwareJsonParser {
                     "UNKNOWN / BLOCKED: preflight response contained missing or inconsistent security verdict fields."
                 },
                 hapticTrigger = haptic ?: HapticTriggerSpec(pattern = "warning_double", intensity = 0.9, durationMs = 120),
-                decodedInstructionCount = obj.firstInt("decoded_instruction_count", "decodedInstructionCount", defaultValue = 0),
+                decodedInstructionCount = decodedInstructionCount,
                 requestedSecurityVerdict = PreflightSecurityVerdict.UNKNOWN_BLOCKED
             )
         }
@@ -4150,7 +4328,7 @@ object SelfwareJsonParser {
             findings = findings,
             explanation = obj.firstString("explanation") ?: "",
             hapticTrigger = effectiveHaptic,
-            decodedInstructionCount = obj.firstInt("decoded_instruction_count", "decodedInstructionCount", defaultValue = 0),
+            decodedInstructionCount = decodedInstructionCount,
             requestedSecurityVerdict = reconciledVerdict
         )
     }
@@ -4606,6 +4784,7 @@ object SelfwareJsonParser {
 
         val toctouVerified = parseOptionalStrictBoolean(root, "Desktop decision ack", "toctou_verified", "toctouVerified")
             ?: throw IllegalStateException("Desktop decision ack missing explicit boolean toctou_verified")
+        val rawToctouMode = root.firstNonBlankString("toctou_mode", "toctouMode")?.lowercase(Locale.US)
         val workspaceToctouVerified = parseOptionalStrictBoolean(
             root,
             "Desktop decision ack",
@@ -4618,6 +4797,22 @@ object SelfwareJsonParser {
             "closure_toctou_verified",
             "closureToctouVerified"
         )
+        val resolvedToctouMode = rawToctouMode
+            ?: throw IllegalStateException("Desktop decision ack missing explicit toctou_mode ('workspace_files' | 'closure' | 'none')")
+        if (resolvedToctouMode !in setOf("workspace_files", "closure", "none")) {
+            throw IllegalStateException("Desktop decision ack contained unsupported toctou_mode '$resolvedToctouMode'")
+        }
+        if (workspaceToctouVerified == null || closureToctouVerified == null) {
+            throw IllegalStateException(
+                "Desktop decision ack missing explicit boolean workspace_toctou_verified / closure_toctou_verified"
+            )
+        }
+        val idempotentReplay = parseOptionalStrictBoolean(
+            root,
+            "Desktop decision ack",
+            "idempotent_replay",
+            "idempotentReplay"
+        ) ?: false
 
         val serverCommitTimestampMs = parseOptionalStrictPositiveTimestamp(
             root,
@@ -4706,7 +4901,9 @@ object SelfwareJsonParser {
             decidedByDeviceId = decidedByDeviceId,
             serverCommitTimestampMs = effectiveCommitTs,
             workspaceToctouVerified = workspaceToctouVerified,
-            closureToctouVerified = closureToctouVerified
+            closureToctouVerified = closureToctouVerified,
+            toctouMode = resolvedToctouMode,
+            idempotentReplay = idempotentReplay
         )
         return envelope.verifyForCommit(
             expectedApprovalId = expectedApprovalId,
@@ -5211,5 +5408,656 @@ object StrictPrivacySnapshotParser {
             return raw as? Boolean
         }
         return null
+    }
+}
+
+// MARK: - Pass-2 P0 #1: Unified NativeOperationController & Real Terminal Cancel Receipt
+
+enum class NativeOperationKind(val wireValue: String) {
+    VOICE_COMMAND("voice_command"),
+    BUILD_OR_EDIT_MICRO_APP("build_or_edit_micro_app"),
+    ASSISTANT_TURN("assistant_turn")
+}
+
+data class ReservedNativeOperation(
+    val opId: Long,
+    val opGeneration: Long,
+    val kind: NativeOperationKind,
+    val status: String = "reserved"
+) {
+    init {
+        require(opId >= 1L) { "Reserved native opId must be >= 1 (got $opId)" }
+        require(opGeneration >= 1L) { "Reserved native opGeneration must be >= 1 (got $opGeneration)" }
+    }
+}
+
+data class NativeCancelTerminalReceipt(
+    val opId: Long,
+    val postCancelOpGeneration: Long,
+    val vaultUnmodified: Boolean,
+    val cancelledCleanly: Boolean,
+    val detail: String
+)
+
+enum class NativeOperationPhase {
+    IDLE,
+    RUNNING,
+    CANCELLING
+}
+
+data class NativeOperationState(
+    val phase: NativeOperationPhase = NativeOperationPhase.IDLE,
+    val activeOpId: Long = 0L,
+    val coreOpGeneration: Long = 1L,
+    val kind: NativeOperationKind? = null,
+    val promptSummary: String = "",
+    val lastTerminalCancelReceipt: NativeCancelTerminalReceipt? = null,
+    val talkBackAnnouncement: String? = null
+) {
+    val isInFlight: Boolean
+        get() = phase == NativeOperationPhase.RUNNING || phase == NativeOperationPhase.CANCELLING
+
+    val isCancelling: Boolean
+        get() = phase == NativeOperationPhase.CANCELLING
+
+    val opHeaderLabel: String
+        get() = if (activeOpId >= 1L) "op #$activeOpId" else "op #—"
+
+    val cancellingHeadline: String
+        get() = if (activeOpId >= 1L) "Cancelling… (op #$activeOpId)" else "Cancelling…"
+}
+
+/**
+ * Unified native operation lifecycle controller across voice morph, typed prompt synthesis,
+ * micro-app build/edit, and assistant turns (`Pass-2 P0 #1`).
+ *
+ * Invariants:
+ * - Reserves and exposes `activeOpId >= 1` immediately when work begins (`op #$activeOpId`).
+ * - `requestCancel(...)` stops `voiceGuide.cancel()`, transitions immediately to
+ *   `Cancelling… (op #$activeOpId)` with a TalkBack announcement, invokes `client.cancelOperation(activeOpId)`
+ *   on `Dispatchers.IO`, and **keeps `Cancelling…` visible until the native worker exits and delivers
+ *   its terminal cancellation receipt** (`vaultUnmodified == true`, zero post-cancel state mutation).
+ */
+class NativeOperationController(
+    initialCoreOpGeneration: Long = 1L
+) {
+    private val mutex = ReentrantLock()
+    private val fallbackOpCounter = AtomicLong(1L)
+    private val cancelledOpIds = ConcurrentHashMap.newKeySet<Long>()
+
+    private val _stateFlow = MutableStateFlow(
+        NativeOperationState(coreOpGeneration = initialCoreOpGeneration.coerceAtLeast(1L))
+    )
+    val stateFlow: StateFlow<NativeOperationState> = _stateFlow.asStateFlow()
+
+    val currentState: NativeOperationState
+        get() = _stateFlow.value
+
+    fun syncAuthoritativeCoreOpGeneration(coreOpGeneration: Long) {
+        if (coreOpGeneration < 1L) return
+        mutex.withLock {
+            val cur = _stateFlow.value
+            if (coreOpGeneration != cur.coreOpGeneration) {
+                _stateFlow.value = cur.copy(coreOpGeneration = coreOpGeneration)
+            }
+        }
+    }
+
+    fun restoreSavedOpIdIfInFlight(savedOpId: Long, savedCoreOpGeneration: Long = 1L) {
+        if (savedOpId < 1L) return
+        mutex.withLock {
+            fallbackOpCounter.updateAndGet { cur -> maxOf(cur, savedOpId + 1L) }
+            val cur = _stateFlow.value
+            if (!cur.isInFlight) {
+                _stateFlow.value = cur.copy(
+                    activeOpId = savedOpId,
+                    coreOpGeneration = maxOf(cur.coreOpGeneration, savedCoreOpGeneration.coerceAtLeast(1L))
+                )
+            }
+        }
+    }
+
+    fun beginOperation(
+        kind: NativeOperationKind,
+        promptSummary: String = "",
+        reserveProvider: ((NativeOperationKind) -> ReservedNativeOperation)? = null
+    ): ReservedNativeOperation {
+        val reserved = runCatching { reserveProvider?.invoke(kind) }.getOrNull()
+            ?.takeIf { it.opId >= 1L }
+            ?: ReservedNativeOperation(
+                opId = fallbackOpCounter.getAndIncrement(),
+                opGeneration = _stateFlow.value.coreOpGeneration.coerceAtLeast(1L),
+                kind = kind
+            )
+        fallbackOpCounter.updateAndGet { cur -> maxOf(cur, reserved.opId + 1L) }
+        mutex.withLock {
+            _stateFlow.value = NativeOperationState(
+                phase = NativeOperationPhase.RUNNING,
+                activeOpId = reserved.opId,
+                coreOpGeneration = reserved.opGeneration.coerceAtLeast(_stateFlow.value.coreOpGeneration),
+                kind = kind,
+                promptSummary = promptSummary.trim(),
+                lastTerminalCancelReceipt = _stateFlow.value.lastTerminalCancelReceipt,
+                talkBackAnnouncement = "Started ${kind.wireValue.replace('_', ' ')} (op #${reserved.opId})"
+            )
+        }
+        return reserved
+    }
+
+    /**
+     * Upgrades a locally-assigned frame-0 operation ID to the authoritative native reservation returned
+     * on `Dispatchers.IO` (`Pass-2 P0 #1`). If the user already tapped Cancel during the sub-millisecond
+     * handoff, preserves `CANCELLING` and marks the native `opId` cancelled immediately so no race exists.
+     */
+    fun upgradeToNativeReservation(
+        localOpId: Long,
+        nativeReserved: ReservedNativeOperation
+    ): Pair<Long, Boolean> = mutex.withLock {
+        val resolvedOpId = nativeReserved.opId.takeIf { it >= 1L } ?: localOpId
+        fallbackOpCounter.updateAndGet { cur -> maxOf(cur, resolvedOpId + 1L) }
+        val wasAlreadyCancelled = cancelledOpIds.contains(localOpId) ||
+            (_stateFlow.value.activeOpId == localOpId && _stateFlow.value.phase == NativeOperationPhase.CANCELLING)
+        if (wasAlreadyCancelled && resolvedOpId >= 1L) {
+            cancelledOpIds.add(resolvedOpId)
+        }
+        val cur = _stateFlow.value
+        val nextGen = maxOf(cur.coreOpGeneration, nativeReserved.opGeneration.coerceAtLeast(1L))
+        if (cur.activeOpId == localOpId) {
+            _stateFlow.value = cur.copy(
+                activeOpId = resolvedOpId,
+                coreOpGeneration = nextGen,
+                phase = if (wasAlreadyCancelled) NativeOperationPhase.CANCELLING else cur.phase,
+                talkBackAnnouncement = if (wasAlreadyCancelled) {
+                    "Cancelling… (op #$resolvedOpId)"
+                } else {
+                    "Started ${nativeReserved.kind.wireValue.replace('_', ' ')} (op #$resolvedOpId)"
+                }
+            )
+        } else {
+            _stateFlow.value = cur.copy(coreOpGeneration = nextGen)
+        }
+        resolvedOpId to wasAlreadyCancelled
+    }
+
+    fun isCancellationRequested(opId: Long): Boolean =
+        opId >= 1L && cancelledOpIds.contains(opId)
+
+    /**
+     * Transitions immediately to `Cancelling… (op #$activeOpId)` and dispatches `cancelOperation(opId)`
+     * onto [ioDispatcher]. Does NOT clear `Cancelling…` until [completeCancelledFromWorker] is called
+     * when the native worker terminates.
+     */
+    fun requestCancel(
+        scope: CoroutineScope,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        stopVoiceImmediately: () -> Unit = {},
+        onTalkBackAnnounce: (String) -> Unit = {},
+        cancelNativeOnIo: suspend (Long) -> Int
+    ): Long {
+        runCatching { stopVoiceImmediately() }
+        val opToCancel: Long
+        val announcement: String
+        mutex.withLock {
+            val cur = _stateFlow.value
+            opToCancel = cur.activeOpId
+            if (opToCancel >= 1L) {
+                cancelledOpIds.add(opToCancel)
+            }
+            announcement = if (opToCancel >= 1L) {
+                "Cancelling… (op #$opToCancel)"
+            } else {
+                "Cancelling…"
+            }
+            if (cur.isInFlight || opToCancel >= 1L) {
+                _stateFlow.value = cur.copy(
+                    phase = NativeOperationPhase.CANCELLING,
+                    talkBackAnnouncement = announcement
+                )
+            }
+        }
+        runCatching { onTalkBackAnnounce(announcement) }
+        scope.launch(ioDispatcher) {
+            runCatching { cancelNativeOnIo(opToCancel.coerceAtLeast(0L)) }
+        }
+        return opToCancel
+    }
+
+    /**
+     * Called by the worker ONLY when an operation finishes without cancellation.
+     * Returns `false` if cancellation was requested for [opId], guaranteeing zero post-cancel state mutation!
+     */
+    fun completeNormally(
+        opId: Long,
+        updatedCoreOpGeneration: Long,
+        announcement: String? = "Proposal ready"
+    ): Boolean {
+        if (isCancellationRequested(opId)) {
+            return false
+        }
+        mutex.withLock {
+            if (cancelledOpIds.contains(opId)) {
+                return false
+            }
+            val cur = _stateFlow.value
+            val nextCoreGen = maxOf(cur.coreOpGeneration, updatedCoreOpGeneration.coerceAtLeast(1L))
+            if (cur.activeOpId == opId || opId <= 0L) {
+                _stateFlow.value = cur.copy(
+                    phase = NativeOperationPhase.IDLE,
+                    activeOpId = 0L,
+                    coreOpGeneration = nextCoreGen,
+                    kind = null,
+                    promptSummary = "",
+                    talkBackAnnouncement = announcement
+                )
+            } else {
+                _stateFlow.value = cur.copy(coreOpGeneration = nextCoreGen)
+            }
+            return true
+        }
+    }
+
+    /**
+     * Terminal worker exit callback after native cancellation completes and confirms vault state integrity.
+     * Clears `Cancelling… (op #$opId)` ONLY at this terminal point.
+     */
+    fun completeCancelledFromWorker(
+        opId: Long,
+        postCancelOpGeneration: Long,
+        vaultUnmodified: Boolean,
+        detail: String = "Cancelled cleanly — vault unmodified"
+    ): NativeCancelTerminalReceipt {
+        if (opId >= 1L) {
+            cancelledOpIds.add(opId)
+        }
+        return mutex.withLock {
+            val cur = _stateFlow.value
+            val effectiveOpId = if (opId >= 1L) opId else cur.activeOpId
+            val nextGen = maxOf(cur.coreOpGeneration + (if (postCancelOpGeneration <= cur.coreOpGeneration) 0L else 0L), postCancelOpGeneration.coerceAtLeast(1L))
+            val receipt = NativeCancelTerminalReceipt(
+                opId = effectiveOpId,
+                postCancelOpGeneration = nextGen,
+                vaultUnmodified = vaultUnmodified,
+                cancelledCleanly = vaultUnmodified,
+                detail = detail
+            )
+            val nextPhase = if (cur.activeOpId == effectiveOpId || cur.activeOpId == 0L) {
+                NativeOperationPhase.IDLE
+            } else {
+                cur.phase
+            }
+            _stateFlow.value = cur.copy(
+                phase = nextPhase,
+                activeOpId = if (nextPhase == NativeOperationPhase.IDLE) 0L else cur.activeOpId,
+                coreOpGeneration = nextGen,
+                kind = if (nextPhase == NativeOperationPhase.IDLE) null else cur.kind,
+                promptSummary = if (nextPhase == NativeOperationPhase.IDLE) "" else cur.promptSummary,
+                lastTerminalCancelReceipt = receipt,
+                talkBackAnnouncement = if (effectiveOpId >= 1L) {
+                    "Cancelled op #$effectiveOpId. Vault unmodified."
+                } else {
+                    "Cancelled. Vault unmodified."
+                }
+            )
+            receipt
+        }
+    }
+}
+
+// MARK: - Pass-2 P0 #4 + Addendum Concurrent #7: Lock-Window TrafficStats Delta & Atomic Privacy Evaluation
+
+fun interface UidTrafficMeasurer {
+    fun readUidTxBytes(): Long
+}
+
+enum class AirGapHeaderStatusKind {
+    /** Strictly `airGapHardLock && liveUidTx == 0L && windowDeltaTx == 0L && ledgerMeasured && lanBytesSent == 0L && cloudBytesSent == 0L && activeTransfers == 0`. */
+    VERIFIED_ZERO,
+    /** OS `TrafficStats` unsupported/negative (`< 0L`), baseline unmeasured/regressed, or Rust `PrivacyLedger` unmeasured/degraded. */
+    UNMEASURED,
+    /** Positive TX delta inside the active lock window, positive cloud bytes, or in-flight transfers still draining. */
+    VIOLATION_OR_DRAINING,
+    /** Lock window itself has `windowDeltaTx == 0L`, `cloudBytesSent == 0L`, `activeTransfers == 0`, but lifetime `liveUidTx > 0L` or `lanBytesSent > 0L` from an earlier unlocked session (never green `AIR-GAP 0 B OK` per Concurrent #7!). */
+    LOCKED_WITH_PRIOR_PROCESS_TX,
+    /** Air-Gap Hard Lock is OFF (scoped Private LAN and/or explicit public download consent active). */
+    UNLOCKED
+}
+
+data class AirGapLockWindowEvaluation(
+    val statusKind: AirGapHeaderStatusKind,
+    val headerBadgeText: String,
+    val isGreenZeroEgressVerified: Boolean,
+    val airGapHardLock: Boolean,
+    val uidTxAtLockWindowStart: Long,
+    val liveUidTx: Long,
+    val windowDeltaTx: Long?,
+    val ledgerMeasured: Boolean,
+    val ledgerLanBytesSent: Long,
+    val ledgerCloudBytesSent: Long,
+    val activeTransfers: Int
+)
+
+/**
+ * Per-lock-window OS `TrafficStats.getUidTxBytes(Process.myUid())` delta tracker (`Pass-2 P0 #4` & Addendum Concurrent `#7`).
+ *
+ * Captures [uidTxAtLockWindowStart] on startup when `airGapHardLock == true` and whenever entering
+ * a new lock window, using an injectable [UidTrafficMeasurer].
+ */
+class AirGapLockWindowTrafficTracker(
+    initialHardLock: Boolean = true,
+    private val measurer: UidTrafficMeasurer
+) {
+    private val mutex = ReentrantLock()
+    private var inLockWindow: Boolean = false
+    private var baselineUidTx: Long = -1L
+
+    init {
+        if (initialHardLock) {
+            enterLockWindow()
+        }
+    }
+
+    val uidTxAtLockWindowStart: Long
+        get() = mutex.withLock { baselineUidTx }
+
+    val isInLockWindow: Boolean
+        get() = mutex.withLock { inLockWindow }
+
+    fun enterLockWindow(): Long = mutex.withLock {
+        val sample = runCatching { measurer.readUidTxBytes() }.getOrDefault(-1L)
+        inLockWindow = true
+        baselineUidTx = sample
+        sample
+    }
+
+    fun exitLockWindow() = mutex.withLock {
+        inLockWindow = false
+        baselineUidTx = -1L
+    }
+
+    fun syncLockMode(airGapHardLock: Boolean) = mutex.withLock {
+        if (airGapHardLock && !inLockWindow) {
+            baselineUidTx = runCatching { measurer.readUidTxBytes() }.getOrDefault(-1L)
+            inLockWindow = true
+        } else if (!airGapHardLock && inLockWindow) {
+            inLockWindow = false
+            baselineUidTx = -1L
+        }
+    }
+
+    fun evaluate(
+        airGapHardLock: Boolean,
+        liveUidTxOverride: Long? = null,
+        ledgerMeasured: Boolean,
+        ledgerLanBytesSent: Long,
+        ledgerCloudBytesSent: Long,
+        activeTransfers: Int,
+        privateLanConsent: Boolean = false,
+        publicDownloadConsent: Boolean = false
+    ): AirGapLockWindowEvaluation {
+        val baseline: Long
+        val liveTx = liveUidTxOverride ?: runCatching { measurer.readUidTxBytes() }.getOrDefault(-1L)
+        mutex.withLock {
+            if (airGapHardLock && !inLockWindow) {
+                inLockWindow = true
+                baselineUidTx = liveTx
+            } else if (!airGapHardLock && inLockWindow) {
+                inLockWindow = false
+                baselineUidTx = -1L
+            }
+            baseline = baselineUidTx
+        }
+
+        val safeActive = activeTransfers.coerceAtLeast(0)
+        if (!airGapHardLock) {
+            val scopeLabel = when {
+                privateLanConsent && publicDownloadConsent -> "LAN + MODEL DL CONSENT"
+                publicDownloadConsent -> "MODEL DL WINDOW OPEN"
+                privateLanConsent -> "PRIVATE LAN ONLY · WAN DL LOCKED"
+                else -> "AIR-GAP UNLOCKED"
+            }
+            return AirGapLockWindowEvaluation(
+                statusKind = AirGapHeaderStatusKind.UNLOCKED,
+                headerBadgeText = "$scopeLabel · active_transfers=$safeActive",
+                isGreenZeroEgressVerified = false,
+                airGapHardLock = false,
+                uidTxAtLockWindowStart = baseline,
+                liveUidTx = liveTx,
+                windowDeltaTx = null,
+                ledgerMeasured = ledgerMeasured,
+                ledgerLanBytesSent = ledgerLanBytesSent,
+                ledgerCloudBytesSent = ledgerCloudBytesSent,
+                activeTransfers = safeActive
+            )
+        }
+
+        // Unmeasured check (`P0 #4` + Concurrent #7): negative baseline/liveUidTx, counter rollback, or unmeasured ledger.
+        if (baseline < 0L || liveTx < 0L || liveTx < baseline || !ledgerMeasured) {
+            return AirGapLockWindowEvaluation(
+                statusKind = AirGapHeaderStatusKind.UNMEASURED,
+                headerBadgeText = "AIR-GAP LOCKED · OS TX UNMEASURED · active_transfers=$safeActive",
+                isGreenZeroEgressVerified = false,
+                airGapHardLock = true,
+                uidTxAtLockWindowStart = baseline,
+                liveUidTx = liveTx,
+                windowDeltaTx = null,
+                ledgerMeasured = ledgerMeasured,
+                ledgerLanBytesSent = ledgerLanBytesSent,
+                ledgerCloudBytesSent = ledgerCloudBytesSent,
+                activeTransfers = safeActive
+            )
+        }
+
+        val windowDelta = liveTx - baseline
+        if (windowDelta > 0L || ledgerCloudBytesSent > 0L || safeActive > 0) {
+            return AirGapLockWindowEvaluation(
+                statusKind = AirGapHeaderStatusKind.VIOLATION_OR_DRAINING,
+                headerBadgeText = "AIR-GAP VIOLATION / DRAINING · window_tx=${windowDelta} B · active_transfers=$safeActive",
+                isGreenZeroEgressVerified = false,
+                airGapHardLock = true,
+                uidTxAtLockWindowStart = baseline,
+                liveUidTx = liveTx,
+                windowDeltaTx = windowDelta,
+                ledgerMeasured = true,
+                ledgerLanBytesSent = ledgerLanBytesSent,
+                ledgerCloudBytesSent = ledgerCloudBytesSent,
+                activeTransfers = safeActive
+            )
+        }
+
+        // Concurrent #7 + P0 #4: green `AIR-GAP 0 B OK` requires `liveUidTx == 0L && windowDeltaTx == 0L &&
+        // ledgerMeasured && ledger.lanBytesSent == 0L && ledger.cloudBytesSent == 0L && activeTransfers == 0`!
+        if (liveTx == 0L &&
+            windowDelta == 0L &&
+            ledgerLanBytesSent == 0L &&
+            ledgerCloudBytesSent == 0L &&
+            safeActive == 0
+        ) {
+            return AirGapLockWindowEvaluation(
+                statusKind = AirGapHeaderStatusKind.VERIFIED_ZERO,
+                headerBadgeText = "AIR-GAP 0 B OK · window_tx=0 B · active_transfers=0",
+                isGreenZeroEgressVerified = true,
+                airGapHardLock = true,
+                uidTxAtLockWindowStart = baseline,
+                liveUidTx = 0L,
+                windowDeltaTx = 0L,
+                ledgerMeasured = true,
+                ledgerLanBytesSent = 0L,
+                ledgerCloudBytesSent = 0L,
+                activeTransfers = 0
+            )
+        }
+
+        // `windowDelta == 0L` during this lock window, `cloudBytesSent == 0L`, `activeTransfers == 0`,
+        // but lifetime `liveUidTx > 0L` or `ledgerLanBytesSent > 0L` from an earlier unlocked window.
+        return AirGapLockWindowEvaluation(
+            statusKind = AirGapHeaderStatusKind.LOCKED_WITH_PRIOR_PROCESS_TX,
+            headerBadgeText = "AIR-GAP LOCKED · window_tx=0 B · prior_uid_tx=${liveTx} B · active_transfers=0",
+            isGreenZeroEgressVerified = false,
+            airGapHardLock = true,
+            uidTxAtLockWindowStart = baseline,
+            liveUidTx = liveTx,
+            windowDeltaTx = 0L,
+            ledgerMeasured = true,
+            ledgerLanBytesSent = ledgerLanBytesSent,
+            ledgerCloudBytesSent = 0L,
+            activeTransfers = 0
+        )
+    }
+}
+
+// MARK: - Pass-2 P1: Silent Typed Input Policy, Legible Coach Strip (`<= 4`) & Panic-Wipe Biometric Proof
+
+enum class InputOrigin {
+    TYPED_OR_TOUCH,
+    VOICE_PTT
+}
+
+object SpokenReplyPolicy {
+    /**
+     * Typed/touch input stays **silent by default** (`Pass-2 P1`): TTS speaks ONLY when
+     * `!ttsMuted && (origin == VOICE_PTT || explicitSpokenRepliesForTypedInput)`.
+     */
+    fun shouldSpeakReply(
+        origin: InputOrigin,
+        explicitSpokenRepliesForTypedInput: Boolean,
+        ttsMuted: Boolean
+    ): Boolean {
+        if (ttsMuted) return false
+        return when (origin) {
+            InputOrigin.VOICE_PTT -> true
+            InputOrigin.TYPED_OR_TOUCH -> explicitSpokenRepliesForTypedInput
+        }
+    }
+}
+
+data class CoachNextActionPill(
+    val id: String,
+    val label: String,
+    val prompt: String,
+    val costLabel: String = "0 tok · <2 ms",
+    val privacyImpactLabel: String = "0 B Cloud",
+    val supportsOneTapUndo: Boolean = true
+)
+
+data class CoachAuthorizationProposal(
+    val proposalId: String,
+    val title: String,
+    val summary: String,
+    val costLabel: String = "Local Vault Write",
+    val privacyImpactLabel: String = "0 B Cloud",
+    val status: String = "authorization_pending"
+)
+
+data class LegibleCoachStripState(
+    val pills: List<CoachNextActionPill> = emptyList(),
+    val pendingProposals: List<CoachAuthorizationProposal> = emptyList(),
+    val dismissedActionIds: Set<String> = emptySet(),
+    val stripDismissed: Boolean = false
+) {
+    val visiblePills: List<CoachNextActionPill>
+        get() = pills
+            .filter { it.id !in dismissedActionIds }
+            .take(MAX_VISIBLE_PILLS)
+
+    companion object {
+        const val MAX_VISIBLE_PILLS: Int = 4
+
+        fun fromCoachStateJson(
+            json: JSONObject,
+            dismissedIds: Set<String> = emptySet(),
+            stripDismissed: Boolean = false
+        ): LegibleCoachStripState {
+            val coachObj = json.optJSONObject("coach_state") ?: json.optJSONObject("coach")
+            val actionsArr = json.optJSONArray("next_actions")
+                ?: coachObj?.optJSONArray("next_actions")
+                ?: JSONArray()
+            val pills = buildList {
+                for (i in 0 until actionsArr.length()) {
+                    val item = actionsArr.optJSONObject(i) ?: continue
+                    val id = item.optString("action_id", item.optString("id", "coach_pill_$i")).trim()
+                    val label = item.optString("label", item.optString("title", "")).trim()
+                    if (id.isEmpty() || label.isEmpty()) continue
+                    val rawPrompt = item.optString("prompt", item.optString("prompt_or_action", label)).trim()
+                    val rawCost = item.optString(
+                        "cost",
+                        item.optString("cost_label", item.optString("cost_estimate", "0 tok · Local"))
+                    ).trim()
+                    add(
+                        CoachNextActionPill(
+                            id = id,
+                            label = label,
+                            prompt = rawPrompt.ifEmpty { label },
+                            costLabel = rawCost.ifEmpty { "0 tok · Local" },
+                            privacyImpactLabel = item.optString(
+                                "privacy_impact",
+                                item.optString("privacyImpact", "0 B Cloud")
+                            ).trim().ifEmpty { "0 B Cloud" },
+                            supportsOneTapUndo = item.optBoolean("reversible_undo", item.optBoolean("supports_undo", true))
+                        )
+                    )
+                }
+            }
+            val proposalsArr = json.optJSONArray("pending_proposals")
+                ?: json.optJSONArray("proposals")
+                ?: coachObj?.optJSONArray("pending_proposals")
+                ?: JSONArray().apply {
+                    coachObj?.optJSONObject("current_proposal")?.let { put(it) }
+                }
+            val proposals = buildList {
+                for (i in 0 until proposalsArr.length()) {
+                    val p = proposalsArr.optJSONObject(i) ?: continue
+                    val status = p.optString("status", "authorization_pending").trim()
+                    if (
+                        !status.equals("authorization_pending", ignoreCase = true) &&
+                        !status.equals("pending", ignoreCase = true)
+                    ) continue
+                    val pid = p.optString("proposal_id", p.optString("id", "")).trim()
+                    if (pid.isEmpty()) continue
+                    add(
+                        CoachAuthorizationProposal(
+                            proposalId = pid,
+                            title = p.optString("title", "Confirm Local Action").trim(),
+                            summary = p.optString("summary", p.optString("description", "")).trim(),
+                            costLabel = p.optString("cost", "Local Vault Write").trim(),
+                            privacyImpactLabel = p.optString("privacy_impact", "0 B Cloud").trim(),
+                            status = status
+                        )
+                    )
+                }
+            }
+            return LegibleCoachStripState(
+                pills = pills,
+                pendingProposals = proposals,
+                dismissedActionIds = dismissedIds,
+                stripDismissed = stripDismissed
+            )
+        }
+    }
+}
+
+/**
+ * Hardware-biometric confirmation token required before executing cryptographic panic-wipe of the
+ * StrongBox/TEE vault wrapping key or PQ device identities (`AN-4`).
+ */
+data class VerifiedPanicWipeBiometricAuth(
+    val challengeSha256Hex: String,
+    val signatureHex: String,
+    val keyPosture: String
+) {
+    val isHardwareVerified: Boolean
+        get() = challengeSha256Hex.length == 64 &&
+            signatureHex.length >= 64 &&
+            keyPosture.lowercase(Locale.US) in ALLOWED_HARDWARE_KEY_POSTURES
+
+    fun requireValidOrThrow() {
+        if (!isHardwareVerified) {
+            throw SecurityException(
+                "Hardware biometric authentication via BiometricGateManager is required before executing panic-wipe (posture='$keyPosture')."
+            )
+        }
+    }
+
+    companion object {
+        private val ALLOWED_HARDWARE_KEY_POSTURES = setOf("strongbox", "trusted_environment")
     }
 }

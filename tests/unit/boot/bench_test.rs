@@ -307,6 +307,7 @@ fn axis3_status_and_cli_gate_require_full_required_tool_routing_and_scout_pass()
             cpu_q4_kv_savings_ratio: None,
             recommendations: Vec::new(),
             total_elapsed_ms: 5,
+            zero_egress_verified: true,
             all_run_axes_passed: axis3_status == AxisStatus::Pass,
         };
         assert!(

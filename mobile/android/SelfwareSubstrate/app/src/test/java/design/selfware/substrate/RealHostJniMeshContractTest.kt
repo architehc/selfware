@@ -80,7 +80,7 @@ class RealHostJniMeshContractTest {
                 val desktopFpHex = MeshWireValidator.sha256Hex(desktopRawPk)
                 val pairTsMs = System.currentTimeMillis()
                 val pairingUri =
-                    "selfware://mesh/pair?v=1&ep=http%3A%2F%2F192.168.1.50%3A8788&pk=$desktopPkHex&sec=${"33".repeat(32)}&fp=${desktopFpHex.take(32)}"
+                    "selfware://mesh/pair?v=1&ep=https%3A%2F%2F192.168.1.50%3A8788&pk=$desktopPkHex&sec=${"33".repeat(32)}&fp=${desktopFpHex.take(32)}"
 
                 // 1. Real `SelfwareSubstrateClient.pairLanNode` -> JNI `nativePairLanNode` -> Rust `sw_mobile_pair_lan_node`!
                 val pairBundle = live.pairLanNode(
@@ -127,7 +127,7 @@ class RealHostJniMeshContractTest {
                 val updatedLedger = live.recordNetworkOutcome(
                     NetworkSocketOutcome(
                         purpose = "mesh_pair_ack_verified",
-                        url = "http://192.168.1.50:8788/api/mesh/pair",
+                        url = "https://192.168.1.50:8788/api/mesh/pair",
                         resolvedIp = "192.168.1.50",
                         method = "POST",
                         statusCode = 200,
@@ -140,18 +140,20 @@ class RealHostJniMeshContractTest {
                         desktopFingerprintHex = desktopFpHex,
                         desktopSignatureHex = desktopAckSigHex,
                         estimatedHeaderTxBytes = 180L,
+                        measuredBodyTxBytes = 460L,
                         txAccountingBasis = "estimated_headers_measured_body"
                     )
                 )
                 assertNotNull(updatedLedger)
                 assertFalse(updatedLedger!!.isFailClosedBlocked)
+                assertEquals(true, updatedLedger.pairedAckVerified)
                 assertEquals(640L, updatedLedger.lanBytesSent)
                 assertEquals(320L, updatedLedger.lanBytesReceived)
 
                 // 3. Real `signMeshPollHeaders` after desktop ack persistence!
                 val pollTsMs = pairBundle.timestampMs + 1_000L
                 val pollHeaders = live.signMeshPollHeaders(
-                    endpoint = "http://192.168.1.50:8788",
+                    endpoint = "https://192.168.1.50:8788",
                     deviceId = deviceId,
                     timestampMs = pollTsMs
                 )
@@ -182,16 +184,13 @@ class RealHostJniMeshContractTest {
                     decision = "once",
                     biometricModality = "fingerprint_strongbox",
                     deviceId = deviceId,
-                    endpoint = "http://192.168.1.50:8788",
+                    endpoint = "https://192.168.1.50:8788",
                     timestampMs = decideTs,
                     biometricChallengeNonce = cardNonce,
                     keyProvenance = StrongBoxKeystoreManager.KeyProvenance.HARDWARE_STRONGBOX,
                     p256PublicKeyX963Hex = enrolled.publicKeySec1UncompressedHex,
                     p256PublicKeyDerHex = enrolled.publicKeySpkiDerHex,
-                    p256SignatureDerHex = p256SigDerHex,
-                    attestationChainDerBase64 = enrolled.attestationChainDerBase64,
-                    ed25519BiometricPubkeyHex = null,
-                    ed25519AssertionSigHex = null
+                    p256SignatureDerHex = p256SigDerHex
                 )
                 val decideBody = JSONObject(decisionBundle.requestBodyJson)
                 assertEquals("once", decideBody.getString("decision"))

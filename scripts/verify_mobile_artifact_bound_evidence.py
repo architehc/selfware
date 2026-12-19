@@ -43,6 +43,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import hmac
 import json
 import os
 import pathlib
@@ -50,18 +51,27 @@ import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 SCHEMA_VERSION = "selfware.mobile_artifact_bound_evidence.v1"
 
 EXPECTED_C99_SYMBOL_COUNT = 146
 EXPECTED_JNI_SYMBOL_COUNT = 146
 EXPECTED_WIDGET_KIND_COUNT = 28
+EXPECTED_SWL_ACTION_COUNT = 10
 EXPECTED_RELEASE_VERSION = "0.9.22"
 EXPECTED_ANDROID_VERSION_CODE = 922
 EXPECTED_ANDROID_MIN_SDK = 29
 EXPECTED_ANDROID_TARGET_SDK = 35
 MIN_IOS_MAJOR_VERSION = 17
+
+REQUIRED_NEW_WIDGET_NAMES: Tuple[str, ...] = (
+    "Grid",
+    "SuggestionChips",
+    "KanbanBoard",
+    "FlashcardDeck",
+)
+REQUIRED_SWL_PERIPHERAL_ACTION = "InvokePeripheral"
 
 EXPECTED_TOKEN_CALLBACK_V2_TYPEDEF = (
     "typedef int32_t (*SwMobileTokenCallbackV2)(const char *token_utf8, void *user_data);"
@@ -82,13 +92,114 @@ STORE_SUBMISSION_VERSION_DOCS: Tuple[Tuple[str, bool, bool], ...] = (
     ("mobile/store-submission/android/play_store_metadata.md", True, False),
     ("mobile/store-submission/android/play_store_manifest_checklist.md", True, True),
     ("mobile/store-submission/ios/app_store_connect_metadata.md", False, True),
+    ("mobile/store-submission/SUBSTRATE_EXAMPLE_APPS.md", False, False),
+    ("mobile/store-submission/compose_store_assets.py", False, False),
 )
+
+_STORE_DOC_WIDGET_COUNT_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(\d+)\s+(?:Pre-Compiled\s+)?Native\s+(?:SwiftUI\s+|Material\s+3\s+(?:Jetpack\s+)?Compose\s+|120\s*Hz\s+|`?UiNodeKind`?\s+)?Widgets\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bAll\s+(\d+)\s+Widgets\b", re.IGNORECASE),
+    re.compile(r"\bRESPONSIVE\s+GRID\s+·\s+(\d+)\s+WIDGETS\b", re.IGNORECASE),
+    re.compile(r'\("WIDGETS",\s*"(\d+)"', re.IGNORECASE),
+    re.compile(r"\b(\d+)\s+NATIVE\s+(?:120\s*HZ\s+)?WIDGETS\b", re.IGNORECASE),
+    re.compile(r"\b(\d+)-widget\b", re.IGNORECASE),
+)
+_STORE_DOC_SWL_ACTION_COUNT_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(\d+)\s+(?:Closed\s+)?(?:strictly\s+)?local\s+(?:SWL\s+|workflow\s+)?(?:actions|data\s+operations|operations)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bAll\s+(\d+)\s+Actions\b", re.IGNORECASE),
+    re.compile(r"\b(\d+)\s+SWL\s+actions\b", re.IGNORECASE),
+)
+_STALE_LAN_MTLS_RE = re.compile(r"\bLAN\s+mTLS\b", re.IGNORECASE)
 
 CANONICAL_FOUR_ARTIFACTS: Tuple[str, ...] = (
     "apk",
     "android_test_apk",
     "ipa",
     "xcframework",
+)
+
+CANONICAL_ANDROID_JVM_SUITES: Tuple[str, ...] = (
+    "android_jvm_unit_tests",
+    "android_unit",
+    "android.s1",
+)
+CANONICAL_ANDROID_CONNECTED_SUITES: Tuple[str, ...] = (
+    "android_connected_emulator_tests",
+    "android_connected_emulator_junit",
+    "android_connected_junit",
+    "android_emulator",
+    "android_junit",
+    "android_suite",
+    "android.s3",
+    "android_device_tests",
+    "browserstack_android_espresso",
+)
+CANONICAL_ANDROID_AUX_SUITES: Tuple[str, ...] = (
+    "android.s2",
+)
+CANONICAL_ANDROID_SUITES: FrozenSet[str] = frozenset(
+    CANONICAL_ANDROID_JVM_SUITES + CANONICAL_ANDROID_CONNECTED_SUITES + CANONICAL_ANDROID_AUX_SUITES
+)
+CANONICAL_ANDROID_REQUIRED_FOR_APK: FrozenSet[str] = frozenset(
+    CANONICAL_ANDROID_JVM_SUITES + CANONICAL_ANDROID_CONNECTED_SUITES
+)
+CANONICAL_ANDROID_REQUIRED_FOR_RELEASE_TEST_APK: FrozenSet[str] = frozenset(
+    CANONICAL_ANDROID_CONNECTED_SUITES
+)
+
+CANONICAL_IOS_SWIFTPM_SUITES: Tuple[str, ...] = (
+    "ios_swiftpm_tests",
+    "ios.s1",
+)
+CANONICAL_IOS_SIM_OR_DEVICE_SUITES: Tuple[str, ...] = (
+    "ios_simulator_tests",
+    "ios_swiftpm_and_simulator_tests",
+    "ios_simulator_xctest",
+    "ios_simulator",
+    "ios_tests",
+    "ios_xctest",
+    "ios_suite",
+    "ios.s2",
+    "ios.s3",
+    "ios_device_tests",
+    "browserstack_ios_xcuitest",
+)
+CANONICAL_IOS_SUITES: FrozenSet[str] = frozenset(
+    CANONICAL_IOS_SWIFTPM_SUITES + CANONICAL_IOS_SIM_OR_DEVICE_SUITES
+)
+CANONICAL_IOS_REQUIRED_FOR_XCFRAMEWORK: FrozenSet[str] = CANONICAL_IOS_SUITES
+CANONICAL_IOS_REQUIRED_FOR_IPA: FrozenSet[str] = frozenset(CANONICAL_IOS_SIM_OR_DEVICE_SUITES)
+
+CANONICAL_RUST_AND_REPO_SUITES: Tuple[str, ...] = (
+    "repo_abi_and_version_contracts",
+    "rust_mobile_core",
+    "rust.core",
+    "macos.preview",
+    "sim_report",
+)
+CANONICAL_ALL_SUITES: FrozenSet[str] = (
+    CANONICAL_ANDROID_SUITES | CANONICAL_IOS_SUITES | frozenset(CANONICAL_RUST_AND_REPO_SUITES)
+)
+
+REQUIRED_CANONICAL_SUITES_BY_ARTIFACT_ROLE: Dict[str, FrozenSet[str]] = {
+    "apk": CANONICAL_ANDROID_REQUIRED_FOR_APK,
+    "android_test_apk": CANONICAL_ANDROID_REQUIRED_FOR_APK,
+    "xcframework": CANONICAL_IOS_REQUIRED_FOR_XCFRAMEWORK,
+    "ipa": CANONICAL_IOS_REQUIRED_FOR_IPA,
+    "ios_sim_app": CANONICAL_IOS_REQUIRED_FOR_IPA,
+    "rust_core": frozenset(("rust_mobile_core", "rust.core")),
+}
+
+RECEIPT_INTEGRITY_ALGORITHM = "hmac-sha256-v1"
+_DEFAULT_RECEIPT_HMAC_DOMAIN_KEY = b"SELFWARE_MS8_ARTIFACT_BOUND_RECEIPT_INTEGRITY_SEAL_V1"
+_RECEIPT_SEAL_EXCLUDED_KEYS: FrozenSet[str] = frozenset(
+    ("receipt_integrity_algorithm", "receipt_integrity_hmac_sha256")
 )
 
 DECISION_CERTIFIED_RELEASE = "certified_artifact_bound_release"
@@ -144,10 +255,17 @@ _ARTIFACT_KEY_ALIASES: Dict[str, str] = {
     "selfwarecore.xcframework": "xcframework",
     "ios_xcframework": "xcframework",
     "staged_xcframework": "xcframework",
+    "ios_sim_app": "ios_sim_app",
+    "sim_app": "ios_sim_app",
+    ".app": "ios_sim_app",
+    "rust_core": "rust_core",
+    "selfware_mobile": "rust_core",
 }
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _ZERO_SHA256 = "0" * 64
+_GIT_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_ZERO_GIT_COMMIT_SHA = "0" * 40
 _PLACEHOLDER_PREFIXES: Tuple[str, ...] = (
     "placeholder",
     "todo",
@@ -191,6 +309,7 @@ _README_STALE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("stale_v0_9_20_claim", re.compile(r"\bv?0\.9\.20\b", re.IGNORECASE)),
     ("stale_min_sdk_31_claim", re.compile(r"\bminSdk\s*=\s*31\b")),
     ("stale_android_12_min_target", re.compile(r"Android\s+12\+\s*/\s*API\s+31\+", re.IGNORECASE)),
+    ("stale_lan_mtls_claim", re.compile(r"\bLAN\s+mTLS\b", re.IGNORECASE)),
 )
 _README_WIDGET_COUNT_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(\d+)-[Ww]idget\b"),
@@ -542,7 +661,7 @@ def verify_ios_deployment_targets(
     repo_root: pathlib.Path,
     *,
     min_ios_major: int = MIN_IOS_MAJOR_VERSION,
-    require_package_swift_ios17: bool = False,
+    require_package_swift_ios17: bool = True,
 ) -> Dict[str, Any]:
     """Verify native iOS deployment target `>= 17.0` in `project.yml` and inspect `Package.swift` honestly."""
     project_yml_path = repo_root / "mobile" / "ios" / "SelfwareSubstrateApp" / "project.yml"
@@ -608,6 +727,23 @@ def verify_ios_deployment_targets(
     else:
         pkg_status = f"legacy_v{package_swift_major}_reported_honestly"
 
+    deploy_script_path = repo_root / "mobile" / "ios" / "deploy_iphone_x.sh"
+    deploy_script_targets: List[str] = []
+    if deploy_script_path.is_file():
+        deploy_text = deploy_script_path.read_text(encoding="utf-8")
+        deploy_script_targets = re.findall(
+            r"\bIPHONEOS_DEPLOYMENT_TARGET=(\d+(?:\.\d+)?)\b",
+            deploy_text,
+        )
+        if not deploy_script_targets:
+            errors.append("deploy_iphone_x_sh_missing_IPHONEOS_DEPLOYMENT_TARGET")
+        for d_val in deploy_script_targets:
+            d_major, _ = _parse_major_minor(d_val)
+            if d_major < min_ios_major:
+                errors.append(f"deploy_iphone_x_sh_target_below_{min_ios_major}:{d_val}")
+        if re.search(r"arm64-apple-ios16(?:\.0)?\b|\biOS\s+16(?:\.0)?\+", deploy_text):
+            errors.append("deploy_iphone_x_sh_stale_ios16_claim")
+
     return {
         "ok": len(errors) == 0,
         "min_ios_major_required": min_ios_major,
@@ -615,6 +751,7 @@ def verify_ios_deployment_targets(
         "project_yml_options_ios": options_ios,
         "project_yml_iphoneos_deployment_target": build_setting_ios,
         "project_yml_target_deployment_targets": target_deployments,
+        "deploy_script_iphoneos_deployment_targets": deploy_script_targets,
         "package_swift_ios_major": package_swift_major,
         "package_swift_ios_ge_17": pkg_ge_min,
         "package_swift_alignment_status": pkg_status,
@@ -738,13 +875,102 @@ def _verify_store_submission_docs_version_alignment(
                 f"store_doc_jni_count_mismatch:{rel_path}:got={jni_doc_counts},expected={EXPECTED_JNI_SYMBOL_COUNT}"
             )
 
+        if _STALE_LAN_MTLS_RE.search(text):
+            errors.append(f"store_doc_stale_lan_mtls_claim:{rel_path}")
+
+        widget_doc_counts = [
+            int(m.group(1))
+            for pat in _STORE_DOC_WIDGET_COUNT_PATTERNS
+            for m in pat.finditer(text)
+        ]
+        action_doc_counts = [
+            int(m.group(1))
+            for pat in _STORE_DOC_SWL_ACTION_COUNT_PATTERNS
+            for m in pat.finditer(text)
+        ]
+        require_widgets = rel_path in (
+            "mobile/store-submission/SUBSTRATE_EXAMPLE_APPS.md",
+            "mobile/store-submission/compose_store_assets.py",
+        )
+        require_actions = rel_path in (
+            "mobile/store-submission/SUBSTRATE_EXAMPLE_APPS.md",
+            "mobile/store-submission/compose_store_assets.py",
+        )
+        if require_widgets and not widget_doc_counts:
+            errors.append(f"store_doc_missing_widget_count:{rel_path}")
+        elif widget_doc_counts and any(w != EXPECTED_WIDGET_KIND_COUNT for w in widget_doc_counts):
+            errors.append(
+                f"store_doc_widget_count_mismatch:{rel_path}:got={widget_doc_counts},expected={EXPECTED_WIDGET_KIND_COUNT}"
+            )
+
+        if require_actions and not action_doc_counts:
+            errors.append(f"store_doc_missing_swl_action_count:{rel_path}")
+        elif action_doc_counts and any(a != EXPECTED_SWL_ACTION_COUNT for a in action_doc_counts):
+            errors.append(
+                f"store_doc_swl_action_count_mismatch:{rel_path}:got={action_doc_counts},expected={EXPECTED_SWL_ACTION_COUNT}"
+            )
+
+        if rel_path == "mobile/store-submission/SUBSTRATE_EXAMPLE_APPS.md":
+            missing_widgets = [w for w in REQUIRED_NEW_WIDGET_NAMES if w not in text]
+            if missing_widgets:
+                joined_mw = ",".join(missing_widgets)
+                errors.append(f"store_doc_missing_widget_names:{rel_path}:{joined_mw}")
+            if REQUIRED_SWL_PERIPHERAL_ACTION not in text:
+                errors.append(
+                    f"store_doc_missing_swl_action_name:{rel_path}:{REQUIRED_SWL_PERIPHERAL_ACTION}"
+                )
+
         details[rel_path] = {
             "versions_found": found_versions,
             "version_codes_found": vcodes,
             "marketing_versions_found": mkt_raw,
             "c99_counts_found": c99_doc_counts,
             "jni_counts_found": jni_doc_counts,
+            "widget_counts_found": widget_doc_counts,
+            "swl_action_counts_found": action_doc_counts,
         }
+
+    app_privacy_path = (
+        repo_root / "mobile" / "ios" / "SelfwareSubstrateApp" / "Resources" / "PrivacyInfo.xcprivacy"
+    )
+    store_privacy_path = repo_root / "mobile" / "store-submission" / "ios" / "PrivacyInfo.xcprivacy"
+    if app_privacy_path.is_file() or store_privacy_path.is_file():
+        if not app_privacy_path.is_file() or app_privacy_path.is_symlink():
+            errors.append(f"missing_or_symlink_app_privacy_manifest:{app_privacy_path}")
+        elif not store_privacy_path.is_file() or store_privacy_path.is_symlink():
+            errors.append(f"missing_or_symlink_store_privacy_manifest:{store_privacy_path}")
+        else:
+            app_priv_text = app_privacy_path.read_text(encoding="utf-8")
+            store_priv_text = store_privacy_path.read_text(encoding="utf-8")
+            for label_p, p_txt in (
+                ("app_PrivacyInfo.xcprivacy", app_priv_text),
+                ("store_PrivacyInfo.xcprivacy", store_priv_text),
+            ):
+                for req_token in (
+                    "NSPrivacyAccessedAPICategoryUserDefaults",
+                    "CA92.1",
+                    "NSPrivacyAccessedAPICategoryDiskSpace",
+                    "E174.1",
+                    "85F4.1",
+                    "NSPrivacyAccessedAPICategoryFileTimestamp",
+                    "C617.1",
+                    "NSPrivacyAccessedAPICategorySystemBootTime",
+                    "35F9.1",
+                ):
+                    if req_token not in p_txt:
+                        errors.append(f"privacy_manifest_missing_{req_token}:{label_p}")
+            app_reasons = sorted(re.findall(r"<string>([A-Z0-9]{4}\.\d+|NSPrivacyAccessedAPICategory[A-Za-z]+)</string>", app_priv_text))
+            store_reasons = sorted(re.findall(r"<string>([A-Z0-9]{4}\.\d+|NSPrivacyAccessedAPICategory[A-Za-z]+)</string>", store_priv_text))
+            if app_reasons != store_reasons:
+                errors.append(
+                    f"privacy_manifest_drift_between_app_and_store_submission:app={app_reasons},store={store_reasons}"
+                )
+            details["ios_privacy_manifest_sync"] = {
+                "app_categories_and_reasons": app_reasons,
+                "store_categories_and_reasons": store_reasons,
+                "byte_identical": app_priv_text == store_priv_text,
+            }
+
     return details, errors
 
 
@@ -948,14 +1174,443 @@ def is_valid_nonzero_sha256(value: Any) -> bool:
     return bool(_SHA256_HEX_RE.match(s))
 
 
+def is_valid_git_commit_sha(value: Any) -> bool:
+    """Return True iff `value` is a canonical non-zero 40-char lowercase/uppercase hex Git commit SHA-1."""
+    if not isinstance(value, str):
+        return False
+    s = value.strip().lower()
+    if not s or s == _ZERO_GIT_COMMIT_SHA:
+        return False
+    return bool(_GIT_COMMIT_SHA_RE.match(s))
+
+
+def resolve_git_commit_sha(
+    repo_root: pathlib.Path = DEFAULT_REPO_ROOT,
+    *,
+    explicit_sha: Optional[str] = None,
+    strict_provenance: bool = False,
+) -> str:
+    """Resolve and validate a non-empty 40-hex Git commit SHA from explicit arg, CI environment, or `git rev-parse HEAD`."""
+    if explicit_sha is not None and str(explicit_sha).strip():
+        clean_exp = str(explicit_sha).strip().lower()
+        if not is_valid_git_commit_sha(clean_exp):
+            raise ValueError(f"invalid_git_commit_sha:{explicit_sha!r}")
+        return clean_exp
+
+    for env_name in ("SELFWARE_GIT_COMMIT_SHA", "GITHUB_SHA"):
+        env_val = os.environ.get(env_name, "").strip()
+        if env_val:
+            if not is_valid_git_commit_sha(env_val):
+                raise ValueError(f"invalid_env_{env_name.lower()}:{env_val!r}")
+            return env_val.lower()
+
+    candidates: List[pathlib.Path] = [pathlib.Path(repo_root)]
+    if not strict_provenance and pathlib.Path(repo_root).resolve() != DEFAULT_REPO_ROOT.resolve():
+        if not (pathlib.Path(repo_root) / ".git").exists():
+            candidates.append(DEFAULT_REPO_ROOT)
+
+    for cand_root in candidates:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(cand_root), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+        except Exception:
+            proc = None
+        if proc is not None and proc.returncode == 0:
+            head_sha = proc.stdout.strip().lower()
+            if is_valid_git_commit_sha(head_sha):
+                return head_sha
+
+    raise ValueError(f"unable_to_resolve_40_hex_git_commit_sha:{repo_root}")
+
+
+def _resolve_receipt_hmac_key(hmac_key: Optional[Union[str, bytes]] = None) -> bytes:
+    if hmac_key is not None:
+        if isinstance(hmac_key, bytes):
+            if not hmac_key:
+                raise ValueError("empty_receipt_hmac_key")
+            return hmac_key
+        s = str(hmac_key).strip()
+        if not s:
+            raise ValueError("empty_receipt_hmac_key")
+        return s.encode("utf-8")
+    env_key = os.environ.get("SELFWARE_RECEIPT_HMAC_KEY", "").strip()
+    if env_key:
+        return env_key.encode("utf-8")
+    return _DEFAULT_RECEIPT_HMAC_DOMAIN_KEY
+
+
+def compute_receipt_integrity_seal(
+    receipt_dict: Mapping[str, Any],
+    *,
+    hmac_key: Optional[Union[str, bytes]] = None,
+) -> str:
+    """Compute canonical HMAC-SHA256 integrity seal over a receipt dictionary (excluding seal fields)."""
+    canonical_body: Dict[str, Any] = {
+        str(k): v
+        for k, v in receipt_dict.items()
+        if str(k) not in _RECEIPT_SEAL_EXCLUDED_KEYS
+    }
+    serialized = json.dumps(
+        canonical_body,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    domain_payload = b"SELFWARE_MS8_RECEIPT_CANONICAL_V1\x00" + serialized
+    return hmac.new(
+        _resolve_receipt_hmac_key(hmac_key),
+        domain_payload,
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def seal_receipt_dict(
+    receipt_dict: Dict[str, Any],
+    *,
+    hmac_key: Optional[Union[str, bytes]] = None,
+) -> Dict[str, Any]:
+    """Attach `receipt_integrity_algorithm` and `receipt_integrity_hmac_sha256` in-place and return `receipt_dict`."""
+    receipt_dict["receipt_integrity_algorithm"] = RECEIPT_INTEGRITY_ALGORITHM
+    receipt_dict["receipt_integrity_hmac_sha256"] = compute_receipt_integrity_seal(
+        receipt_dict,
+        hmac_key=hmac_key,
+    )
+    return receipt_dict
+
+
+def evaluate_canonical_suite_coverage(
+    receipt_dict: Mapping[str, Any],
+    valid_passing_suites: Set[str],
+    required_artifacts: Sequence[str],
+) -> List[str]:
+    """Enforce canonical suite naming and required per-artifact-role suite coverage (`Concurrent #8` / `MC-1`)."""
+    errs: List[str] = []
+    declared_suite_names: Set[str] = set()
+    for map_key in ("outcomes", "suites", "suite_evidence"):
+        sub_obj = receipt_dict.get(map_key)
+        if isinstance(sub_obj, Mapping):
+            for raw_s in sub_obj.keys():
+                declared_suite_names.add(str(raw_s).strip())
+
+    if not declared_suite_names:
+        errs.append("missing_canonical_suite_outcomes_mapping")
+    else:
+        for s_name in sorted(declared_suite_names):
+            if s_name not in CANONICAL_ALL_SUITES:
+                errs.append(f"non_canonical_suite_name:{s_name}")
+
+    canonical_passing = {s for s in valid_passing_suites if s in CANONICAL_ALL_SUITES}
+    req_roles = tuple(normalize_artifact_key(str(r)) for r in required_artifacts if str(r).strip())
+    for role in req_roles:
+        allowed_suites = REQUIRED_CANONICAL_SUITES_BY_ARTIFACT_ROLE.get(role)
+        if allowed_suites is None:
+            errs.append(f"unsupported_artifact_role_for_canonical_suite_gate:{role}")
+            continue
+        if not (canonical_passing & allowed_suites):
+            errs.append(f"missing_required_canonical_suite_for_artifact:{role}")
+
+    if set(req_roles) >= set(CANONICAL_FOUR_ARTIFACTS):
+        if not (canonical_passing & CANONICAL_ANDROID_REQUIRED_FOR_RELEASE_TEST_APK):
+            errs.append("missing_required_connected_android_suite_for_full_release:android_test_apk")
+
+    return errs
+
+
+def _normalize_gha_yaml_scalar(raw_val: Optional[str]) -> str:
+    if raw_val is None:
+        return ""
+    s = raw_val.strip()
+    if "#" in s and not (s.startswith(("'", '"')) and s.endswith(("'", '"'))):
+        # Strip trailing inline YAML comment outside quotes
+        in_sq = False
+        in_dq = False
+        cut_idx: Optional[int] = None
+        for idx, ch in enumerate(s):
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+            elif ch == '"' and not in_sq:
+                in_dq = not in_dq
+            elif ch == "#" and not in_sq and not in_dq and (idx == 0 or s[idx - 1].isspace()):
+                cut_idx = idx
+                break
+        if cut_idx is not None:
+            s = s[:cut_idx].strip()
+    if len(s) >= 2 and ((s[0] == "'" and s[-1] == "'") or (s[0] == '"' and s[-1] == '"')):
+        s = s[1:-1].strip()
+    return s
+
+
+def _is_gha_if_always_false(raw_expr: Optional[str]) -> bool:
+    if raw_expr is None:
+        return False
+    norm = _normalize_gha_yaml_scalar(raw_expr)
+    if norm.startswith("${{") and norm.endswith("}}"):
+        norm = norm[3:-2].strip()
+    lowered = re.sub(r"\s+", " ", norm).strip().lower()
+    if lowered in ("false", "0", "!true", "not true", "(false)"):
+        return True
+    if re.search(r"(?:^|&&)\s*false\s*(?:$|&&)", lowered):
+        return True
+    return False
+
+
+def _is_gha_continue_on_error_enabled(raw_expr: Optional[str]) -> bool:
+    if raw_expr is None:
+        return False
+    norm = _normalize_gha_yaml_scalar(raw_expr)
+    if not norm:
+        return False
+    if norm.startswith("${{") and norm.endswith("}}"):
+        norm = norm[3:-2].strip()
+    lowered = norm.strip().lower()
+    return lowered not in ("false", "0", "no")
+
+
+def parse_github_workflow_active_steps(yaml_text: str) -> Dict[str, Any]:
+    """Pure-stdlib structural parser for GitHub Actions workflow jobs & steps (`MC-8`).
+
+    Ignores YAML `#` comment lines and strips `#` comment lines from `run:` blocks into `run_active`,
+    recording `if:` and `continue-on-error:` at both job and step levels so CI contract tests verify
+    steps are active, unskipped (`if != false`), and fail-closed (`continue-on-error != true`).
+    """
+    lines = yaml_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    jobs: Dict[str, Dict[str, Any]] = {}
+    in_jobs = False
+    jobs_indent = 0
+
+    cur_job_id: Optional[str] = None
+    job_indent: Optional[int] = None
+    in_steps = False
+    steps_indent: Optional[int] = None
+    step_item_indent: Optional[int] = None
+    cur_step: Optional[Dict[str, Any]] = None
+    in_run_block = False
+    run_block_min_indent: Optional[int] = None
+
+    def _finalize_step() -> None:
+        nonlocal cur_step
+        if cur_step is None or cur_job_id is None:
+            return
+        job_obj = jobs[cur_job_id]
+        run_lines: List[str] = cur_step.pop("_run_lines", [])
+        raw_run = "\n".join(run_lines).strip()
+        active_run = "\n".join(
+            rl for rl in run_lines if not rl.lstrip().startswith("#")
+        ).strip()
+        cur_step["run_raw"] = raw_run
+        cur_step["run_active"] = active_run
+        step_disabled = _is_gha_if_always_false(cur_step.get("if")) or bool(job_obj["is_disabled_if"])
+        step_coe = _is_gha_continue_on_error_enabled(cur_step.get("continue_on_error")) or bool(
+            job_obj["has_continue_on_error"]
+        )
+        cur_step["is_disabled_if"] = step_disabled
+        cur_step["has_continue_on_error"] = step_coe
+        cur_step["is_active_fail_closed"] = (not step_disabled) and (not step_coe)
+        job_obj["steps"].append(cur_step)
+        cur_step = None
+
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if in_run_block and cur_step is not None:
+            if not stripped:
+                cur_step["_run_lines"].append("")
+                continue
+            if run_block_min_indent is None:
+                if step_item_indent is not None and indent > step_item_indent + 2:
+                    run_block_min_indent = indent
+                    cur_step["_run_lines"].append(raw_line[run_block_min_indent:])
+                    continue
+                in_run_block = False
+                run_block_min_indent = None
+            elif indent >= run_block_min_indent:
+                cur_step["_run_lines"].append(raw_line[run_block_min_indent:])
+                continue
+            else:
+                in_run_block = False
+                run_block_min_indent = None
+
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        if not in_jobs:
+            if re.match(r"^jobs:\s*(?:#.*)?$", raw_line):
+                in_jobs = True
+                jobs_indent = indent
+            continue
+
+        if indent <= jobs_indent and not raw_line.startswith(" " * (jobs_indent + 1)):
+            _finalize_step()
+            in_jobs = False
+            cur_job_id = None
+            in_steps = False
+            continue
+
+        if job_indent is None or indent == job_indent:
+            m_job = re.match(r"^\s*([A-Za-z0-9_-]+):\s*(?:#.*)?$", raw_line)
+            if m_job and (job_indent is None or indent == job_indent):
+                _finalize_step()
+                job_indent = indent
+                cur_job_id = m_job.group(1)
+                in_steps = False
+                steps_indent = None
+                step_item_indent = None
+                jobs[cur_job_id] = {
+                    "job_id": cur_job_id,
+                    "name": cur_job_id,
+                    "if": None,
+                    "continue_on_error": None,
+                    "is_disabled_if": False,
+                    "has_continue_on_error": False,
+                    "steps": [],
+                }
+                continue
+
+        if cur_job_id is None or job_indent is None:
+            continue
+
+        job_obj = jobs[cur_job_id]
+        if in_steps and steps_indent is not None and indent <= steps_indent:
+            if not raw_line.lstrip(" ").startswith("- "):
+                _finalize_step()
+                in_steps = False
+                steps_indent = None
+                step_item_indent = None
+
+        if not in_steps:
+            if indent == job_indent + 2:
+                m_steps = re.match(r"^\s*steps:\s*(?:#.*)?$", raw_line)
+                if m_steps:
+                    in_steps = True
+                    steps_indent = indent
+                    step_item_indent = None
+                    continue
+                m_jkv = re.match(r"^\s*([A-Za-z0-9_-]+):\s*(.*)$", raw_line)
+                if m_jkv:
+                    jk, jv = m_jkv.group(1), m_jkv.group(2)
+                    if jk == "name":
+                        job_obj["name"] = _normalize_gha_yaml_scalar(jv)
+                    elif jk == "if":
+                        job_obj["if"] = _normalize_gha_yaml_scalar(jv)
+                        job_obj["is_disabled_if"] = _is_gha_if_always_false(jv)
+                    elif jk == "continue-on-error":
+                        job_obj["continue_on_error"] = _normalize_gha_yaml_scalar(jv)
+                        job_obj["has_continue_on_error"] = _is_gha_continue_on_error_enabled(jv)
+            continue
+
+        # Inside `steps:`
+        m_item = re.match(r"^(\s*)-\s+(.*)$", raw_line)
+        if m_item and (step_item_indent is None or len(m_item.group(1)) == step_item_indent):
+            _finalize_step()
+            step_item_indent = len(m_item.group(1))
+            cur_step = {
+                "name": "",
+                "id": "",
+                "uses": "",
+                "if": None,
+                "continue_on_error": None,
+                "_run_lines": [],
+            }
+            rest = m_item.group(2).strip()
+            m_inline_kv = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", rest)
+            if m_inline_kv:
+                sk, sv = m_inline_kv.group(1), m_inline_kv.group(2)
+                if sk in ("name", "id", "uses"):
+                    cur_step[sk] = _normalize_gha_yaml_scalar(sv)
+                elif sk == "if":
+                    cur_step["if"] = _normalize_gha_yaml_scalar(sv)
+                elif sk == "continue-on-error":
+                    cur_step["continue_on_error"] = _normalize_gha_yaml_scalar(sv)
+                elif sk == "run":
+                    sv_s = sv.strip()
+                    if sv_s.startswith(("|", ">")):
+                        in_run_block = True
+                        run_block_min_indent = None
+                    else:
+                        cur_step["_run_lines"].append(_normalize_gha_yaml_scalar(sv))
+            continue
+
+        if cur_step is not None and step_item_indent is not None and indent == step_item_indent + 2:
+            m_skv = re.match(r"^\s*([A-Za-z0-9_-]+):\s*(.*)$", raw_line)
+            if m_skv:
+                sk, sv = m_skv.group(1), m_skv.group(2)
+                if sk in ("name", "id", "uses"):
+                    cur_step[sk] = _normalize_gha_yaml_scalar(sv)
+                elif sk == "if":
+                    cur_step["if"] = _normalize_gha_yaml_scalar(sv)
+                elif sk == "continue-on-error":
+                    cur_step["continue_on_error"] = _normalize_gha_yaml_scalar(sv)
+                elif sk == "run":
+                    sv_s = sv.strip()
+                    if sv_s.startswith(("|", ">")):
+                        in_run_block = True
+                        run_block_min_indent = None
+                    else:
+                        cur_step["_run_lines"].append(_normalize_gha_yaml_scalar(sv))
+
+    _finalize_step()
+    all_steps: List[Dict[str, Any]] = []
+    active_steps: List[Dict[str, Any]] = []
+    for job_id, job_info in jobs.items():
+        for st in job_info["steps"]:
+            enriched = dict(st)
+            enriched["job_id"] = job_id
+            all_steps.append(enriched)
+            if st["is_active_fail_closed"]:
+                active_steps.append(enriched)
+    return {
+        "jobs": jobs,
+        "all_steps": all_steps,
+        "active_steps": active_steps,
+    }
+
+
+_PLACEHOLDER_IDENTITY_TOKENS: Tuple[str, ...] = (
+    "dry_run",
+    "dry-run",
+    "skipped",
+    "unexecuted",
+    "simulated",
+    "unverified",
+    "none",
+    "null",
+    "placeholder",
+    "mock",
+    "todo",
+    "tbd",
+    "unknown",
+    "fake",
+)
+
+
+def is_valid_identity_token(value: Any) -> bool:
+    """Return True iff `value` is a non-empty, non-placeholder identity string without control characters."""
+    if not isinstance(value, str):
+        return False
+    s = value.strip()
+    if not s or any(ord(ch) < 0x20 for ch in s):
+        return False
+    if s.lower() in _PLACEHOLDER_IDENTITY_TOKENS:
+        return False
+    return True
+
+
 def _sha256_regular_file(path: pathlib.Path) -> Tuple[str, int]:
     if path.is_symlink():
         raise ValueError(f"symlink_rejected:{path}")
     if not path.is_file():
         raise ValueError(f"not_a_regular_file:{path}")
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(os.fspath(path), open_flags)
     h = hashlib.sha256()
     total = 0
-    with path.open("rb") as fh:
+    with os.fdopen(fd, "rb") as fh:
         while True:
             chunk = fh.read(1024 * 1024)
             if not chunk:
@@ -965,6 +1620,16 @@ def _sha256_regular_file(path: pathlib.Path) -> Tuple[str, int]:
     if total <= 0:
         raise ValueError(f"empty_zero_byte_artifact:{path}")
     return h.hexdigest(), total
+
+
+def measure_session_log_sha256(log_path: Union[str, os.PathLike[str]]) -> str:
+    """Measure fail-closed 64-hex SHA-256 of an existing non-symlink non-empty execution log file."""
+    p = pathlib.Path(log_path)
+    digest, _ = _sha256_regular_file(p)
+    text = p.read_text(encoding="utf-8", errors="replace")
+    if not text.strip():
+        raise ValueError(f"whitespace_only_execution_log:{p}")
+    return digest
 
 
 def compute_artifact_sha256(path: Union[str, os.PathLike[str]]) -> str:
@@ -1229,12 +1894,31 @@ def _check_execution_mapping_honesty(
             if pos_int is None or pos_int <= 0:
                 failures.append(f"{prefix}{pos_count_key}={pos_val!r}")
 
-    if "passed" in entry and not isinstance(entry["passed"], bool):
+    if "passed" in entry:
         p_val = entry["passed"]
         checked[f"{prefix}passed"] = p_val
         p_int = _as_strict_int(p_val)
         if p_int is None or p_int <= 0:
             failures.append(f"{prefix}passed={p_val!r}")
+
+    if "session_id" in entry and entry["session_id"] is not None:
+        sid_val = entry["session_id"]
+        checked[f"{prefix}session_id"] = sid_val
+        if not is_valid_identity_token(sid_val):
+            failures.append(f"{prefix}invalid_session_id={sid_val!r}")
+
+    for id_k in ("build_id", "simulator_udid", "device_udid", "device_serial"):
+        if id_k in entry and entry[id_k] is not None:
+            id_val = entry[id_k]
+            checked[f"{prefix}{id_k}"] = id_val
+            if not is_valid_identity_token(id_val):
+                failures.append(f"{prefix}invalid_{id_k}={id_val!r}")
+
+    if "session_log_sha256" in entry and entry["session_log_sha256"] is not None:
+        lsha_val = entry["session_log_sha256"]
+        checked[f"{prefix}session_log_sha256"] = lsha_val
+        if not is_valid_nonzero_sha256(lsha_val):
+            failures.append(f"{prefix}invalid_session_log_sha256={lsha_val!r}")
 
     if "session_log" in entry:
         slog = entry["session_log"]
@@ -1273,7 +1957,17 @@ def _has_positive_measured_counts(entry: Mapping[str, Any]) -> Tuple[bool, List[
     if zero_fail_keys_present == 0:
         reasons.append("missing_explicit_zero_failed_tests")
 
-    for ek in ("error_tests", "errors", "skipped_tests", "skipped"):
+    zero_skip_keys_present = 0
+    for sk in ("skipped_tests", "skipped"):
+        if sk in entry:
+            zero_skip_keys_present += 1
+            sv = _as_strict_int(entry[sk])
+            if sv is None or sv != 0:
+                reasons.append(f"nonzero_or_invalid_{sk}:{entry[sk]!r}")
+    if zero_skip_keys_present == 0:
+        reasons.append("missing_explicit_zero_skipped_tests")
+
+    for ek in ("error_tests", "errors"):
         if ek in entry:
             ev = _as_strict_int(entry[ek])
             if ev is None or ev != 0:
@@ -1417,21 +2111,85 @@ def _verify_device_upstream_manifest_binding(data: Mapping[str, Any]) -> List[st
     return errs
 
 
-_BOOL_OUTCOME_KEY_RE = re.compile(r"(?:^passed$|_passed$|TestsPassed$|SuitePassed$)")
+_BOOL_OUTCOME_KEY_RE = re.compile(r"(?:_passed$|TestsPassed$|SuitePassed$)")
 
 
-def _evaluate_receipt_outcomes(receipt_dict: Mapping[str, Any]) -> Tuple[bool, List[str], Dict[str, Any]]:
+def _evaluate_receipt_outcomes(
+    receipt_dict: Mapping[str, Any],
+    *,
+    require_release_grade_evidence: bool = False,
+    required_artifacts: Optional[Sequence[str]] = None,
+    expected_commit_sha: Optional[str] = None,
+    strict_provenance: bool = False,
+    repo_root: pathlib.Path = DEFAULT_REPO_ROOT,
+    hmac_key: Optional[Union[str, bytes]] = None,
+    unmodified_receipt_for_seal: Optional[Mapping[str, Any]] = None,
+) -> Tuple[bool, List[str], Dict[str, Any]]:
     """Evaluate all BrowserStack / simulator / emulator / CI outcomes in `receipt_dict` fail-closed.
 
-    Rejects bare `{"status": "passed"}`, `{"outcomes": {"suite": "passed"}}`, or boolean-only
-    `*_tests_passed: True` shortcuts unless backed by positive measured execution counts
-    (`executed_tests > 0`, `passed_tests > 0`, `failed_tests == 0`) / validated `suite_evidence` (`P2 #10d`).
+    Rejects bare `{"status": "passed"}`, `{"outcomes": {"suite": "passed"}}`, arbitrary/unrelated
+    suite names (`outcomes={"unrelated_suite": "passed"}`), missing required canonical suites per
+    artifact role, missing/mismatched 40-hex `git_commit_sha`, missing/non-zero `skipped_tests`,
+    missing 64-hex `log_sha256`, or invalid HMAC-SHA256 receipt integrity seal (`Concurrent #8`, `MC-1`).
     """
     checked: Dict[str, Any] = {}
     failures: List[str] = []
 
     _check_execution_mapping_honesty(receipt_dict, "", checked, failures)
     failures.extend(_verify_device_upstream_manifest_binding(receipt_dict))
+
+    raw_git_sha = receipt_dict.get("git_commit_sha")
+    checked["git_commit_sha"] = raw_git_sha
+    if not is_valid_git_commit_sha(raw_git_sha):
+        failures.append(f"missing_or_invalid_git_commit_sha:{raw_git_sha!r}")
+    else:
+        clean_rec_git_sha = str(raw_git_sha).strip().lower()
+        eff_expected_commit: Optional[str] = None
+        if expected_commit_sha is not None and str(expected_commit_sha).strip():
+            raw_exp_c = str(expected_commit_sha).strip().lower()
+            if not is_valid_git_commit_sha(raw_exp_c):
+                failures.append(f"invalid_expected_commit_sha:{expected_commit_sha!r}")
+            else:
+                eff_expected_commit = raw_exp_c
+        elif strict_provenance:
+            try:
+                eff_expected_commit = resolve_git_commit_sha(
+                    repo_root,
+                    strict_provenance=True,
+                )
+            except ValueError as exc:
+                failures.append(f"strict_provenance_commit_resolution_failed:{exc}")
+        if eff_expected_commit is not None and clean_rec_git_sha != eff_expected_commit:
+            failures.append(
+                f"git_commit_sha_mismatch:expected={eff_expected_commit},receipt={clean_rec_git_sha}"
+            )
+
+    top_cnt_strict_ok, top_cnt_reasons = _has_positive_measured_counts(receipt_dict)
+    checked["top_level_counts_valid"] = top_cnt_strict_ok
+    if not top_cnt_strict_ok:
+        for tcr in top_cnt_reasons:
+            failures.append(f"top_level.{tcr}")
+
+    raw_top_log_sha = receipt_dict.get("log_sha256")
+    checked["log_sha256"] = raw_top_log_sha
+    if not is_valid_nonzero_sha256(raw_top_log_sha):
+        failures.append(f"missing_or_invalid_top_level_log_sha256:{raw_top_log_sha!r}")
+
+    seal_target = unmodified_receipt_for_seal if unmodified_receipt_for_seal is not None else receipt_dict
+    rec_alg = seal_target.get("receipt_integrity_algorithm")
+    rec_seal = seal_target.get("receipt_integrity_hmac_sha256")
+    checked["receipt_integrity_algorithm"] = rec_alg
+    if rec_alg != RECEIPT_INTEGRITY_ALGORITHM:
+        failures.append(f"missing_or_invalid_receipt_integrity_algorithm:{rec_alg!r}")
+    if not is_valid_nonzero_sha256(rec_seal):
+        failures.append(f"missing_or_invalid_receipt_integrity_hmac_sha256:{rec_seal!r}")
+    elif rec_alg == RECEIPT_INTEGRITY_ALGORITHM:
+        try:
+            expected_seal = compute_receipt_integrity_seal(seal_target, hmac_key=hmac_key)
+            if not hmac.compare_digest(str(rec_seal).strip().lower(), expected_seal.lower()):
+                failures.append("receipt_integrity_hmac_sha256_mismatch")
+        except ValueError as exc:
+            failures.append(f"receipt_integrity_hmac_key_error:{exc}")
 
     for rk, rval in receipt_dict.items():
         rk_str = str(rk)
@@ -1459,6 +2217,7 @@ def _evaluate_receipt_outcomes(receipt_dict: Mapping[str, Any]) -> Tuple[bool, L
 
     measured_suite_count = 0
     valid_suite_evidence_names: Set[str] = set()
+    valid_passing_canonical_suites: Set[str] = set()
 
     if "suite_evidence" in receipt_dict:
         suite_ev_obj = receipt_dict["suite_evidence"]
@@ -1489,6 +2248,10 @@ def _evaluate_receipt_outcomes(receipt_dict: Mapping[str, Any]) -> Tuple[bool, L
                 ):
                     failures.append(f"{label}.missing_or_fabricated_evidence_source:{ev_src!r}")
 
+                s_log_sha = s_ev.get("log_sha256")
+                if not is_valid_nonzero_sha256(s_log_sha):
+                    failures.append(f"{label}.missing_or_invalid_log_sha256:{s_log_sha!r}")
+
                 art_shas = s_ev.get("artifact_sha256s")
                 if not isinstance(art_shas, Mapping) or len(art_shas) == 0:
                     failures.append(f"{label}.missing_or_empty_artifact_sha256s")
@@ -1502,6 +2265,7 @@ def _evaluate_receipt_outcomes(receipt_dict: Mapping[str, Any]) -> Tuple[bool, L
                     and cnt_ok
                     and isinstance(ev_src, str)
                     and bool(ev_src.strip())
+                    and is_valid_nonzero_sha256(s_log_sha)
                     and isinstance(art_shas, Mapping)
                     and len(art_shas) > 0
                 ):
@@ -1528,14 +2292,25 @@ def _evaluate_receipt_outcomes(receipt_dict: Mapping[str, Any]) -> Tuple[bool, L
                         if not cnt_ok:
                             for cr in cnt_reasons:
                                 failures.append(f"{label}.{cr}")
-                        elif _is_passed_value(raw_v):
+                        if not is_valid_nonzero_sha256(val.get("log_sha256")):
+                            failures.append(f"{label}.missing_or_invalid_log_sha256")
+                        elif cnt_ok and _is_passed_value(raw_v):
                             measured_suite_count += 1
+                            if name in CANONICAL_ALL_SUITES:
+                                valid_passing_canonical_suites.add(name)
                     else:
                         checked[label] = val
                         if not _is_passed_value(val):
                             failures.append(f"{label}={val!r}")
                         elif name not in valid_suite_evidence_names:
                             failures.append(f"{label}_missing_measured_suite_evidence")
+                        elif name in CANONICAL_ALL_SUITES:
+                            valid_passing_canonical_suites.add(name)
+
+    if "outcomes" not in receipt_dict and "suites" not in receipt_dict:
+        for s_ev_name in valid_suite_evidence_names:
+            if s_ev_name in CANONICAL_ALL_SUITES:
+                valid_passing_canonical_suites.add(s_ev_name)
 
     if "sessions" in receipt_dict:
         sessions = receipt_dict.get("sessions")
@@ -1561,21 +2336,90 @@ def _evaluate_receipt_outcomes(receipt_dict: Mapping[str, Any]) -> Tuple[bool, L
                 elif _is_passed_value(raw_v):
                     measured_suite_count += 1
 
-    if measured_suite_count == 0:
-        top_cnt_ok, _ = _has_positive_measured_counts(receipt_dict)
-        has_top_status = (
-            _is_passed_value(receipt_dict.get("status"))
-            or _is_passed_value(receipt_dict.get("outcome"))
-            or (receipt_dict.get("verified") is True)
+    eff_req_roles: Tuple[str, ...]
+    if required_artifacts is not None:
+        eff_req_roles = tuple(normalize_artifact_key(str(k)) for k in required_artifacts if str(k).strip())
+    else:
+        eff_req_roles = tuple(_extract_receipt_artifact_digests(receipt_dict).keys())
+    failures.extend(
+        evaluate_canonical_suite_coverage(
+            receipt_dict,
+            valid_passing_canonical_suites,
+            eff_req_roles,
         )
-        if top_cnt_ok and has_top_status:
-            measured_suite_count += 1
-            checked["top_level_measured_counts"] = True
+    )
 
     if not checked:
         failures.append("no_verification_outcomes_present_in_receipt")
     elif measured_suite_count <= 0:
         failures.append("missing_measured_test_execution_counts_or_suite_evidence")
+
+    needs_session_and_log = bool(
+        require_release_grade_evidence
+        or (
+            "upstream_manifest_artifacts" in receipt_dict
+            and receipt_dict["upstream_manifest_artifacts"] is not None
+        )
+    )
+    if needs_session_and_log:
+        has_valid_sid = is_valid_identity_token(receipt_dict.get("session_id"))
+        has_valid_log_sha = is_valid_nonzero_sha256(receipt_dict.get("session_log_sha256"))
+        has_valid_target_id = any(
+            is_valid_identity_token(receipt_dict.get(tk))
+            for tk in ("build_id", "simulator_udid", "device_udid", "device_serial")
+        )
+
+        suite_ev_map = receipt_dict.get("suite_evidence")
+        if isinstance(suite_ev_map, Mapping) and suite_ev_map:
+            for s_name_raw, s_ev in suite_ev_map.items():
+                if not isinstance(s_ev, Mapping):
+                    continue
+                if is_valid_identity_token(s_ev.get("session_id")):
+                    has_valid_sid = True
+                if is_valid_nonzero_sha256(s_ev.get("session_log_sha256")):
+                    has_valid_log_sha = True
+                if any(
+                    is_valid_identity_token(s_ev.get(tk))
+                    for tk in ("build_id", "simulator_udid", "device_udid", "device_serial")
+                ):
+                    has_valid_target_id = True
+                if require_release_grade_evidence:
+                    ev_src_str = str(s_ev.get("evidence_source") or "")
+                    if not ev_src_str.startswith("repo_contracts_json:"):
+                        if not is_valid_identity_token(s_ev.get("session_id")) and not is_valid_identity_token(
+                            receipt_dict.get("session_id")
+                        ):
+                            failures.append(f"suite_evidence.{s_name_raw}.missing_session_id")
+                        if not is_valid_nonzero_sha256(s_ev.get("session_log_sha256")):
+                            failures.append(f"suite_evidence.{s_name_raw}.missing_or_invalid_session_log_sha256")
+
+        sessions_seq = receipt_dict.get("sessions")
+        if isinstance(sessions_seq, Sequence) and not isinstance(sessions_seq, (str, bytes)):
+            for idx, sess in enumerate(sessions_seq):
+                if not isinstance(sess, Mapping):
+                    continue
+                if is_valid_identity_token(sess.get("session_id")):
+                    has_valid_sid = True
+                elif require_release_grade_evidence:
+                    failures.append(f"sessions[{idx}].missing_session_id")
+                if is_valid_nonzero_sha256(sess.get("session_log_sha256")):
+                    has_valid_log_sha = True
+                elif require_release_grade_evidence:
+                    failures.append(f"sessions[{idx}].missing_or_invalid_session_log_sha256")
+                if any(
+                    is_valid_identity_token(sess.get(tk))
+                    for tk in ("build_id", "simulator_udid", "device_udid", "device_serial")
+                ):
+                    has_valid_target_id = True
+
+        if not has_valid_sid:
+            failures.append("missing_or_invalid_receipt_session_id")
+        if not has_valid_log_sha:
+            failures.append("missing_or_invalid_receipt_session_log_sha256")
+        if require_release_grade_evidence and not has_valid_target_id:
+            failures.append(
+                "missing_or_invalid_target_or_build_identity:require_build_id_or_simulator_udid_or_device_udid_or_device_serial"
+            )
 
     return (len(failures) == 0), failures, checked
 
@@ -1587,18 +2431,26 @@ def verify_receipt_bound_to_artifacts(
     required_artifacts: Sequence[str] = CANONICAL_FOUR_ARTIFACTS,
     expected_artifact_sha256s: Optional[Mapping[str, str]] = None,
     upstream_manifest_artifacts: Optional[Mapping[str, Any]] = None,
+    require_release_grade_evidence: bool = False,
+    session_log_paths: Optional[Mapping[str, Union[str, os.PathLike[str]]]] = None,
+    expected_commit_sha: Optional[str] = None,
+    strict_provenance: bool = False,
+    repo_root: pathlib.Path = DEFAULT_REPO_ROOT,
+    hmac_key: Optional[Union[str, bytes]] = None,
 ) -> Dict[str, Any]:
     """Fail-closed Lean `MS8` validator binding executed test receipts to on-disk & expected artifact SHA-256 digests."""
     if not isinstance(receipt_dict, Mapping):
         return {
             "ok": False,
             "decision": DECISION_BLOCKED_MISSING_DIGEST,
+            "full_four_artifact_release_certified": False,
             "errors": ["receipt_dict_not_a_mapping"],
         }
     if not isinstance(artifact_paths, Mapping):
         return {
             "ok": False,
             "decision": DECISION_BLOCKED_MISSING_DIGEST,
+            "full_four_artifact_release_certified": False,
             "errors": ["artifact_paths_not_a_mapping"],
         }
 
@@ -1607,6 +2459,7 @@ def verify_receipt_bound_to_artifacts(
         return {
             "ok": False,
             "decision": DECISION_BLOCKED_MISSING_DIGEST,
+            "full_four_artifact_release_certified": False,
             "errors": ["empty_required_artifacts_forbidden"],
         }
 
@@ -1693,6 +2546,7 @@ def verify_receipt_bound_to_artifacts(
         return {
             "ok": False,
             "decision": DECISION_BLOCKED_MISSING_DIGEST,
+            "full_four_artifact_release_certified": False,
             "required_artifacts": list(req_norm),
             "staged_sha256": disk_digests,
             "receipt_sha256": normalized_receipt_digests,
@@ -1753,6 +2607,7 @@ def verify_receipt_bound_to_artifacts(
         return {
             "ok": False,
             "decision": DECISION_BLOCKED_HASH_MISMATCH,
+            "full_four_artifact_release_certified": False,
             "required_artifacts": list(req_norm),
             "staged_sha256": disk_digests,
             "receipt_sha256": normalized_receipt_digests,
@@ -1763,16 +2618,114 @@ def verify_receipt_bound_to_artifacts(
     if upstream_manifest_artifacts is not None and "upstream_manifest_artifacts" not in eff_receipt_dict:
         eff_receipt_dict["upstream_manifest_artifacts"] = upstream_manifest_artifacts
 
-    suites_ok, suite_failures, checked_outcomes = _evaluate_receipt_outcomes(eff_receipt_dict)
-    if not suites_ok:
+    log_verification_errors: List[str] = []
+    verified_on_disk_log_count = 0
+    suite_ev_lookup = (
+        eff_receipt_dict.get("suite_evidence")
+        if isinstance(eff_receipt_dict.get("suite_evidence"), Mapping)
+        else {}
+    )
+    if session_log_paths:
+        for raw_lbl, raw_lp in session_log_paths.items():
+            try:
+                disk_log_sha = measure_session_log_sha256(raw_lp)
+            except ValueError as exc:
+                log_verification_errors.append(f"invalid_session_log_{raw_lbl}:{exc}")
+                continue
+            if raw_lbl == "__top__":
+                rec_top_lsha = str(eff_receipt_dict.get("log_sha256") or "").strip().lower()
+                rec_sess_lsha = str(eff_receipt_dict.get("session_log_sha256") or "").strip().lower()
+                if not is_valid_nonzero_sha256(rec_top_lsha) and not is_valid_nonzero_sha256(rec_sess_lsha):
+                    log_verification_errors.append("receipt_missing_top_level_log_sha256")
+                else:
+                    if is_valid_nonzero_sha256(rec_top_lsha) and rec_top_lsha != disk_log_sha:
+                        log_verification_errors.append(
+                            f"top_level_log_sha256_mismatch:disk={disk_log_sha},receipt={rec_top_lsha}"
+                        )
+                    if is_valid_nonzero_sha256(rec_sess_lsha) and rec_sess_lsha != disk_log_sha:
+                        log_verification_errors.append(
+                            f"top_level_session_log_sha256_mismatch:disk={disk_log_sha},receipt={rec_sess_lsha}"
+                        )
+                    if require_release_grade_evidence and not is_valid_nonzero_sha256(rec_sess_lsha):
+                        log_verification_errors.append("receipt_missing_top_level_session_log_sha256")
+                    verified_on_disk_log_count += 1
+            else:
+                s_entry = suite_ev_lookup.get(raw_lbl) if isinstance(suite_ev_lookup, Mapping) else None
+                if not isinstance(s_entry, Mapping):
+                    log_verification_errors.append(f"missing_suite_evidence_for_session_log:{raw_lbl}")
+                else:
+                    rec_s_lsha = str(s_entry.get("log_sha256") or "").strip().lower()
+                    rec_s_sess_sha = str(s_entry.get("session_log_sha256") or "").strip().lower()
+                    if not is_valid_nonzero_sha256(rec_s_lsha) and not is_valid_nonzero_sha256(rec_s_sess_sha):
+                        log_verification_errors.append(f"suite_evidence_missing_log_sha256:{raw_lbl}")
+                    else:
+                        if is_valid_nonzero_sha256(rec_s_lsha) and rec_s_lsha != disk_log_sha:
+                            log_verification_errors.append(
+                                f"suite_log_sha256_mismatch_{raw_lbl}:disk={disk_log_sha},receipt={rec_s_lsha}"
+                            )
+                        if is_valid_nonzero_sha256(rec_s_sess_sha) and rec_s_sess_sha != disk_log_sha:
+                            log_verification_errors.append(
+                                f"suite_session_log_sha256_mismatch_{raw_lbl}:disk={disk_log_sha},receipt={rec_s_sess_sha}"
+                            )
+                        if require_release_grade_evidence and not is_valid_nonzero_sha256(rec_s_sess_sha):
+                            log_verification_errors.append(f"suite_evidence_missing_session_log_sha256:{raw_lbl}")
+                        verified_on_disk_log_count += 1
+
+    if strict_provenance and verified_on_disk_log_count == 0:
+        if isinstance(suite_ev_lookup, Mapping):
+            for s_lbl, s_entry in suite_ev_lookup.items():
+                if not isinstance(s_entry, Mapping):
+                    continue
+                cand_lp = s_entry.get("session_log_path") or s_entry.get("log_path")
+                if isinstance(cand_lp, str) and cand_lp.strip():
+                    try:
+                        d_sha = measure_session_log_sha256(cand_lp.strip())
+                        rec_s_lsha = str(s_entry.get("log_sha256") or "").strip().lower()
+                        if is_valid_nonzero_sha256(rec_s_lsha) and rec_s_lsha == d_sha:
+                            verified_on_disk_log_count += 1
+                        else:
+                            log_verification_errors.append(
+                                f"strict_provenance_suite_log_sha256_mismatch_{s_lbl}:disk={d_sha},receipt={rec_s_lsha}"
+                            )
+                    except ValueError as exc:
+                        log_verification_errors.append(f"strict_provenance_invalid_suite_log_{s_lbl}:{exc}")
+        top_lp = eff_receipt_dict.get("session_log_path") or eff_receipt_dict.get("log_path")
+        if verified_on_disk_log_count == 0 and isinstance(top_lp, str) and top_lp.strip():
+            try:
+                d_sha = measure_session_log_sha256(top_lp.strip())
+                rec_top_lsha = str(eff_receipt_dict.get("log_sha256") or "").strip().lower()
+                if is_valid_nonzero_sha256(rec_top_lsha) and rec_top_lsha == d_sha:
+                    verified_on_disk_log_count += 1
+                else:
+                    log_verification_errors.append(
+                        f"strict_provenance_top_log_sha256_mismatch:disk={d_sha},receipt={rec_top_lsha}"
+                    )
+            except ValueError as exc:
+                log_verification_errors.append(f"strict_provenance_invalid_top_log:{exc}")
+        if verified_on_disk_log_count == 0:
+            log_verification_errors.append("strict_provenance_requires_verified_on_disk_execution_logs")
+
+    suites_ok, suite_failures, checked_outcomes = _evaluate_receipt_outcomes(
+        eff_receipt_dict,
+        require_release_grade_evidence=require_release_grade_evidence,
+        required_artifacts=req_norm,
+        expected_commit_sha=expected_commit_sha,
+        strict_provenance=strict_provenance,
+        repo_root=repo_root,
+        hmac_key=hmac_key,
+        unmodified_receipt_for_seal=receipt_dict,
+    )
+    all_suite_errors = list(log_verification_errors) + list(suite_failures)
+    if not suites_ok or log_verification_errors:
         return {
             "ok": False,
             "decision": DECISION_BLOCKED_FAILED_SUITE,
+            "full_four_artifact_release_certified": False,
             "required_artifacts": list(req_norm),
             "staged_sha256": disk_digests,
             "receipt_sha256": normalized_receipt_digests,
             "checked_outcomes": checked_outcomes,
-            "errors": suite_failures,
+            "errors": all_suite_errors,
         }
 
     is_full_four = set(req_norm) >= set(CANONICAL_FOUR_ARTIFACTS)
@@ -1792,7 +2745,7 @@ def verify_receipt_bound_to_artifacts(
 def check_all_repo_contracts(
     repo_root: pathlib.Path = DEFAULT_REPO_ROOT,
     *,
-    require_package_swift_ios17: bool = False,
+    require_package_swift_ios17: bool = True,
     allow_generated_xcodeproj: bool = False,
 ) -> Dict[str, Any]:
     """Run all repository-level `P1 #7` / `P1 #9` / `P2 #10e` parity checks across ABI, deployment targets, versions, and `.xcodeproj` hygiene."""
@@ -2077,6 +3030,21 @@ def derive_outcome_from_junit_path(xml_dir_or_file: Union[str, os.PathLike[str]]
     else:
         status = "passed"
 
+    evidence_log_sha: Optional[str] = None
+    try:
+        if len(xml_files) == 1:
+            evidence_log_sha, _ = _sha256_regular_file(xml_files[0])
+        else:
+            jh = hashlib.sha256()
+            jh.update(b"SELFWARE_JUNIT_XML_BUNDLE_SHA256_V1\x00")
+            for xf_item in xml_files:
+                xf_sha, xf_len = _sha256_regular_file(xf_item)
+                rel_xf = xf_item.relative_to(p).as_posix() if p.is_dir() else xf_item.name
+                jh.update((rel_xf + "\x00" + str(xf_len) + "\x00" + xf_sha + "\n").encode("utf-8"))
+            evidence_log_sha = jh.hexdigest()
+    except ValueError:
+        evidence_log_sha = None
+
     return {
         "status": status,
         "verified": status == "passed",
@@ -2089,6 +3057,7 @@ def derive_outcome_from_junit_path(xml_dir_or_file: Union[str, os.PathLike[str]]
         "error_tests": error_tests,
         "skipped_tests": skipped_tests,
         "evidence_source": f"junit_xml:{p}",
+        "evidence_log_sha256": evidence_log_sha,
         "reasons": reasons,
     }
 
@@ -2113,6 +3082,10 @@ def derive_stage_evidence_from_validation_report(
     p = pathlib.Path(report_json_path)
     if p.is_symlink() or not p.is_file():
         return {}, {}, [f"missing_or_symlink_validation_report:{p}"]
+    try:
+        _sha256_regular_file(p)
+    except ValueError as exc:
+        return {}, {}, [f"invalid_validation_report_file:{p}:{exc}"]
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
     except Exception as exc:
@@ -2157,12 +3130,28 @@ def derive_stage_evidence_from_validation_report(
         st_pass = _as_strict_int(st.get("passed_tests", st.get("tests_passed")))
         st_fail = _as_strict_int(st.get("failed_tests", st.get("tests_failed")))
         if mapped == "passed":
-            eff_exec = st_exec if (st_exec is not None and st_exec > 0) else 1
-            eff_pass = st_pass if (st_pass is not None and st_pass > 0) else eff_exec
-            eff_fail = st_fail if st_fail is not None else 0
-            eff_skip = 0
+            if (
+                st_exec is None
+                or st_exec <= 0
+                or st_pass is None
+                or st_pass <= 0
+                or st_pass > st_exec
+                or (st_fail is not None and st_fail != 0)
+            ):
+                mapped = "failed"
+                stage_outcomes[sid] = "failed"
+                eff_exec = st_exec if (st_exec is not None and st_exec > 0) else 0
+                eff_pass = st_pass if (st_pass is not None and st_pass > 0) else 0
+                eff_fail = st_fail if (st_fail is not None and st_fail > 0) else 1
+                eff_skip = 0
+                errors.append(f"stage_{sid}_missing_positive_measured_test_counts")
+            else:
+                eff_exec = st_exec
+                eff_pass = st_pass
+                eff_fail = 0
+                eff_skip = 0
         elif mapped == "failed":
-            eff_exec = st_exec if (st_exec is not None and st_exec > 0) else 1
+            eff_exec = st_exec if (st_exec is not None and st_exec > 0) else 0
             eff_pass = st_pass if (st_pass is not None and st_pass >= 0) else 0
             eff_fail = st_fail if (st_fail is not None and st_fail > 0) else 1
             eff_skip = 0
@@ -2177,6 +3166,71 @@ def derive_stage_evidence_from_validation_report(
             eff_fail = 0
             eff_skip = 0
 
+        st_session_meta: Dict[str, Any] = {}
+        raw_st_sid = st.get("session_id") if st.get("session_id") is not None else data.get("session_id")
+        if raw_st_sid is not None:
+            if not is_valid_identity_token(raw_st_sid):
+                mapped = "failed"
+                stage_outcomes[sid] = "failed"
+                eff_fail = max(1, eff_fail)
+                errors.append(f"stage_{sid}_invalid_session_id:{raw_st_sid!r}")
+            else:
+                st_session_meta["session_id"] = str(raw_st_sid).strip()
+
+        for tk in ("build_id", "simulator_udid", "device_udid", "device_serial"):
+            raw_tk = st.get(tk) if st.get(tk) is not None else data.get(tk)
+            if raw_tk is not None:
+                if not is_valid_identity_token(raw_tk):
+                    mapped = "failed"
+                    stage_outcomes[sid] = "failed"
+                    eff_fail = max(1, eff_fail)
+                    errors.append(f"stage_{sid}_invalid_{tk}:{raw_tk!r}")
+                else:
+                    st_session_meta[tk] = str(raw_tk).strip()
+
+        raw_log_path = st.get("log") or st.get("session_log_path")
+        raw_log_sha = st.get("session_log_sha256")
+        resolved_log_sha: Optional[str] = None
+        if isinstance(raw_log_path, str) and raw_log_path.strip():
+            lp_cand = pathlib.Path(raw_log_path.strip())
+            if lp_cand.exists() or lp_cand.is_symlink():
+                try:
+                    resolved_log_sha = measure_session_log_sha256(lp_cand)
+                    st_session_meta["session_log_path"] = str(lp_cand)
+                except ValueError as exc:
+                    mapped = "failed"
+                    stage_outcomes[sid] = "failed"
+                    eff_fail = max(1, eff_fail)
+                    errors.append(f"stage_{sid}_invalid_log_file:{exc}")
+        if raw_log_sha is not None:
+            if not is_valid_nonzero_sha256(raw_log_sha):
+                mapped = "failed"
+                stage_outcomes[sid] = "failed"
+                eff_fail = max(1, eff_fail)
+                errors.append(f"stage_{sid}_invalid_session_log_sha256:{raw_log_sha!r}")
+            else:
+                clean_lsha = str(raw_log_sha).strip().lower()
+                if resolved_log_sha is not None and resolved_log_sha != clean_lsha:
+                    mapped = "failed"
+                    stage_outcomes[sid] = "failed"
+                    eff_fail = max(1, eff_fail)
+                    errors.append(f"stage_{sid}_log_sha256_mismatch:{resolved_log_sha}!={clean_lsha}")
+                resolved_log_sha = clean_lsha
+        if resolved_log_sha is not None:
+            st_session_meta["session_log_sha256"] = resolved_log_sha
+
+        report_file_lsha: Optional[str] = resolved_log_sha
+        if report_file_lsha is None:
+            for top_lk in ("log_sha256", "session_log_sha256"):
+                if is_valid_nonzero_sha256(data.get(top_lk)):
+                    report_file_lsha = str(data[top_lk]).strip().lower()
+                    break
+        if report_file_lsha is None:
+            try:
+                report_file_lsha, _ = _sha256_regular_file(p)
+            except ValueError:
+                report_file_lsha = None
+
         stage_evidence[sid] = {
             "status": mapped,
             "verified": mapped == "passed",
@@ -2186,7 +3240,9 @@ def derive_stage_evidence_from_validation_report(
             "error_tests": 0,
             "skipped_tests": eff_skip,
             "evidence_source": f"validation_report_json:{p}#{sid}",
+            "evidence_log_sha256": report_file_lsha,
             "embedded_artifact_sha256s": dict(valid_embedded_arts),
+            "session_metadata": st_session_meta,
         }
 
     missing_hashes = data.get("missing_artifact_hashes")
@@ -2250,6 +3306,20 @@ def derive_outcome_from_json_path(json_path: Union[str, os.PathLike[str]]) -> Di
             "reasons": [f"missing_json_evidence:{p}"],
         }
     try:
+        json_file_sha, _ = _sha256_regular_file(p)
+    except ValueError as exc:
+        return {
+            "status": "failed",
+            "verified": False,
+            "executed_tests": 0,
+            "passed_tests": 0,
+            "failed_tests": 0,
+            "error_tests": 0,
+            "skipped_tests": 0,
+            "evidence_source": f"json_evidence:{p}",
+            "reasons": [f"invalid_json_evidence_file:{p}:{exc}"],
+        }
+    try:
         data = json.loads(p.read_text(encoding="utf-8"))
     except Exception as exc:
         return {
@@ -2305,6 +3375,7 @@ def derive_outcome_from_json_path(json_path: Union[str, os.PathLike[str]]) -> Di
                 "error_tests": 0,
                 "skipped_tests": 0,
                 "evidence_source": f"repo_contracts_json:{p}",
+                "evidence_log_sha256": json_file_sha,
                 "reasons": [],
             }
         return {
@@ -2316,12 +3387,13 @@ def derive_outcome_from_json_path(json_path: Union[str, os.PathLike[str]]) -> Di
             "error_tests": 0,
             "skipped_tests": 0,
             "evidence_source": f"repo_contracts_json:{p}",
+            "evidence_log_sha256": json_file_sha,
             "reasons": [f"repo_contracts_failed:status={rc_candidate.get('status')!r}"],
         }
 
     # Case 2: `mobile_simulator_validation.sh` `mobile_validation_report.json` / `summary.json`.
     if isinstance(data.get("stages"), Sequence) and not isinstance(data.get("stages"), (str, bytes)):
-        stage_outcomes, _, stage_errors = derive_stage_evidence_from_validation_report(p)
+        stage_outcomes, stage_evidence, stage_errors = derive_stage_evidence_from_validation_report(p)
         summary = data.get("summary") if isinstance(data.get("summary"), Mapping) else {}
         sum_failed = _as_strict_int(summary.get("failed", 0))
         sum_skipped = _as_strict_int(summary.get("skipped", 0))
@@ -2338,27 +3410,94 @@ def derive_outcome_from_json_path(json_path: Union[str, os.PathLike[str]]) -> Di
                 "evidence_source": f"validation_report_json:{p}",
                 "reasons": stage_errors or ["empty_stages"],
             }
+        embedded_arts_rep = {
+            k: str(v).strip().lower()
+            for k, v in _extract_receipt_artifact_digests(data).items()
+            if is_valid_nonzero_sha256(v)
+        }
+        rep_session_meta: Dict[str, Any] = {}
+        rep_meta_errors: List[str] = []
+        for id_k in ("session_id", "build_id", "simulator_udid", "device_udid", "device_serial"):
+            if id_k in data and data[id_k] is not None:
+                if not is_valid_identity_token(data[id_k]):
+                    rep_meta_errors.append(f"validation_report_invalid_{id_k}:{data[id_k]!r}")
+                else:
+                    rep_session_meta[id_k] = str(data[id_k]).strip()
+        raw_rep_lp = data.get("session_log_path") or data.get("log_path")
+        rep_disk_lsha: Optional[str] = None
+        if isinstance(raw_rep_lp, str) and raw_rep_lp.strip():
+            rep_lp_obj = pathlib.Path(raw_rep_lp.strip())
+            if rep_lp_obj.exists() or rep_lp_obj.is_symlink():
+                try:
+                    rep_disk_lsha = measure_session_log_sha256(rep_lp_obj)
+                    rep_session_meta["session_log_path"] = str(rep_lp_obj)
+                except ValueError as exc:
+                    rep_meta_errors.append(f"validation_report_invalid_session_log:{exc}")
+        if "session_log_sha256" in data and data["session_log_sha256"] is not None:
+            if not is_valid_nonzero_sha256(data["session_log_sha256"]):
+                rep_meta_errors.append(
+                    f"validation_report_invalid_session_log_sha256:{data['session_log_sha256']!r}"
+                )
+            else:
+                clean_rep_lsha = str(data["session_log_sha256"]).strip().lower()
+                if rep_disk_lsha is not None and rep_disk_lsha != clean_rep_lsha:
+                    rep_meta_errors.append(
+                        f"validation_report_session_log_sha256_mismatch:{rep_disk_lsha}!={clean_rep_lsha}"
+                    )
+                rep_disk_lsha = clean_rep_lsha
+        if rep_disk_lsha is not None:
+            rep_session_meta["session_log_sha256"] = rep_disk_lsha
+        else:
+            stage_lshas = sorted(
+                {
+                    str((ev.get("session_metadata") or {}).get("session_log_sha256", "")).strip().lower()
+                    for ev in stage_evidence.values()
+                    if isinstance(ev.get("session_metadata"), Mapping)
+                    and is_valid_nonzero_sha256((ev.get("session_metadata") or {}).get("session_log_sha256"))
+                }
+            )
+            if len(stage_lshas) == 1:
+                rep_session_meta["session_log_sha256"] = stage_lshas[0]
+            elif len(stage_lshas) > 1:
+                joined_stage_shas = "\n".join(stage_lshas)
+                rep_session_meta["session_log_sha256"] = hashlib.sha256(
+                    joined_stage_shas.encode("utf-8")
+                ).hexdigest()
+
         vals = list(stage_outcomes.values())
         cnt_pass = sum(1 for v in vals if v == "passed")
         cnt_fail = sum(1 for v in vals if v == "failed")
         cnt_skip = sum(1 for v in vals if v == "skipped")
-        cnt_exec = cnt_pass + cnt_fail
+        measured_stage_exec = sum(
+            _as_strict_int(ev.get("executed_tests")) or 0
+            for sid, ev in stage_evidence.items()
+            if sid != "artifact_hash_binding"
+        )
+        measured_stage_pass = sum(
+            _as_strict_int(ev.get("passed_tests")) or 0
+            for sid, ev in stage_evidence.items()
+            if sid != "artifact_hash_binding"
+        )
+        all_stage_errors = list(stage_errors) + rep_meta_errors
         if (
             any(v == "failed" for v in vals)
+            or bool(rep_meta_errors)
             or (sum_failed is None or sum_failed > 0)
             or data.get("overall_status") == "FAIL"
         ):
             return {
                 "status": "failed",
                 "verified": False,
-                "executed_tests": max(1, cnt_exec),
-                "passed_tests": cnt_pass,
+                "executed_tests": measured_stage_exec,
+                "passed_tests": measured_stage_pass,
                 "failed_tests": max(1, cnt_fail),
                 "error_tests": 0,
                 "skipped_tests": cnt_skip,
                 "evidence_source": f"validation_report_json:{p}",
+                "embedded_artifact_sha256s": embedded_arts_rep,
+                "session_metadata": rep_session_meta,
                 "stage_outcomes": stage_outcomes,
-                "reasons": stage_errors or ["validation_report_stage_failed"],
+                "reasons": all_stage_errors or ["validation_report_stage_failed"],
             }
         if (
             any(v == "skipped" for v in vals)
@@ -2368,14 +3507,31 @@ def derive_outcome_from_json_path(json_path: Union[str, os.PathLike[str]]) -> Di
             return {
                 "status": "skipped",
                 "verified": False,
-                "executed_tests": cnt_exec,
-                "passed_tests": cnt_pass,
+                "executed_tests": measured_stage_exec,
+                "passed_tests": measured_stage_pass,
                 "failed_tests": 0,
                 "error_tests": 0,
                 "skipped_tests": max(1, cnt_skip),
                 "evidence_source": f"validation_report_json:{p}",
+                "embedded_artifact_sha256s": embedded_arts_rep,
+                "session_metadata": rep_session_meta,
                 "stage_outcomes": stage_outcomes,
-                "reasons": stage_errors or ["validation_report_stage_skipped"],
+                "reasons": all_stage_errors or ["validation_report_stage_skipped"],
+            }
+        if measured_stage_exec <= 0 or measured_stage_pass <= 0:
+            return {
+                "status": "failed",
+                "verified": False,
+                "executed_tests": measured_stage_exec,
+                "passed_tests": measured_stage_pass,
+                "failed_tests": 1,
+                "error_tests": 0,
+                "skipped_tests": cnt_skip,
+                "evidence_source": f"validation_report_json:{p}",
+                "embedded_artifact_sha256s": embedded_arts_rep,
+                "session_metadata": rep_session_meta,
+                "stage_outcomes": stage_outcomes,
+                "reasons": all_stage_errors or ["validation_report_missing_positive_measured_test_counts"],
             }
         if (
             any(v != "passed" for v in vals)
@@ -2387,24 +3543,29 @@ def derive_outcome_from_json_path(json_path: Union[str, os.PathLike[str]]) -> Di
             return {
                 "status": "unverified",
                 "verified": False,
-                "executed_tests": cnt_exec,
-                "passed_tests": cnt_pass,
+                "executed_tests": measured_stage_exec,
+                "passed_tests": measured_stage_pass,
                 "failed_tests": cnt_fail,
                 "error_tests": 0,
                 "skipped_tests": cnt_skip,
                 "evidence_source": f"validation_report_json:{p}",
+                "embedded_artifact_sha256s": embedded_arts_rep,
+                "session_metadata": rep_session_meta,
                 "stage_outcomes": stage_outcomes,
-                "reasons": stage_errors or ["validation_report_unverified"],
+                "reasons": all_stage_errors or ["validation_report_unverified"],
             }
         return {
             "status": "passed",
             "verified": True,
-            "executed_tests": cnt_pass,
-            "passed_tests": cnt_pass,
+            "executed_tests": measured_stage_exec,
+            "passed_tests": measured_stage_pass,
             "failed_tests": 0,
             "error_tests": 0,
             "skipped_tests": 0,
             "evidence_source": f"validation_report_json:{p}",
+            "evidence_log_sha256": str(rep_session_meta.get("session_log_sha256") or json_file_sha),
+            "embedded_artifact_sha256s": embedded_arts_rep,
+            "session_metadata": rep_session_meta,
             "stage_outcomes": stage_outcomes,
             "reasons": [],
         }
@@ -2552,15 +3713,23 @@ def derive_outcome_from_json_path(json_path: Union[str, os.PathLike[str]]) -> Di
     if "passed_tests" in data:
         pv = _as_strict_int(data["passed_tests"])
         if pv is None or pv <= 0:
-            zero_count_seen = True
-            reasons.append(f"passed_tests={data['passed_tests']!r}")
+            if isinstance(data["passed_tests"], bool):
+                has_hard_fail = True
+                reasons.append(f"boolean_passed_tests_forbidden={data['passed_tests']!r}")
+            else:
+                zero_count_seen = True
+                reasons.append(f"passed_tests={data['passed_tests']!r}")
         else:
             measured_passed = pv
-    elif "passed" in data and not isinstance(data["passed"], bool):
+    elif "passed" in data:
         pv = _as_strict_int(data["passed"])
         if pv is None or pv <= 0:
-            zero_count_seen = True
-            reasons.append(f"passed={data['passed']!r}")
+            if isinstance(data["passed"], bool):
+                has_hard_fail = True
+                reasons.append(f"boolean_passed_forbidden={data['passed']!r}")
+            else:
+                zero_count_seen = True
+                reasons.append(f"passed={data['passed']!r}")
         else:
             measured_passed = pv
 
@@ -2623,6 +3792,73 @@ def derive_outcome_from_json_path(json_path: Union[str, os.PathLike[str]]) -> Di
         if is_valid_nonzero_sha256(v)
     }
 
+    session_metadata: Dict[str, Any] = {}
+    for id_k in ("session_id", "build_id", "simulator_udid", "device_udid", "device_serial"):
+        if id_k in data and data[id_k] is not None:
+            if not is_valid_identity_token(data[id_k]):
+                has_hard_fail = True
+                reasons.append(f"invalid_{id_k}={data[id_k]!r}")
+            else:
+                session_metadata[id_k] = str(data[id_k]).strip()
+
+    raw_lp = data.get("session_log_path") or data.get("log_path")
+    disk_lsha: Optional[str] = None
+    if isinstance(raw_lp, str) and raw_lp.strip():
+        lp_obj = pathlib.Path(raw_lp.strip())
+        if lp_obj.exists() or lp_obj.is_symlink():
+            try:
+                disk_lsha = measure_session_log_sha256(lp_obj)
+                session_metadata["session_log_path"] = str(lp_obj)
+            except ValueError as exc:
+                has_hard_fail = True
+                reasons.append(f"invalid_session_log_path:{exc}")
+
+    if "session_log_sha256" in data and data["session_log_sha256"] is not None:
+        raw_lsha = data["session_log_sha256"]
+        if not is_valid_nonzero_sha256(raw_lsha):
+            has_hard_fail = True
+            reasons.append(f"invalid_session_log_sha256={raw_lsha!r}")
+        else:
+            clean_lsha = str(raw_lsha).strip().lower()
+            if disk_lsha is not None and disk_lsha != clean_lsha:
+                has_hard_fail = True
+                reasons.append(f"session_log_sha256_mismatch:disk={disk_lsha},evidence={clean_lsha}")
+            disk_lsha = clean_lsha
+    elif "session_log" in data and data["session_log"] is not None:
+        raw_slog = data["session_log"]
+        if not isinstance(raw_slog, str) or not raw_slog.strip():
+            has_hard_fail = True
+            reasons.append("empty_or_invalid_session_log")
+        else:
+            disk_lsha = hashlib.sha256(raw_slog.encode("utf-8")).hexdigest()
+
+    if disk_lsha is not None:
+        session_metadata["session_log_sha256"] = disk_lsha
+
+    se_lookup = data.get("suite_evidence")
+    if isinstance(se_lookup, Mapping):
+        for id_k in ("session_id", "build_id", "simulator_udid", "device_udid", "device_serial"):
+            if id_k not in session_metadata:
+                for sub_ev in se_lookup.values():
+                    if isinstance(sub_ev, Mapping) and is_valid_identity_token(sub_ev.get(id_k)):
+                        session_metadata[id_k] = str(sub_ev[id_k]).strip()
+                        break
+        if "session_log_sha256" not in session_metadata:
+            sub_lshas = sorted(
+                {
+                    str(sub_ev.get("session_log_sha256", "")).strip().lower()
+                    for sub_ev in se_lookup.values()
+                    if isinstance(sub_ev, Mapping) and is_valid_nonzero_sha256(sub_ev.get("session_log_sha256"))
+                }
+            )
+            if len(sub_lshas) == 1:
+                session_metadata["session_log_sha256"] = sub_lshas[0]
+            elif len(sub_lshas) > 1:
+                joined_sub_shas = "\n".join(sub_lshas)
+                session_metadata["session_log_sha256"] = hashlib.sha256(
+                    joined_sub_shas.encode("utf-8")
+                ).hexdigest()
+
     eff_exec = measured_executed or 0
     eff_pass = measured_passed or 0
 
@@ -2637,6 +3873,7 @@ def derive_outcome_from_json_path(json_path: Union[str, os.PathLike[str]]) -> Di
             "skipped_tests": measured_skipped,
             "evidence_source": f"json_evidence:{p}",
             "embedded_artifact_sha256s": valid_embedded_arts,
+            "session_metadata": session_metadata,
             "reasons": reasons,
         }
     if has_skip:
@@ -2650,6 +3887,7 @@ def derive_outcome_from_json_path(json_path: Union[str, os.PathLike[str]]) -> Di
             "skipped_tests": max(1, measured_skipped),
             "evidence_source": f"json_evidence:{p}",
             "embedded_artifact_sha256s": valid_embedded_arts,
+            "session_metadata": session_metadata,
             "reasons": reasons,
         }
     if zero_count_seen:
@@ -2663,6 +3901,7 @@ def derive_outcome_from_json_path(json_path: Union[str, os.PathLike[str]]) -> Di
             "skipped_tests": 0,
             "evidence_source": f"json_evidence:{p}",
             "embedded_artifact_sha256s": valid_embedded_arts,
+            "session_metadata": session_metadata,
             "reasons": reasons,
         }
     if reasons:
@@ -2676,6 +3915,7 @@ def derive_outcome_from_json_path(json_path: Union[str, os.PathLike[str]]) -> Di
             "skipped_tests": 0,
             "evidence_source": f"json_evidence:{p}",
             "embedded_artifact_sha256s": valid_embedded_arts,
+            "session_metadata": session_metadata,
             "reasons": reasons,
         }
     if eff_exec <= 0 or eff_pass <= 0 or not has_explicit_zero_fail:
@@ -2694,6 +3934,7 @@ def derive_outcome_from_json_path(json_path: Union[str, os.PathLike[str]]) -> Di
             "skipped_tests": 0,
             "evidence_source": f"json_evidence:{p}",
             "embedded_artifact_sha256s": valid_embedded_arts,
+            "session_metadata": session_metadata,
             "reasons": [missing_reason],
         }
     if norm_status != "passed" and data.get("verified") is not True:
@@ -2707,6 +3948,7 @@ def derive_outcome_from_json_path(json_path: Union[str, os.PathLike[str]]) -> Di
             "skipped_tests": 0,
             "evidence_source": f"json_evidence:{p}",
             "embedded_artifact_sha256s": valid_embedded_arts,
+            "session_metadata": session_metadata,
             "reasons": ["missing_passed_status_or_verified_true"],
         }
 
@@ -2725,6 +3967,26 @@ def derive_outcome_from_json_path(json_path: Union[str, os.PathLike[str]]) -> Di
         if db_key in data and data[db_key] is not None:
             device_binding_fields[db_key] = data[db_key]
 
+    resolved_ev_log_sha: str = json_file_sha
+    if is_valid_nonzero_sha256(session_metadata.get("session_log_sha256")):
+        resolved_ev_log_sha = str(session_metadata["session_log_sha256"]).strip().lower()
+    elif "log_sha256" in data and data["log_sha256"] is not None:
+        if not is_valid_nonzero_sha256(data["log_sha256"]):
+            return {
+                "status": "failed",
+                "verified": False,
+                "executed_tests": eff_exec,
+                "passed_tests": eff_pass,
+                "failed_tests": 1,
+                "error_tests": 0,
+                "skipped_tests": 0,
+                "evidence_source": f"json_evidence:{p}",
+                "embedded_artifact_sha256s": valid_embedded_arts,
+                "session_metadata": session_metadata,
+                "reasons": [f"invalid_log_sha256={data['log_sha256']!r}"],
+            }
+        resolved_ev_log_sha = str(data["log_sha256"]).strip().lower()
+
     return {
         "status": "passed",
         "verified": True,
@@ -2734,8 +3996,10 @@ def derive_outcome_from_json_path(json_path: Union[str, os.PathLike[str]]) -> Di
         "error_tests": 0,
         "skipped_tests": 0,
         "evidence_source": f"json_evidence:{p}",
+        "evidence_log_sha256": resolved_ev_log_sha,
         "embedded_artifact_sha256s": valid_embedded_arts,
         "device_binding_fields": device_binding_fields,
+        "session_metadata": session_metadata,
         "reasons": [],
     }
 
@@ -3076,14 +4340,70 @@ def emit_artifact_bound_receipt(
     expected_artifact_sha256s: Optional[Mapping[str, str]] = None,
     upstream_manifest_artifacts: Optional[Mapping[str, Any]] = None,
     device_binding_fields: Optional[Mapping[str, Any]] = None,
+    session_id: Optional[str] = None,
+    build_id: Optional[str] = None,
+    simulator_udid: Optional[str] = None,
+    device_udid: Optional[str] = None,
+    device_serial: Optional[str] = None,
+    session_logs: Optional[Mapping[str, Union[str, os.PathLike[str]]]] = None,
+    git_commit_sha: Optional[str] = None,
+    expected_commit_sha: Optional[str] = None,
+    strict_provenance: bool = False,
+    repo_root: pathlib.Path = DEFAULT_REPO_ROOT,
+    hmac_key: Optional[Union[str, bytes]] = None,
 ) -> Dict[str, Any]:
-    """Compute live on-disk SHA-256 digests, validate expected digests & measured suite evidence, and emit an honest artifact-bound receipt JSON (`P2 #10d`)."""
+    """Compute live on-disk SHA-256 digests, validate expected digests & measured suite evidence, and emit an honest sealed artifact-bound receipt JSON (`Concurrent #8`, `MC-1`)."""
     if not artifact_paths:
         raise ValueError("cannot_emit_receipt_without_artifacts")
     if not outcomes:
         raise ValueError("cannot_emit_receipt_without_outcomes")
     if not isinstance(suite_evidence, Mapping) or len(suite_evidence) == 0:
         raise ValueError("cannot_emit_receipt_without_measured_suite_evidence")
+
+    resolved_commit_sha = resolve_git_commit_sha(
+        repo_root,
+        explicit_sha=git_commit_sha,
+        strict_provenance=strict_provenance,
+    )
+    if expected_commit_sha is not None and str(expected_commit_sha).strip():
+        clean_exp_commit = str(expected_commit_sha).strip().lower()
+        if not is_valid_git_commit_sha(clean_exp_commit):
+            raise ValueError(f"invalid_expected_commit_sha:{expected_commit_sha!r}")
+        if resolved_commit_sha != clean_exp_commit:
+            raise ValueError(
+                f"git_commit_sha_mismatch:resolved={resolved_commit_sha},expected={clean_exp_commit}"
+            )
+    elif strict_provenance:
+        strict_exp_commit = resolve_git_commit_sha(repo_root, strict_provenance=True)
+        if resolved_commit_sha != strict_exp_commit:
+            raise ValueError(
+                f"strict_provenance_git_commit_sha_mismatch:resolved={resolved_commit_sha},expected={strict_exp_commit}"
+            )
+
+    explicit_identity_overrides: Dict[str, str] = {}
+    for id_name, id_val in (
+        ("session_id", session_id),
+        ("build_id", build_id),
+        ("simulator_udid", simulator_udid),
+        ("device_udid", device_udid),
+        ("device_serial", device_serial),
+    ):
+        if id_val is not None:
+            if not is_valid_identity_token(id_val):
+                raise ValueError(f"invalid_receipt_{id_name}:{id_val!r}")
+            explicit_identity_overrides[id_name] = str(id_val).strip()
+
+    measured_log_shas: Dict[str, str] = {}
+    measured_log_paths: Dict[str, str] = {}
+    if session_logs:
+        outcome_keys_set = {str(k) for k in outcomes}
+        for raw_lbl, raw_lp in session_logs.items():
+            lbl = str(raw_lbl).strip() or "__top__"
+            if lbl != "__top__" and lbl not in outcome_keys_set:
+                raise ValueError(f"session_log_suite_label_not_in_outcomes:{lbl}")
+            lsha = measure_session_log_sha256(raw_lp)
+            measured_log_shas[lbl] = lsha
+            measured_log_paths[lbl] = str(pathlib.Path(raw_lp))
 
     missing_suite_ev = [str(k) for k in outcomes if str(k) not in suite_evidence]
     if missing_suite_ev:
@@ -3176,7 +4496,7 @@ def emit_artifact_bound_receipt(
         total_errors += max(0, s_err)
         total_skipped += max(0, s_skip)
 
-        formatted_suite_evidence[s_key] = {
+        formatted_entry: Dict[str, Any] = {
             "status": clean_v,
             "verified": clean_v == "passed",
             "executed_tests": max(0, s_exec),
@@ -3188,6 +4508,63 @@ def emit_artifact_bound_receipt(
             "evidence_source": ev_src,
         }
 
+        raw_meta = (
+            raw_ev.get("session_metadata")
+            if isinstance(raw_ev.get("session_metadata"), Mapping)
+            else {}
+        )
+        for id_k in ("session_id", "build_id", "simulator_udid", "device_udid", "device_serial"):
+            cand_id = explicit_identity_overrides.get(id_k)
+            if cand_id is None:
+                raw_cand = raw_meta.get(id_k) if raw_meta.get(id_k) is not None else raw_ev.get(id_k)
+                if raw_cand is not None:
+                    if not is_valid_identity_token(raw_cand):
+                        raise ValueError(f"invalid_suite_evidence_{id_k}_for_{s_key}:{raw_cand!r}")
+                    cand_id = str(raw_cand).strip()
+            if cand_id is not None and not ev_src.startswith("repo_contracts_json:"):
+                formatted_entry[id_k] = cand_id
+
+        raw_ev_lsha = raw_meta.get("session_log_sha256") or raw_ev.get("session_log_sha256")
+        if raw_ev_lsha is not None and not is_valid_nonzero_sha256(raw_ev_lsha):
+            raise ValueError(f"invalid_suite_evidence_session_log_sha256_for_{s_key}:{raw_ev_lsha!r}")
+        clean_ev_lsha = str(raw_ev_lsha).strip().lower() if raw_ev_lsha is not None else None
+
+        if s_key in measured_log_shas:
+            if clean_ev_lsha is not None and clean_ev_lsha != measured_log_shas[s_key]:
+                raise ValueError(
+                    f"suite_session_log_sha256_mismatch_{s_key}:disk={measured_log_shas[s_key]},evidence={clean_ev_lsha}"
+                )
+            formatted_entry["session_log_sha256"] = measured_log_shas[s_key]
+            formatted_entry["session_log_path"] = measured_log_paths[s_key]
+            formatted_entry["log_sha256"] = measured_log_shas[s_key]
+        elif clean_ev_lsha is not None:
+            formatted_entry["session_log_sha256"] = clean_ev_lsha
+            formatted_entry["log_sha256"] = clean_ev_lsha
+            raw_ev_lp = raw_meta.get("session_log_path") or raw_ev.get("session_log_path")
+            if isinstance(raw_ev_lp, str) and raw_ev_lp.strip():
+                formatted_entry["session_log_path"] = raw_ev_lp.strip()
+        elif "__top__" in measured_log_shas and not ev_src.startswith("repo_contracts_json:"):
+            formatted_entry["session_log_sha256"] = measured_log_shas["__top__"]
+            formatted_entry["session_log_path"] = measured_log_paths["__top__"]
+            formatted_entry["log_sha256"] = measured_log_shas["__top__"]
+
+        if "log_sha256" not in formatted_entry:
+            for cand_lk in ("log_sha256", "evidence_log_sha256"):
+                cand_lv = raw_ev.get(cand_lk)
+                if cand_lv is not None:
+                    if not is_valid_nonzero_sha256(cand_lv):
+                        raise ValueError(f"invalid_suite_evidence_{cand_lk}_for_{s_key}:{cand_lv!r}")
+                    formatted_entry["log_sha256"] = str(cand_lv).strip().lower()
+                    break
+
+        if clean_v == "passed" and not is_valid_nonzero_sha256(formatted_entry.get("log_sha256")):
+            clean_v = "unverified"
+            normalized_outcomes[s_key] = "unverified"
+            formatted_entry["status"] = "unverified"
+            formatted_entry["verified"] = False
+
+        formatted_suite_evidence[s_key] = formatted_entry
+
     derived_status = _derive_overall_status_from_outcomes(normalized_outcomes)
     if derived_status == "passed" and (
         total_executed <= 0
@@ -3197,6 +4574,22 @@ def emit_artifact_bound_receipt(
         or total_skipped > 0
     ):
         derived_status = "unverified"
+
+    valid_passing_for_emit: Set[str] = {
+        s_k
+        for s_k, f_ev in formatted_suite_evidence.items()
+        if f_ev.get("status") == "passed"
+        and f_ev.get("verified") is True
+        and is_valid_nonzero_sha256(f_ev.get("log_sha256"))
+        and s_k in CANONICAL_ALL_SUITES
+    }
+    canonical_cov_errors = evaluate_canonical_suite_coverage(
+        {"outcomes": normalized_outcomes, "suite_evidence": formatted_suite_evidence},
+        valid_passing_for_emit,
+        tuple(measured_sha_map.keys()),
+    )
+    if canonical_cov_errors and derived_status == "passed":
+        derived_status = "failed"
 
     merged_device_bindings: Dict[str, Any] = {}
     for raw_ev in suite_evidence.values():
@@ -3212,6 +4605,7 @@ def emit_artifact_bound_receipt(
     receipt: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "generated_utc": utc_now_iso(),
+        "git_commit_sha": resolved_commit_sha,
         "status": derived_status,
         "verified": derived_status == "passed",
         "executed_tests": total_executed,
@@ -3224,6 +4618,60 @@ def emit_artifact_bound_receipt(
         "outcomes": normalized_outcomes,
         "suite_evidence": formatted_suite_evidence,
     }
+    if canonical_cov_errors:
+        receipt["canonical_suite_errors"] = canonical_cov_errors
+    for id_k in ("session_id", "build_id", "simulator_udid", "device_udid", "device_serial"):
+        if id_k in explicit_identity_overrides:
+            receipt[id_k] = explicit_identity_overrides[id_k]
+        else:
+            suite_ids = [
+                str(f_ev[id_k])
+                for f_ev in formatted_suite_evidence.values()
+                if id_k in f_ev and is_valid_identity_token(f_ev[id_k])
+            ]
+            if suite_ids:
+                receipt[id_k] = suite_ids[0]
+
+    if "__top__" in measured_log_shas:
+        receipt["session_log_sha256"] = measured_log_shas["__top__"]
+        receipt["session_log_path"] = measured_log_paths["__top__"]
+        receipt["log_sha256"] = measured_log_shas["__top__"]
+    else:
+        suite_sess_log_pairs = sorted(
+            (s_k, str(f_ev["session_log_sha256"]))
+            for s_k, f_ev in formatted_suite_evidence.items()
+            if is_valid_nonzero_sha256(f_ev.get("session_log_sha256"))
+        )
+        unique_suite_sess_shas = sorted({lsha for _, lsha in suite_sess_log_pairs})
+        if len(unique_suite_sess_shas) == 1:
+            receipt["session_log_sha256"] = unique_suite_sess_shas[0]
+        elif len(unique_suite_sess_shas) > 1:
+            combined_lines = "\n".join(f"{s_k}:{lsha}" for s_k, lsha in suite_sess_log_pairs)
+            receipt["session_log_sha256"] = hashlib.sha256(
+                combined_lines.encode("utf-8")
+            ).hexdigest()
+
+        if is_valid_nonzero_sha256(receipt.get("session_log_sha256")):
+            receipt["log_sha256"] = receipt["session_log_sha256"]
+        else:
+            suite_ev_log_pairs = sorted(
+                (s_k, str(f_ev["log_sha256"]))
+                for s_k, f_ev in formatted_suite_evidence.items()
+                if is_valid_nonzero_sha256(f_ev.get("log_sha256"))
+            )
+            unique_ev_log_shas = sorted({lsha for _, lsha in suite_ev_log_pairs})
+            if len(unique_ev_log_shas) == 1:
+                receipt["log_sha256"] = unique_ev_log_shas[0]
+            elif len(unique_ev_log_shas) > 1:
+                combined_ev_lines = "\n".join(f"{s_k}:{lsha}" for s_k, lsha in suite_ev_log_pairs)
+                receipt["log_sha256"] = hashlib.sha256(
+                    combined_ev_lines.encode("utf-8")
+                ).hexdigest()
+
+    if receipt.get("status") == "passed" and not is_valid_nonzero_sha256(receipt.get("log_sha256")):
+        receipt["status"] = "unverified"
+        receipt["verified"] = False
+
     for db_k in (
         "installed_device_apk_sha256",
         "installed_device_test_apk_sha256",
@@ -3243,6 +4691,7 @@ def emit_artifact_bound_receipt(
             raise ValueError(
                 f"upstream_manifest_device_binding_failed:{','.join(dev_bind_errs)}"
             )
+    seal_receipt_dict(receipt, hmac_key=hmac_key)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return receipt
@@ -3265,7 +4714,65 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--require-package-swift-ios17",
         action="store_true",
-        help="Fail closed if mobile/ios/SelfwareSubstrate/Package.swift is not yet bumped to .iOS(.v17).",
+        default=True,
+        help="Fail closed if mobile/ios/SelfwareSubstrate/Package.swift is not .iOS(.v17) (enabled by default).",
+    )
+    ap.add_argument(
+        "--allow-legacy-package-swift-ios16",
+        dest="require_package_swift_ios17",
+        action="store_false",
+        help="Explicitly allow legacy .iOS(.v16) in Package.swift during synthetic tests.",
+    )
+    ap.add_argument(
+        "--require-release-grade-evidence",
+        action="store_true",
+        help="Require non-empty session_id, target/build identity (build_id/UDID/serial), and verified 64-hex session_log_sha256.",
+    )
+    ap.add_argument(
+        "--session-id",
+        default=None,
+        help="Execution session identifier bound to emitted receipt / am instrument evidence.",
+    )
+    ap.add_argument(
+        "--build-id",
+        default=None,
+        help="CI or BrowserStack build identifier bound to emitted receipt.",
+    )
+    ap.add_argument(
+        "--simulator-udid",
+        default=None,
+        help="iOS Simulator UDID bound to emitted receipt.",
+    )
+    ap.add_argument(
+        "--device-udid",
+        default=None,
+        help="Physical iOS device UDID bound to emitted receipt.",
+    )
+    ap.add_argument(
+        "--device-serial",
+        default=None,
+        help="Android emulator or USB device serial bound to emitted receipt.",
+    )
+    ap.add_argument(
+        "--session-log",
+        action="append",
+        default=[],
+        help="Execution log file PATH or SUITE_LABEL=PATH whose non-empty 64-hex SHA-256 is recorded/verified (repeatable).",
+    )
+    ap.add_argument(
+        "--git-commit-sha",
+        default=None,
+        help="Explicit 40-hex Git commit SHA to record in emitted receipts (defaults to GITHUB_SHA or `git rev-parse HEAD`).",
+    )
+    ap.add_argument(
+        "--expected-commit-sha",
+        default=None,
+        help="Expected 40-hex Git commit SHA that emitted/verified receipt `git_commit_sha` MUST equal fail-closed.",
+    )
+    ap.add_argument(
+        "--strict-provenance",
+        action="store_true",
+        help="Enforce strict CI/release provenance: 40-hex commit match against --expected-commit-sha / GITHUB_SHA / HEAD and verified live on-disk execution logs.",
     )
     ap.add_argument(
         "--allow-generated-xcodeproj",
@@ -3367,6 +4874,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _parse_session_log_specs(specs: Sequence[str]) -> Dict[str, str]:
+    parsed: Dict[str, str] = {}
+    for raw_item in specs:
+        item = str(raw_item).strip()
+        if not item:
+            raise ValueError("--session-log expects PATH or SUITE_LABEL=PATH, got empty string")
+        if "=" in item:
+            lbl_raw, lp_raw = item.split("=", 1)
+            lbl = lbl_raw.strip()
+            lp = lp_raw.strip()
+            if not lbl or not lp:
+                raise ValueError(f"--session-log contains empty label or path in {raw_item!r}")
+            parsed[lbl] = lp
+        else:
+            if "__top__" in parsed:
+                raise ValueError(
+                    "duplicate unlabeled --session-log; pass SUITE_LABEL=PATH when attaching multiple logs"
+                )
+            parsed["__top__"] = item
+    return parsed
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
     if args.outcome:
@@ -3449,6 +4978,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.derive_outcomes_from_junit
             else {}
         )
+        session_log_map = (
+            _parse_session_log_specs(args.session_log)
+            if args.session_log
+            else {}
+        )
     except ValueError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
         return 1
@@ -3509,6 +5043,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
 
             binding_errors: List[str] = []
+            inst_log_sha: Optional[str] = None
+            try:
+                inst_log_sha = measure_session_log_sha256(inst_path)
+            except ValueError as exc:
+                binding_errors.append(f"invalid_am_instrument_session_log:{exc}")
+
+            inst_session_id: Optional[str] = None
+            if args.session_id is not None:
+                if not is_valid_identity_token(args.session_id):
+                    binding_errors.append(f"invalid_cli_session_id:{args.session_id!r}")
+                else:
+                    inst_session_id = str(args.session_id).strip()
+            else:
+                gha_run_env = os.environ.get("GITHUB_RUN_ID", "").strip()
+                if is_valid_identity_token(gha_run_env):
+                    inst_session_id = f"gha-{gha_run_env}-am-instrument"
+                elif inst_log_sha:
+                    inst_session_id = f"am-instrument-{inst_log_sha[:16]}"
+
+            inst_build_id: Optional[str] = None
+            if args.build_id is not None:
+                if not is_valid_identity_token(args.build_id):
+                    binding_errors.append(f"invalid_cli_build_id:{args.build_id!r}")
+                else:
+                    inst_build_id = str(args.build_id).strip()
+            else:
+                gha_run_env = os.environ.get("GITHUB_RUN_ID", "").strip()
+                if is_valid_identity_token(gha_run_env):
+                    inst_build_id = gha_run_env
+
             upstream_manifest_arts: Dict[str, Any] = dict(upstream_manifest_arts_cli or {})
             if args.upstream_apk_manifest and not upstream_manifest_arts:
                 binding_errors.append(f"invalid_or_missing_upstream_manifest:{args.upstream_apk_manifest}")
@@ -3594,13 +5158,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 except ValueError as exc:
                     binding_errors.append(f"invalid_artifact_{nk}:{exc}")
 
-            ev_ok = bool(parsed_inst["ok"] and len(binding_errors) == 0)
+            inst_device_serial: Optional[str] = None
+            if args.device_serial is not None:
+                if not is_valid_identity_token(args.device_serial):
+                    binding_errors.append(f"invalid_cli_device_serial:{args.device_serial!r}")
+                else:
+                    inst_device_serial = str(args.device_serial).strip()
+            else:
+                for dev_snap in (post_dev, pre_dev):
+                    cand_ser = dev_snap.get("device_serial")
+                    if is_valid_identity_token(cand_ser):
+                        inst_device_serial = str(cand_ser).strip()
+                        break
+
+            ev_ok = bool(parsed_inst["ok"] and len(binding_errors) == 0 and inst_log_sha is not None)
             ev_status = "passed" if ev_ok else (parsed_inst["status"] if parsed_inst["status"] != "passed" else "failed")
+            inst_git_sha: Optional[str] = None
+            try:
+                inst_git_sha = resolve_git_commit_sha(
+                    resolved_repo_root,
+                    explicit_sha=args.git_commit_sha or args.expected_commit_sha,
+                    strict_provenance=bool(args.strict_provenance),
+                )
+            except ValueError as exc:
+                if args.strict_provenance or args.expected_commit_sha or args.git_commit_sha:
+                    binding_errors.append(f"invalid_git_commit_sha:{exc}")
+                    ev_ok = False
+                    ev_status = "failed"
             evidence_payload: Dict[str, Any] = {
                 "schema_version": SCHEMA_VERSION,
                 "generated_utc": utc_now_iso(),
+                "git_commit_sha": inst_git_sha,
                 "status": ev_status,
                 "verified": ev_ok,
+                "session_id": inst_session_id,
+                "build_id": inst_build_id,
+                "device_serial": inst_device_serial,
+                "session_log_path": str(inst_path),
+                "session_log_sha256": inst_log_sha,
+                "log_sha256": inst_log_sha,
                 "executed_tests": parsed_inst["executed_tests"],
                 "passed_tests": parsed_inst["passed_tests"],
                 "failed_tests": parsed_inst["failures"],
@@ -3629,6 +5225,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             output["am_instrument_parse"] = {
                 "ok": ev_ok,
                 "status": ev_status,
+                "session_id": inst_session_id,
+                "build_id": inst_build_id,
+                "device_serial": inst_device_serial,
+                "session_log_path": str(inst_path),
+                "session_log_sha256": inst_log_sha,
                 "executed_tests": parsed_inst["executed_tests"],
                 "passed_tests": parsed_inst["passed_tests"],
                 "failed_tests": parsed_inst["failures"],
@@ -3661,8 +5262,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "error_tests": _as_strict_int(d_res.get("error_tests", 0)) or 0,
                 "skipped_tests": _as_strict_int(d_res.get("skipped_tests", 0)) or 0,
                 "evidence_source": str(d_res.get("evidence_source") or f"json_evidence:{json_p_str}"),
+                "evidence_log_sha256": d_res.get("evidence_log_sha256"),
                 "embedded_artifact_sha256s": dict(d_res.get("embedded_artifact_sha256s") or {}),
                 "device_binding_fields": dict(d_res.get("device_binding_fields") or {}),
+                "session_metadata": dict(d_res.get("session_metadata") or {}),
             }
             if d_res["status"] != "passed":
                 overall_ok = False
@@ -3688,6 +5291,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "error_tests": j_err,
                 "skipped_tests": j_skip,
                 "evidence_source": str(d_res.get("evidence_source") or f"junit_xml:{xml_p_str}"),
+                "evidence_log_sha256": d_res.get("evidence_log_sha256"),
                 "embedded_artifact_sha256s": {},
             }
             if d_res["status"] != "passed":
@@ -3722,10 +5326,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 suite_evidence=suite_evidence_map,
                 expected_artifact_sha256s=expected_sha_map or None,
                 upstream_manifest_artifacts=upstream_manifest_arts_cli,
+                session_id=args.session_id,
+                build_id=args.build_id,
+                simulator_udid=args.simulator_udid,
+                device_udid=args.device_udid,
+                device_serial=args.device_serial,
+                session_logs=session_log_map or None,
+                git_commit_sha=args.git_commit_sha,
+                expected_commit_sha=args.expected_commit_sha,
+                strict_provenance=bool(args.strict_provenance),
+                repo_root=resolved_repo_root,
             )
             output["emitted_receipt"] = emitted
             if emitted.get("status") != "passed" or emitted.get("verified") is not True:
                 overall_ok = False
+            if args.require_release_grade_evidence or args.strict_provenance or args.expected_commit_sha:
+                rg_ok, rg_errs, _ = _evaluate_receipt_outcomes(
+                    emitted,
+                    require_release_grade_evidence=bool(args.require_release_grade_evidence),
+                    expected_commit_sha=args.expected_commit_sha,
+                    strict_provenance=bool(args.strict_provenance),
+                    repo_root=resolved_repo_root,
+                )
+                if not rg_ok:
+                    output["release_grade_errors"] = rg_errs
+                    overall_ok = False
         except ValueError as exc:
             output["emit_error"] = str(exc)
             overall_ok = False
@@ -3736,6 +5361,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             output["receipt_verification"] = {
                 "ok": False,
                 "decision": DECISION_BLOCKED_MISSING_DIGEST,
+                "full_four_artifact_release_certified": False,
                 "errors": [f"missing_receipt_file:{rec_path}"],
             }
             overall_ok = False
@@ -3748,6 +5374,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 required_artifacts=req_list,
                 expected_artifact_sha256s=expected_sha_map or None,
                 upstream_manifest_artifacts=upstream_manifest_arts_cli,
+                require_release_grade_evidence=bool(args.require_release_grade_evidence),
+                session_log_paths=session_log_map or None,
+                expected_commit_sha=args.expected_commit_sha,
+                strict_provenance=bool(args.strict_provenance),
+                repo_root=resolved_repo_root,
             )
             output["receipt_verification"] = ver_res
             if not ver_res["ok"]:

@@ -3,30 +3,37 @@
 <!--
   Selfware Substrate iOS Privacy Manifest (Apple ITMS-91053 / Required Reason APIs).
 
-  Copy this file into:
-    mobile/ios/SelfwareSubstrateApp/Resources/PrivacyInfo.xcprivacy
-  and add it to the `SelfwareSubstrate` target sources/resources in
-  `mobile/ios/SelfwareSubstrateApp/project.yml` so Xcode bundles it at:
-    SelfwareSubstrate.app/PrivacyInfo.xcprivacy
+  Bundled at `SelfwareSubstrate.app/PrivacyInfo.xcprivacy` via
+  `mobile/ios/SelfwareSubstrateApp/project.yml`.
+
+  Zero-Collection / Zero-Tracking Guarantee:
+  - NSPrivacyTracking = false, NSPrivacyTrackingDomains = [],
+    NSPrivacyCollectedDataTypes = [] (strictly 0 B ambient cloud egress).
 
   Audit Notes (verified against mobile/ios + statically linked libselfware_mobile.a):
+  - NSPrivacyAccessedAPICategoryUserDefaults (CA92.1):
+      Strictly app-private non-secret UI/onboarding/consent preferences accessible only
+      to Selfware Substrate itself (SwiftUI/Foundation `UserDefaults.standard`); never
+      used for cross-app tracking or fingerprinting. Sensitive preferences and vault
+      secrets remain encrypted in `<vault>/prefs/user_prefs_v1.enc` (AES-256-GCM) and
+      iOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
+  - NSPrivacyAccessedAPICategoryDiskSpace (E174.1, 85F4.1):
+      `ApplePeripheralBridge.readSystemTelemetryJson()`,
+      `ApplePeripheralBridge.probeLocalStorageCapacityMb()`, and Rust
+      `crates/selfware-mobile/src/model_compatibility.rs` (`statvfs`) query
+      `volumeAvailableCapacityForImportantUsageKey` / `volumeAvailableCapacityKey` /
+      `volumeTotalCapacityKey` to display local free storage to the user (E174.1) and
+      verify sufficient free space before writing local encrypted vault snapshots or
+      on-device GGUF weights (85F4.1).
   - NSPrivacyAccessedAPICategoryFileTimestamp (C617.1):
-      Required because Rust `std::fs::symlink_metadata` / `File::metadata`
-      (crates/selfware-mobile/src/privacy.rs, neural.rs, vault.rs) and Swift
-      `FileManager` call Darwin `lstat`/`fstat`/`stat` strictly inside the app
-      sandbox container for GGUF symlink checks and atomic vault snapshots.
+      Rust `std::fs::symlink_metadata` / `File::metadata`
+      (`crates/selfware-mobile/src/privacy.rs`, `neural.rs`, `vault.rs`) and Swift
+      `FileManager` call Darwin `lstat`/`fstat`/`stat` strictly inside the app sandbox
+      container for GGUF symlink rejection, integrity checks, and atomic vault snapshots.
   - NSPrivacyAccessedAPICategorySystemBootTime (35F9.1):
-      Required because Rust `std::time::Instant::now()` (jepa_predictor.rs,
-      peripherals.rs, ffi.rs) queries monotonic uptime (`mach_absolute_time` /
-      `clock_gettime`) solely to measure elapsed in-app operation latency.
-  - CONDITIONAL ENTRIES (do NOT enable unless actually called in the iOS binary):
-      1) NSPrivacyAccessedAPICategoryDiskSpace -> Reasons `E174.1` (display free
-         storage to the user) and/or `85F4.1` (verify available space before
-         writing 273 MiB-1.59 GiB GGUF weights). Add if `ModelManagerView` or
-         iOS `SystemTelemetry` adds `volumeAvailableCapacityForImportantUsageKey`
-         or `statfs`.
-      2) NSPrivacyAccessedAPICategoryUserDefaults -> Reason `CA92.1` (app-only
-         preferences). Currently unused (`@AppStorage`/`UserDefaults` count = 0).
+      Rust `std::time::Instant::now()` and Swift `DispatchTime.now().uptimeNanoseconds`
+      (`ApplePeripheralBridge.swift`, `LocalVisionAndVoiceService.swift`) query
+      monotonic uptime solely to measure elapsed in-app operation latency and timers.
 -->
 <plist version="1.0">
 <dict>
@@ -38,6 +45,23 @@
 	<array/>
 	<key>NSPrivacyAccessedAPITypes</key>
 	<array>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryUserDefaults</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>CA92.1</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryDiskSpace</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>E174.1</string>
+				<string>85F4.1</string>
+			</array>
+		</dict>
 		<dict>
 			<key>NSPrivacyAccessedAPIType</key>
 			<string>NSPrivacyAccessedAPICategoryFileTimestamp</string>

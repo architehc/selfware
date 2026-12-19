@@ -175,7 +175,7 @@ impl GrammarMaskStats {
 #[derive(Debug, Clone, Copy)]
 struct TokenMeta {
     start: u32,
-    len: u16,
+    len: u32,
     flags: u8,
 }
 
@@ -242,19 +242,30 @@ impl MicroAppGrammarVocab {
 
         for (idx, piece) in pieces.iter().enumerate() {
             let tid = idx as u32;
-            let start = bytes_arena.len() as u32;
-            let len = piece.len().min(u16::MAX as usize) as u16;
-            let slice = &piece[..len as usize];
-            bytes_arena.extend_from_slice(slice);
+            let start_opt = u32::try_from(bytes_arena.len()).ok();
+            let len_opt = u32::try_from(piece.len()).ok();
+            let end_fits = start_opt
+                .zip(len_opt)
+                .and_then(|(s, l)| s.checked_add(l))
+                .is_some();
+            let (start, len, slice, arena_overflow) = match (start_opt, len_opt, end_fits) {
+                (Some(s), Some(l), true) => {
+                    bytes_arena.extend_from_slice(piece);
+                    (s, l, piece.as_slice(), false)
+                }
+                _ => (0u32, 0u32, &[][..], true),
+            };
 
-            let is_eog = eog_set.contains(&tid);
+            let is_eog = !arena_overflow && eog_set.contains(&tid);
             let is_ctrl = ctrl_set.contains(&tid);
             let mut flags = 0u8;
             if is_eog {
                 flags |= FLAG_EOG;
             }
 
-            let forbidden = if is_eog {
+            let forbidden = if arena_overflow {
+                true
+            } else if is_eog {
                 false
             } else if is_ctrl || slice.is_empty() {
                 true
@@ -4589,12 +4600,16 @@ fn write_gbnf_quoted_alternation(out: &mut String, items: &[&str]) {
 ///   `optimize_inference_and_memory`, and every `kv_*` / `lfm3_kv_*` argument across
 ///   all tools (making `q8_0`, `f16`, and `f32` mathematically impossible).
 pub fn build_functiongemma_v5_strict_gbnf(active_app_present: bool) -> String {
+    let tools = crate::tool_inventory::fg_v5_tool_allowlist();
+    let dh2 = crate::tool_inventory::fg_dh2_kv_tool_allowlist(
+        crate::tool_inventory::ToolGrammarVersion::V5,
+    );
     build_functiongemma_strict_gbnf_with_inventory(
         "v5.0",
         active_app_present,
-        CANONICAL_FG_32_TOOLS,
+        &tools,
         CANONICAL_FG_13_REFUSAL_CODES,
-        CANONICAL_FG_DH2_KV_TOOLS,
+        &dh2,
     )
 }
 
@@ -4607,12 +4622,16 @@ pub fn build_functiongemma_v5_strict_gbnf(active_app_present: bool) -> String {
 /// enums, `active_app_present` sequencing guard, and Lean `DH2` 4-bit KV-cache rules
 /// across all 6 [`CANONICAL_FG_V7_DH2_KV_TOOLS`] and all `kv_*` / `lfm3_kv_*` arguments.
 pub fn build_functiongemma_v7_strict_gbnf(active_app_present: bool) -> String {
+    let tools = crate::tool_inventory::fg_v7_tool_allowlist();
+    let dh2 = crate::tool_inventory::fg_dh2_kv_tool_allowlist(
+        crate::tool_inventory::ToolGrammarVersion::V7,
+    );
     build_functiongemma_strict_gbnf_with_inventory(
         "v7.0",
         active_app_present,
-        FUNCTIONGEMMA_V7_TOOLS,
+        &tools,
         FUNCTIONGEMMA_V7_REFUSAL_CODES,
-        CANONICAL_FG_V7_DH2_KV_TOOLS,
+        &dh2,
     )
 }
 
@@ -4668,41 +4687,7 @@ fn build_functiongemma_strict_gbnf_with_inventory(
         );
     }
 
-    // 3. `recall_app_archetype` — requires exact 1-of-100 ASCII archetype slug + disjoint UI enums.
-    g.push_str(
-        "call-recall-app-archetype ::= \"<start_function_call>call:recall_app_archetype{\" recall-args \"}<end_function_call>\"\n",
-    );
-    g.push_str(
-        "recall-args ::= ( recall-opt-arg \",\" )* recall-archetype-arg ( \",\" recall-opt-arg )*\n",
-    );
-    g.push_str(
-        "recall-archetype-arg ::= ( \"archetype\" | \"archetype_id\" ) \":<escape>\" archetype-slug-enum \"<escape>\"\n",
-    );
-    g.push_str(
-        "recall-opt-arg ::= \"palette:<escape>\" palette-enum \"<escape>\" | \"surface_material:<escape>\" surface-material-enum \"<escape>\" | \"color_tune:<escape>\" color-tune-enum \"<escape>\" | \"font_pair:<escape>\" font-pair-enum \"<escape>\" | \"density:<escape>\" density-enum \"<escape>\" | \"radius:<escape>\" radius-enum \"<escape>\" | \"device_feature:<escape>\" device-feature-enum \"<escape>\" | \"device_group:<escape>\" device-group-enum \"<escape>\" | \"kv_precision:<escape>\" dh2-kv-enum \"<escape>\" | ( \"title\" | \"custom_title\" ) \":<escape>\" fg-label-text \"<escape>\"\n",
-    );
-
-    // 4. `sculpt_ui_surface` — exact disjoint UI enums, ASCII slug `app_id`, closed 22 `object_action`s.
-    g.push_str(
-        "call-sculpt-ui-surface ::= \"<start_function_call>call:sculpt_ui_surface{\" sculpt-args \"}<end_function_call>\"\n",
-    );
-    g.push_str("sculpt-args ::= sculpt-arg ( \",\" sculpt-arg )*\n");
-    g.push_str(
-        "sculpt-arg ::= \"app_id:<escape>\" ascii-slug-id \"<escape>\" | \"target:<escape>\" sculpt-target-enum \"<escape>\" | \"selected_slot:<escape>\" semantic-slot-enum \"<escape>\" | \"relative_to_slot:<escape>\" semantic-slot-enum \"<escape>\" | \"palette:<escape>\" palette-enum \"<escape>\" | \"surface_material:<escape>\" surface-material-enum \"<escape>\" | \"color_tune:<escape>\" color-tune-enum \"<escape>\" | \"font_pair:<escape>\" font-pair-enum \"<escape>\" | \"font_scale_delta:\" fg-number | \"tabular_nums:\" fg-bool | \"density:<escape>\" density-enum \"<escape>\" | \"radius:<escape>\" radius-enum \"<escape>\" | \"object_action:<escape>\" object-action-enum \"<escape>\" | ( \"new_label\" | \"value\" ) \":<escape>\" fg-label-text \"<escape>\" | \"device_group:<escape>\" device-group-enum \"<escape>\"\n",
-    );
-    g.push_str(
-        "sculpt-target-enum ::= \"global\" | \"selected\" | \"slot:\" semantic-slot-enum | \"type:\" ui-node-type-enum\n",
-    );
-
-    // 5. Lean DH2 4-bit KV-constrained tools.
-    g.push_str(
-        "call-dh2-kv-tool ::= \"<start_function_call>call:\" dh2-kv-tool-name \"{\" fg-kv-safe-args \"}<end_function_call>\"\n",
-    );
-    g.push_str("dh2-kv-tool-name ::= ");
-    write_gbnf_quoted_alternation(&mut g, dh2_kv_tools);
-    g.push('\n');
-
-    // 6. Remaining canonical tools (also enforcing DH2 KV constraints on any `kv_*`/`lfm3_kv_*` key).
+    // 3..6. Tool-call rules generated directly from `crate::tool_inventory`.
     let other_tools: Vec<&str> = canonical_tools
         .iter()
         .copied()
@@ -4711,11 +4696,11 @@ fn build_functiongemma_strict_gbnf_with_inventory(
         })
         .collect();
     g.push_str(
-        "call-other-tool ::= \"<start_function_call>call:\" other-tool-name \"{\" fg-kv-safe-args? \"}<end_function_call>\"\n",
+        &crate::tool_inventory::generate_gbnf_tool_call_rules_from_slices(
+            dh2_kv_tools,
+            &other_tools,
+        ),
     );
-    g.push_str("other-tool-name ::= ");
-    write_gbnf_quoted_alternation(&mut g, &other_tools);
-    g.push('\n');
 
     // 7. Disjoint KV-safe argument grammar (all `kv_*` & `lfm3_kv_*` keys forced to DH2 4-bit enum).
     g.push_str("fg-kv-safe-args ::= fg-kv-safe-arg ( \",\" fg-kv-safe-arg )*\n");
@@ -6783,19 +6768,30 @@ impl FunctionGemmaMaskVocab {
 
         for (idx, piece) in pieces.iter().enumerate() {
             let tid = idx as u32;
-            let start = bytes_arena.len() as u32;
-            let len = piece.len().min(u16::MAX as usize) as u16;
-            let slice = &piece[..len as usize];
-            bytes_arena.extend_from_slice(slice);
+            let start_opt = u32::try_from(bytes_arena.len()).ok();
+            let len_opt = u32::try_from(piece.len()).ok();
+            let end_fits = start_opt
+                .zip(len_opt)
+                .and_then(|(s, l)| s.checked_add(l))
+                .is_some();
+            let (start, len, slice, arena_overflow) = match (start_opt, len_opt, end_fits) {
+                (Some(s), Some(l), true) => {
+                    bytes_arena.extend_from_slice(piece);
+                    (s, l, piece.as_slice(), false)
+                }
+                _ => (0u32, 0u32, &[][..], true),
+            };
 
-            let is_eog = eog_set.contains(&tid);
+            let is_eog = !arena_overflow && eog_set.contains(&tid);
             let is_ctrl = ctrl_set.contains(&tid);
             let mut flags = 0u8;
             if is_eog {
                 flags |= FG_MASK_FLAG_EOG;
             }
 
-            let forbidden = if is_eog {
+            let forbidden = if arena_overflow {
+                true
+            } else if is_eog {
                 false
             } else if is_ctrl || slice.is_empty() {
                 true
@@ -10051,6 +10047,48 @@ mod fg_v5_grammar_tests {
         assert!(
             logits[0].is_finite(),
             "EOG allowed after non-empty refusal reason"
+        );
+    }
+
+    #[test]
+    fn vocab_pieces_over_65535_bytes_preserve_full_u32_length_and_screen_tail_bytes() {
+        // 70,000-byte plain piece (> u16::MAX = 65535) must preserve all 70,000 bytes intact,
+        // and a >65,535-byte piece hiding `<script>alert(1)</script>` past byte 65,535 MUST be
+        // caught as forbidden in BOTH `MicroAppGrammarVocab` and `FunctionGemmaMaskVocab`!
+        let giant_safe = vec![b'a'; 70_000];
+        let mut giant_hidden_xss = vec![b'a'; 66_000];
+        giant_hidden_xss.extend_from_slice(b"<script>alert(1)</script>");
+
+        let micro_vocab = MicroAppGrammarVocab::from_pieces(
+            vec![
+                b"<eos>".to_vec(),
+                giant_safe.clone(),
+                giant_hidden_xss.clone(),
+            ],
+            vec![0],
+            vec![],
+        );
+        assert_eq!(micro_vocab.token_bytes(1).len(), 70_000);
+        assert_eq!(micro_vocab.meta[1].len, 70_000);
+        assert_eq!(micro_vocab.meta[1].flags & FLAG_FORBIDDEN, 0);
+        assert_ne!(
+            micro_vocab.meta[2].flags & FLAG_FORBIDDEN,
+            0,
+            "forbidden payload past 65,535-byte boundary must not be truncated away"
+        );
+
+        let fg_vocab = FunctionGemmaMaskVocab::from_pieces(
+            vec![b"<eos>".to_vec(), giant_safe, giant_hidden_xss],
+            vec![0],
+            vec![],
+        );
+        assert_eq!(fg_vocab.token_bytes(1).len(), 70_000);
+        assert_eq!(fg_vocab.meta[1].len, 70_000);
+        assert_eq!(fg_vocab.meta[1].flags & FG_MASK_FLAG_FORBIDDEN, 0);
+        assert_ne!(
+            fg_vocab.meta[2].flags & FG_MASK_FLAG_FORBIDDEN,
+            0,
+            "FunctionGemmaMaskVocab must also inspect bytes beyond 65,535"
         );
     }
 }

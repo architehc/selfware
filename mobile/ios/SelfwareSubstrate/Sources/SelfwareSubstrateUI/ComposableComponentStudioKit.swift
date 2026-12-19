@@ -1838,9 +1838,17 @@ public struct SelfwareAppForgeVault: Sendable {
             throw SelfwareAppForgeError.ioFailure(error.localizedDescription)
         }
 
-        let excluded = (try? SelfwareKeychainVaultKey.applyAndMeasureBackupExclusion(at: destinationURL)) ?? false
-        guard excluded else {
-            throw SelfwareAppForgeError.backupExclusionFailed(destinationURL.path)
+        do {
+            let excluded = try SelfwareKeychainVaultKey.applyAndMeasureBackupExclusion(at: destinationURL)
+            guard excluded else {
+                try? FileManager.default.removeItem(at: destinationURL)
+                throw SelfwareAppForgeError.backupExclusionFailed(destinationURL.path)
+            }
+        } catch let forgeErr as SelfwareAppForgeError {
+            throw forgeErr
+        } catch {
+            try? FileManager.default.removeItem(at: destinationURL)
+            throw SelfwareAppForgeError.backupExclusionFailed("\(destinationURL.path): \(error.localizedDescription)")
         }
     }
 

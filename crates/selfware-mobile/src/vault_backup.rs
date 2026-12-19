@@ -37,8 +37,9 @@ use crate::local_triggers::{LocalTriggerRule, LocalTriggerStore};
 use crate::medical_templates::{is_ephemeral_only_app_id, is_vision_mutation_locked_app_id};
 use crate::micro_app::{validate_app_id, validate_micro_app_bundle, MicroAppBundle};
 use crate::pq_identity::{
-    open_portable_backup, seal_portable_backup, verify_pq_signature, BiometricApprovalProof,
-    PqIdentityError, PqIdentityMaterial, PqPortableBackupEnvelope, PqSignatureProof,
+    open_portable_backup_with_aad, seal_portable_backup, verify_pq_signature,
+    BiometricApprovalProof, PqIdentityError, PqIdentityMaterial, PqPortableBackupEnvelope,
+    PqSignatureProof,
 };
 use crate::privacy::PrivacyMode;
 use crate::social_airlock::{
@@ -113,6 +114,171 @@ pub fn derive_backup_recovery_key_v2(
         &prk,
         b"selfware-mobile:swbk1-recovery-subkey-v2",
     ))
+}
+
+fn derive_legacy_v1_backup_recovery_key_for_reseal(
+    legacy_secret: &[u8],
+    salt: &[u8; 16],
+) -> Result<Zeroizing<[u8; 32]>, BackupError> {
+    if legacy_secret.len() < 32 || legacy_secret.iter().all(|&b| b == 0) {
+        return Err(BackupError::InvalidRequest {
+            reason: "legacy recovery secret must be >= 32 non-zero bytes".to_string(),
+        });
+    }
+    let prk = Zeroizing::new(crate::ed25519_mesh::hmac_sha256(salt, legacy_secret));
+    Ok(hkdf_expand_sha256(
+        &prk,
+        b"selfware-mobile:swbk1-recovery-subkey-v1",
+    ))
+}
+
+fn decrypt_legacy_v1_swbk1_components_for_reseal(
+    legacy_secret: &[u8],
+    salt_hex: &str,
+    nonce_hex: &str,
+    cipher_hex: &str,
+) -> Result<Zeroizing<Vec<u8>>, BackupError> {
+    let salt_vec = hex::decode(salt_hex).map_err(|_| BackupError::VerificationFailed {
+        reason: "invalid legacy v1 SWBK1 salt hex".to_string(),
+    })?;
+    let nonce_vec = hex::decode(nonce_hex).map_err(|_| BackupError::VerificationFailed {
+        reason: "invalid legacy v1 SWBK1 nonce hex".to_string(),
+    })?;
+    let ciphertext = hex::decode(cipher_hex).map_err(|_| BackupError::VerificationFailed {
+        reason: "invalid legacy v1 SWBK1 ciphertext hex".to_string(),
+    })?;
+    if salt_vec.len() != 16 || nonce_vec.len() != 12 || ciphertext.len() < 16 {
+        return Err(BackupError::VerificationFailed {
+            reason: "corrupt legacy v1 SWBK1 envelope lengths".to_string(),
+        });
+    }
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&salt_vec);
+    let key = derive_legacy_v1_backup_recovery_key_for_reseal(legacy_secret, &salt)?;
+    let cipher = Aes256Gcm::new((&*key).into());
+    let pt = cipher
+        .decrypt(
+            Nonce::from_slice(&nonce_vec),
+            Payload {
+                msg: &ciphertext,
+                aad: SWBK1_RECOVERY_AAD_V1,
+            },
+        )
+        .map_err(|_| BackupError::VerificationFailed {
+            reason: "legacy v1 SWBK1 recovery envelope AEAD authentication failed".to_string(),
+        })?;
+    Ok(Zeroizing::new(pt))
+}
+
+/// Authenticate a legacy `SWBK1` recovery envelope (including envelopes sealed under legacy
+/// example secrets) and mandatorily reseal into a `SWBK2:` (`210,000`-round `pbkdf2-hmac-sha256-v2`)
+/// envelope under a fresh non-weak `fresh_secret` (`P1/P2 #8`).
+pub fn recover_and_reseal_legacy_swbk1_to_swbk2(
+    legacy_secret: &[u8],
+    fresh_secret: &[u8],
+    envelope_str: &str,
+) -> Result<(Zeroizing<Vec<u8>>, String), BackupError> {
+    if is_forbidden_weak_or_example_key(fresh_secret) {
+        return Err(BackupError::InvalidRequest {
+            reason: "fresh_secret must be >= 32 non-zero non-example bytes".to_string(),
+        });
+    }
+    if legacy_secret.len() < 32 || legacy_secret.iter().all(|&b| b == 0) {
+        return Err(BackupError::InvalidRequest {
+            reason: "legacy_secret must be >= 32 non-zero bytes".to_string(),
+        });
+    }
+    let trimmed = envelope_str.trim();
+    let prefix = format!("{SWBK1_RECOVERY_ENVELOPE_PREFIX}:");
+    let Some(body) = trimmed.strip_prefix(&prefix) else {
+        return Err(BackupError::VerificationFailed {
+            reason: "expected legacy SWBK1: recovery envelope prefix".to_string(),
+        });
+    };
+    let pt = if body.trim_start().starts_with('{') {
+        let env: Swbk1RecoveryEnvelopeWire =
+            serde_json::from_str(body).map_err(|e| BackupError::VerificationFailed {
+                reason: format!("malformed SWBK1 recovery envelope JSON: {e}"),
+            })?;
+        if env.kdf == SWBK1_LEGACY_KDF_V1_ID {
+            decrypt_legacy_v1_swbk1_components_for_reseal(
+                legacy_secret,
+                &env.salt,
+                &env.nonce,
+                &env.ciphertext,
+            )?
+        } else if env.kdf == SWBK1_RECOVERY_KDF_ID {
+            if env.iterations != SWBK1_RECOVERY_KDF_ITERATIONS {
+                return Err(BackupError::VerificationFailed {
+                    reason: format!(
+                        "rejected downgraded v2 SWBK1 iterations={} (expected {})",
+                        env.iterations, SWBK1_RECOVERY_KDF_ITERATIONS
+                    ),
+                });
+            }
+            let salt_vec = hex::decode(&env.salt).map_err(|_| BackupError::VerificationFailed {
+                reason: "invalid SWBK1 salt hex".to_string(),
+            })?;
+            let nonce_vec =
+                hex::decode(&env.nonce).map_err(|_| BackupError::VerificationFailed {
+                    reason: "invalid SWBK1 nonce hex".to_string(),
+                })?;
+            let ciphertext =
+                hex::decode(&env.ciphertext).map_err(|_| BackupError::VerificationFailed {
+                    reason: "invalid SWBK1 ciphertext hex".to_string(),
+                })?;
+            if salt_vec.len() != 16 || nonce_vec.len() != 12 || ciphertext.len() < 16 {
+                return Err(BackupError::VerificationFailed {
+                    reason: "corrupt SWBK1 envelope lengths".to_string(),
+                });
+            }
+            let mut domain_salt = Vec::with_capacity(48);
+            domain_salt.extend_from_slice(b"selfware-mobile:swbk1-recovery-kdf-v2:");
+            domain_salt.extend_from_slice(&salt_vec);
+            let mut prk = Zeroizing::new([0u8; 32]);
+            pbkdf2_hmac_sha256(
+                legacy_secret,
+                &domain_salt,
+                SWBK1_RECOVERY_KDF_ITERATIONS,
+                &mut *prk,
+            );
+            let key = hkdf_expand_sha256(&prk, b"selfware-mobile:swbk1-recovery-subkey-v2");
+            let cipher = Aes256Gcm::new((&*key).into());
+            let decrypted = cipher
+                .decrypt(
+                    Nonce::from_slice(&nonce_vec),
+                    Payload {
+                        msg: &ciphertext,
+                        aad: SWBK1_RECOVERY_AAD_V2,
+                    },
+                )
+                .map_err(|_| BackupError::VerificationFailed {
+                    reason: "SWBK1 recovery envelope AEAD authentication failed".to_string(),
+                })?;
+            Zeroizing::new(decrypted)
+        } else {
+            return Err(BackupError::VerificationFailed {
+                reason: format!("unsupported SWBK1 recovery KDF '{}'", env.kdf),
+            });
+        }
+    } else {
+        let mut parts = body.split(':');
+        let (Some(salt_hex), Some(nonce_hex), Some(cipher_hex), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(BackupError::VerificationFailed {
+                reason: "invalid legacy v1 SWBK1 colon-delimited framing".to_string(),
+            });
+        };
+        decrypt_legacy_v1_swbk1_components_for_reseal(
+            legacy_secret,
+            salt_hex,
+            nonce_hex,
+            cipher_hex,
+        )?
+    };
+    let resealed_swbk2 = seal_swbk2_recovery_envelope(fresh_secret, &pt)?;
+    Ok((pt, resealed_swbk2))
 }
 
 fn derive_legacy_v1_backup_recovery_key(
@@ -997,12 +1163,14 @@ pub fn confirm_and_seal_swbk1_backup(
         expected_nonce,
     );
 
+    let enrolled_bio = vault.load_enrolled_hardware_biometric()?;
     proof
-        .validate_for_intent(
+        .validate_for_intent_with_enrolled_key(
             expected_nonce,
             &expected_intent_sha256,
             now_unix,
             DEFAULT_BIOMETRIC_MAX_AGE_SECS,
+            enrolled_bio.as_ref(),
         )
         .map_err(|e| BackupError::BiometricApprovalFailed {
             reason: e.to_string(),
@@ -1381,8 +1549,9 @@ pub fn restore_swbk1_backup_to_vault(
 ) -> Result<RestoreBackupReceipt, BackupError> {
     validate_archive_id(archive_id)?;
     let exports_dir = vault.root_dir().join("exports");
-    for ext in ["swbk1.enc", "swbk2.enc", "swbk1.json", "swbk2.json"] {
-        let candidate = exports_dir.join(format!("{archive_id}.{ext}"));
+    for ext in ["swbk2.enc", "swbk1.enc", "swbk2.json", "swbk1.json"] {
+        let rel_name = format!("{archive_id}.{ext}");
+        let candidate = exports_dir.join(&rel_name);
         if !confined_path_exists(vault.root_dir(), &candidate)? {
             continue;
         }
@@ -1403,14 +1572,59 @@ pub fn restore_swbk1_backup_to_vault(
                 let upgraded_name = format!("{archive_id}.swbk2.enc");
                 vault
                     .write_export_file_atomic_locked(Path::new(&upgraded_name), swbk2.as_bytes())?;
+                if rel_name != upgraded_name {
+                    let _ = vault.remove_export_file_atomic_locked(Path::new(&rel_name))?;
+                }
+                let stale_swbk1_enc = format!("{archive_id}.swbk1.enc");
+                if stale_swbk1_enc != upgraded_name {
+                    let _ = vault.remove_export_file_atomic_locked(Path::new(&stale_swbk1_enc))?;
+                }
             }
             return Ok(receipt);
         }
     }
 
-    let (_verify_report, payload) = verify_and_decode_swbk1_internal(vault, identity, archive_id)?;
+    let (verify_report, payload) = verify_and_decode_swbk1_internal(vault, identity, archive_id)?;
     let (created_apps, upgraded_apps, skipped_apps, restored_preferences, restored_triggers) =
         apply_restored_payload_to_vault(vault, &payload, privacy_mode)?;
+    let mut upgraded_swbk2_json_written = false;
+    if verify_report.format == SWBK1_FORMAT_TAG {
+        let plaintext = Zeroizing::new(serde_json::to_vec(&payload)?);
+        assert_zero_root_key_leakage(&plaintext)?;
+        let payload_sha256 = hex::encode(Sha256::digest(&*plaintext));
+        let ek_bytes = hex::decode(&identity.public().kem_public_key_hex).map_err(|_| {
+            PqIdentityError::CryptoVerificationFailed(
+                "invalid ML-KEM-768 encapsulation key hex on identity".to_string(),
+            )
+        })?;
+        let v2_envelope = seal_portable_backup(
+            &ek_bytes,
+            Some(identity),
+            &plaintext,
+            SWBK1_ENVELOPE_AAD_LABEL,
+        )?;
+        let mut v2_manifest = verify_report.manifest.clone();
+        v2_manifest.format = SWBK2_FORMAT_TAG.to_string();
+        v2_manifest.payload_sha256 = payload_sha256;
+        v2_manifest.recipient_kem_sha256 = identity.public().kem_public_key_sha256.clone();
+        let manifest_bytes = serde_json::to_vec(&v2_manifest)?;
+        let manifest_signature =
+            identity.sign_challenge(&manifest_bytes, SWBK1_MANIFEST_SIGNING_CONTEXT)?;
+        let v2_archive = Swbk1BackupFile {
+            format: SWBK2_FORMAT_TAG.to_string(),
+            manifest: v2_manifest,
+            manifest_signature,
+            envelope: v2_envelope,
+        };
+        let v2_bytes = serde_json::to_vec(&v2_archive)?;
+        if v2_bytes.len() as u64 <= MAX_SWBK1_BACKUP_FILE_BYTES {
+            let v2_name = format!("{archive_id}.swbk2.json");
+            let v1_name = format!("{archive_id}.swbk1.json");
+            vault.write_export_file_atomic_locked(Path::new(&v2_name), &v2_bytes)?;
+            let _ = vault.remove_export_file_atomic_locked(Path::new(&v1_name))?;
+            upgraded_swbk2_json_written = true;
+        }
+    }
     Ok(RestoreBackupReceipt {
         ok: true,
         created_apps,
@@ -1418,7 +1632,7 @@ pub fn restore_swbk1_backup_to_vault(
         skipped_apps,
         restored_preferences,
         restored_triggers,
-        kdf_migrated_to_v2: false,
+        kdf_migrated_to_v2: upgraded_swbk2_json_written,
         migrated_v2_envelope: None,
         upgraded_swbk2_envelope: None,
         cloud_egress_bytes: 0,
@@ -1433,8 +1647,10 @@ pub fn list_swbk1_backups(
     if !confined_path_exists(vault.root_dir(), &exports_dir)? {
         return Ok(Vec::new());
     }
+    let pinned_vault_dsa_vk = read_existing_pq_dsa_vk_hex_readonly(vault);
     let entries = read_dir_confined(vault.root_dir(), &exports_dir)?;
-    let mut out = Vec::new();
+    let mut by_archive: std::collections::BTreeMap<(String, bool), (u8, BackupArchiveSummary)> =
+        std::collections::BTreeMap::new();
     for entry in entries {
         let entry = entry.map_err(|e| VaultError::Io {
             path: exports_dir.display().to_string(),
@@ -1444,9 +1660,18 @@ pub fn list_swbk1_backups(
         let Some(fname_str) = fname.to_str() else {
             continue;
         };
-        let Some(stem) = fname_str.strip_suffix(".swbk1.json") else {
-            continue;
-        };
+        let (stem, is_enc, priority): (&str, bool, u8) =
+            if let Some(s) = fname_str.strip_suffix(".swbk2.json") {
+                (s, false, 2)
+            } else if let Some(s) = fname_str.strip_suffix(".swbk1.json") {
+                (s, false, 1)
+            } else if let Some(s) = fname_str.strip_suffix(".swbk2.enc") {
+                (s, true, 2)
+            } else if let Some(s) = fname_str.strip_suffix(".swbk1.enc") {
+                (s, true, 1)
+            } else {
+                continue;
+            };
         if validate_archive_id(stem).is_err() {
             continue;
         }
@@ -1457,12 +1682,50 @@ pub fn list_swbk1_backups(
             MAX_SWBK1_BACKUP_FILE_BYTES,
         )?;
         let file_bytes = raw.len() as u64;
+        if is_enc {
+            let Ok(raw_str) = std::str::from_utf8(&raw) else {
+                continue;
+            };
+            let trimmed = raw_str.trim();
+            let fmt = if trimmed.starts_with("SWBK2:") {
+                SWBK2_FORMAT_TAG.to_string()
+            } else if trimmed.starts_with("SWBK1:") {
+                SWBK1_FORMAT_TAG.to_string()
+            } else {
+                continue;
+            };
+            let summary = BackupArchiveSummary {
+                archive_id: stem.to_string(),
+                file_name: fname_str.to_string(),
+                file_bytes,
+                format: fmt,
+                cipher_suite: "PBKDF2-HMAC-SHA256+HKDF+AES-256-GCM".to_string(),
+                scope: BackupScope::All,
+                created_at_unix: 0,
+                included_app_ids: Vec::new(),
+                total_records: 0,
+                includes_clinical_apps: false,
+                manifest_signature_verified: false,
+            };
+            let key = (stem.to_string(), true);
+            if by_archive
+                .get(&key)
+                .is_none_or(|(existing_prio, _)| priority >= *existing_prio)
+            {
+                by_archive.insert(key, (priority, summary));
+            }
+            continue;
+        }
         let Ok(archive) = serde_json::from_slice::<Swbk1BackupFile>(&raw) else {
             continue;
         };
-        let sig_ok =
-            verify_manifest_signature(&archive.manifest, &archive.manifest_signature).is_ok();
-        out.push(BackupArchiveSummary {
+        let sig_ok = verify_manifest_signature(
+            &archive.manifest,
+            &archive.manifest_signature,
+            pinned_vault_dsa_vk.as_deref(),
+        )
+        .is_ok();
+        let summary = BackupArchiveSummary {
             archive_id: stem.to_string(),
             file_name: fname_str.to_string(),
             file_bytes,
@@ -1474,8 +1737,16 @@ pub fn list_swbk1_backups(
             total_records: archive.manifest.total_records,
             includes_clinical_apps: archive.manifest.includes_clinical_apps,
             manifest_signature_verified: sig_ok,
-        });
+        };
+        let key = (stem.to_string(), false);
+        if by_archive
+            .get(&key)
+            .is_none_or(|(existing_prio, _)| priority >= *existing_prio)
+        {
+            by_archive.insert(key, (priority, summary));
+        }
     }
+    let mut out: Vec<BackupArchiveSummary> = by_archive.into_values().map(|(_, s)| s).collect();
     out.sort_by(|a, b| {
         b.created_at_unix
             .cmp(&a.created_at_unix)
@@ -1673,8 +1944,28 @@ fn verify_and_decode_swbk1_internal(
         });
     }
 
-    // 1. Verify ML-DSA-65 signature over canonical manifest JSON.
-    verify_manifest_signature(&archive.manifest, &archive.manifest_signature)?;
+    // 1. Pin ML-DSA-65 manifest verification to the expected vault/device identity!
+    if let Some(vault_dsa_vk) = read_existing_pq_dsa_vk_hex_readonly(vault) {
+        if !crate::ed25519_mesh::ct_eq(
+            vault_dsa_vk.trim().to_ascii_lowercase().as_bytes(),
+            identity
+                .public()
+                .dsa_public_key_hex
+                .trim()
+                .to_ascii_lowercase()
+                .as_bytes(),
+        ) {
+            return Err(BackupError::VerificationFailed {
+                reason: "supplied PQ identity does not match vault's persisted ML-DSA-65 identity"
+                    .to_string(),
+            });
+        }
+    }
+    verify_manifest_signature(
+        &archive.manifest,
+        &archive.manifest_signature,
+        Some(identity.public().dsa_public_key_hex.as_str()),
+    )?;
 
     // 2. Require ML-DSA-65 signature metadata on the inner envelope & matching recipient KEM digest.
     if archive.envelope.signer_verifying_key_hex.is_none()
@@ -1684,14 +1975,18 @@ fn verify_and_decode_swbk1_internal(
             reason: "swbk1 archive envelope is missing required ML-DSA-65 signature".to_string(),
         });
     }
-    if archive.envelope.recipient_kem_sha256 != archive.manifest.recipient_kem_sha256 {
+    if archive.manifest.recipient_kem_sha256 != identity.public().kem_public_key_sha256
+        || archive.envelope.recipient_kem_sha256 != archive.manifest.recipient_kem_sha256
+    {
         return Err(BackupError::VerificationFailed {
-            reason: "manifest recipient_kem_sha256 does not match envelope recipient".to_string(),
+            reason: "manifest recipient_kem_sha256 does not match pinned device ML-KEM-768 key"
+                .to_string(),
         });
     }
 
-    // 3. Verify envelope ML-DSA-65 signature + ML-KEM-768 decapsulation + AES-256-GCM tag.
-    let plaintext = open_portable_backup(identity, &archive.envelope)?;
+    // 3. Verify pinned envelope ML-DSA-65 signature + AAD + ML-KEM-768 decapsulation + AES-256-GCM tag.
+    let plaintext =
+        open_portable_backup_with_aad(identity, &archive.envelope, SWBK1_ENVELOPE_AAD_LABEL)?;
 
     // 4. Verify payload SHA-256 digest.
     let actual_payload_sha256 = hex::encode(Sha256::digest(&*plaintext));
@@ -1730,7 +2025,29 @@ fn verify_and_decode_swbk1_internal(
 fn verify_manifest_signature(
     manifest: &Swbk1BackupManifest,
     sig_proof: &PqSignatureProof,
+    expected_dsa_public_key_hex: Option<&str>,
 ) -> Result<(), BackupError> {
+    let pinned_vk_hex = expected_dsa_public_key_hex
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| BackupError::VerificationFailed {
+            reason: "manifest signature verification requires a pinned ML-DSA-65 verifying key"
+                .to_string(),
+        })?;
+    if !crate::ed25519_mesh::ct_eq(
+        sig_proof
+            .verifying_key_hex
+            .trim()
+            .to_ascii_lowercase()
+            .as_bytes(),
+        pinned_vk_hex.to_ascii_lowercase().as_bytes(),
+    ) {
+        return Err(BackupError::VerificationFailed {
+            reason:
+                "manifest verifying_key_hex does not match pinned vault/device ML-DSA-65 identity"
+                    .to_string(),
+        });
+    }
     if sig_proof.algorithm != "ML-DSA-65" {
         return Err(BackupError::VerificationFailed {
             reason: format!(
@@ -1819,6 +2136,17 @@ fn read_existing_pq_kem_sha256_readonly(vault: &EncryptedVault) -> Option<String
     }
     let (identity, _) = PqIdentityMaterial::load_or_create_in_vault(vault).ok()?;
     Some(identity.public().kem_public_key_sha256.clone())
+}
+
+/// Read existing PQ identity `ML-DSA-65` verifying key hex strictly read-only without creating
+/// `<vault_root>/identity/pq_root_v2.enc`.
+fn read_existing_pq_dsa_vk_hex_readonly(vault: &EncryptedVault) -> Option<String> {
+    let id_path = vault.root_dir().join("identity").join("pq_root_v2.enc");
+    if !confined_path_exists(vault.root_dir(), &id_path).ok()? {
+        return None;
+    }
+    let (identity, _) = PqIdentityMaterial::load_or_create_in_vault(vault).ok()?;
+    Some(identity.public().dsa_public_key_hex.clone())
 }
 
 fn read_regular_file_confined_capped(
@@ -2340,5 +2668,71 @@ mod tests {
             .load_data("workout_sets_v1")
             .expect("load restored data");
         assert_eq!(restored_data.records["entries"].len(), 1);
+    }
+
+    #[test]
+    fn rejects_attacker_signed_swbk1_manifest_with_unpinned_mldsa65_key() {
+        let dir = BackupTempDir::new("pinned_mldsa_manifest");
+        let vault =
+            EncryptedVault::open_with_zeroizing_key(&dir.0, EncryptedVault::generate_device_key())
+                .expect("open vault");
+        let (device_id, _) =
+            PqIdentityMaterial::load_or_create_in_vault(&vault).expect("load device identity");
+        let attacker_id = PqIdentityMaterial::generate_random().expect("generate attacker");
+
+        let now_unix = 1_796_400_000u64;
+        let nonce = "nonce_pin_swbk1_0123456789abcdef";
+        let preview =
+            prepare_export_backup_preview(&vault, BackupScope::All, None, true, now_unix, nonce)
+                .expect("preview");
+        let proof = make_proof(nonce, &preview.intent_sha256, now_unix);
+        confirm_and_seal_swbk1_backup(
+            &vault,
+            &device_id,
+            BackupScope::All,
+            None,
+            true,
+            BackupDestination::LocalVaultExports,
+            "pinned_check",
+            nonce,
+            &proof,
+            now_unix,
+        )
+        .expect("seal legitimate swbk1");
+
+        // Attacker modifies manifest and re-signs it with attacker's own valid ML-DSA-65 key!
+        let archive_path = vault
+            .root_dir()
+            .join("exports")
+            .join("pinned_check.swbk1.json");
+        let mut forged: Swbk1BackupFile =
+            serde_json::from_slice(&fs::read(&archive_path).unwrap()).unwrap();
+        forged.manifest.total_records = 999;
+        let forged_manifest_bytes = serde_json::to_vec(&forged.manifest).unwrap();
+        forged.manifest_signature = attacker_id
+            .sign_challenge(&forged_manifest_bytes, SWBK1_MANIFEST_SIGNING_CONTEXT)
+            .expect("attacker sign manifest");
+        fs::write(&archive_path, serde_json::to_vec(&forged).unwrap()).unwrap();
+
+        // Unpinned / mismatched verifying_key_hex MUST be rejected across list, verify, dry-run, and restore!
+        let listed = list_swbk1_backups(&vault).expect("list backups");
+        assert_eq!(listed.len(), 1);
+        assert!(
+            !listed[0].manifest_signature_verified,
+            "attacker-signed manifest must NOT report manifest_signature_verified: true"
+        );
+        assert!(verify_swbk1_backup(&vault, &device_id, "pinned_check").is_err());
+        assert!(restore_dry_run_swbk1_backup(&vault, &device_id, "pinned_check").is_err());
+        assert!(restore_swbk1_backup_to_vault(
+            &vault,
+            &device_id,
+            "pinned_check",
+            None,
+            PrivacyMode::SovereignDeviceOnly,
+        )
+        .is_err());
+        assert!(
+            verify_manifest_signature(&forged.manifest, &forged.manifest_signature, None).is_err()
+        );
     }
 }

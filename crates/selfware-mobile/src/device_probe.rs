@@ -596,8 +596,17 @@ pub struct PqSecurityVerificationReport {
     pub dsa_signature_bytes: usize,
     /// Wall-clock duration in milliseconds for keygen + KEM + DSA roundtrip.
     pub elapsed_ms: f64,
-    /// Observed cloud network egress bytes (`0` in Sovereign Device-Only posture).
+    /// Legacy alias preserving the caller-reported cloud network egress byte counter
+    /// (`AGENTS.md` Rule 3: caller-supplied ledger value, NOT OS-socket-verified).
+    #[serde(default)]
     pub cloud_egress_bytes: u64,
+    /// Unverified cloud network egress byte counter supplied by the caller (`#28`).
+    #[serde(default)]
+    pub caller_reported_cloud_egress_bytes: u64,
+    /// Whether `caller_reported_cloud_egress_bytes` was independently verified by an OS/kernel
+    /// socket counter (`false` for caller-supplied counters per `AGENTS.md` Rule 3).
+    #[serde(default)]
+    pub cloud_egress_verified: bool,
 }
 
 /// Honest verification status for an individual on-device Selfware substrate API.
@@ -782,8 +791,16 @@ pub struct VerifiedDeviceProbeReport {
     pub peripheral_hal_matrix: PeripheralHalMatrix,
     /// Live 10-scaffold + 24-blueprint hardware-adapted Micro-App capability evaluation.
     pub designable_app_capabilities: DesignableAppCapabilitiesReport,
-    /// Live NIST FIPS 203 `ML-KEM-768` + FIPS 204 `ML-DSA-65` roundtrip verification (`0 B` egress).
+    /// Live NIST FIPS 203 `ML-KEM-768` + FIPS 204 `ML-DSA-65` in-memory roundtrip verification.
     pub pq_security_verification: PqSecurityVerificationReport,
+    /// Unverified cloud network egress byte counter supplied by the caller (`#28`, `AGENTS.md` Rule 3:
+    /// preserved honestly as caller-reported telemetry rather than claimed as verified zero-egress).
+    #[serde(default, alias = "cloud_egress_bytes")]
+    pub caller_reported_cloud_egress_bytes: u64,
+    /// `true` ONLY when zero-egress was independently verified by an OS/kernel network sensor;
+    /// always `false` for unverified caller-supplied egress counters (`#28`).
+    #[serde(default)]
+    pub cloud_egress_verified: bool,
     /// Per-device verification matrix covering all 11 core Selfware substrate APIs
     /// (additive `#[serde(default)]` for 100% backwards compatibility with earlier `probe_v2` JSONs).
     #[serde(default)]
@@ -935,11 +952,12 @@ pub fn quantize_iq4_xs_block(src: &[f32; QK_IQ4_XS]) -> [u8; BYTES_IQ4_XS] {
 /// (`host_input`) and cached native [`DevicePeripheralInventory`], runs live CPU SIMD
 /// (`Q4_0`/`Q8_0`/`IQ4_XS`/`MXFP4`), SME2, GPU (`Metal`/`Vulkan`/`OpenCL`), 6-mode 512-token
 /// [`KvCache`], 10-scaffold + 24-blueprint capability, and FIPS 203/204 PQ roundtrip checks,
-/// and signs the canonical payload with `probe_sha256` (`0 B` cloud egress).
+/// records `caller_reported_cloud_egress_bytes` honestly with `cloud_egress_verified = false`
+/// (`AGENTS.md` Rule 3), and seals the canonical payload with `probe_sha256`.
 pub fn run_verified_device_probe(
     host_input: Option<&HostSensorProbeInput>,
     existing_inventory: Option<&DevicePeripheralInventory>,
-    cloud_egress_bytes: u64,
+    caller_reported_cloud_egress_bytes: u64,
 ) -> Result<VerifiedDeviceProbeReport> {
     let hw = probe_hardware();
     let cpu_isa = detect_cpu_isa();
@@ -1073,7 +1091,8 @@ pub fn run_verified_device_probe(
     )?;
 
     // 8. Live FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65 PQ Roundtrip Verification
-    let pq_security_verification = run_pq_roundtrip_verification(cloud_egress_bytes)?;
+    let pq_security_verification =
+        run_pq_roundtrip_verification(caller_reported_cloud_egress_bytes)?;
 
     // 9. Per-Device Substrate API Verification Matrix (live GSQ4 + TurboQuantK3V2 parity,
     //    ABI contract, GPU backend quirk honesty, OCR, Android API 31+ offline STT floor,
@@ -1112,6 +1131,8 @@ pub fn run_verified_device_probe(
         peripheral_hal_matrix,
         designable_app_capabilities,
         pq_security_verification,
+        caller_reported_cloud_egress_bytes,
+        cloud_egress_verified: false,
         substrate_api_matrix,
         probe_sha256: String::new(),
     };
@@ -1162,7 +1183,7 @@ pub fn evaluate_model_residency_matrix(
     let total = profile.total_ram_mb;
     let plan = plan_mobile_runtime(profile);
 
-    let fg_mxfp4_eligible = avail >= 420 && total >= 2_048;
+    let fg_mxfp4_eligible = profile.ram_measured && avail >= 420 && total >= 2_048;
     let fg_mxfp4_kv = if avail >= 1_600 && thermal_level < 2 {
         "Q8_0"
     } else {
@@ -1176,12 +1197,14 @@ pub fn evaluate_model_residency_matrix(
             format!(
                 "187 MiB MXFP4 router fits safely in {avail} MiB available RAM ({fg_mxfp4_kv} KV)"
             )
+        } else if !profile.ram_measured {
+            "RAM telemetry unmeasured; conservative fallback enforced".to_string()
         } else {
             format!("Insufficient RAM headroom ({avail} MiB avail / {total} MiB total) for 187 MiB router")
         },
     };
 
-    let fg_q8l_eligible = avail >= 512 && total >= 2_560;
+    let fg_q8l_eligible = profile.ram_measured && avail >= 512 && total >= 2_560;
     let fg_q8l_kv = if avail >= 1_800 && thermal_level < 2 {
         "Q8_0"
     } else {
@@ -1193,22 +1216,29 @@ pub fn evaluate_model_residency_matrix(
         recommended_kv: fg_q8l_kv.to_string(),
         reason: if fg_q8l_eligible {
             format!("206 MiB Q8_L router fits safely in {avail} MiB available RAM ({fg_q8l_kv} KV)")
+        } else if !profile.ram_measured {
+            "RAM telemetry unmeasured; conservative fallback enforced".to_string()
         } else {
             format!("Insufficient RAM headroom ({avail} MiB avail / {total} MiB total) for 206 MiB router")
         },
     };
 
-    let tier2_1gb_mode = if thermal_level >= 3 || avail < 1_700 {
-        "RouterOnly"
-    } else if avail >= 2_800 {
-        "DualResident"
-    } else {
-        "SingleResidentSwap"
-    }
-    .to_string();
+    let tier2_1gb_mode =
+        if !profile.ram_measured || thermal_level >= 3 || total <= 4_096 || avail < 2_048 {
+            "RouterOnly"
+        } else if avail >= 2_800 && thermal_level < 2 && !profile.low_power_mode {
+            "DualResident"
+        } else {
+            "SingleResidentSwap"
+        }
+        .to_string();
 
     let is_dg1 = device_group.starts_with("dg1");
-    let vision_sidecar_tier = if avail >= 2_800 && thermal_level < 2 && battery_pct > 15 && !is_dg1
+    let vision_sidecar_tier = if profile.ram_measured
+        && avail >= 2_800
+        && thermal_level < 2
+        && battery_pct > 15
+        && !is_dg1
     {
         "rich_vlm_sidecar"
     } else {
@@ -1222,7 +1252,8 @@ pub fn evaluate_model_residency_matrix(
         2 => MobileThermalLevel::Serious,
         _ => MobileThermalLevel::Critical,
     };
-    let medgemma_cap = assess_medgemma_e4b_capability(total, avail, true, med_thermal);
+    let medgemma_cap =
+        assess_medgemma_e4b_capability(total, avail, profile.ram_measured, med_thermal);
 
     ModelResidencyMatrix {
         fg270m_mxfp4_187mib,
@@ -2535,7 +2566,9 @@ pub fn run_kv_6mode_benchmark(num_tokens: usize) -> Result<Vec<KvCompressionBenc
     Ok(out)
 }
 
-fn run_pq_roundtrip_verification(cloud_egress_bytes: u64) -> Result<PqSecurityVerificationReport> {
+fn run_pq_roundtrip_verification(
+    caller_reported_cloud_egress_bytes: u64,
+) -> Result<PqSecurityVerificationReport> {
     let t0 = Instant::now();
     let identity = PqIdentityMaterial::generate_random()
         .map_err(|e| anyhow!("PQ identity generation failed: {e}"))?;
@@ -2577,7 +2610,9 @@ fn run_pq_roundtrip_verification(cloud_egress_bytes: u64) -> Result<PqSecurityVe
         dsa_public_key_bytes: vk_bytes.len(),
         dsa_signature_bytes: sig_bytes.len(),
         elapsed_ms,
-        cloud_egress_bytes,
+        cloud_egress_bytes: caller_reported_cloud_egress_bytes,
+        caller_reported_cloud_egress_bytes,
+        cloud_egress_verified: false,
     })
 }
 
@@ -3364,13 +3399,14 @@ pub fn build_substrate_api_matrix(
         verified_live: true,
         parity_max_abs_err: None,
         detail: format!(
-            "live roundtrip passed={} (kem_ek={}B, kem_ct={}B, dsa_vk={}B, dsa_sig={}B, egress={}B)",
+            "live roundtrip passed={} (kem_ek={}B, kem_ct={}B, dsa_vk={}B, dsa_sig={}B, caller_reported_egress={}B, egress_verified={})",
             pq_security_verification.passed,
             pq_security_verification.kem_public_key_bytes,
             pq_security_verification.kem_ciphertext_bytes,
             pq_security_verification.dsa_public_key_bytes,
             pq_security_verification.dsa_signature_bytes,
-            pq_security_verification.cloud_egress_bytes
+            pq_security_verification.caller_reported_cloud_egress_bytes,
+            pq_security_verification.cloud_egress_verified
         ),
     };
 
@@ -3917,6 +3953,31 @@ mod tests {
             evaluate_model_residency_matrix(&mid_profile, "dg6_android_legacy_nongms", 80, 0);
         assert_eq!(mat_swap.tier2_1gb_mode, "SingleResidentSwap");
         assert_eq!(mat_swap.vision_sidecar_tier, "fast_ocr_layout");
+
+        // Unmeasured RAM (`ram_measured == false`) or `<= 4096` total / `< 2048` available -> RouterOnly!
+        let unmeasured_profile = MobileDeviceProfile {
+            ram_measured: false,
+            ..flagship_profile
+        };
+        let mat_unmeasured = evaluate_model_residency_matrix(
+            &unmeasured_profile,
+            "dg7_android_flagship_vulkan",
+            80,
+            0,
+        );
+        assert_eq!(mat_unmeasured.tier2_1gb_mode, "RouterOnly");
+        assert_eq!(mat_unmeasured.vision_sidecar_tier, "fast_ocr_layout");
+
+        let exact_4gb_profile = MobileDeviceProfile {
+            total_ram_mb: 4_096,
+            available_ram_mb: 2_500,
+            ..flagship_profile
+        };
+        assert_eq!(
+            evaluate_model_residency_matrix(&exact_4gb_profile, "dg6_android_legacy_nongms", 80, 0)
+                .tier2_1gb_mode,
+            "RouterOnly"
+        );
     }
 
     #[test]
@@ -4164,5 +4225,70 @@ mod tests {
             .implementation
             .contains("OPFS"));
         assert!(mat_web.workspace_zip_share.implementation.contains("OPFS"));
+    }
+
+    #[test]
+    fn issue_28_caller_reported_cloud_egress_is_preserved_honestly_and_never_claimed_verified() {
+        let zero_report = run_verified_device_probe(None, None, 0).expect("probe with 0 egress");
+        assert_eq!(zero_report.caller_reported_cloud_egress_bytes, 0);
+        assert!(!zero_report.cloud_egress_verified);
+        assert_eq!(
+            zero_report
+                .pq_security_verification
+                .caller_reported_cloud_egress_bytes,
+            0
+        );
+        assert_eq!(zero_report.pq_security_verification.cloud_egress_bytes, 0);
+        assert!(!zero_report.pq_security_verification.cloud_egress_verified);
+        assert!(zero_report.verify_probe_digest());
+
+        let nonzero_report =
+            run_verified_device_probe(None, None, 512).expect("probe with nonzero caller egress");
+        assert_eq!(nonzero_report.caller_reported_cloud_egress_bytes, 512);
+        assert!(!nonzero_report.cloud_egress_verified);
+        assert_eq!(
+            nonzero_report
+                .pq_security_verification
+                .caller_reported_cloud_egress_bytes,
+            512
+        );
+        assert_eq!(
+            nonzero_report.pq_security_verification.cloud_egress_bytes,
+            512
+        );
+        assert!(
+            !nonzero_report
+                .pq_security_verification
+                .cloud_egress_verified
+        );
+        assert!(nonzero_report
+            .substrate_api_matrix
+            .pq_identity_and_mesh
+            .detail
+            .contains("caller_reported_egress=512B, egress_verified=false"));
+        assert!(nonzero_report.verify_probe_digest());
+
+        // Flipping `cloud_egress_verified` to `true` or spoofing `caller_reported_cloud_egress_bytes`
+        // invalidates the SHA-256 seal!
+        let mut spoofed = nonzero_report.clone();
+        spoofed.cloud_egress_verified = true;
+        assert!(!spoofed.verify_probe_digest());
+
+        // Legacy JSON lacking the new fields still deserializes cleanly with `#[serde(default)]`.
+        let mut legacy_json = serde_json::to_value(&zero_report).expect("to_value");
+        let obj = legacy_json.as_object_mut().expect("object");
+        obj.remove("caller_reported_cloud_egress_bytes");
+        obj.remove("cloud_egress_verified");
+        if let Some(pq_obj) = obj
+            .get_mut("pq_security_verification")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            pq_obj.remove("caller_reported_cloud_egress_bytes");
+            pq_obj.remove("cloud_egress_verified");
+        }
+        let decoded: VerifiedDeviceProbeReport =
+            serde_json::from_value(legacy_json).expect("legacy JSON must deserialize");
+        assert!(!decoded.cloud_egress_verified);
+        assert!(!decoded.pq_security_verification.cloud_egress_verified);
     }
 }

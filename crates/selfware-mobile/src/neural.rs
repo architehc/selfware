@@ -91,6 +91,116 @@ pub const INKLING_2_MINI_GGUF_FILENAME: &str = "Inkling-2-Mini-GSQ-RCO-Q2_K_XL.g
 /// Exact pinned GGUF byte size for Inkling-2-Mini GSQ-RCO (`Q2_K_XL`).
 pub const INKLING_2_MINI_SIZE_BYTES: u64 = 9_792_516_224;
 
+/// Minimum allowed explicit `max_context` override (`P1 #7`).
+pub const MIN_MAX_CONTEXT_OVERRIDE: usize = 128;
+
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if max_bytes >= s.len() {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Construct a bounded LFM3 self-repair prompt whose measured token count fits within
+/// `max_prompt_tokens` (`effective_ctx - min_decode_tokens`), truncating `out1` and `first_err`
+/// on UTF-8 boundaries when necessary (`P1/P2 #8`, `AGENTS.md` Rule 4).
+pub(crate) fn build_fitted_lfm3_repair_prompt(
+    system_content: &str,
+    user_content: &str,
+    out1: &str,
+    first_err: &str,
+    prime: &str,
+    max_prompt_tokens: usize,
+    encode_len: impl Fn(&str) -> usize,
+) -> (String, usize) {
+    let format_candidate = |cand_out1: &str, cand_err: &str| -> String {
+        let repair_messages = vec![
+            NativeChatMessage::new("system", system_content.to_string()),
+            NativeChatMessage::new("user", user_content.to_string()),
+            NativeChatMessage::new("assistant", cand_out1.to_string()),
+            NativeChatMessage::new(
+                "user",
+                format!(
+                    "Your previous JSON failed strict validation with error:\n{cand_err}\n\
+                     Output ONLY the corrected, complete MicroAppBundle JSON object with no prose or markdown fences."
+                ),
+            ),
+        ];
+        let mut p = format_chat_prompt_for_arch("lfm3", &repair_messages, None);
+        p.push_str(prime);
+        p
+    };
+
+    let full = format_candidate(out1, first_err);
+    let full_tokens = encode_len(&full);
+    if full_tokens <= max_prompt_tokens {
+        return (full, full_tokens);
+    }
+
+    // 1. Check whether truncating `out1` alone (while keeping a concise `first_err` up to 512 B) fits.
+    let concise_err = if first_err.len() > 512 {
+        format!("{}...[truncated]", truncate_utf8_prefix(first_err, 512))
+    } else {
+        first_err.to_string()
+    };
+    let min_out1_prompt = format_candidate("", &concise_err);
+    let min_out1_tokens = encode_len(&min_out1_prompt);
+    if min_out1_tokens <= max_prompt_tokens {
+        let mut lo = 0usize;
+        let mut hi = out1.len();
+        let mut best_prompt = min_out1_prompt;
+        let mut best_tokens = min_out1_tokens;
+        while lo + 8 < hi {
+            let mid = lo + (hi - lo) / 2;
+            let prefix = truncate_utf8_prefix(out1, mid);
+            let cand_out1 = if prefix.len() < out1.len() {
+                format!("{prefix}...[truncated]")
+            } else {
+                prefix.to_string()
+            };
+            let cand_prompt = format_candidate(&cand_out1, &concise_err);
+            let cand_tokens = encode_len(&cand_prompt);
+            if cand_tokens <= max_prompt_tokens {
+                lo = mid;
+                best_prompt = cand_prompt;
+                best_tokens = cand_tokens;
+            } else {
+                hi = mid;
+            }
+        }
+        return (best_prompt, best_tokens);
+    }
+
+    // 2. `out1 = ""` still exceeded budget; binary-search `first_err` truncation down to `""`.
+    let bare_prompt = format_candidate("", "");
+    let bare_tokens = encode_len(&bare_prompt);
+    if bare_tokens > max_prompt_tokens {
+        return (bare_prompt, bare_tokens);
+    }
+    let mut lo = 0usize;
+    let mut hi = concise_err.len();
+    let mut best_prompt = bare_prompt;
+    let mut best_tokens = bare_tokens;
+    while lo + 4 < hi {
+        let mid = lo + (hi - lo) / 2;
+        let prefix = truncate_utf8_prefix(&concise_err, mid);
+        let cand_prompt = format_candidate("", prefix);
+        let cand_tokens = encode_len(&cand_prompt);
+        if cand_tokens <= max_prompt_tokens {
+            lo = mid;
+            best_prompt = cand_prompt;
+            best_tokens = cand_tokens;
+        } else {
+            hi = mid;
+        }
+    }
+    (best_prompt, best_tokens)
+}
+
 /// Exact pinned SHA-256 hex digest for Inkling-2-Mini GSQ-RCO (`Q2_K_XL`).
 pub const INKLING_2_MINI_SHA256: &str =
     "df264db473adf61660f1968726646a73599e295e882d6a120f675363bd8179e0";
@@ -921,6 +1031,7 @@ pub struct MobileNeuralRuntime {
     builder_slq_path: Option<PathBuf>,
     builder_model_id: Option<String>,
     builder_max_context: usize,
+    requested_max_context_override: Option<usize>,
     router_kv_precision: KvPrecision,
     builder_kv_precision: KvPrecision,
     builder_kv_precision_override: Option<KvPrecision>,
@@ -946,6 +1057,7 @@ pub struct MobileNeuralRuntime {
     authenticated_lan_session: bool,
     authenticated_lan_executions: u64,
     applied_thermal_clamp: AppliedEngineClamp,
+    device_ram_gate: Option<(bool, u64, u64)>,
 }
 
 impl std::fmt::Debug for MobileNeuralRuntime {
@@ -971,6 +1083,10 @@ impl std::fmt::Debug for MobileNeuralRuntime {
             )
             .field("health_ephemeral_active", &self.health_ephemeral_active)
             .field("builder_max_context", &self.builder_max_context)
+            .field(
+                "requested_max_context_override",
+                &self.requested_max_context_override,
+            )
             .field(
                 "grammar_vocab_cached",
                 &self.builder_grammar_vocab.is_some(),
@@ -1016,6 +1132,7 @@ impl MobileNeuralRuntime {
             builder_slq_path: None,
             builder_model_id: None,
             builder_max_context: 8_192,
+            requested_max_context_override: None,
             router_kv_precision: KvPrecision::RotatedQ4_0,
             builder_kv_precision: KvPrecision::GsqQ4_0,
             builder_kv_precision_override: None,
@@ -1041,6 +1158,7 @@ impl MobileNeuralRuntime {
             authenticated_lan_session: false,
             authenticated_lan_executions: 0,
             applied_thermal_clamp: AppliedEngineClamp::default(),
+            device_ram_gate: None,
         }
     }
 
@@ -1114,6 +1232,7 @@ impl MobileNeuralRuntime {
             builder_slq_path: None,
             builder_model_id,
             builder_max_context,
+            requested_max_context_override: None,
             router_kv_precision: router_engine
                 .as_ref()
                 .map(|e| e.kv_stats().precision)
@@ -1148,7 +1267,49 @@ impl MobileNeuralRuntime {
                 max_context_tokens: builder_max_context.max(32_768),
                 ..AppliedEngineClamp::default()
             },
+            device_ram_gate: None,
         }
+    }
+
+    /// Synchronize measured device RAM gates `(ram_measured, total_ram_mb, available_ram_mb)`
+    /// into this neural runtime and immediately downgrade/evict any builder tier violating
+    /// `device.ram_measured` or its RAM floor (`P1 #4`).
+    pub fn sync_device_ram_gate(&mut self, device: &MobileDeviceProfile) {
+        self.device_ram_gate = Some((
+            device.ram_measured,
+            device.total_ram_mb,
+            device.available_ram_mb,
+        ));
+        if !self.is_active_builder_tier_ram_eligible()
+            && matches!(
+                self.active_tier,
+                ModelTier::Tier2Builder1Gb | ModelTier::Tier2BuilderSlq1_6Gb
+            )
+        {
+            let _ = self.evict_builder_after_coder_swap();
+            self.active_tier = ModelTier::Tier1RouterOnly;
+        }
+    }
+
+    fn is_active_builder_tier_ram_eligible(&self) -> bool {
+        let Some((measured, total, avail)) = self.device_ram_gate else {
+            return true;
+        };
+        if !measured {
+            return false;
+        }
+        match self.active_tier {
+            ModelTier::Tier2Builder1Gb => total > 4_096 && avail >= 2_048,
+            ModelTier::Tier2BuilderSlq1_6Gb => total > 6_144 && avail >= 3_072,
+            _ => false,
+        }
+    }
+
+    /// Force `active_tier` down to [`ModelTier::Tier1RouterOnly`] and evict resident builder/health engines.
+    pub fn force_tier1_router_only(&mut self) {
+        let _ = self.evict_builder_after_coder_swap();
+        let _ = self.evict_health_engine();
+        self.active_tier = ModelTier::Tier1RouterOnly;
     }
 
     /// Return a clone of the cooperative atomic prefill/decode cancellation token (`P1 #5`).
@@ -1218,20 +1379,20 @@ impl MobileNeuralRuntime {
     }
 
     /// Return the honest LAN offload execution posture (`"disabled"`, `"staged_unauthenticated"`,
-    /// `"authenticated_ready"`, or `"authenticated_executed"`) (`P0 #4`, `AGENTS.md` Rule 3).
+    /// `"authenticated_ready"`, or `"authenticated_executed"`) (`P0 #4`, `P1 #4`, `AGENTS.md` Rule 3).
     pub const fn lan_offload_posture(&self, has_staged_pairing: bool) -> &'static str {
+        let _ = has_staged_pairing;
+        if !matches!(self.privacy_mode, PrivacyMode::AllowPrivateLanPairing) {
+            return "disabled";
+        }
         if self.authenticated_lan_session {
             if self.authenticated_lan_executions > 0 {
                 "authenticated_executed"
             } else {
                 "authenticated_ready"
             }
-        } else if has_staged_pairing
-            || matches!(self.privacy_mode, PrivacyMode::AllowPrivateLanPairing)
-        {
-            "staged_unauthenticated"
         } else {
-            "disabled"
+            "staged_unauthenticated"
         }
     }
 
@@ -1256,7 +1417,7 @@ impl MobileNeuralRuntime {
         } else {
             requested_max_context.max(64)
         };
-        let clamp = match thermal_code {
+        let mut clamp = match thermal_code {
             0 => AppliedEngineClamp {
                 max_context_tokens: safe_requested.min(32_768),
                 max_decode_tokens: 2_048,
@@ -1282,6 +1443,11 @@ impl MobileNeuralRuntime {
                 evict_tier2_builder: true,
             },
         };
+        if let Some(ov) = self.requested_max_context_override {
+            clamp.max_context_tokens = clamp
+                .max_context_tokens
+                .min(ov.max(MIN_MAX_CONTEXT_OVERRIDE));
+        }
 
         self.thermal_code = thermal_code;
         self.applied_thermal_clamp = clamp;
@@ -1503,7 +1669,7 @@ impl MobileNeuralRuntime {
         Ok(badge)
     }
 
-    /// Serialize model staging/relocation under [`MODEL_WRITER_MUTEX`], enforce exact
+    /// Serialize model staging/relocation under `MODEL_WRITER_MUTEX`, enforce exact
     /// `expected_size_bytes` + `expected_sha256` BOTH before relocation AND by rehashing after
     /// relocation, load verified weights into an immutable `Arc<[u8]>`, and register in `ledger`.
     #[allow(clippy::too_many_arguments)]
@@ -1554,7 +1720,7 @@ impl MobileNeuralRuntime {
         Ok(badge)
     }
 
-    /// Serialize streaming model writes under [`MODEL_WRITER_MUTEX`], enforce exact
+    /// Serialize streaming model writes under `MODEL_WRITER_MUTEX`, enforce exact
     /// `expected_size_bytes` ceiling during writes, re-verify SHA-256 after atomic rename,
     /// retain immutable `Arc<[u8]>`, and register in `ledger`.
     #[allow(clippy::too_many_arguments)]
@@ -1888,7 +2054,7 @@ impl MobileNeuralRuntime {
 
     /// Returns `true` **iff** local Tier 2 LFM3-1.7B builder execution is permitted under
     /// foreground lifecycle, FD-bound SHA-256 verification, active model tier (`Tier2Builder*`),
-    /// and non-Critical thermal posture (`P0 #4`, `P1 #5`, `AGENTS.md` Rule 3 & Rule 5).
+    /// measured RAM floor eligibility, and non-Critical thermal posture (`P0 #4`, `P1 #4`, `P1 #5`).
     pub fn is_builder_execution_permitted(&self) -> bool {
         !self.is_backgrounded()
             && self.has_builder()
@@ -1897,6 +2063,7 @@ impl MobileNeuralRuntime {
                 self.active_tier,
                 ModelTier::Tier2Builder1Gb | ModelTier::Tier2BuilderSlq1_6Gb
             )
+            && self.is_active_builder_tier_ram_eligible()
             && self.current_thermal_code() < 3
             && !self.applied_thermal_clamp.evict_tier2_builder
     }
@@ -2069,11 +2236,18 @@ impl MobileNeuralRuntime {
 
     /// Downgrade `active_tier` from [`ModelTier::PairedLanOffload`] back to
     /// [`ModelTier::Tier1RouterOnly`] whenever no live authenticated paired LAN session
-    /// is verified (`P1 #7` / `P0 #4`, `AGENTS.md` Rule 3).
+    /// is verified, evicting any resident builder on non-builder tiers (`P1 #4`, `P0 #4`).
     pub fn downgrade_from_unauthenticated_lan_offload(&mut self) -> bool {
         self.authenticated_lan_session = false;
         self.authenticated_lan_executions = 0;
+        if !matches!(
+            self.active_tier,
+            ModelTier::Tier2Builder1Gb | ModelTier::Tier2BuilderSlq1_6Gb
+        ) {
+            let _ = self.evict_builder_after_coder_swap();
+        }
         if self.active_tier == ModelTier::PairedLanOffload {
+            let _ = self.evict_builder_after_coder_swap();
             self.active_tier = ModelTier::Tier1RouterOnly;
             true
         } else {
@@ -2120,21 +2294,59 @@ impl MobileNeuralRuntime {
         self.builder_max_context
     }
 
-    /// Current verified Tier 1 router model identifier, if discovered or loaded.
-    pub fn router_model_id(&self) -> Option<&str> {
-        self.router_model_id.as_deref()
+    /// Optional explicit user/caller `max_context` override (`>= 128`, `P1 #7`).
+    pub const fn requested_max_context_override(&self) -> Option<usize> {
+        self.requested_max_context_override
     }
 
-    /// Current verified Tier 2 builder model identifier, if discovered or loaded.
-    pub fn builder_model_id(&self) -> Option<&str> {
-        self.builder_model_id.as_deref()
+    /// Set or clear (`None`) the user-requested `max_context` override (`>= 128`, `P1 #7`),
+    /// always clamped to `min(override, thermal_device_cap)`.
+    pub fn set_requested_max_context_override(
+        &mut self,
+        override_ctx: Option<usize>,
+    ) -> Result<usize, String> {
+        if let Some(ctx) = override_ctx {
+            if ctx < MIN_MAX_CONTEXT_OVERRIDE {
+                return Err(format!(
+                    "max_context ({ctx}) must be >= {MIN_MAX_CONTEXT_OVERRIDE}"
+                ));
+            }
+        }
+        self.requested_max_context_override = override_ctx.map(|c| c.min(32_768));
+        if let Some(ov) = self.requested_max_context_override {
+            let thermal_cap = self.applied_thermal_clamp.max_context_tokens.max(64);
+            let effective = ov.min(thermal_cap).max(64);
+            self.builder_max_context = effective;
+            self.router_max_context = ROUTER_MAX_CONTEXT.min(effective);
+            if self
+                .builder_engine
+                .as_ref()
+                .is_some_and(|e| NativeCausalModel::max_context(e) > effective)
+            {
+                let _ = self.evict_builder_after_coder_swap();
+            }
+            if self
+                .router_engine
+                .as_ref()
+                .is_some_and(|e| NativeCausalModel::max_context(e) > self.router_max_context)
+            {
+                let _ = self.evict_router_for_coder_swap();
+            }
+        }
+        Ok(self.builder_max_context)
     }
 
     /// Update the configured Tier 2 builder context window (clamped to safe mobile bounds AND
-    /// active thermal clamp so reloads can never bypass `applied_thermal_clamp`).
+    /// active thermal clamp / override so reloads can never bypass `applied_thermal_clamp`).
     pub fn set_builder_max_context(&mut self, ctx_size: usize) {
         let thermal_cap = self.applied_thermal_clamp.max_context_tokens.max(64);
-        let clamped = ctx_size.clamp(64, 32_768).min(thermal_cap);
+        let override_cap = self
+            .requested_max_context_override
+            .map_or(usize::MAX, |ov| ov.max(MIN_MAX_CONTEXT_OVERRIDE));
+        let clamped = ctx_size
+            .clamp(64, 32_768)
+            .min(thermal_cap)
+            .min(override_cap);
         self.builder_max_context = clamped;
         if self
             .builder_engine
@@ -2143,6 +2355,16 @@ impl MobileNeuralRuntime {
         {
             let _ = self.evict_builder_after_coder_swap();
         }
+    }
+
+    /// Current verified Tier 1 router model identifier, if discovered or loaded.
+    pub fn router_model_id(&self) -> Option<&str> {
+        self.router_model_id.as_deref()
+    }
+
+    /// Current verified Tier 2 builder model identifier, if discovered or loaded.
+    pub fn builder_model_id(&self) -> Option<&str> {
+        self.builder_model_id.as_deref()
     }
 
     #[cfg(test)]
@@ -2182,11 +2404,17 @@ impl MobileNeuralRuntime {
         }
 
         let plan = plan_mobile_runtime(device);
-        // Gate residency off live `available_ram_mb` (Darwin `os_proc_available_memory()` Jetsam
+        self.device_ram_gate = Some((
+            device.ram_measured,
+            device.total_ram_mb,
+            device.available_ram_mb,
+        ));
+        // Gate residency off measured `available_ram_mb` (Darwin `os_proc_available_memory()` Jetsam
         // ceiling on iOS, `/proc/meminfo` `MemAvailable` on Android) + thermal/low-power posture
-        // instead of raw `total_ram_mb` so mid-tier 2.5-2.7 GiB phones stay in SingleResidentSwap
+        // instead of raw `total_ram_mb` so unmeasured or mid-tier phones stay in SingleResidentSwap
         // and never breach Jetsam/LMKD limits.
-        self.residency_policy = if device.total_ram_mb <= 4_096
+        self.residency_policy = if !device.ram_measured
+            || device.total_ram_mb <= 4_096
             || device.available_ram_mb < TRACK4B_DUAL_RESIDENT_MIN_RAM_MB
             || matches!(
                 device.thermal_state,
@@ -2198,7 +2426,11 @@ impl MobileNeuralRuntime {
         } else {
             ResidencyPolicy::DualResident
         };
-        let planned_ctx = plan.max_context_tokens.clamp(4_096, 32_768);
+        let base_planned_ctx = plan.max_context_tokens.clamp(4_096, 32_768);
+        let planned_ctx = match self.requested_max_context_override {
+            Some(ov) => ov.max(MIN_MAX_CONTEXT_OVERRIDE).min(base_planned_ctx),
+            None => base_planned_ctx,
+        };
         self.router_kv_precision = recommend_mobile_router_kv_precision(device);
         self.builder_kv_precision =
             sanitize_lfm3_auto_kv_precision(recommend_mobile_builder_kv_precision(device));
@@ -2315,7 +2547,12 @@ impl MobileNeuralRuntime {
         let has_1gb_file =
             gsq_1gb_candidate.exists() || gsq_1gb_candidate.symlink_metadata().is_ok();
 
-        let prefer_slq = device.total_ram_mb >= 8_192
+        let can_run_1gb =
+            device.ram_measured && device.total_ram_mb > 4_096 && device.available_ram_mb >= 2_048;
+        let can_run_slq =
+            device.ram_measured && device.total_ram_mb > 6_144 && device.available_ram_mb >= 3_072;
+        let prefer_slq = can_run_slq
+            && device.total_ram_mb >= 8_192
             && device.available_ram_mb >= TRACK4B_SLQ_MIN_RAM_MB
             && !matches!(
                 device.thermal_state,
@@ -2328,47 +2565,53 @@ impl MobileNeuralRuntime {
                 TIER2_SLQ_BUILDER_MODEL_ID,
                 slq_candidate.clone(),
                 ModelTier::Tier2BuilderSlq1_6Gb,
+                true,
             ))
         } else if has_1gb_file {
             Some((
                 TIER2_BUILDER_MODEL_ID,
                 gsq_1gb_candidate.clone(),
                 ModelTier::Tier2Builder1Gb,
+                can_run_1gb,
             ))
         } else if has_slq_file {
             Some((
                 TIER2_SLQ_BUILDER_MODEL_ID,
                 slq_candidate.clone(),
                 ModelTier::Tier2BuilderSlq1_6Gb,
+                can_run_slq,
             ))
         } else {
             None
         };
 
-        if let Some((builder_id, builder_path, tier)) = chosen_builder {
+        if let Some((builder_id, builder_path, tier, tier_ram_eligible)) = chosen_builder {
             let (mut builder_file, badge) =
                 open_and_verify_pinned_model_fd(builder_id, &builder_path)?;
             let expected_sha = find_pinned_model(builder_id)
                 .map(|s| s.sha256.to_string())
                 .unwrap_or_default();
-            let arc_bytes = if badge.size_bytes <= IMMUTABLE_MODEL_RETENTION_MAX_BYTES {
-                let (ab, _) = read_and_verify_model_fd_immutable(
-                    &badge.model_id,
-                    &badge.quant_format,
-                    &badge.kv_precision,
-                    &mut builder_file,
-                    &expected_sha,
-                    badge.size_bytes,
-                )?;
-                Some(ab)
-            } else {
-                None
-            };
-            self.builder_verified_file = Some(builder_file);
-            self.builder_verified_bytes = arc_bytes;
-            self.builder_expected_sha256 = Some(expected_sha);
-            self.builder_verified_size = Some(badge.size_bytes);
-            self.builder_fd_sha256_verified = badge.sha256_verified;
+            let arc_bytes =
+                if tier_ram_eligible && badge.size_bytes <= IMMUTABLE_MODEL_RETENTION_MAX_BYTES {
+                    let (ab, _) = read_and_verify_model_fd_immutable(
+                        &badge.model_id,
+                        &badge.quant_format,
+                        &badge.kv_precision,
+                        &mut builder_file,
+                        &expected_sha,
+                        badge.size_bytes,
+                    )?;
+                    Some(ab)
+                } else {
+                    None
+                };
+            if tier_ram_eligible {
+                self.builder_verified_file = Some(builder_file);
+                self.builder_verified_bytes = arc_bytes;
+                self.builder_expected_sha256 = Some(expected_sha);
+                self.builder_verified_size = Some(badge.size_bytes);
+                self.builder_fd_sha256_verified = badge.sha256_verified;
+            }
             ledger.register_verified_model(badge.clone());
             verified_badges.push(badge);
             if builder_id == TIER2_SLQ_BUILDER_MODEL_ID {
@@ -2394,14 +2637,25 @@ impl MobileNeuralRuntime {
                     self.builder_slq_path = Some(slq_candidate);
                 }
             }
-            self.builder_path = Some(builder_path);
-            self.builder_model_id = Some(builder_id.to_string());
-            self.active_tier =
-                if self.thermal_code >= 3 || self.applied_thermal_clamp.evict_tier2_builder {
-                    ModelTier::Tier1RouterOnly
+            if tier_ram_eligible
+                && self.thermal_code < 3
+                && !self.applied_thermal_clamp.evict_tier2_builder
+            {
+                self.builder_path = Some(builder_path);
+                self.builder_model_id = Some(builder_id.to_string());
+                self.active_tier = tier;
+            } else {
+                if tier_ram_eligible {
+                    self.builder_path = Some(builder_path);
+                    self.builder_model_id = Some(builder_id.to_string());
                 } else {
-                    tier
-                };
+                    warnings.push(format!(
+                        "Tier 2 builder '{builder_id}' verified on disk but deactivated: measured RAM floor not met (ram_measured={}, total={} MiB, available={} MiB)",
+                        device.ram_measured, device.total_ram_mb, device.available_ram_mb
+                    ));
+                }
+                self.active_tier = ModelTier::Tier1RouterOnly;
+            }
         } else {
             self.active_tier = ModelTier::Tier1RouterOnly;
             warnings.push(format!(
@@ -3400,21 +3654,20 @@ impl MobileNeuralRuntime {
             .as_str()
             .to_string();
 
-        // Measure full prompt tokens with the loaded tokenizer (`P2 #9`, `P2 #10a`, `AGENTS.md` Rule 4).
+        // Measure full prompt tokens with the loaded tokenizer (`P2 #8`, `P2 #9`, `AGENTS.md` Rule 4).
+        let effective_ctx = NativeCausalModel::max_context(engine).min(self.builder_max_context);
         let min_decode_tokens = DEFAULT_SYNTHESIS_DECODE_RESERVE_TOKENS
             .min(self.applied_thermal_clamp.max_decode_tokens.max(64));
         let measured_prompt_tokens_1 = engine.tokenizer().encode(&chat_prompt).len();
-        if measured_prompt_tokens_1.saturating_add(min_decode_tokens) > self.builder_max_context {
+        if measured_prompt_tokens_1.saturating_add(min_decode_tokens) > effective_ctx {
             return Err(NeuralError::ContextOverflow {
                 measured_prompt_tokens: measured_prompt_tokens_1,
                 min_decode_tokens,
-                builder_max_context: self.builder_max_context,
+                builder_max_context: effective_ctx,
             });
         }
-        let attempt1_decode_budget = decode_budget.min(
-            self.builder_max_context
-                .saturating_sub(measured_prompt_tokens_1),
-        );
+        let attempt1_decode_budget =
+            decode_budget.min(effective_ctx.saturating_sub(measured_prompt_tokens_1));
 
         // Attempt 1 with schema-guided JSON/enum token-mask decoding (temp = 0.2, clamped budget).
         let mut grammar_mask = MicroAppGrammarMask::new(grammar_vocab);
@@ -3495,38 +3748,32 @@ impl MobileNeuralRuntime {
             });
         }
 
-        // Bounded Self-Repair Loop (max 1 retry feeding back exact typed validation error).
+        // Bounded Self-Repair Loop (max 1 retry feeding back exact typed validation error,
+        // truncating `out1` / `first_err` on UTF-8 boundaries to fit `effective_ctx - min_decode_tokens`).
         info!(error = %first_err, "LFM3 builder attempt 1 failed validation; running 1 bounded self-repair turn");
-        let repair_messages = vec![
-            NativeChatMessage::new("system", system_content),
-            NativeChatMessage::new("user", user_content),
-            NativeChatMessage::new("assistant", out1),
-            NativeChatMessage::new(
-                "user",
-                format!(
-                    "Your previous JSON failed strict validation with error:\n{first_err}\n\
-                     Output ONLY the corrected, complete MicroAppBundle JSON object with no prose or markdown fences."
-                ),
-            ),
-        ];
-        let mut repair_prompt = format_chat_prompt_for_arch("lfm3", &repair_messages, None);
-        repair_prompt.push_str(LFM3_JSON_PRIME);
+        let max_repair_prompt_tokens = effective_ctx.saturating_sub(min_decode_tokens);
+        let (repair_prompt, measured_repair_tokens) = build_fitted_lfm3_repair_prompt(
+            &system_content,
+            &user_content,
+            &out1,
+            &first_err,
+            LFM3_JSON_PRIME,
+            max_repair_prompt_tokens,
+            |candidate| engine.tokenizer().encode(candidate).len(),
+        );
 
-        // Measure full repair prompt tokens BEFORE Attempt 2 (`P2 #9`, `P2 #10a`, `AGENTS.md` Rule 4).
-        let measured_repair_tokens = engine.tokenizer().encode(&repair_prompt).len();
-        if measured_repair_tokens.saturating_add(min_decode_tokens) > self.builder_max_context {
+        // Measure full repair prompt tokens BEFORE Attempt 2 (`P2 #8`, `P2 #9`, `AGENTS.md` Rule 4).
+        if measured_repair_tokens.saturating_add(min_decode_tokens) > effective_ctx {
             self.last_grammar_stats = stats1;
             self.cumulative_grammar_stats.merge(stats1);
             return Err(NeuralError::ContextOverflow {
                 measured_prompt_tokens: measured_repair_tokens,
                 min_decode_tokens,
-                builder_max_context: self.builder_max_context,
+                builder_max_context: effective_ctx,
             });
         }
-        let repair_decode_budget = decode_budget.min(
-            self.builder_max_context
-                .saturating_sub(measured_repair_tokens),
-        );
+        let repair_decode_budget =
+            decode_budget.min(effective_ctx.saturating_sub(measured_repair_tokens));
 
         grammar_mask.reset();
         let (res2, reused2) = run_lfm3_json_generation(
@@ -3696,19 +3943,19 @@ impl MobileNeuralRuntime {
             .as_mut()
             .ok_or_else(|| NeuralError::BuilderUnavailable("LFM3 engine missing".to_string()))?;
 
-        // Measure full coder prompt tokens (`P2 #9`, `AGENTS.md` Rule 4 & Rule 5).
+        // Measure full coder prompt tokens (`P2 #8`, `P2 #9`, `AGENTS.md` Rule 4 & Rule 5).
+        let effective_coder_ctx =
+            NativeCausalModel::max_context(engine).min(self.builder_max_context);
         let measured_coder_tokens = engine.tokenizer().encode(&chat_prompt).len();
-        if measured_coder_tokens.saturating_add(64) > self.builder_max_context {
+        if measured_coder_tokens.saturating_add(64) > effective_coder_ctx {
             return Err(NeuralError::ContextOverflow {
                 measured_prompt_tokens: measured_coder_tokens,
                 min_decode_tokens: 64,
-                builder_max_context: self.builder_max_context,
+                builder_max_context: effective_coder_ctx,
             });
         }
-        let clamped_coder_budget = token_budget.min(
-            self.builder_max_context
-                .saturating_sub(measured_coder_tokens),
-        );
+        let clamped_coder_budget =
+            token_budget.min(effective_coder_ctx.saturating_sub(measured_coder_tokens));
 
         let (stream_res, _reused_prefix) = run_lfm3_coder_generation(
             engine,
@@ -3803,15 +4050,28 @@ impl MobileNeuralRuntime {
         }
     }
 
-    /// Real OS ThermalChange lifecycle hook:
-    /// - `ThermalState::Serious`: halves `builder_max_context` (min 4096) and trims builder KV cache.
-    /// - `ThermalState::Critical`: evicts the Tier 2 builder, resets router KV, and downgrades
-    ///   `active_tier` to [`ModelTier::Tier1RouterOnly`].
+    /// Real OS ThermalChange lifecycle hook enforcing [`ThermalInferenceClamp::for_state`]:
+    /// - `Nominal` (`0`): `max_context <= 32768`, `max_decode <= 2048`, `max_loop_depth = 4`.
+    /// - `Fair` (`1`): `max_context <= 16384`, `max_decode <= 1400`, `max_loop_depth = 3`.
+    /// - `Serious` (`2`): `max_context <= 2048`, `max_decode <= 512`, `max_loop_depth = 2`,
+    ///   steps down to [`ResidencyPolicy::SingleResidentSwap`], and evicts/trims builder KV.
+    /// - `Critical` (`3`): `max_context <= 1024`, `max_decode <= 128`, `max_loop_depth = 1`,
+    ///   evicts Tier 2 builder + MedGemma, resets router KV, and downgrades `active_tier` to [`ModelTier::Tier1RouterOnly`].
     pub fn on_thermal_change(&mut self, thermal: ThermalState) -> NeuralLifecycleReport {
         match thermal {
             ThermalState::Nominal => {
                 self.thermal_code = 0;
-                self.applied_thermal_clamp.evict_tier2_builder = false;
+                let mut clamp = ThermalInferenceClamp::for_state(ThermalState::Nominal);
+                if let Some(ov) = self.requested_max_context_override {
+                    clamp.max_context_tokens = clamp
+                        .max_context_tokens
+                        .min(ov.max(MIN_MAX_CONTEXT_OVERRIDE));
+                    self.builder_max_context =
+                        self.builder_max_context.min(clamp.max_context_tokens);
+                }
+                self.applied_thermal_clamp = clamp;
+                self.router_max_context =
+                    ROUTER_MAX_CONTEXT.min(self.applied_thermal_clamp.max_context_tokens);
                 NeuralLifecycleReport {
                     gpu_backgrounded: self.gpu_backgrounded,
                     weight_pages_released: false,
@@ -3821,34 +4081,78 @@ impl MobileNeuralRuntime {
             }
             ThermalState::Fair => {
                 self.thermal_code = 1;
-                self.applied_thermal_clamp.evict_tier2_builder = false;
+                let mut clamp = ThermalInferenceClamp::for_state(ThermalState::Fair);
+                if let Some(ov) = self.requested_max_context_override {
+                    clamp.max_context_tokens = clamp
+                        .max_context_tokens
+                        .min(ov.max(MIN_MAX_CONTEXT_OVERRIDE));
+                }
+                self.applied_thermal_clamp = clamp;
+                self.builder_max_context = self
+                    .builder_max_context
+                    .min(self.applied_thermal_clamp.max_context_tokens);
+                self.router_max_context =
+                    ROUTER_MAX_CONTEXT.min(self.applied_thermal_clamp.max_context_tokens);
+                let mut builder_evicted = false;
+                if self
+                    .builder_engine
+                    .as_ref()
+                    .is_some_and(|e| NativeCausalModel::max_context(e) > self.builder_max_context)
+                {
+                    builder_evicted = self.evict_builder_after_coder_swap();
+                }
                 NeuralLifecycleReport {
                     gpu_backgrounded: self.gpu_backgrounded,
-                    weight_pages_released: false,
-                    builder_evicted: false,
+                    weight_pages_released: builder_evicted,
+                    builder_evicted,
                     router_kv_reset: false,
                 }
             }
             ThermalState::Serious => {
                 self.thermal_code = 2;
-                self.applied_thermal_clamp.evict_tier2_builder = false;
-                self.builder_max_context = (self.builder_max_context / 2).max(4_096);
+                let mut clamp = ThermalInferenceClamp::for_state(ThermalState::Serious);
+                if let Some(ov) = self.requested_max_context_override {
+                    clamp.max_context_tokens = clamp
+                        .max_context_tokens
+                        .min(ov.max(MIN_MAX_CONTEXT_OVERRIDE));
+                }
+                self.applied_thermal_clamp = clamp;
+                self.residency_policy = ResidencyPolicy::SingleResidentSwap;
+                self.builder_kv_precision = KvPrecision::TurboQuantK3V2;
+                self.builder_max_context = self
+                    .builder_max_context
+                    .min(self.applied_thermal_clamp.max_context_tokens);
+                self.router_max_context =
+                    ROUTER_MAX_CONTEXT.min(self.applied_thermal_clamp.max_context_tokens);
                 let mut weight_pages_released = false;
-                if let Some(builder) = self.builder_engine.as_mut() {
+                let mut builder_evicted = false;
+                if self
+                    .builder_engine
+                    .as_ref()
+                    .is_some_and(|e| NativeCausalModel::max_context(e) > self.builder_max_context)
+                {
+                    builder_evicted = self.evict_builder_after_coder_swap();
+                    weight_pages_released = builder_evicted;
+                } else if let Some(builder) = self.builder_engine.as_mut() {
                     builder.reset_kv();
                     weight_pages_released |= builder.advise_release_weight_pages();
                 }
                 NeuralLifecycleReport {
                     gpu_backgrounded: self.gpu_backgrounded,
                     weight_pages_released,
-                    builder_evicted: false,
+                    builder_evicted,
                     router_kv_reset: false,
                 }
             }
             ThermalState::Critical => {
                 self.thermal_code = 3;
-                self.applied_thermal_clamp =
-                    ThermalInferenceClamp::for_state(ThermalState::Critical);
+                let mut clamp = ThermalInferenceClamp::for_state(ThermalState::Critical);
+                if let Some(ov) = self.requested_max_context_override {
+                    clamp.max_context_tokens = clamp
+                        .max_context_tokens
+                        .min(ov.max(MIN_MAX_CONTEXT_OVERRIDE));
+                }
+                self.applied_thermal_clamp = clamp;
                 self.residency_policy = ResidencyPolicy::SingleResidentSwap;
                 self.builder_max_context = self.applied_thermal_clamp.max_context_tokens;
                 self.router_max_context =
@@ -3869,14 +4173,16 @@ impl MobileNeuralRuntime {
         ledger: &mut PrivacyLedger,
     ) -> Result<ModelTierSwitchReport, NeuralError> {
         let previous_tier = self.active_tier;
+        self.device_ram_gate = Some((
+            device.ram_measured,
+            device.total_ram_mb,
+            device.available_ram_mb,
+        ));
         let plan = plan_mobile_runtime(device);
 
         match requested_tier {
             ModelTier::Tier1RouterOnly => {
-                if let Some(builder) = self.builder_engine.take() {
-                    let _ = builder.advise_release_weight_pages();
-                }
-                self.builder_grammar_vocab = None;
+                let _ = self.evict_builder_after_coder_swap();
                 let _ = self.evict_health_engine();
                 self.active_tier = ModelTier::Tier1RouterOnly;
                 Ok(ModelTierSwitchReport {
@@ -3908,11 +4214,14 @@ impl MobileNeuralRuntime {
                             .to_string(),
                     });
                 }
-                if device.total_ram_mb <= 4_096 || device.available_ram_mb < 2_048 {
+                if !device.ram_measured
+                    || device.total_ram_mb <= 4_096
+                    || device.available_ram_mb < 2_048
+                {
                     return Err(NeuralError::TierSwitchRejected {
                         reason: format!(
-                            "insufficient RAM for tier2_builder_1gb (total={} MiB, available={} MiB; requires >4096 total and >=2048 available)",
-                            device.total_ram_mb, device.available_ram_mb
+                            "insufficient or unmeasured RAM for tier2_builder_1gb (ram_measured={}, total={} MiB, available={} MiB; requires ram_measured && >4096 total && >=2048 available)",
+                            device.ram_measured, device.total_ram_mb, device.available_ram_mb
                         ),
                     });
                 }
@@ -4006,11 +4315,14 @@ impl MobileNeuralRuntime {
                             .to_string(),
                     });
                 }
-                if device.total_ram_mb <= 6_144 || device.available_ram_mb < 3_072 {
+                if !device.ram_measured
+                    || device.total_ram_mb <= 6_144
+                    || device.available_ram_mb < 3_072
+                {
                     return Err(NeuralError::TierSwitchRejected {
                         reason: format!(
-                            "insufficient RAM for tier2_builder_slq (total={} MiB, available={} MiB; requires >6144 total and >=3072 available)",
-                            device.total_ram_mb, device.available_ram_mb
+                            "insufficient or unmeasured RAM for tier2_builder_slq (ram_measured={}, total={} MiB, available={} MiB; requires ram_measured && >6144 total && >=3072 available)",
+                            device.ram_measured, device.total_ram_mb, device.available_ram_mb
                         ),
                     });
                 }
@@ -4101,13 +4413,14 @@ impl MobileNeuralRuntime {
                             .to_string(),
                     });
                 }
+                let _ = self.evict_builder_after_coder_swap();
                 let _ = self.evict_health_engine();
                 self.active_tier = ModelTier::PairedLanOffload;
                 Ok(ModelTierSwitchReport {
                     active_tier: self.active_tier,
                     previous_tier,
                     router_loaded: self.router_engine.is_some(),
-                    builder_loaded: self.builder_engine.is_some(),
+                    builder_loaded: false,
                     builder_model_id: self.builder_model_id.clone(),
                     router_kv_precision: format!("{ROUTER_KV_PRECISION:?}"),
                     builder_kv_precision: MOBILE_KV_PRECISION.to_string(),
@@ -4141,18 +4454,19 @@ impl MobileNeuralRuntime {
                 let cap = assess_medgemma_e4b_capability(
                     device.total_ram_mb,
                     device.available_ram_mb,
-                    false,
+                    device.ram_measured,
                     thermal_level,
                 );
                 if !cap.supported && !self.has_health_engine() {
                     return Err(NeuralError::TierSwitchRejected { reason: cap.reason });
                 }
+                let _ = self.evict_builder_after_coder_swap();
                 self.active_tier = ModelTier::MedGemma2E4b;
                 Ok(ModelTierSwitchReport {
                     active_tier: self.active_tier,
                     previous_tier,
                     router_loaded: self.router_engine.is_some(),
-                    builder_loaded: self.builder_engine.is_some(),
+                    builder_loaded: false,
                     builder_model_id: self.health_model_id.clone(),
                     router_kv_precision: format!("{ROUTER_KV_PRECISION:?}"),
                     builder_kv_precision: MOBILE_KV_PRECISION.to_string(),
@@ -4326,7 +4640,7 @@ impl MobileNeuralRuntime {
         let cap = assess_medgemma_e4b_capability(
             device.total_ram_mb,
             device.available_ram_mb,
-            false,
+            device.ram_measured,
             thermal_level,
         );
         self.health_capability = Some(cap.clone());
@@ -4517,7 +4831,7 @@ impl MobileNeuralRuntime {
             .health_engine
             .as_mut()
             .ok_or_else(|| NeuralError::BuilderUnavailable("MedGemma engine unavailable".into()))?;
-        let max_ctx = NativeCausalModel::max_context(engine);
+        let max_ctx = NativeCausalModel::max_context(engine).min(self.builder_max_context);
         let measured_prompt_tokens = engine.tokenizer().encode(prompt).len();
         if measured_prompt_tokens.saturating_add(min_medgemma_reserve) > max_ctx {
             return Err(NeuralError::ContextOverflow {
@@ -4586,7 +4900,7 @@ impl MobileNeuralRuntime {
             .health_engine
             .as_mut()
             .ok_or_else(|| NeuralError::BuilderUnavailable("MedGemma engine unavailable".into()))?;
-        let max_ctx = NativeCausalModel::max_context(engine);
+        let max_ctx = NativeCausalModel::max_context(engine).min(self.builder_max_context);
         let text_tokens = engine.tokenizer().encode(&input.prompt_text).len();
         let image_soft_tokens = input
             .image
@@ -4792,7 +5106,14 @@ impl MobileNeuralRuntime {
     }
 
     fn ensure_builder_loaded(&mut self) -> Result<(), NeuralError> {
-        if self.thermal_code >= 3 || self.applied_thermal_clamp.evict_tier2_builder {
+        if self.is_backgrounded() {
+            let _ = self.evict_builder_after_coder_swap();
+            return Err(NeuralError::BuilderUnavailable(
+                "GPU paused while app is backgrounded".to_string(),
+            ));
+        }
+        if self.current_thermal_code() >= 3 || self.applied_thermal_clamp.evict_tier2_builder {
+            let _ = self.evict_builder_after_coder_swap();
             return Err(NeuralError::BuilderUnavailable(
                 "LFM3-1.7B builder reload blocked under Critical thermal posture".to_string(),
             ));
@@ -4801,13 +5122,37 @@ impl MobileNeuralRuntime {
             self.active_tier,
             ModelTier::Tier2Builder1Gb | ModelTier::Tier2BuilderSlq1_6Gb
         ) {
+            let _ = self.evict_builder_after_coder_swap();
             return Err(NeuralError::BuilderUnavailable(format!(
                 "LFM3-1.7B builder reload blocked while active_tier is {:?}",
                 self.active_tier
             )));
         }
+        if !self.is_active_builder_tier_ram_eligible() {
+            let _ = self.evict_builder_after_coder_swap();
+            return Err(NeuralError::BuilderUnavailable(
+                "LFM3-1.7B builder execution blocked: measured RAM floor not met for active builder tier"
+                    .to_string(),
+            ));
+        }
+        if !self.builder_fd_sha256_verified
+            || (self.builder_verified_bytes.is_none() && self.builder_verified_file.is_none())
+        {
+            let _ = self.evict_builder_after_coder_swap();
+            return Err(NeuralError::BuilderUnavailable(
+                "BuilderUnverified: no SHA-256-verified LFM3-1.7B builder descriptor or immutable buffer"
+                    .to_string(),
+            ));
+        }
         let thermal_cap = self.applied_thermal_clamp.max_context_tokens.max(64);
-        let builder_ctx = self.builder_max_context.min(thermal_cap).max(64);
+        let override_cap = self
+            .requested_max_context_override
+            .map_or(usize::MAX, |ov| ov.max(MIN_MAX_CONTEXT_OVERRIDE));
+        let builder_ctx = self
+            .builder_max_context
+            .min(thermal_cap)
+            .min(override_cap)
+            .max(64);
         self.builder_max_context = builder_ctx;
 
         if let Some(ref existing) = self.builder_engine {
@@ -4821,14 +5166,6 @@ impl MobileNeuralRuntime {
             }
             // Active thermal/context clamp tightened below resident builder's max_context -> evict & reload clamped!
             let _ = self.evict_builder_after_coder_swap();
-        }
-        if !self.builder_fd_sha256_verified
-            || (self.builder_verified_bytes.is_none() && self.builder_verified_file.is_none())
-        {
-            return Err(NeuralError::BuilderUnavailable(
-                "BuilderUnverified: no SHA-256-verified LFM3-1.7B builder descriptor or immutable buffer"
-                    .to_string(),
-            ));
         }
         if self.residency_policy == ResidencyPolicy::SingleResidentSwap {
             if let Some(router) = self.router_engine.take() {
@@ -7917,15 +8254,23 @@ mod tests {
         );
         assert!(!rt.is_builder_loaded());
 
-        // Honest `lan_offload_posture` transitions (`disabled` -> `staged_unauthenticated` -> `authenticated_ready` -> `authenticated_executed`).
+        // Honest `lan_offload_posture` transitions (`disabled` in SovereignDeviceOnly; `staged_unauthenticated` -> `authenticated_ready` -> `authenticated_executed` in AllowPrivateLanPairing).
         assert_eq!(rt.lan_offload_posture(false), "disabled");
+        assert_eq!(
+            rt.lan_offload_posture(true),
+            "disabled",
+            "SovereignDeviceOnly must ALWAYS report lan_offload_posture == 'disabled'"
+        );
+        rt.set_privacy_mode(PrivacyMode::AllowPrivateLanPairing);
         assert_eq!(rt.lan_offload_posture(true), "staged_unauthenticated");
         rt.set_authenticated_lan_session(true);
         assert_eq!(rt.lan_offload_posture(true), "authenticated_ready");
         rt.record_authenticated_lan_execution();
         assert_eq!(rt.lan_offload_posture(true), "authenticated_executed");
         rt.set_authenticated_lan_session(false);
-        assert_eq!(rt.lan_offload_posture(false), "disabled");
+        assert_eq!(rt.lan_offload_posture(false), "staged_unauthenticated");
+        rt.set_privacy_mode(PrivacyMode::SovereignDeviceOnly);
+        assert_eq!(rt.lan_offload_posture(true), "disabled");
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

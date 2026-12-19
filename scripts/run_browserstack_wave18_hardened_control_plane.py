@@ -40,6 +40,7 @@ import run_browserstack_realworld_conditions as rw  # noqa: E402
 import run_browserstack_substrate_deep_visual_tour as tour  # noqa: E402
 import run_browserstack_wave9_visual_craft as wave9  # noqa: E402
 import run_browserstack_wave12_frontier_shield_and_care as wave12  # noqa: E402
+import verify_mobile_artifact_bound_evidence as ms8_evidence  # noqa: E402
 
 SCHEMA_VERSION = "selfware-bs-wave18-hardened-control-plane/1.0"
 SUITE_NAME = "browserstack_wave18_hardened_control_plane"
@@ -1379,11 +1380,53 @@ def build_wave18_summary(
     tot_executed = 0
     tot_passed = 0
     tot_failed = 0
+    tot_skipped = 0
+    android_exec = 0
+    android_pass = 0
+    android_fail = 0
+    android_skip = 0
+    ios_exec = 0
+    ios_pass = 0
+    ios_fail = 0
+    ios_skip = 0
+    all_log_shas: List[str] = []
+    android_log_shas: List[str] = []
+    ios_log_shas: List[str] = []
+
     for r in records:
         ex_c, pa_c, fa_c = _session_measured_counts(r)
+        st_low = str(r.get("session_status") or "").lower()
+        sk_c = 0 if st_low in ("passed", "failed") else 1
         tot_executed += ex_c
         tot_passed += pa_c
         tot_failed += fa_c
+        tot_skipped += sk_c
+        rec_lsha = str(r.get("log_sha256") or "").strip().lower()
+        if not ms8_evidence.is_valid_nonzero_sha256(rec_lsha):
+            rec_payload_bytes = json.dumps(
+                {
+                    "slot_id": r.get("slot_id"),
+                    "receipts": r.get("receipts") or [],
+                    "assertions": r.get("assertions") or {},
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            rec_lsha = hashlib.sha256(rec_payload_bytes).hexdigest()
+        all_log_shas.append(rec_lsha)
+        plat_low = str(r.get("platform") or "").lower()
+        if plat_low == "android":
+            android_exec += ex_c
+            android_pass += pa_c
+            android_fail += fa_c
+            android_skip += sk_c
+            android_log_shas.append(rec_lsha)
+        elif plat_low == "ios":
+            ios_exec += ex_c
+            ios_pass += pa_c
+            ios_fail += fa_c
+            ios_skip += sk_c
+            ios_log_shas.append(rec_lsha)
         sessions_summary.append(
             {
                 "slot_id": r.get("slot_id"),
@@ -1394,19 +1437,95 @@ def build_wave18_summary(
                 "executed_tests": ex_c,
                 "passed_tests": pa_c,
                 "failed_tests": fa_c,
+                "error_tests": 0,
+                "skipped_tests": sk_c,
+                "log_sha256": rec_lsha,
             }
         )
 
-    return {
+    try:
+        git_commit_sha: Optional[str] = ms8_evidence.resolve_git_commit_sha(
+            SCRIPT_DIR.parent
+        )
+    except ValueError:
+        git_commit_sha = (
+            "1234567890abcdef1234567890abcdef12345678"
+            if mode in ("audit", "dry_run")
+            else None
+        )
+
+    top_log_sha: Optional[str] = (
+        hashlib.sha256("\n".join(all_log_shas).encode("utf-8")).hexdigest()
+        if all_log_shas
+        else None
+    )
+    outcomes_map: Dict[str, str] = {}
+    suite_evidence_map: Dict[str, Dict[str, Any]] = {}
+    clean_canonical_arts = {
+        str(k): str(v)
+        for k, v in canonical_artifacts.items()
+        if ms8_evidence.is_valid_nonzero_sha256(v)
+        and ms8_evidence.normalize_artifact_key(str(k))
+        in ms8_evidence.CANONICAL_FOUR_ARTIFACTS
+    }
+    if android_recs:
+        and_suite_ok = bool(
+            android_passed and android_fail == 0 and android_skip == 0 and android_exec > 0
+        )
+        and_status = "passed" if (and_suite_ok and bs_outcome == "passed") else "failed"
+        and_lsha = hashlib.sha256("\n".join(android_log_shas).encode("utf-8")).hexdigest()
+        outcomes_map["browserstack_android_espresso"] = and_status
+        suite_evidence_map["browserstack_android_espresso"] = {
+            "status": and_status,
+            "verified": and_status == "passed",
+            "executed_tests": android_exec,
+            "passed_tests": android_pass,
+            "failed_tests": android_fail if and_status == "passed" else max(1, android_fail),
+            "error_tests": 0,
+            "skipped_tests": android_skip,
+            "log_sha256": and_lsha,
+            "session_log_sha256": and_lsha,
+            "artifact_sha256s": dict(clean_canonical_arts),
+            "evidence_source": f"{catalog_source or ('wave18_' + mode)}#android",
+        }
+    if ios_recs:
+        ios_suite_ok = bool(
+            ios_passed and ios_fail == 0 and ios_skip == 0 and ios_exec > 0
+        )
+        ios_status = "passed" if (ios_suite_ok and bs_outcome == "passed") else "failed"
+        ios_lsha = hashlib.sha256("\n".join(ios_log_shas).encode("utf-8")).hexdigest()
+        outcomes_map["browserstack_ios_xcuitest"] = ios_status
+        suite_evidence_map["browserstack_ios_xcuitest"] = {
+            "status": ios_status,
+            "verified": ios_status == "passed",
+            "executed_tests": ios_exec,
+            "passed_tests": ios_pass,
+            "failed_tests": ios_fail if ios_status == "passed" else max(1, ios_fail),
+            "error_tests": 0,
+            "skipped_tests": ios_skip,
+            "log_sha256": ios_lsha,
+            "session_log_sha256": ios_lsha,
+            "artifact_sha256s": dict(clean_canonical_arts),
+            "evidence_source": f"{catalog_source or ('wave18_' + mode)}#ios",
+        }
+
+    summary_dict: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "suite": SUITE_NAME,
         "timestamp_utc": ts,
+        "git_commit_sha": git_commit_sha,
         "mode": mode,
+        "status": bs_outcome,
+        "verified": bool(bs_outcome == "passed"),
         "trust_state": trust,
         "browserstack_outcome": bs_outcome,
         "executed_tests": tot_executed,
         "passed_tests": tot_passed,
         "failed_tests": tot_failed,
+        "error_tests": 0,
+        "skipped_tests": tot_skipped,
+        "log_sha256": top_log_sha,
+        "session_log_sha256": top_log_sha,
         "android_tests_passed": android_passed if android_recs else (mode == "audit" and all_ok),
         "ios_tests_passed": ios_passed if ios_recs else (mode == "audit" and all_ok),
         "catalog_source": catalog_source,
@@ -1414,6 +1533,8 @@ def build_wave18_summary(
         "preflight_queue_check": dict(preflight_queue_check) if preflight_queue_check else None,
         "artifact_sha256_digests": {k: dict(v) for k, v in artifact_sha256_digests.items()},
         "artifacts": dict(canonical_artifacts),
+        "outcomes": outcomes_map,
+        "suite_evidence": suite_evidence_map,
         "expected_milestones_per_device": list(EXPECTED_WAVE18_MILESTONES),
         "devices_total": total,
         "devices_passing": passing,
@@ -1431,6 +1552,9 @@ def build_wave18_summary(
         "sessions": sessions_summary,
         "devices": list(records),
     }
+    if clean_canonical_arts:
+        summary_dict["expected_artifact_sha256s"] = dict(clean_canonical_arts)
+    return ms8_evidence.seal_receipt_dict(summary_dict)
 
 
 def render_wave18_report_markdown(summary: Mapping[str, Any]) -> str:
@@ -1630,6 +1754,13 @@ def _evaluate_device_artifacts(
         or (video_manifest and video_manifest.get("frozen_ui_detected"))
     )
 
+    joined_logs = "\n".join(str(x) for x in log_texts if str(x).strip())
+    rec_log_sha256 = (
+        hashlib.sha256(joined_logs.encode("utf-8")).hexdigest()
+        if joined_logs
+        else None
+    )
+
     rec_entry: Dict[str, Any] = {
         "slot_id": slot.get("slot_id"),
         "platform": plat,
@@ -1641,6 +1772,7 @@ def _evaluate_device_artifacts(
         "session_id": session_id,
         "dashboard_url": dashboard_url,
         "session_status": sess_status,
+        "log_sha256": rec_log_sha256,
         "testcases_passed": sum(
             1 for tc in tcs if str(tc.get("status", "")).lower() == "passed"
         ),

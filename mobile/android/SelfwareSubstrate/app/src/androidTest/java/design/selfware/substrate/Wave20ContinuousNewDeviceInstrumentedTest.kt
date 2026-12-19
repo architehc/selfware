@@ -535,6 +535,26 @@ class Wave20ContinuousNewDeviceInstrumentedTest {
             composeRule.waitForIdle()
 
             // Frame 3: Desaturated Disabled Approve CTA (0 Bright Green Pixels) & 0 Bottom Bleed-Through
+            val testGateDiff = """@@ -41,4 +41,4 @@
+-    conn.instanceFollowRedirects = true
++    conn.instanceFollowRedirects = false"""
+            val testLiveGateCard = design.selfware.substrate.ui.MobilePendingApproval(
+                approvalId = "appr_live_gate_01",
+                toolName = "file_edit",
+                riskLabel = "[remote gate · non-sandbox]",
+                summary = "Enforce resolved-IP LAN pinning & hardware-signed approval receipt",
+                diffOrPreview = testGateDiff,
+                payloadSha256 = design.selfware.substrate.bridge.SovereignLanChannelValidator.computeApprovalPayloadSha256(
+                    "file_edit",
+                    testGateDiff
+                ),
+                serverNonce = "a9f8e7d6c5b4a3928171615141312110",
+                isLocalPreview = false
+            )
+            scenario.onActivity { activity ->
+                activity.seedLiveControlPlaneStateForTest(approvals = listOf(testLiveGateCard))
+            }
+            composeRule.waitForIdle()
             scrollAndClick("open_hardened_control_plane_btn")
             waitForTag("sheet_control_plane", 15_000L)
             waitForTag("control_approval_card_appr_live_gate_01", 15_000L)

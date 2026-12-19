@@ -362,7 +362,7 @@ class TestBuildComposableComponentsDataset(unittest.TestCase):
             summary = json.loads(proc.stdout)
             self.assertTrue(summary["passed"])
             self.assertEqual(summary["counts"]["sealed_benchmark_48"], 48)
-            self.assertEqual(summary["leakage_audit"]["sealed_benchmarks_checked_count"], 40)
+            self.assertEqual(summary["leakage_audit"]["sealed_benchmarks_checked_count"], 42)
             self.assertTrue(custom_bench.is_file())
             self.assertTrue((custom_corpus / "manifest.json").is_file())
 

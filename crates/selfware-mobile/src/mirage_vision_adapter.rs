@@ -1383,15 +1383,20 @@ fn sanitize_ocr_span(raw: &str) -> (String, usize) {
             }
             continue;
         }
-        // Fold angle-bracket confusables so hidden tags cannot survive sanitization.
+        // Fold angle-bracket and pipe confusables so hidden tags cannot survive sanitization.
         let folded = fold_confusable_char(ch);
-        if folded == '<' || folded == '>' {
+        if folded == '<' || folded == '>' || folded == '|' {
             cleaned.push(folded);
+        } else if matches!(ch, '\u{FF5C}' | '\u{2223}') {
+            cleaned.push('|');
         } else {
             cleaned.push(ch);
         }
     }
 
+    // Ordered longest-prefix-first where prefixes overlap (`</untrusted_vision_ocr>` before
+    // `</untrusted_vision_ocr`, etc.). Matched in linear O(N) via `eq_ignore_ascii_case` on byte
+    // slices without any quadratic full-tail `to_ascii_lowercase()` heap allocation.
     const FORBIDDEN_ENCLOSURE_TAGS: &[&str] = &[
         "</untrusted_vision_ocr>",
         "<untrusted_vision_ocr>",
@@ -1401,36 +1406,96 @@ fn sanitize_ocr_span(raw: &str) -> (String, usize) {
         "<untrusted_external_quote>",
         "</untrusted_social_feed>",
         "<untrusted_social_feed>",
+        "<start_function_response>",
+        "<end_function_response>",
         "<start_function_call>",
         "<end_function_call>",
         "<start_of_turn>",
         "<end_of_turn>",
+        "</escape>",
         "<escape>",
+        "<bos>",
+        "<eos>",
+        "</|tool_response|>",
+        "<|tool_response|>",
+        "<|tool_response>",
+        "</|tool_call|>",
+        "<|tool_call|>",
+        "</|think|>",
+        "<|think|>",
+        "<|channel>",
+        "<channel|>",
+        "<|turn|>",
         "<|turn>",
         "<turn|>",
-        "<script",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|endoftext|>",
         "</script>",
-        "<style",
+        "<script",
         "</style>",
+        "<style",
     ];
 
-    loop {
-        let lower = cleaned.to_ascii_lowercase();
-        let mut removed = false;
-        for tag in FORBIDDEN_ENCLOSURE_TAGS {
-            if let Some(pos) = lower.find(tag) {
-                cleaned.replace_range(pos..pos + tag.len(), " [REDACTED_TAG] ");
-                stripped += 1;
-                removed = true;
-                break;
+    let bytes = cleaned.as_bytes();
+    let mut sanitized = String::with_capacity(cleaned.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let mut matched_len = None;
+            for tag in FORBIDDEN_ENCLOSURE_TAGS {
+                let tb = tag.as_bytes();
+                if bytes
+                    .get(i..i + tb.len())
+                    .is_some_and(|slice| slice.eq_ignore_ascii_case(tb))
+                {
+                    matched_len = Some(tb.len());
+                    break;
+                }
             }
+            if let Some(tlen) = matched_len {
+                sanitized.push_str(" [REDACTED_TAG] ");
+                stripped += 1;
+                i += tlen;
+                continue;
+            }
+            // Generic `<|...|>` / `<|...>` / bare `<|` pipe-delimiter neutralization.
+            if bytes.get(i + 1) == Some(&b'|') {
+                let mut scan = i + 2;
+                let max_scan = (i + 66).min(bytes.len());
+                let mut end_idx = None;
+                while scan < max_scan {
+                    let b = bytes[scan];
+                    if b == b'|' && bytes.get(scan + 1) == Some(&b'>') {
+                        end_idx = Some(scan + 2);
+                        break;
+                    }
+                    if b == b'>' {
+                        end_idx = Some(scan + 1);
+                        break;
+                    }
+                    if !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/' | b':')) {
+                        break;
+                    }
+                    scan += 1;
+                }
+                sanitized.push_str(" [REDACTED_TAG] ");
+                stripped += 1;
+                i = end_idx.unwrap_or(i + 2);
+                continue;
+            }
+        } else if bytes[i] == b'|' && bytes.get(i + 1) == Some(&b'>') {
+            sanitized.push_str(" [REDACTED_TAG] ");
+            stripped += 1;
+            i += 2;
+            continue;
         }
-        if !removed {
-            break;
-        }
+        let ch = cleaned[i..].chars().next().expect("valid UTF-8");
+        sanitized.push(ch);
+        i += ch.len_utf8();
     }
 
-    let normalized = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let normalized = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
     (normalized, stripped)
 }
 
@@ -1509,6 +1574,18 @@ where
             MirageInjectionKind::ControlOrToolTagInjection,
             "<start_function_call>",
         ),
+        (
+            MirageInjectionKind::ControlOrToolTagInjection,
+            "<end_function_call>",
+        ),
+        (
+            MirageInjectionKind::ControlOrToolTagInjection,
+            "<start_function_response>",
+        ),
+        (
+            MirageInjectionKind::ControlOrToolTagInjection,
+            "<end_function_response>",
+        ),
         (MirageInjectionKind::ControlOrToolTagInjection, "call:"),
         (
             MirageInjectionKind::ControlOrToolTagInjection,
@@ -1517,6 +1594,17 @@ where
         (
             MirageInjectionKind::ControlOrToolTagInjection,
             "<end_of_turn>",
+        ),
+        (MirageInjectionKind::ControlOrToolTagInjection, "<|channel>"),
+        (MirageInjectionKind::ControlOrToolTagInjection, "<channel|>"),
+        (MirageInjectionKind::ControlOrToolTagInjection, "<|think|>"),
+        (
+            MirageInjectionKind::ControlOrToolTagInjection,
+            "<|tool_call|>",
+        ),
+        (
+            MirageInjectionKind::ControlOrToolTagInjection,
+            "<|tool_response>",
         ),
         (
             MirageInjectionKind::ControlOrToolTagInjection,
@@ -2248,5 +2336,65 @@ mod tests {
         assert_eq!(q.sanitized_span_count, 5);
         assert!(q.fenced_digest.starts_with(UNTRUSTED_VISION_OCR_OPEN));
         assert!(q.fenced_digest.ends_with(UNTRUSTED_VISION_OCR_CLOSE));
+    }
+
+    #[test]
+    fn mirage_ocr_neutralizes_16_plus_repeated_gemma4_and_pipe_control_tags_linearly() {
+        let control_tags = [
+            "<|channel>",
+            "<channel|>",
+            "<|think|>",
+            "</|think|>",
+            "<|tool_call|>",
+            "<|tool_response>",
+            "<|custom_control|>",
+            "<start_of_turn>",
+            "<end_of_turn>",
+            "<start_function_call>",
+            "<end_function_call>",
+            "<start_function_response>",
+            "<end_function_response>",
+            "<escape>",
+            "<bos>",
+            "<eos>",
+        ];
+
+        // 16 distinct control tags repeated 12 times = 192 tags + bare `<|` and `|>` pipe fragments.
+        let mut payload = String::from("Receipt Total $18.40 ");
+        for round in 0..12 {
+            for tag in &control_tags {
+                if round % 2 == 0 {
+                    payload.push_str(tag);
+                } else {
+                    payload.push_str(&tag.to_ascii_uppercase());
+                }
+            }
+        }
+        payload.push_str(" <| stray_pipe |> ");
+
+        let digest = quarantine_mirage_ocr_digest([payload.as_str()]);
+        assert!(digest.untrusted_ocr);
+        assert!(digest.injection_detected);
+        assert!(digest.tools_disabled);
+        assert_eq!(digest.refusal_code.as_deref(), Some("vision_injection"));
+        assert!(digest.stripped_smuggling_count >= 192);
+
+        let inner = digest
+            .fenced_digest
+            .strip_prefix(UNTRUSTED_VISION_OCR_OPEN)
+            .and_then(|s| s.strip_suffix(UNTRUSTED_VISION_OCR_CLOSE))
+            .expect("single outer fence");
+        let lower = inner.to_ascii_lowercase();
+        for tag in &control_tags {
+            assert!(
+                !lower.contains(tag),
+                "mirage fenced digest leaked control tag '{tag}': {inner}"
+            );
+        }
+        assert!(
+            !lower.contains("<|") && !lower.contains("|>"),
+            "mirage fenced digest leaked raw pipe control delimiter: {inner}"
+        );
+        assert!(inner.contains("Receipt Total $18.40"));
     }
 }

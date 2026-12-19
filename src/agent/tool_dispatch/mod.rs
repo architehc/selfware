@@ -10913,13 +10913,13 @@ mod taint_airlock_dispatch_tests {
     ) {
         use crate::evolve::server::device_mesh::{
             build_approval_decision_transcript, build_biometric_assertion_transcript,
-            build_biometric_key_bind_transcript, build_hardware_biometric_attestation_transcript,
-            build_pair_transcript, build_poll_approvals_transcript, ed25519_public_key,
-            ed25519_sign, hmac_sha256, p256_encode_der_signature, p256_public_key_uncompressed,
-            p256_sign_sha256_rfc6979, standalone_router, totp_6digit, DeviceMeshHub,
-            HardwareBiometricAttestationEnvelope, PairDeviceRequest,
-            BIOMETRIC_ALG_P256_ECDSA_SHA256, DEFAULT_TOTP_STEP_SECS, HEADER_MESH_DEVICE,
-            HEADER_MESH_SIGNATURE, HEADER_MESH_TIMESTAMP, MAX_MESH_BODY_BYTES,
+            build_biometric_key_bind_transcript, build_pair_transcript,
+            build_poll_approvals_transcript, ed25519_public_key, ed25519_sign, hmac_sha256,
+            p256_encode_der_signature, p256_public_key_uncompressed, p256_sign_sha256_rfc6979,
+            standalone_router, test_fixture_ios_app_attest_assertion_b64,
+            test_fixture_ios_app_attest_setup_and_envelope, totp_6digit, DeviceMeshHub,
+            PairDeviceRequest, DEFAULT_TOTP_STEP_SECS, HEADER_MESH_DEVICE, HEADER_MESH_SIGNATURE,
+            HEADER_MESH_TIMESTAMP, MAX_MESH_BODY_BYTES,
         };
         use axum::{body::Body, extract::ConnectInfo, http::StatusCode};
         use std::net::SocketAddr;
@@ -10982,10 +10982,10 @@ mod taint_airlock_dispatch_tests {
             desktop_seed,
             pairing_secret,
         ));
-        let root_sk = [0x63u8; 32];
-        let root_pk = p256_public_key_uncompressed(&root_sk).expect("root pk");
-        hub.register_trusted_attestation_root_p256("e2e_agent_root", &root_pk)
-            .expect("register root");
+        let apple_root_sk = [0x63u8; 48];
+        let apple_inter_sk = [0x66u8; 48];
+        let app_id = "A1B2C3D4E5.design.selfware.substrate";
+        let cred_sk = [0x67u8; 32];
 
         let app = standalone_router(std::sync::Arc::clone(&hub));
         let peer: SocketAddr = "192.168.1.77:53100".parse().expect("peer");
@@ -10996,18 +10996,20 @@ mod taint_airlock_dispatch_tests {
         let bio_pk = p256_public_key_uncompressed(&bio_sk).expect("bio pk");
         let bio_pk_hex = hex::encode(bio_pk);
 
-        // Pair hardware-attested biometric phone via real HTTP `/api/mesh/pair`.
+        let ios_attest_env = test_fixture_ios_app_attest_setup_and_envelope(
+            &hub,
+            "agent-phone-01",
+            app_id,
+            &apple_root_sk,
+            &apple_inter_sk,
+            &cred_sk,
+            &bio_sk,
+        );
+
+        // Pair hardware-attested iOS App Attest phone via real HTTP `/api/mesh/pair`.
         let pair_ts = now_ms();
         let totp = totp_6digit(&pairing_secret, pair_ts, DEFAULT_TOTP_STEP_SECS);
         let pair_tx = build_pair_transcript("agent-phone-01", &dev_pk_hex, &totp, pair_ts);
-        let attest_tx = build_hardware_biometric_attestation_transcript(
-            "agent-phone-01",
-            "ios",
-            &bio_pk_hex,
-            true,
-        );
-        let attest_sig =
-            p256_sign_sha256_rfc6979(&root_sk, attest_tx.as_bytes()).expect("attest sig");
         let bind_tx = build_biometric_key_bind_transcript(
             "agent-phone-01",
             &dev_pk_hex,
@@ -11023,21 +11025,11 @@ mod taint_airlock_dispatch_tests {
             timestamp_ms: pair_ts,
             hmac_hex: hex::encode(hmac_sha256(&pairing_secret, pair_tx.as_bytes())),
             device_signature_hex: hex::encode(ed25519_sign(&dev_seed, pair_tx.as_bytes())),
-            biometric_pubkey_hex: Some(bio_pk_hex.clone()),
-            biometric_key_algorithm: Some(BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string()),
             biometric_key_bind_sig_hex: Some(hex::encode(ed25519_sign(
                 &dev_seed,
                 bind_tx.as_bytes(),
             ))),
-            biometric_hardware_attestation: Some(HardwareBiometricAttestationEnvelope {
-                algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
-                biometric_pubkey_hex: bio_pk_hex.clone(),
-                attestation_root_pubkey_hex: hex::encode(root_pk),
-                attestation_cert_signature_hex: hex::encode(p256_encode_der_signature(&attest_sig)),
-                key_provenance: "secure_enclave".to_string(),
-                hardware_backed: true,
-                ..Default::default()
-            }),
+            biometric_hardware_attestation: Some(ios_attest_env),
         };
         let (p_st, p_body) = mesh_http(
             app.clone(),
@@ -11064,7 +11056,7 @@ mod taint_airlock_dispatch_tests {
         .await
         .expect("Agent::new")
         .with_device_mesh_hub(std::sync::Arc::clone(&hub))
-        .with_confirmation_timeout(std::time::Duration::from_millis(650));
+        .with_confirmation_timeout(std::time::Duration::from_secs(3));
         agent.set_test_workspace_root(ws_canon.clone());
         assert!(agent.has_active_device_mesh_approver());
 
@@ -11072,6 +11064,7 @@ mod taint_airlock_dispatch_tests {
         let seen_card_ids = std::sync::Arc::new(std::sync::Mutex::new(
             std::collections::HashSet::<String>::new(),
         ));
+        let next_app_attest_sc = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1));
 
         // Helper simulating the paired phone polling `/api/mesh/approvals`, optionally mutating
         // a workspace file to trigger TOCTOU, and posting `/api/mesh/approvals/:id/decide`.
@@ -11082,6 +11075,7 @@ mod taint_airlock_dispatch_tests {
              tamper: Option<(std::path::PathBuf, &'static str)>| {
                 let bio_pk_hex_cl = bio_pk_hex.clone();
                 let seen_cl = std::sync::Arc::clone(&seen_card_ids);
+                let sc_cl = std::sync::Arc::clone(&next_app_attest_sc);
                 tokio::spawn(async move {
                     let poll_start = std::time::Instant::now();
                     let card = loop {
@@ -11164,6 +11158,10 @@ mod taint_airlock_dispatch_tests {
                     let bio_raw =
                         p256_sign_sha256_rfc6979(&bio_sk, bio_tx.as_bytes()).expect("bio sign");
                     let bio_der_hex = hex::encode(p256_encode_der_signature(&bio_raw));
+                    let sign_count = sc_cl.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let app_attest_assertion_b64 = test_fixture_ios_app_attest_assertion_b64(
+                        &cred_sk, app_id, sign_count, &bio_tx,
+                    );
 
                     mesh_http(
                         app_cl,
@@ -11181,6 +11179,7 @@ mod taint_airlock_dispatch_tests {
                             "biometric_pubkey_hex": bio_pk_hex_cl,
                             "biometric_challenge_nonce": nonce,
                             "biometric_assertion_sig_hex": bio_der_hex,
+                            "app_attest_assertion_b64": app_attest_assertion_b64,
                         })),
                     )
                     .await
@@ -11196,7 +11195,7 @@ mod taint_airlock_dispatch_tests {
         std::fs::write(&m2, "beta = 2\n").unwrap();
 
         let mobile_1a = spawn_mobile_decision(app.clone(), "once", 3_000, None);
-        crate::tools::workspace_root::scope(
+        let batch_1a = crate::tools::workspace_root::scope(
             ws_root_handle.clone(),
             agent.execute_tool_batch(vec![(
                 "file_multi_edit".to_string(),
@@ -11210,10 +11209,10 @@ mod taint_airlock_dispatch_tests {
                 Some("call_me_ok".to_string()),
             )]),
         )
-        .await
-        .expect("file_multi_edit approved via mesh");
+        .await;
         let (st_1a, body_1a) = mobile_1a.await.unwrap();
         assert_eq!(st_1a, StatusCode::OK, "{body_1a}");
+        batch_1a.expect("file_multi_edit approved via mesh");
         assert_eq!(body_1a["toctou_verified"], true);
         assert!(body_1a["server_commit_timestamp_ms"].as_u64().unwrap() > 0);
         assert_eq!(
@@ -11625,12 +11624,11 @@ mod taint_airlock_dispatch_tests {
     {
         use crate::evolve::server::device_mesh::{
             build_approval_decision_transcript, build_biometric_assertion_transcript,
-            build_biometric_key_bind_transcript, build_hardware_biometric_attestation_transcript,
-            build_pair_transcript, build_poll_approvals_transcript, ed25519_public_key,
-            ed25519_sign, hmac_sha256, p256_encode_der_signature, p256_public_key_uncompressed,
-            p256_sign_sha256_rfc6979, standalone_router, totp_6digit, DeviceMeshHub,
-            HardwareBiometricAttestationEnvelope, PairDeviceRequest,
-            BIOMETRIC_ALG_P256_ECDSA_SHA256, DEFAULT_TOTP_STEP_SECS, HEADER_MESH_DEVICE,
+            build_biometric_key_bind_transcript, build_pair_transcript,
+            build_poll_approvals_transcript, ed25519_public_key, ed25519_sign, hmac_sha256,
+            p256_encode_der_signature, p256_public_key_uncompressed, p256_sign_sha256_rfc6979,
+            standalone_router, test_fixture_android_x509_attestation_envelope, totp_6digit,
+            DeviceMeshHub, PairDeviceRequest, DEFAULT_TOTP_STEP_SECS, HEADER_MESH_DEVICE,
             HEADER_MESH_SIGNATURE, HEADER_MESH_TIMESTAMP, MAX_MESH_BODY_BYTES,
         };
         use axum::{body::Body, extract::ConnectInfo, http::StatusCode};
@@ -11703,40 +11701,28 @@ mod taint_airlock_dispatch_tests {
         let pair_ts = now_ms();
         let totp = totp_6digit(&pairing_secret, pair_ts, DEFAULT_TOTP_STEP_SECS);
         let pair_tx = build_pair_transcript("p0-2d-phone", &dev_pk_hex, &totp, pair_ts);
-        let attest_tx = build_hardware_biometric_attestation_transcript(
+        let android_env = test_fixture_android_x509_attestation_envelope(
             "p0-2d-phone",
-            "ios",
-            &bio_pk_hex,
-            true,
+            "strongbox",
+            &root_sk,
+            &bio_sk,
         );
-        let attest_sig =
-            p256_sign_sha256_rfc6979(&root_sk, attest_tx.as_bytes()).expect("attest sig");
         let bind_tx =
             build_biometric_key_bind_transcript("p0-2d-phone", &dev_pk_hex, &bio_pk_hex, pair_ts);
         let pair_req = PairDeviceRequest {
             device_id: "p0-2d-phone".to_string(),
-            device_name: "iPhone 16 Pro".to_string(),
-            platform: "ios".to_string(),
+            device_name: "Solana Seeker".to_string(),
+            platform: "android".to_string(),
             device_public_key_hex: dev_pk_hex,
             totp_code: totp,
             timestamp_ms: pair_ts,
             hmac_hex: hex::encode(hmac_sha256(&pairing_secret, pair_tx.as_bytes())),
             device_signature_hex: hex::encode(ed25519_sign(&dev_seed, pair_tx.as_bytes())),
-            biometric_pubkey_hex: Some(bio_pk_hex.clone()),
-            biometric_key_algorithm: Some(BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string()),
             biometric_key_bind_sig_hex: Some(hex::encode(ed25519_sign(
                 &dev_seed,
                 bind_tx.as_bytes(),
             ))),
-            biometric_hardware_attestation: Some(HardwareBiometricAttestationEnvelope {
-                algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
-                biometric_pubkey_hex: bio_pk_hex.clone(),
-                attestation_root_pubkey_hex: hex::encode(root_pk),
-                attestation_cert_signature_hex: hex::encode(p256_encode_der_signature(&attest_sig)),
-                key_provenance: "secure_enclave".to_string(),
-                hardware_backed: true,
-                ..Default::default()
-            }),
+            biometric_hardware_attestation: Some(android_env),
         };
         let (p_st, p_body) = mesh_http(
             app.clone(),

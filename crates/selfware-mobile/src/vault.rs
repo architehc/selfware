@@ -14,10 +14,13 @@
 //! - Writes are crash-atomic (`write .tmp` -> `fsync` -> `rename` -> `fsync` parent dir).
 //! - Existing files are opened with `O_NOFOLLOW` on Unix to block symlink hijacking.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
@@ -75,12 +78,38 @@ pub enum VaultLockMode {
     Exclusive,
 }
 
+#[derive(Debug)]
+struct RawFlockHandle {
+    file: File,
+}
+
+impl Drop for RawFlockHandle {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: `self.file` owns a valid open file descriptor until `Drop` completes.
+            let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        }
+        let _ = &self.file;
+    }
+}
+
+#[cfg(unix)]
+thread_local! {
+    static THREAD_HELD_EXCLUSIVE_FLOCKS: RefCell<BTreeMap<(u64, u64), Weak<RawFlockHandle>>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
 /// RAII guard holding an OS advisory `flock` on `<vault_root>/.vault.lock` (`P1 #7`).
 ///
-/// Automatically releases the lock via `libc::flock(..., libc::LOCK_UN)` on drop.
+/// Automatically releases the lock via `libc::flock(..., libc::LOCK_UN)` on drop, while
+/// supporting deadlock-free same-thread re-entry when an outer `Exclusive` lock is already held.
 #[derive(Debug)]
 pub struct VaultFlockGuard {
-    file: File,
+    _handle: Arc<RawFlockHandle>,
+    #[cfg(unix)]
+    reentrant_key: Option<(u64, u64)>,
     mode: VaultLockMode,
 }
 
@@ -94,10 +123,14 @@ impl VaultFlockGuard {
 impl Drop for VaultFlockGuard {
     fn drop(&mut self) {
         #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            // SAFETY: `self.file` owns a valid open file descriptor until `Drop` completes.
-            let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        if let Some(key) = self.reentrant_key {
+            let _ = THREAD_HELD_EXCLUSIVE_FLOCKS.try_with(|map| {
+                let mut map = map.borrow_mut();
+                // Prune stale weak pointer once the last live `Arc` is about to drop.
+                if Arc::strong_count(&self._handle) <= 1 {
+                    map.remove(&key);
+                }
+            });
         }
     }
 }
@@ -134,6 +167,14 @@ pub enum VaultError {
         expected: u64,
         /// Actual monotonic revision currently persisted in the vault (`0` when absent).
         actual: u64,
+    },
+    /// Another handle rotated the vault encryption key after this handle was opened (`#6`).
+    #[error("stale vault handle key_epoch {opened_epoch} mismatches current on-disk key_epoch {current_epoch}; reopen vault with rotated key")]
+    StaleKeyEpoch {
+        /// Monotonic `key_epoch` observed when this `EncryptedVault` handle was opened or last rotated.
+        opened_epoch: u64,
+        /// Current monotonic `key_epoch` persisted on disk under `.vault.lock`.
+        current_epoch: u64,
     },
     /// No pre-mutation snapshot was available for rollback.
     #[error("no rollback snapshot available for micro-app '{app_id}'")]
@@ -250,6 +291,64 @@ impl MicroAppDataStore {
     }
 }
 
+/// Per-app pre-mutation snapshot stored inside [`PreMutationJournalEntry`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreMutationAppSnapshot {
+    /// Target Micro-App identifier.
+    pub app_id: String,
+    /// `true` when `app_id` existed in `EncryptedVault` prior to the operation.
+    pub existed_before: bool,
+    /// Raw UTF-8 JSON bytes of the prior [`StoredBundleEnvelope`] when `existed_before == true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_envelope_bytes: Option<Vec<u8>>,
+    /// Parsed prior [`StoredBundleEnvelope`] when `existed_before == true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_envelope: Option<StoredBundleEnvelope>,
+    /// Prior [`MicroAppDataStore`] (`records` + `kv` + `revision`) when `existed_before == true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_data: Option<MicroAppDataStore>,
+    /// Snapshot versions that existed on disk prior to the operation.
+    #[serde(default)]
+    pub prior_snapshot_versions: Vec<u64>,
+}
+
+/// Durable pre-mutation operation journal entry persisted in `EncryptedVault` under
+/// `coach/op_journals/<rollback_token>.enc` (`rollback_token = format!("rbk_op_{op_id}")`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreMutationJournalEntry {
+    /// Journal schema identifier (`"pre_mutation_journal_v1"`).
+    pub schema: String,
+    /// Deterministic rollback token (`"rbk_op_<op_id>"`).
+    pub rollback_token: String,
+    /// Owning monotonic handle operation identifier (`>= 1`).
+    pub op_id: u64,
+    /// Operation category (`"voice_command"`, `"build_or_edit_micro_app"`, `"chain"`, etc.).
+    pub op_kind: String,
+    /// Creation Unix timestamp in milliseconds.
+    pub created_at_unix_ms: u64,
+    /// Pre-mutation baselines keyed by `app_id`.
+    #[serde(default)]
+    pub touched_apps: BTreeMap<String, PreMutationAppSnapshot>,
+    /// Optional pre-mutation workspace commit heads keyed by `workspace_id`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub touched_workspaces: BTreeMap<String, Option<String>>,
+}
+
+impl PreMutationJournalEntry {
+    /// Construct an empty durable pre-mutation journal entry for `op_id`.
+    pub fn new(op_id: u64, op_kind: impl Into<String>, created_at_unix_ms: u64) -> Self {
+        Self {
+            schema: "pre_mutation_journal_v1".to_string(),
+            rollback_token: format!("rbk_op_{op_id}"),
+            op_id,
+            op_kind: op_kind.into(),
+            created_at_unix_ms,
+            touched_apps: BTreeMap::new(),
+            touched_workspaces: BTreeMap::new(),
+        }
+    }
+}
+
 /// Summary receipt returned by [`EncryptedVault::rotate_vault_key`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyRotationReceipt {
@@ -298,6 +397,18 @@ pub struct EnrolledHardwareBiometricRecord {
     pub attestation_root_pubkey_uncompressed_hex: String,
     /// Unix millisecond enrollment timestamp.
     pub enrolled_at_ms: u64,
+    /// Verified platform attestation format (`"apple_app_attest_cbor_v1"` or `"android_key_attestation_x509_v1"`).
+    #[serde(default)]
+    pub attestation_format: String,
+    /// Canonical `65`-byte uncompressed Apple App Attest `credCert` P-256 public key hex (`apple_app_attest_cbor_v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_attest_cred_p256_pubkey_hex: Option<String>,
+    /// Lowercase `64`-char hex `SHA-256(<TeamID>.<BundleID>)` (`authData.rpIdHash`) for `apple_app_attest_cbor_v1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_attest_rp_id_hash_hex: Option<String>,
+    /// Monotonically increasing Apple App Attest `authenticatorData.signCount` (`Some(0)` at initial enrollment).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_app_attest_sign_count: Option<u32>,
 }
 
 /// Encrypted paired desktop mesh session state persisted inside `mesh_paired_session.enc`
@@ -327,10 +438,14 @@ pub struct VaultPairedMeshSession {
     pub biometric_hardware_attested: bool,
 }
 
+/// Monotonic on-disk key-epoch sentinel file synchronized under `.vault.lock` (`#6`).
+pub(crate) const VAULT_KEY_EPOCH_FILENAME: &str = ".key_epoch";
+
 /// AES-256-GCM encrypted Micro-App vault with immutable pre-mutation rollback snapshots.
 pub struct EncryptedVault {
     root_dir: PathBuf,
     key: Zeroizing<[u8; 32]>,
+    opened_key_epoch: AtomicU64,
 }
 
 impl std::fmt::Debug for EncryptedVault {
@@ -338,6 +453,10 @@ impl std::fmt::Debug for EncryptedVault {
         f.debug_struct("EncryptedVault")
             .field("root_dir", &self.root_dir)
             .field("key", &"<redacted-zeroizing-32B>")
+            .field(
+                "opened_key_epoch",
+                &self.opened_key_epoch.load(Ordering::Relaxed),
+            )
             .finish()
     }
 }
@@ -466,7 +585,76 @@ impl EncryptedVault {
         let root_dir = root_dir.as_ref().to_path_buf();
         ensure_private_dir_confined(&root_dir, &root_dir)?;
         ensure_private_dir_confined(&root_dir, &root_dir.join("apps"))?;
-        Ok(Self { root_dir, key })
+        let initial_epoch = Self::read_on_disk_key_epoch_unlocked(&root_dir)?;
+        Ok(Self {
+            root_dir,
+            key,
+            opened_key_epoch: AtomicU64::new(initial_epoch),
+        })
+    }
+
+    /// Authenticate an existing on-disk vault encrypted under a legacy example/harness key
+    /// (e.g. `[0xA7; 32]`, `000102..1f`, `010203..20`, `deadbeef * 8`) and mandatorily
+    /// crash-atomically reseal every encrypted artifact to `v2` under `fresh_key` (`P1/P2 #8`).
+    ///
+    /// Fails closed with [`VaultError::WeakKey`] if `fresh_key` is weak/example or `legacy_key`
+    /// is all-zero, and fails closed with [`VaultError::TamperDetected`] without modifying disk
+    /// if the directory has zero encrypted artifacts or any artifact fails AES-256-GCM authentication.
+    pub fn recover_and_reseal_legacy_example_key_vault(
+        root_dir: impl AsRef<Path>,
+        legacy_key: Zeroizing<[u8; 32]>,
+        fresh_key: Zeroizing<[u8; 32]>,
+    ) -> Result<(Self, KeyRotationReceipt), VaultError> {
+        if is_forbidden_weak_or_example_key(&*fresh_key) || legacy_key.iter().all(|&b| b == 0) {
+            return Err(VaultError::WeakKey);
+        }
+        if *legacy_key == *fresh_key {
+            return Err(VaultError::WeakKey);
+        }
+        let root_dir = root_dir.as_ref().to_path_buf();
+        if !root_dir.exists() || !root_dir.is_dir() {
+            return Err(VaultError::Io {
+                path: root_dir.display().to_string(),
+                reason: "legacy vault recovery requires an existing vault directory".to_string(),
+            });
+        }
+        verify_confined_path_no_symlinks(&root_dir, &root_dir, true)?;
+        let initial_epoch = Self::read_on_disk_key_epoch_unlocked(&root_dir)?;
+        let mut vault = Self {
+            root_dir: root_dir.clone(),
+            key: legacy_key,
+            opened_key_epoch: AtomicU64::new(initial_epoch),
+        };
+        let receipt = vault.rotate_vault_key(fresh_key)?;
+        if !receipt.rotated || receipt.files_reencrypted == 0 {
+            return Err(VaultError::TamperDetected {
+                artifact: root_dir.display().to_string(),
+                reason:
+                    "legacy example-key recovery refused: no encrypted vault artifacts found to authenticate and reseal"
+                        .to_string(),
+            });
+        }
+        let _ = crate::migrations::MigrationEngine::migrate_vault(
+            &vault,
+            &crate::migrations::MigrationOptions {
+                quarantine_unreadable_stores: false,
+            },
+        )
+        .map_err(|e| VaultError::TamperDetected {
+            artifact: "vault_manifest.enc".to_string(),
+            reason: format!("post-reseal v2 schema migration failed: {e}"),
+        })?;
+        let pq_rel = Path::new("identity").join("pq_root_v2.enc");
+        if let Ok(Some(pq_plain)) =
+            vault.read_scoped_encrypted_bytes(&pq_rel, "selfware-mobile:v2:pq-identity:root")
+        {
+            if is_forbidden_weak_or_example_key(&pq_plain) {
+                if let Ok(fresh_pq) = crate::pq_identity::PqIdentityMaterial::generate_random() {
+                    let _ = fresh_pq.persist_to_vault(&vault);
+                }
+            }
+        }
+        Ok((vault, receipt))
     }
 
     /// Generate a cryptographically random 32-byte key wrapped in [`Zeroizing`].
@@ -505,6 +693,76 @@ impl EncryptedVault {
         self.key.iter().all(|&b| b == 0)
     }
 
+    /// Return the monotonic `key_epoch` observed by this handle when opened or last rotated (`#6`).
+    pub fn opened_key_epoch(&self) -> u64 {
+        self.opened_key_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_opened_key_epoch(&self, new_epoch: u64) {
+        self.opened_key_epoch.store(new_epoch, Ordering::Release);
+    }
+
+    pub(crate) fn read_on_disk_key_epoch_unlocked(root_dir: &Path) -> Result<u64, VaultError> {
+        let epoch_path = root_dir.join(VAULT_KEY_EPOCH_FILENAME);
+        match fs::symlink_metadata(&epoch_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(VaultError::Io {
+                        path: epoch_path.display().to_string(),
+                        reason: "refusing symlinked or non-regular .key_epoch".to_string(),
+                    });
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(1),
+            Err(e) => {
+                return Err(VaultError::Io {
+                    path: epoch_path.display().to_string(),
+                    reason: e.to_string(),
+                });
+            }
+        }
+        let raw = read_regular_file_confined_with_cap(root_dir, &epoch_path, 64)?;
+        let text = std::str::from_utf8(&raw).map_err(|e| VaultError::TamperDetected {
+            artifact: VAULT_KEY_EPOCH_FILENAME.to_string(),
+            reason: format!("invalid UTF-8 in .key_epoch: {e}"),
+        })?;
+        let parsed = text
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| VaultError::TamperDetected {
+                artifact: VAULT_KEY_EPOCH_FILENAME.to_string(),
+                reason: format!("malformed integer in .key_epoch: {e}"),
+            })?;
+        if parsed == 0 {
+            return Err(VaultError::TamperDetected {
+                artifact: VAULT_KEY_EPOCH_FILENAME.to_string(),
+                reason: ".key_epoch must be >= 1".to_string(),
+            });
+        }
+        Ok(parsed)
+    }
+
+    pub(crate) fn write_on_disk_key_epoch_unlocked(
+        root_dir: &Path,
+        epoch: u64,
+    ) -> Result<(), VaultError> {
+        let epoch_path = root_dir.join(VAULT_KEY_EPOCH_FILENAME);
+        let payload = format!("{epoch}\n");
+        atomic_write_file_confined(root_dir, &epoch_path, payload.as_bytes())
+    }
+
+    fn verify_not_stale_key_epoch_unlocked(&self) -> Result<(), VaultError> {
+        let current_epoch = Self::read_on_disk_key_epoch_unlocked(&self.root_dir)?;
+        let opened_epoch = self.opened_key_epoch.load(Ordering::Acquire);
+        if current_epoch != opened_epoch {
+            return Err(VaultError::StaleKeyEpoch {
+                opened_epoch,
+                current_epoch,
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn vault_key_bytes(&self) -> &[u8; 32] {
         &self.key
     }
@@ -512,12 +770,15 @@ impl EncryptedVault {
     pub(crate) fn replace_vault_key_after_rotation(
         &mut self,
         new_key: Zeroizing<[u8; 32]>,
+        new_epoch: u64,
     ) -> Result<(), VaultError> {
         if is_forbidden_weak_or_example_key(&*new_key) {
             return Err(VaultError::WeakKey);
         }
+        Self::write_on_disk_key_epoch_unlocked(&self.root_dir, new_epoch)?;
         (*self.key).zeroize();
         self.key = new_key;
+        self.opened_key_epoch.store(new_epoch, Ordering::Release);
         Ok(())
     }
 
@@ -531,7 +792,12 @@ impl EncryptedVault {
         }
         ensure_private_dir_confined(&self.root_dir, &self.root_dir)?;
         ensure_private_dir_confined(&self.root_dir, &self.root_dir.join("apps"))?;
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
+        let current_epoch = Self::read_on_disk_key_epoch_unlocked(&self.root_dir)?;
+        let next_epoch = current_epoch.saturating_add(1);
+        Self::write_on_disk_key_epoch_unlocked(&self.root_dir, next_epoch)?;
         self.key = new_key;
+        self.opened_key_epoch.store(next_epoch, Ordering::Release);
         Ok(())
     }
 
@@ -759,6 +1025,27 @@ impl EncryptedVault {
         Ok(target)
     }
 
+    /// Atomically wipe and unlink a legacy export file inside `<vault_root>/exports/<relative_under_exports>`
+    /// while holding the exclusive vault lock (`<vault>/.vault.lock`) and enforcing `O_NOFOLLOW` confinement.
+    pub fn remove_export_file_atomic_locked(
+        &self,
+        relative_under_exports: &Path,
+    ) -> Result<bool, VaultError> {
+        validate_relative_vault_path(relative_under_exports)?;
+        let _guard = self.acquire_flock_if_root_exists(VaultLockMode::Exclusive)?;
+        let exports_root = self.root_dir.join("exports");
+        let target = exports_root.join(relative_under_exports);
+        if !confined_path_exists(&self.root_dir, &target)? {
+            return Ok(false);
+        }
+        verify_confined_path_no_symlinks(&self.root_dir, &target, false)?;
+        wipe_single_path(&target)?;
+        if let Some(parent) = target.parent() {
+            let _ = sync_dir_path_nofollow(parent);
+        }
+        Ok(true)
+    }
+
     /// Read the raw opaque `SWMV\x01` AES-256-GCM encrypted vault artifact (`"bundle"` or `"data"`)
     /// for `app_id` without exposing plaintext, suitable for zero-knowledge LAN vault delta sync.
     pub fn export_swmv_blob(
@@ -867,7 +1154,24 @@ impl EncryptedVault {
 
         #[cfg(unix)]
         {
+            use std::os::unix::fs::MetadataExt;
             use std::os::unix::io::AsRawFd;
+            let key = (file_meta.dev(), file_meta.ino());
+            if let Some(existing_arc) = THREAD_HELD_EXCLUSIVE_FLOCKS
+                .try_with(|map| map.borrow().get(&key).and_then(Weak::upgrade))
+                .ok()
+                .flatten()
+            {
+                drop(file);
+                if mode == VaultLockMode::Exclusive {
+                    self.verify_not_stale_key_epoch_unlocked()?;
+                }
+                return Ok(Some(VaultFlockGuard {
+                    _handle: existing_arc,
+                    reentrant_key: Some(key),
+                    mode,
+                }));
+            }
             let op = match mode {
                 VaultLockMode::Shared => libc::LOCK_SH,
                 VaultLockMode::Exclusive => libc::LOCK_EX,
@@ -887,9 +1191,37 @@ impl EncryptedVault {
                     reason: format!("flock({mode:?}) failed: {err}"),
                 });
             }
+            let handle = Arc::new(RawFlockHandle { file });
+            let reentrant_key = if mode == VaultLockMode::Exclusive {
+                let _ = THREAD_HELD_EXCLUSIVE_FLOCKS.try_with(|map| {
+                    map.borrow_mut().insert(key, Arc::downgrade(&handle));
+                });
+                Some(key)
+            } else {
+                None
+            };
+            let guard = VaultFlockGuard {
+                _handle: handle,
+                reentrant_key,
+                mode,
+            };
+            if mode == VaultLockMode::Exclusive {
+                self.verify_not_stale_key_epoch_unlocked()?;
+            }
+            Ok(Some(guard))
         }
 
-        Ok(Some(VaultFlockGuard { file, mode }))
+        #[cfg(not(unix))]
+        {
+            let guard = VaultFlockGuard {
+                _handle: Arc::new(RawFlockHandle { file }),
+                mode,
+            };
+            if mode == VaultLockMode::Exclusive {
+                self.verify_not_stale_key_epoch_unlocked()?;
+            }
+            Ok(Some(guard))
+        }
     }
 
     /// Read the current persisted monotonic CAS revision for `app_id` (`Ok(None)` when absent).
@@ -1461,6 +1793,13 @@ impl EncryptedVault {
             dirs_removed = dirs_removed.saturating_add(d);
         }
 
+        let coach_dir = self.root_dir.join("coach");
+        if coach_dir.exists() || coach_dir.symlink_metadata().is_ok() {
+            let (f, d) = wipe_tree_recursive(&coach_dir)?;
+            files_wiped = files_wiped.saturating_add(f);
+            dirs_removed = dirs_removed.saturating_add(d);
+        }
+
         let staging_dir = self.root_dir.join("migration_staging");
         if staging_dir.exists() || staging_dir.symlink_metadata().is_ok() {
             let (f, d) = wipe_tree_recursive(&staging_dir)?;
@@ -1495,6 +1834,14 @@ impl EncryptedVault {
                     files_wiped = files_wiped.saturating_add(1);
                 }
             }
+            // B-P2-6: Advance and persist `.key_epoch` tombstone across cryptographic wipe so any
+            // second pre-wipe live `EncryptedVault` handle holding the old key is permanently
+            // fenced out with `VaultError::StaleKeyEpoch` and cannot repopulate the wiped vault.
+            let current_epoch = Self::read_on_disk_key_epoch_unlocked(&self.root_dir)?;
+            let tombstone_epoch = current_epoch.max(self.opened_key_epoch()).saturating_add(1);
+            Self::write_on_disk_key_epoch_unlocked(&self.root_dir, tombstone_epoch)?;
+            self.opened_key_epoch
+                .store(tombstone_epoch, Ordering::Release);
             sync_dir_path_nofollow(&self.root_dir)?;
         }
 
@@ -2225,6 +2572,244 @@ impl EncryptedVault {
         }
         let rel_path = assistant_thread_rel_path(thread_id);
         self.delete_scoped_encrypted_file(&rel_path)
+    }
+
+    /// Persist `legible_coach_state_v1` inside `coach/legible_coach_state_v1.enc`.
+    pub fn save_legible_coach_state_json<T: Serialize>(&self, value: &T) -> Result<(), VaultError> {
+        let rel_path = Path::new("coach/legible_coach_state_v1.enc");
+        let aad = "selfware-mobile:v1:coach:legible_coach_state_v1";
+        let plaintext = Zeroizing::new(serde_json::to_vec(value)?);
+        self.write_scoped_encrypted_bytes(rel_path, aad, &plaintext)
+    }
+
+    /// Load `legible_coach_state_v1` from `coach/legible_coach_state_v1.enc` (`Ok(None)` when absent).
+    pub fn load_legible_coach_state_json<T: serde::de::DeserializeOwned>(
+        &self,
+    ) -> Result<Option<T>, VaultError> {
+        let rel_path = Path::new("coach/legible_coach_state_v1.enc");
+        let aad = "selfware-mobile:v1:coach:legible_coach_state_v1";
+        let Some(bytes) = self.read_scoped_encrypted_bytes(rel_path, aad)? else {
+            return Ok(None);
+        };
+        let parsed = serde_json::from_slice(&bytes).map_err(|e| VaultError::TamperDetected {
+            artifact: "coach/legible_coach_state_v1.enc".to_string(),
+            reason: format!("corrupt legible_coach_state_v1 JSON: {e}"),
+        })?;
+        Ok(Some(parsed))
+    }
+
+    /// Capture the pre-mutation baseline for `app_id` inside `entry` (idempotent if already captured)
+    /// and persist `entry` durably to `coach/op_journals/<rollback_token>.enc`.
+    pub fn capture_app_in_journal_entry(
+        &self,
+        entry: &mut PreMutationJournalEntry,
+        app_id: &str,
+    ) -> Result<(), VaultError> {
+        validate_app_id(app_id)?;
+        if entry.touched_apps.contains_key(app_id) {
+            return Ok(());
+        }
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
+        let bundle_path = self.app_dir(app_id)?.join("bundle.enc");
+        let snap = if confined_path_exists(&self.root_dir, &bundle_path)? {
+            let env = self.load_bundle_envelope_unlocked(app_id)?;
+            let env_bytes = serde_json::to_vec(&env)?;
+            let data = self.load_data_unlocked(app_id)?;
+            let snaps = self.list_all_snapshot_candidate_versions_unlocked(app_id)?;
+            PreMutationAppSnapshot {
+                app_id: app_id.to_string(),
+                existed_before: true,
+                prior_envelope_bytes: Some(env_bytes),
+                prior_envelope: Some(env),
+                prior_data: Some(data),
+                prior_snapshot_versions: snaps,
+            }
+        } else {
+            PreMutationAppSnapshot {
+                app_id: app_id.to_string(),
+                existed_before: false,
+                prior_envelope_bytes: None,
+                prior_envelope: None,
+                prior_data: None,
+                prior_snapshot_versions: Vec::new(),
+            }
+        };
+        entry.touched_apps.insert(app_id.to_string(), snap);
+        self.save_pre_mutation_journal(entry)
+    }
+
+    /// Persist a durable [`PreMutationJournalEntry`] keyed by `rollback_token` (`rbk_op_<op_id>`).
+    pub fn save_pre_mutation_journal(
+        &self,
+        entry: &PreMutationJournalEntry,
+    ) -> Result<(), VaultError> {
+        validate_scope_id("rollback_token", &entry.rollback_token)?;
+        let rel_path =
+            PathBuf::from("coach/op_journals").join(format!("{}.enc", entry.rollback_token));
+        let aad = format!("selfware-mobile:v1:op-journal:{}", entry.rollback_token);
+        let plaintext = Zeroizing::new(serde_json::to_vec(entry)?);
+        self.write_scoped_encrypted_bytes(&rel_path, &aad, &plaintext)
+    }
+
+    /// Load a durable [`PreMutationJournalEntry`] by `rollback_token` (`Ok(None)` when absent).
+    pub fn load_pre_mutation_journal(
+        &self,
+        rollback_token: &str,
+    ) -> Result<Option<PreMutationJournalEntry>, VaultError> {
+        validate_scope_id("rollback_token", rollback_token)?;
+        let rel_path = PathBuf::from("coach/op_journals").join(format!("{rollback_token}.enc"));
+        let aad = format!("selfware-mobile:v1:op-journal:{rollback_token}");
+        let Some(bytes) = self.read_scoped_encrypted_bytes(&rel_path, &aad)? else {
+            return Ok(None);
+        };
+        let parsed: PreMutationJournalEntry =
+            serde_json::from_slice(&bytes).map_err(|e| VaultError::TamperDetected {
+                artifact: rel_path.display().to_string(),
+                reason: format!("corrupt pre-mutation journal JSON: {e}"),
+            })?;
+        Ok(Some(parsed))
+    }
+
+    /// Atomically restore every `app_id` recorded in `entry` back to its pre-mutation state.
+    ///
+    /// - When `bump_revision_for_undo == false` (mid-operation cancellation or failure cleanup),
+    ///   restores exact pre-operation `StoredBundleEnvelope` and `MicroAppDataStore` revisions
+    ///   and prunes any newly written snapshot files so zero partial artifacts survive.
+    /// - When `bump_revision_for_undo == true` (post-commit `sw_mobile_smart_coach_undo_json`),
+    ///   advances monotonic CAS revisions across the undo so stale UI writers cannot ABA-collide.
+    pub fn restore_pre_mutation_journal_entry(
+        &self,
+        entry: &PreMutationJournalEntry,
+        bump_revision_for_undo: bool,
+    ) -> Result<(), VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
+        for (app_id, snap) in &entry.touched_apps {
+            validate_app_id(app_id)?;
+            let app_dir = self.app_dir(app_id)?;
+            if !snap.existed_before {
+                if confined_path_exists(&self.root_dir, &app_dir)? {
+                    verify_confined_path_no_symlinks(&self.root_dir, &app_dir, false)?;
+                    fs::remove_dir_all(&app_dir).map_err(|e| VaultError::Io {
+                        path: app_dir.display().to_string(),
+                        reason: e.to_string(),
+                    })?;
+                }
+                continue;
+            }
+
+            let mut restored_env = if let Some(ref env) = snap.prior_envelope {
+                env.clone()
+            } else if let Some(ref raw_bytes) = snap.prior_envelope_bytes {
+                serde_json::from_slice(raw_bytes)?
+            } else {
+                return Err(VaultError::TamperDetected {
+                    artifact: format!("op_journal:{}:{app_id}", entry.rollback_token),
+                    reason: "existed_before=true without prior_envelope".to_string(),
+                });
+            };
+            let mut restored_data = snap
+                .prior_data
+                .clone()
+                .unwrap_or_else(|| MicroAppDataStore::new(app_id.clone()));
+
+            let current_rev = self
+                .load_bundle_envelope_unlocked(app_id)
+                .ok()
+                .map(|c| c.effective_revision());
+            let current_data_rev = self
+                .load_data_unlocked(app_id)
+                .ok()
+                .map(|d| d.revision)
+                .unwrap_or(0);
+
+            if bump_revision_for_undo {
+                let floor = current_rev
+                    .unwrap_or(0)
+                    .max(restored_env.effective_revision());
+                restored_env.revision =
+                    self.compute_next_monotonic_revision_unlocked(app_id, Some(floor));
+                if current_data_rev >= restored_data.revision {
+                    restored_data.revision = current_data_rev.saturating_add(1);
+                }
+            }
+
+            ensure_private_dir_confined(&self.root_dir, &app_dir)?;
+            let snap_dir = app_dir.join("snapshots");
+            ensure_private_dir_confined(&self.root_dir, &snap_dir)?;
+
+            // Prune any snapshot versions written during the aborted/undone operation.
+            if let Ok(entries) = fs::read_dir(&snap_dir) {
+                for dir_entry in entries.flatten() {
+                    let fname = dir_entry.file_name();
+                    let Some(s) = fname.to_str() else {
+                        continue;
+                    };
+                    let parsed_ver = s
+                        .strip_prefix('v')
+                        .and_then(|rest| {
+                            rest.strip_suffix(".data.enc")
+                                .or_else(|| rest.strip_suffix(".enc"))
+                        })
+                        .and_then(|digits| digits.parse::<u64>().ok());
+                    if let Some(ver) = parsed_ver {
+                        if !snap.prior_snapshot_versions.contains(&ver) {
+                            let p = dir_entry.path();
+                            if verify_confined_path_no_symlinks(&self.root_dir, &p, false).is_ok() {
+                                let _ = wipe_single_path(&p);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let env_plain = Zeroizing::new(serde_json::to_vec(&restored_env)?);
+            let env_cipher = self.encrypt_bytes(app_id, "bundle", &env_plain)?;
+            atomic_write_file_confined(&self.root_dir, &app_dir.join("bundle.enc"), &env_cipher)?;
+
+            let data_plain = Zeroizing::new(serde_json::to_vec(&restored_data)?);
+            let data_cipher = self.encrypt_bytes(app_id, "data", &data_plain)?;
+            atomic_write_file_confined(&self.root_dir, &app_dir.join("data.enc"), &data_cipher)?;
+        }
+        Ok(())
+    }
+
+    /// Verify on-disk `EncryptedVault` state matches the pre-mutation baseline in `entry`.
+    pub fn verify_journal_baseline_matches(
+        &self,
+        entry: &PreMutationJournalEntry,
+    ) -> Result<bool, VaultError> {
+        let _guard = self.acquire_flock_if_root_exists(VaultLockMode::Shared)?;
+        for (app_id, snap) in &entry.touched_apps {
+            validate_app_id(app_id)?;
+            let bundle_path = self.app_dir(app_id)?.join("bundle.enc");
+            let exists_now = confined_path_exists(&self.root_dir, &bundle_path)?;
+            if !snap.existed_before {
+                if exists_now {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if !exists_now {
+                return Ok(false);
+            }
+            let curr_env = self.load_bundle_envelope_unlocked(app_id)?;
+            let curr_data = self.load_data_unlocked(app_id)?;
+            let Some(ref exp_env) = snap.prior_envelope else {
+                return Ok(false);
+            };
+            if curr_env.bundle != exp_env.bundle {
+                return Ok(false);
+            }
+            if let Some(ref exp_data) = snap.prior_data {
+                if curr_data.records != exp_data.records || curr_data.kv != exp_data.kv {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     pub(crate) fn encrypt_scoped_bytes(
@@ -4615,5 +5200,165 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn two_handle_key_rotation_refuses_stale_handle_writes_without_corrupting_ciphertext() {
+        let tmp = VaultTempDir::new("two_handle_stale_key_epoch_refusal");
+        let old_key = EncryptedVault::generate_device_key();
+        let new_key = EncryptedVault::generate_device_key();
+
+        // Open two distinct `EncryptedVault` handles pointing at the same vault directory under `old_key`.
+        let mut handle_a = EncryptedVault::open_with_zeroizing_key(&tmp.0, old_key.clone())
+            .expect("open handle A");
+        let stale_handle_b =
+            EncryptedVault::open_with_zeroizing_key(&tmp.0, old_key).expect("open handle B");
+        assert_eq!(handle_a.opened_key_epoch(), 1);
+        assert_eq!(stale_handle_b.opened_key_epoch(), 1);
+
+        let mut initial_bundle =
+            synthesize_micro_app("Build a habit tracker", None, "deterministic-local-builder");
+        initial_bundle.id = "epoch_guarded_app".to_string();
+        initial_bundle.version = 1;
+        handle_a
+            .save_bundle(&initial_bundle, PrivacyMode::SovereignDeviceOnly)
+            .expect("save v1 under epoch 1");
+        handle_a
+            .save_privacy_ledger(&serde_json::json!({"epoch_marker": "before_rotation"}))
+            .expect("save ledger under epoch 1");
+
+        // Rotate the vault encryption key on `handle_a` (`epoch 1 -> 2`).
+        let rot_receipt = handle_a
+            .rotate_vault_key(new_key.clone())
+            .expect("rotate vault key on handle A");
+        assert!(rot_receipt.rotated);
+        assert_eq!(rot_receipt.previous_key_epoch, 1);
+        assert_eq!(rot_receipt.new_key_epoch, 2);
+        assert_eq!(handle_a.opened_key_epoch(), 2);
+
+        // `stale_handle_b` still holds `old_key` (`opened_key_epoch == 1`).
+        // Every write path on `stale_handle_b` MUST fail closed with `VaultError::StaleKeyEpoch`
+        // inside `.vault.lock` BEFORE writing any old-key ciphertext!
+        let mut stale_edit = initial_bundle.clone();
+        stale_edit.version = 2;
+        stale_edit.title = "Stale Old-Key Overwrite".to_string();
+        assert!(matches!(
+            stale_handle_b.save_bundle(&stale_edit, PrivacyMode::SovereignDeviceOnly),
+            Err(VaultError::StaleKeyEpoch {
+                opened_epoch: 1,
+                current_epoch: 2,
+            })
+        ));
+        assert!(matches!(
+            stale_handle_b.put_or_upgrade_bundle(stale_edit, PrivacyMode::SovereignDeviceOnly),
+            Err(VaultError::StaleKeyEpoch {
+                opened_epoch: 1,
+                current_epoch: 2,
+            })
+        ));
+        assert!(matches!(
+            stale_handle_b
+                .save_privacy_ledger(&serde_json::json!({"epoch_marker": "stale_poison"})),
+            Err(VaultError::StaleKeyEpoch {
+                opened_epoch: 1,
+                current_epoch: 2,
+            })
+        ));
+        assert!(matches!(
+            stale_handle_b.write_scoped_encrypted_bytes(
+                Path::new("prefs/user_prefs_v1.enc"),
+                "selfware-mobile:v1:user-prefs",
+                b"{\"stale\":true}",
+            ),
+            Err(VaultError::StaleKeyEpoch {
+                opened_epoch: 1,
+                current_epoch: 2,
+            })
+        ));
+
+        // Verify post-rotation ciphertext on disk was NEVER modified or poisoned by `stale_handle_b`:
+        // `handle_a` (and a freshly opened `handle_c` with `new_key`) still decrypt cleanly!
+        let loaded_a = handle_a
+            .load_bundle("epoch_guarded_app")
+            .expect("post-rotation bundle intact on handle A");
+        assert_eq!(loaded_a.version, 1);
+        assert_ne!(loaded_a.title, "Stale Old-Key Overwrite");
+
+        let handle_c =
+            EncryptedVault::open_with_zeroizing_key(&tmp.0, new_key).expect("open fresh handle C");
+        assert_eq!(handle_c.opened_key_epoch(), 2);
+        let loaded_c = handle_c
+            .load_bundle("epoch_guarded_app")
+            .expect("post-rotation bundle intact on fresh handle C");
+        assert_eq!(loaded_c.version, 1);
+        let ledger_c: serde_json::Value = handle_c
+            .load_privacy_ledger()
+            .expect("post-rotation ledger intact")
+            .expect("ledger present");
+        assert_eq!(ledger_c["epoch_marker"], "before_rotation");
+    }
+
+    #[test]
+    fn cryptographic_wipe_tombstones_key_epoch_and_fences_out_second_live_handle() {
+        let tmp = VaultTempDir::new("wipe_tombstone_epoch_fence");
+        let old_key = EncryptedVault::generate_device_key();
+        let fresh_key = EncryptedVault::generate_device_key();
+
+        let mut handle_a = EncryptedVault::open_with_zeroizing_key(&tmp.0, old_key.clone())
+            .expect("open handle A");
+        let stale_handle_b =
+            EncryptedVault::open_with_zeroizing_key(&tmp.0, old_key).expect("open handle B");
+        assert_eq!(handle_a.opened_key_epoch(), 1);
+        assert_eq!(stale_handle_b.opened_key_epoch(), 1);
+
+        let mut initial_bundle =
+            synthesize_micro_app("Build a habit tracker", None, "deterministic-local-builder");
+        initial_bundle.id = "wipe_fenced_app".to_string();
+        initial_bundle.version = 1;
+        handle_a
+            .save_bundle(&initial_bundle, PrivacyMode::SovereignDeviceOnly)
+            .expect("save v1 under epoch 1");
+
+        // Cryptographic wipe on `handle_a` advances `.key_epoch` (`1 -> 2`) instead of deleting it.
+        let wipe_receipt = handle_a.cryptographic_wipe_all().expect("wipe all");
+        assert!(wipe_receipt.key_zeroized);
+        assert_eq!(handle_a.opened_key_epoch(), 2);
+        assert_eq!(
+            EncryptedVault::read_on_disk_key_epoch_unlocked(&tmp.0).unwrap(),
+            2
+        );
+
+        // `stale_handle_b` (still holding unzeroized `old_key` at epoch 1) MUST be fenced out
+        // with `VaultError::StaleKeyEpoch` even BEFORE `rekey_after_wipe` is called!
+        assert!(matches!(
+            stale_handle_b.save_bundle(&initial_bundle, PrivacyMode::SovereignDeviceOnly),
+            Err(VaultError::StaleKeyEpoch {
+                opened_epoch: 1,
+                current_epoch: 2,
+            })
+        ));
+        assert!(matches!(
+            stale_handle_b
+                .save_privacy_ledger(&serde_json::json!({"repopulate_attempt": "blocked"})),
+            Err(VaultError::StaleKeyEpoch {
+                opened_epoch: 1,
+                current_epoch: 2,
+            })
+        ));
+        assert!(!tmp.0.join("apps").join("wipe_fenced_app").exists());
+        assert!(!tmp.0.join("privacy_ledger.enc").exists());
+
+        // `handle_a` can still rekey cleanly (`2 -> 3`), keeping `stale_handle_b` fenced out.
+        handle_a
+            .rekey_after_wipe(fresh_key)
+            .expect("rekey handle A after wipe");
+        assert_eq!(handle_a.opened_key_epoch(), 3);
+        assert!(matches!(
+            stale_handle_b.put_or_upgrade_bundle(initial_bundle, PrivacyMode::SovereignDeviceOnly),
+            Err(VaultError::StaleKeyEpoch {
+                opened_epoch: 1,
+                current_epoch: 3,
+            })
+        ));
     }
 }

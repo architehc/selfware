@@ -1083,20 +1083,26 @@ class StrongBoxKeystoreManager(
 
         val aliasesDeleted = runCatching {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            val extraAliases = listOf(
+            val extraAliases = linkedSetOf(
                 PQ_KEM_KEY_ALIAS,
                 PQ_DSA_KEY_ALIAS,
                 PQ_ATTESTATION_KEY_ALIAS,
                 APPROVAL_SIGN_KEY_ALIAS,
                 MESH_BIOMETRIC_KEY_ALIAS,
-                SocialByoTokenKeystoreStore.SOCIAL_BYO_KEY_ALIAS
+                SocialByoTokenKeystoreStore.SOCIAL_BYO_KEY_ALIAS,
+                "design.selfware.substrate.biometric.gate.v1"
             )
-            for (alias in extraAliases) {
+            val discoveredSubstrateAliases = keyStore.aliases().toList()
+                .filter { it.startsWith("design.selfware.substrate.") }
+            val targets = extraAliases + discoveredSubstrateAliases
+            for (alias in targets) {
                 if (keyStore.containsAlias(alias)) {
                     keyStore.deleteEntry(alias)
                 }
             }
-            extraAliases.none { keyStore.containsAlias(it) }
+            val remaining = keyStore.aliases().toList()
+            targets.none { keyStore.containsAlias(it) } &&
+                remaining.none { it.startsWith("design.selfware.substrate.") }
         }.getOrDefault(false)
 
         vaultDeleted && socialDeleted && pqFilesDeleted && aliasesDeleted

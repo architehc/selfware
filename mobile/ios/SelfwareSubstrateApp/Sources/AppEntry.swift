@@ -4,7 +4,7 @@ import SwiftUI
 
 #if SELFWARE_IOS_APP_ENTRY
 /// Minimal iOS App entry point for the XcodeGen-generated `SelfwareSubstrate` target.
-/// Shares 100% of the 27-widget Voice Morph Canvas UI from `SelfwareSubstrateUI`.
+/// Shares 100% of the 28-widget Voice Morph Canvas UI from `SelfwareSubstrateUI`.
 @main
 struct SelfwareSubstrateIOSAppEntry: App {
     @StateObject private var coordinator: SubstrateAppCoordinator
@@ -12,6 +12,7 @@ struct SelfwareSubstrateIOSAppEntry: App {
     private let initialSheet: SubstrateModalSheet?
 
     init() {
+        _ = SovereignBackgroundScheduler.registerPermittedAppLaunchTasksIfNeeded()
         let coord = SubstrateAppCoordinator()
         let orb = FloatingPhiOrbController()
         var sheet: SubstrateModalSheet? = nil
@@ -125,7 +126,12 @@ struct SelfwareSubstrateIOSAppEntry: App {
             } else if ProcessInfo.processInfo.arguments.contains("--selfware-live-sculptor") {
                 NavigationStack {
                     LiveUiSculptorCanvasView(
-                        initialState: LiveUiSculptorState(hardwareIdentity: DeviceHardwareIdentity.current)
+                        initialState: LiveUiSculptorState(hardwareIdentity: DeviceHardwareIdentity.current),
+                        client: coordinator.activeClient,
+                        coreClient: coordinator.healthCoreClient,
+                        onEngageVaultLock: {
+                            coordinator.applyPrivacyTransition(.engageAirGapHardLock)
+                        }
                     )
                         .navigationTitle("Live UI Sculptor")
                         .navigationBarTitleDisplayMode(.inline)
@@ -149,7 +155,7 @@ struct SelfwareSubstrateIOSAppEntry: App {
                     initialSelectedStyle: SovereignLoadingCanvasStyle.fromWireId(
                         ProcessInfo.processInfo.environment["SELFWARE_SIM_LOADING_STYLE"]
                     ),
-                    zeroEgressVerified: coordinator.airGapHardLock && coordinator.ledger.cloudBytesSent == 0
+                    zeroEgressVerified: coordinator.isZeroEgressVerified
                 )
             } else if ProcessInfo.processInfo.arguments.contains("--selfware-invisible-forces") {
                 InvisibleForcesAndCoachView(

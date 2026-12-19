@@ -5,9 +5,10 @@ use std::time::Instant;
 
 use rand::Rng;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use selfware_mobile::engine::gguf_preflight::{
-    encode_synthetic_gguf_v3, KvCacheDtype, SyntheticGgufSpec,
+    encode_synthetic_gguf_v3, KvCacheDtype, SyntheticGgufSpec, GGUF_MAGIC,
 };
 use selfware_mobile::engine::{
     inspect_gguf_file, BonsaiConfig, ExpertKey, Gemma4AudioInput, Gemma4ImageInput,
@@ -483,21 +484,377 @@ fn explicit_ios_platform_respects_recorded_simulator_energy_snapshot() {
     unsafe { sw_mobile_destroy(h2) };
 }
 
-#[test]
-fn medgemma_ud_q4_k_xl_real_measured_telemetry() {
-    let gguf_path =
-        Path::new("/Users/ivo/.cache/selfware-models/medgemma-2-E4B-it-UD-Q4_K_XL.gguf");
-    if !gguf_path.is_file() {
-        println!(
-            "SKIPPED_NO_CACHED_MEDGEMMA_WEIGHTS: {} is absent",
-            gguf_path.display()
-        );
-        return;
+fn build_hermetic_medgemma_gemma4_gguf_bytes(context_len: u32) -> Vec<u8> {
+    const ALIGN: usize = 32;
+    const TOKEN_TYPE_NORMAL: i32 = 1;
+    const TOKEN_TYPE_CONTROL: i32 = 3;
+    // IEEE-754 binary16 for 0.0625f32 (2^-4: sign=0, exp=11 -> 0x2C00).
+    const F16_SCALE_0_0625: [u8; 2] = 0x2C00u16.to_le_bytes();
+
+    fn write_str(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+    fn kv_u32(out: &mut Vec<u8>, k: &str, v: u32) {
+        write_str(out, k);
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    fn kv_f32(out: &mut Vec<u8>, k: &str, v: f32) {
+        write_str(out, k);
+        out.extend_from_slice(&6u32.to_le_bytes());
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    fn kv_bool(out: &mut Vec<u8>, k: &str, v: bool) {
+        write_str(out, k);
+        out.extend_from_slice(&7u32.to_le_bytes());
+        out.push(u8::from(v));
+    }
+    fn kv_str(out: &mut Vec<u8>, k: &str, v: &str) {
+        write_str(out, k);
+        out.extend_from_slice(&8u32.to_le_bytes());
+        write_str(out, v);
+    }
+    fn kv_str_arr(out: &mut Vec<u8>, k: &str, vals: &[String]) {
+        write_str(out, k);
+        out.extend_from_slice(&9u32.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for s in vals {
+            write_str(out, s);
+        }
+    }
+    fn kv_i32_arr(out: &mut Vec<u8>, k: &str, vals: &[i32]) {
+        write_str(out, k);
+        out.extend_from_slice(&9u32.to_le_bytes());
+        out.extend_from_slice(&5u32.to_le_bytes());
+        out.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    fn kv_f32_arr(out: &mut Vec<u8>, k: &str, vals: &[f32]) {
+        write_str(out, k);
+        out.extend_from_slice(&9u32.to_le_bytes());
+        out.extend_from_slice(&6u32.to_le_bytes());
+        out.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    fn enc_f32(vals: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+    fn make_q8_block(quant: i8) -> [u8; 34] {
+        let mut blk = [0u8; 34];
+        blk[0..2].copy_from_slice(&F16_SCALE_0_0625);
+        for b in &mut blk[2..] {
+            *b = quant as u8;
+        }
+        blk
+    }
+    fn enc_q8(rows: usize, cols: usize, quant: i8) -> Vec<u8> {
+        let blk = make_q8_block(quant);
+        let blocks = rows * (cols / 32);
+        let mut out = Vec::with_capacity(blocks * 34);
+        for _ in 0..blocks {
+            out.extend_from_slice(&blk);
+        }
+        out
     }
 
+    let n_layers = 2usize;
+    let n_embd = 128usize;
+    let n_ff = 256usize;
+    let n_head = 4usize;
+    let n_head_kv = 2usize;
+    let head_dim = 64usize;
+    // Sized so total weights + 4096-ctx KV budget exceeds 2 MiB (`budget.total_mib() > 0`)
+    // while keeping load + 2-token deterministic CPU/Metal execution in single-digit milliseconds.
+    let vocab_size = 8_192usize;
+
+    let mut tokens = vec![
+        "<pad>".to_string(),
+        "<eos>".to_string(),
+        "<bos>".to_string(),
+        "<unk>".to_string(),
+        "<|turn>".to_string(),
+        "<turn|>".to_string(),
+        "<|think|>".to_string(),
+        "<|channel>".to_string(),
+        "<channel|>".to_string(),
+        " ".to_string(),
+        "H".to_string(),
+        "i".to_string(),
+    ];
+    let mut token_types = vec![
+        TOKEN_TYPE_CONTROL,
+        TOKEN_TYPE_CONTROL,
+        TOKEN_TYPE_CONTROL,
+        TOKEN_TYPE_CONTROL,
+        TOKEN_TYPE_CONTROL,
+        TOKEN_TYPE_CONTROL,
+        TOKEN_TYPE_CONTROL,
+        TOKEN_TYPE_CONTROL,
+        TOKEN_TYPE_CONTROL,
+        TOKEN_TYPE_NORMAL,
+        TOKEN_TYPE_NORMAL,
+        TOKEN_TYPE_NORMAL,
+    ];
+    for idx in tokens.len()..vocab_size {
+        let ch = (b'a' + ((idx - 12) % 26) as u8) as char;
+        if idx < 12 + 26 {
+            tokens.push(ch.to_string());
+        } else {
+            tokens.push(format!("tok_{idx}"));
+        }
+        token_types.push(TOKEN_TYPE_NORMAL);
+    }
+    let scores = vec![0.0f32; vocab_size];
+
+    let mut kv_buf = Vec::new();
+    let mut kv_count = 0u64;
+    kv_str(&mut kv_buf, "general.architecture", "gemma4");
+    kv_count += 1;
+    kv_str(
+        &mut kv_buf,
+        "general.name",
+        "hermetic-medgemma-2-E4B-it-synthetic",
+    );
+    kv_count += 1;
+    kv_u32(&mut kv_buf, "gemma4.block_count", n_layers as u32);
+    kv_count += 1;
+    kv_u32(&mut kv_buf, "gemma4.context_length", context_len);
+    kv_count += 1;
+    kv_u32(&mut kv_buf, "gemma4.embedding_length", n_embd as u32);
+    kv_count += 1;
+    kv_u32(&mut kv_buf, "gemma4.feed_forward_length", n_ff as u32);
+    kv_count += 1;
+    kv_u32(&mut kv_buf, "gemma4.attention.head_count", n_head as u32);
+    kv_count += 1;
+    kv_u32(
+        &mut kv_buf,
+        "gemma4.attention.head_count_kv",
+        n_head_kv as u32,
+    );
+    kv_count += 1;
+    kv_u32(&mut kv_buf, "gemma4.attention.key_length", head_dim as u32);
+    kv_count += 1;
+    kv_u32(
+        &mut kv_buf,
+        "gemma4.attention.value_length",
+        head_dim as u32,
+    );
+    kv_count += 1;
+    kv_u32(&mut kv_buf, "gemma4.attention.sliding_window", 64);
+    kv_count += 1;
+    kv_f32(&mut kv_buf, "gemma4.rope.freq_base", 1_000_000.0);
+    kv_count += 1;
+    kv_f32(&mut kv_buf, "gemma4.rope.freq_base_swa", 10_000.0);
+    kv_count += 1;
+    kv_f32(&mut kv_buf, "gemma4.attention.layer_norm_rms_epsilon", 1e-6);
+    kv_count += 1;
+    kv_str(&mut kv_buf, "tokenizer.ggml.model", "llama");
+    kv_count += 1;
+    kv_str_arr(&mut kv_buf, "tokenizer.ggml.tokens", &tokens);
+    kv_count += 1;
+    kv_i32_arr(&mut kv_buf, "tokenizer.ggml.token_type", &token_types);
+    kv_count += 1;
+    kv_f32_arr(&mut kv_buf, "tokenizer.ggml.scores", &scores);
+    kv_count += 1;
+    kv_u32(&mut kv_buf, "tokenizer.ggml.bos_token_id", 2);
+    kv_count += 1;
+    kv_u32(&mut kv_buf, "tokenizer.ggml.eos_token_id", 1);
+    kv_count += 1;
+    kv_bool(&mut kv_buf, "tokenizer.ggml.add_bos_token", true);
+    kv_count += 1;
+
+    let embd_data = {
+        let low_blk = make_q8_block(1);
+        let hi_blk = make_q8_block(24);
+        let blocks_per_row = n_embd / 32;
+        let mut buf = Vec::with_capacity(vocab_size * blocks_per_row * 34);
+        for row in 0..vocab_size {
+            // Bias non-EOS printable token row 12 ('a') above EOS (row 1) so greedy decode emits 2 tokens.
+            let blk = if row == 12 { &hi_blk } else { &low_blk };
+            for _ in 0..blocks_per_row {
+                buf.extend_from_slice(blk);
+            }
+        }
+        buf
+    };
+
+    let mut tensors: Vec<(String, Vec<u64>, GgmlType, Vec<u8>)> = vec![
+        (
+            "token_embd.weight".into(),
+            vec![n_embd as u64, vocab_size as u64],
+            GgmlType::Q8_0,
+            embd_data,
+        ),
+        (
+            "output_norm.weight".into(),
+            vec![n_embd as u64],
+            GgmlType::F32,
+            enc_f32(&vec![1.0; n_embd]),
+        ),
+    ];
+
+    for layer in 0..n_layers {
+        tensors.extend([
+            (
+                format!("blk.{layer}.attn_norm.weight"),
+                vec![n_embd as u64],
+                GgmlType::F32,
+                enc_f32(&vec![1.0; n_embd]),
+            ),
+            (
+                format!("blk.{layer}.attn_q.weight"),
+                vec![n_embd as u64, (n_head * head_dim) as u64],
+                GgmlType::Q8_0,
+                enc_q8(n_head * head_dim, n_embd, 1),
+            ),
+            (
+                format!("blk.{layer}.attn_k.weight"),
+                vec![n_embd as u64, (n_head_kv * head_dim) as u64],
+                GgmlType::Q8_0,
+                enc_q8(n_head_kv * head_dim, n_embd, 1),
+            ),
+            (
+                format!("blk.{layer}.attn_v.weight"),
+                vec![n_embd as u64, (n_head_kv * head_dim) as u64],
+                GgmlType::Q8_0,
+                enc_q8(n_head_kv * head_dim, n_embd, 1),
+            ),
+            (
+                format!("blk.{layer}.attn_q_norm.weight"),
+                vec![head_dim as u64],
+                GgmlType::F32,
+                enc_f32(&vec![1.0; head_dim]),
+            ),
+            (
+                format!("blk.{layer}.attn_k_norm.weight"),
+                vec![head_dim as u64],
+                GgmlType::F32,
+                enc_f32(&vec![1.0; head_dim]),
+            ),
+            (
+                format!("blk.{layer}.attn_output.weight"),
+                vec![(n_head * head_dim) as u64, n_embd as u64],
+                GgmlType::Q8_0,
+                enc_q8(n_embd, n_head * head_dim, 1),
+            ),
+            (
+                format!("blk.{layer}.post_attention_norm.weight"),
+                vec![n_embd as u64],
+                GgmlType::F32,
+                enc_f32(&vec![1.0; n_embd]),
+            ),
+            (
+                format!("blk.{layer}.ffn_norm.weight"),
+                vec![n_embd as u64],
+                GgmlType::F32,
+                enc_f32(&vec![1.0; n_embd]),
+            ),
+            (
+                format!("blk.{layer}.ffn_gate.weight"),
+                vec![n_embd as u64, n_ff as u64],
+                GgmlType::Q8_0,
+                enc_q8(n_ff, n_embd, 1),
+            ),
+            (
+                format!("blk.{layer}.ffn_up.weight"),
+                vec![n_embd as u64, n_ff as u64],
+                GgmlType::Q8_0,
+                enc_q8(n_ff, n_embd, 1),
+            ),
+            (
+                format!("blk.{layer}.ffn_down.weight"),
+                vec![n_ff as u64, n_embd as u64],
+                GgmlType::Q8_0,
+                enc_q8(n_embd, n_ff, 1),
+            ),
+            (
+                format!("blk.{layer}.post_ffw_norm.weight"),
+                vec![n_embd as u64],
+                GgmlType::F32,
+                enc_f32(&vec![1.0; n_embd]),
+            ),
+        ]);
+    }
+
+    let mut offsets = Vec::with_capacity(tensors.len());
+    let mut cursor = 0usize;
+    for (_, _, _, data) in &tensors {
+        let aligned = cursor.div_ceil(ALIGN) * ALIGN;
+        offsets.push(aligned);
+        cursor = aligned + data.len();
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&GGUF_MAGIC);
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    out.extend_from_slice(&kv_count.to_le_bytes());
+    out.extend_from_slice(&kv_buf);
+    for ((name, dims, qtype, _), &off) in tensors.iter().zip(offsets.iter()) {
+        write_str(&mut out, name);
+        out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &d in dims {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&qtype.id().to_le_bytes());
+        out.extend_from_slice(&(off as u64).to_le_bytes());
+    }
+    let data_start = out.len().div_ceil(ALIGN) * ALIGN;
+    out.resize(data_start, 0);
+    for ((_, _, _, data), &off) in tensors.drain(..).zip(offsets.iter()) {
+        let target = data_start + off;
+        if out.len() < target {
+            out.resize(target, 0);
+        }
+        out.extend_from_slice(&data);
+    }
+    out
+}
+
+#[test]
+fn medgemma_ud_q4_k_xl_real_measured_telemetry() {
     let pinned = find_pinned_model(MEDGEMMA_E4B_Q4_K_XL_MODEL_ID)
         .expect("UD-Q4_K_XL must exist in PINNED_MOBILE_MODELS");
-    let preflight = inspect_gguf_file(gguf_path).expect("inspect cached UD-Q4_K_XL GGUF header");
+
+    // 100% hermetic fixture (`MC-3`): never skip or depend on `/Users/ivo/.cache` existing!
+    // Optionally honors `SELFWARE_MEDGEMMA_GGUF_PATH` when explicitly provided for full-weight
+    // benchmarking; otherwise synthesizes a real self-contained `gemma4` GGUF v3 fixture in a
+    // temporary directory so every CI environment executes the full verify + load + inference +
+    // multimodal fail-closed + ephemeral burn pipeline.
+    let hermetic_dir = TempDirGuard::new("hermetic_medgemma_e4b");
+    let external_override = std::env::var_os("SELFWARE_MEDGEMMA_GGUF_PATH")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file());
+
+    let (gguf_path_buf, expected_sha256, expected_size_bytes, is_hermetic_fixture) =
+        if let Some(ext_path) = external_override {
+            (
+                ext_path,
+                pinned.sha256.to_string(),
+                pinned.size_bytes,
+                false,
+            )
+        } else {
+            let synthetic_bytes = build_hermetic_medgemma_gemma4_gguf_bytes(4_096);
+            let synthetic_sha = hex::encode(Sha256::digest(&synthetic_bytes));
+            let synthetic_size = synthetic_bytes.len() as u64;
+            let fixture_path = hermetic_dir.0.join("hermetic-medgemma-2-E4B-it.gguf");
+            fs::write(&fixture_path, &synthetic_bytes).expect("write hermetic gemma4 GGUF fixture");
+            (fixture_path, synthetic_sha, synthetic_size, true)
+        };
+    let gguf_path: &Path = &gguf_path_buf;
+
+    let preflight = inspect_gguf_file(gguf_path).expect("inspect MedGemma GGUF header");
     assert!(preflight.is_gemma4(), "expected gemma4 GGUF architecture");
     let budget = preflight.estimate_memory_budget(4_096, KvCacheDtype::Q4_0, 1, false, 512);
     assert!(budget.total_mib() > 0);
@@ -505,7 +862,14 @@ fn medgemma_ud_q4_k_xl_real_measured_telemetry() {
     assert!(budget.kv_cache_bytes > 0);
 
     let mut ledger = PrivacyLedger::default();
-    let device = probe_host_device_profile(PrivacyMode::SovereignDeviceOnly);
+    let mut device = probe_host_device_profile(PrivacyMode::SovereignDeviceOnly);
+    if is_hermetic_fixture {
+        // Ensure small-RAM hermetic CI containers still exercise the MedGemma2E4b runtime tier.
+        device.total_ram_mb = device.total_ram_mb.max(16_384);
+        device.available_ram_mb = device.available_ram_mb.max(8_192);
+        device.ram_measured = true;
+        device.thermal_state = selfware_mobile::voice_router::ThermalState::Nominal;
+    }
     let mut rt = MobileNeuralRuntime::with_isolated_gpu_guard(PrivacyMode::SovereignDeviceOnly);
     rt.switch_model_tier(
         selfware_mobile::ModelTier::MedGemma2E4b,
@@ -518,11 +882,11 @@ fn medgemma_ud_q4_k_xl_real_measured_telemetry() {
     let cap = rt
         .load_medgemma_e4b_from_path(
             gguf_path,
-            Some((pinned.sha256, pinned.size_bytes)),
+            Some((&expected_sha256, expected_size_bytes)),
             &mut ledger,
             &device,
         )
-        .expect("load verified UD-Q4_K_XL GGUF");
+        .expect("load verified MedGemma GGUF");
     let load_ms = load_t0.elapsed().as_secs_f64() * 1000.0;
     assert!(cap.supported);
     assert!(load_ms > 0.0);
@@ -607,7 +971,9 @@ fn medgemma_ud_q4_k_xl_real_measured_telemetry() {
 
     let telemetry = json!({
         "model_id": MEDGEMMA_E4B_Q4_K_XL_MODEL_ID,
-        "size_bytes": pinned.size_bytes,
+        "hermetic_fixture": is_hermetic_fixture,
+        "size_bytes": expected_size_bytes,
+        "pinned_catalog_size_bytes": pinned.size_bytes,
         "ctx": 4096,
         "preflight_total_mib": budget.total_mib(),
         "preflight_weights_mib": budget.weights_bytes.div_ceil(1024 * 1024),

@@ -5977,17 +5977,28 @@ fn t4_08_m4_binary_header_symbol_parity_and_r4_clean_cargo_manifests() {
 
     let header_text = String::from_utf8(header_bytes).expect("UTF-8 selfware_mobile.h");
     let header_syms = extract_header_sw_mobile_symbols(&header_text);
-    assert!(
-        header_syms.len() >= 38,
-        "expected >= 38 sw_mobile_* C ABI declarations in selfware_mobile.h, found {}",
+    assert_eq!(
+        header_syms.len(),
+        146,
+        "expected exact 146 sw_mobile_* C99 ABI declarations in selfware_mobile.h, found {}",
         header_syms.len()
     );
 
     // Verify SwiftPM `c_selfware_mobile.h` fallback declarations match `selfware_mobile.h` 1:1.
     let spm_header_text =
         fs::read_to_string(&header_spm).expect("read SwiftPM c_selfware_mobile.h");
+    const EXPECTED_TOKEN_CB_V1_TYPEDEF: &str =
+        "typedef void (*SwMobileTokenCallback)(const char *token_utf8, void *user_data);";
     const EXPECTED_TOKEN_CB_V2_TYPEDEF: &str =
         "typedef int32_t (*SwMobileTokenCallbackV2)(const char *token_utf8, void *user_data);";
+    assert!(
+        header_text.contains(EXPECTED_TOKEN_CB_V1_TYPEDEF),
+        "selfware_mobile.h missing exact SwMobileTokenCallback typedef: {EXPECTED_TOKEN_CB_V1_TYPEDEF}"
+    );
+    assert!(
+        spm_header_text.contains(EXPECTED_TOKEN_CB_V1_TYPEDEF),
+        "c_selfware_mobile.h missing exact SwMobileTokenCallback typedef: {EXPECTED_TOKEN_CB_V1_TYPEDEF}"
+    );
     assert!(
         header_text.contains(EXPECTED_TOKEN_CB_V2_TYPEDEF),
         "selfware_mobile.h missing exact SwMobileTokenCallbackV2 typedef: {EXPECTED_TOKEN_CB_V2_TYPEDEF}"
@@ -6571,23 +6582,92 @@ fn t4_v45_device_probe_v2_frontier_tools_and_pq_shamir_ffi() {
     );
 
     // 7. Biometric-confirmed PQ-wrapped `swbk1` offline backup sealing (`0 B` egress).
+    // §2.3.b5: Unstaged caller-selected `confirmation_nonce` MUST fail closed until a core
+    // backup export preview intent is staged on the handle!
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let nonce = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4";
+    let unstaged_nonce = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4";
     let vault =
         EncryptedVault::open_with_zeroizing_key(tmp.path(), key.into()).expect("open vault");
-    let preview = selfware_mobile::vault_backup::prepare_export_backup_preview_with_destination(
-        &vault,
-        selfware_mobile::vault_backup::BackupScope::All,
-        None,
-        true,
-        selfware_mobile::vault_backup::BackupDestination::LocalVaultExports,
-        now_unix,
-        nonce,
+    let unstaged_preview =
+        selfware_mobile::vault_backup::prepare_export_backup_preview_with_destination(
+            &vault,
+            selfware_mobile::vault_backup::BackupScope::All,
+            None,
+            true,
+            selfware_mobile::vault_backup::BackupDestination::LocalVaultExports,
+            now_unix,
+            unstaged_nonce,
+        )
+        .expect("prepare backup preview");
+    let unstaged_req = CString::new(
+        json!({
+            "scope": "all",
+            "include_preferences": true,
+            "destination": "local_vault_exports",
+            "archive_id": "swbk_unstaged_rejected",
+            "confirmation_nonce": unstaged_nonce
+        })
+        .to_string(),
     )
-    .expect("prepare backup preview");
+    .unwrap();
+    let unstaged_proof = CString::new(
+        json!({
+            "challenge_nonce": unstaged_nonce,
+            "intent_sha256": unstaged_preview.intent_sha256,
+            "hsm_posture": "secure_enclave",
+            "attestation_payload": "deadbeefcafe0123456789abcdef0123",
+            "verified_at_unix": now_unix
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let unstaged_res = take_ffi_json(unsafe {
+        sw_mobile_confirm_export_encrypted_backup_json(
+            handle,
+            unstaged_req.as_ptr(),
+            unstaged_proof.as_ptr(),
+        )
+    });
+    assert_eq!(
+        unstaged_res["ok"], false,
+        "unstaged confirmation_nonce must fail closed: {unstaged_res}"
+    );
+
+    // Stage a core-generated CSPRNG backup export preview intent on the handle first, verify a
+    // forged proof does NOT burn the staged intent (`P2 #6`), and then confirm (`§2.3.b5`)!
+    let stage_bk_req = CString::new(
+        json!({
+            "op": "stage_preview",
+            "scope": "all",
+            "include_preferences": true,
+            "destination": "local_vault_exports"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let staged_bk = take_ffi_json(unsafe {
+        sw_mobile_confirm_export_encrypted_backup_json(
+            handle,
+            stage_bk_req.as_ptr(),
+            std::ptr::null(),
+        )
+    });
+    assert_eq!(
+        staged_bk["ok"], true,
+        "stage backup preview failed: {staged_bk}"
+    );
+    assert_eq!(staged_bk["staged"], true);
+    let nonce = staged_bk["confirmation_nonce"]
+        .as_str()
+        .expect("staged confirmation_nonce")
+        .to_string();
+    let staged_intent_sha256 = staged_bk["intent_sha256"]
+        .as_str()
+        .expect("staged intent_sha256")
+        .to_string();
 
     let bk_req = CString::new(
         json!({
@@ -6600,10 +6680,32 @@ fn t4_v45_device_probe_v2_frontier_tools_and_pq_shamir_ffi() {
         .to_string(),
     )
     .unwrap();
+    let bad_bk_proof = CString::new(
+        json!({
+            "challenge_nonce": nonce,
+            "intent_sha256": "0".repeat(64),
+            "hsm_posture": "secure_enclave",
+            "attestation_payload": "deadbeefcafe0123456789abcdef0123",
+            "verified_at_unix": now_unix
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bad_bk_res = take_ffi_json(unsafe {
+        sw_mobile_confirm_export_encrypted_backup_json(
+            handle,
+            bk_req.as_ptr(),
+            bad_bk_proof.as_ptr(),
+        )
+    });
+    assert_eq!(
+        bad_bk_res["ok"], false,
+        "forged backup proof must fail closed without burning staged intent: {bad_bk_res}"
+    );
     let bk_proof = CString::new(
         json!({
             "challenge_nonce": nonce,
-            "intent_sha256": preview.intent_sha256,
+            "intent_sha256": staged_intent_sha256,
             "hsm_posture": "secure_enclave",
             "attestation_payload": "deadbeefcafe0123456789abcdef0123",
             "verified_at_unix": now_unix

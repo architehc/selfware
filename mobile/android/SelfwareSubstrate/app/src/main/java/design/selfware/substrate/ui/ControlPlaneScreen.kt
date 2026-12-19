@@ -80,10 +80,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import design.selfware.substrate.bridge.AirGapNetworkController
 import design.selfware.substrate.bridge.AirGapTransferPolicyController
 import design.selfware.substrate.bridge.DeviceConditionBridge
 import design.selfware.substrate.bridge.HardwareApprovalAssertion
+import design.selfware.substrate.bridge.LanTlsServerPin
 import design.selfware.substrate.bridge.MeshRemoteApprovalCard
+import design.selfware.substrate.bridge.NetworkSocketOutcome
 import design.selfware.substrate.bridge.SelfwareJsonParser
 import design.selfware.substrate.bridge.SovereignLanChannelValidator
 import design.selfware.substrate.bridge.StrongBoxKeystoreManager
@@ -290,7 +293,9 @@ enum class LiveApprovalLifecycleState {
     PENDING,
     SUBMITTING,
     APPROVED,
-    DENIED
+    DENIED,
+    ALREADY_DECIDED,
+    EXPIRED
 }
 
 /** Structured outcome of a remote or preview approval interaction (`P0 #3`, `AGENTS.md` Rule 3). */
@@ -528,7 +533,7 @@ fun sanitizePairedDesktopEndpointOrNull(rawEndpoint: String?): String? {
 
     val parsed = runCatching { URL(trimmed) }.getOrNull() ?: return null
     val protocol = parsed.protocol?.lowercase(Locale.US) ?: return null
-    if (protocol != "http" && protocol != "https") return null
+    if (protocol != "https") return null
     if (!parsed.userInfo.isNullOrEmpty() || !parsed.query.isNullOrEmpty() || !parsed.ref.isNullOrEmpty()) {
         return null
     }
@@ -677,11 +682,20 @@ fun persistRecentPairedDesktopNodes(
     }.apply()
 }
 
+fun clearActivePairedDesktopEndpointInPrefs(prefs: SharedPreferences) {
+    prefs.edit().remove(PAIRED_DESKTOP_NODES_KEY_ACTIVE_ENDPOINT).apply()
+}
+
 fun recordPairedDesktopNodeInPrefs(
     prefs: SharedPreferences,
-    candidate: PairedDesktopNodeSummary
+    candidate: PairedDesktopNodeSummary,
+    desktopAckVerified: Boolean = true
 ): List<PairedDesktopNodeSummary> {
     val existing = loadRecentPairedDesktopNodes(prefs)
+    if (!desktopAckVerified) {
+        clearActivePairedDesktopEndpointInPrefs(prefs)
+        return existing
+    }
     val updated = upsertRecentPairedDesktopNode(existing, candidate)
     persistRecentPairedDesktopNodes(
         prefs = prefs,
@@ -707,28 +721,56 @@ internal fun isSovereignLanEndpoint(
 }
 
 /**
- * Authenticated, zero-redirect, resolved-IP pinned LAN control-plane HTTP client (`P0 #4`).
+ * Authenticated, zero-redirect, resolved-IP + TLS-pinned LAN control-plane HTTPS client (`P0 #4`, `P1 #5`, `P1 #6`).
  */
 class SovereignLanControlClient(
     private val policyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global,
     private val dnsResolver: (String) -> Array<InetAddress> = SovereignLanChannelValidator.defaultDnsResolver,
-    private val connectionFactory: (URL) -> HttpURLConnection = { url -> url.openConnection() as HttpURLConnection }
+    private val connectionFactory: (URL) -> HttpURLConnection = { url -> url.openConnection() as HttpURLConnection },
+    private val lanTlsPin: LanTlsServerPin? = null,
+    private val networkController: AirGapNetworkController = AirGapNetworkController.shared,
+    private val onRecordNetworkOutcome: ((NetworkSocketOutcome) -> Unit)? = null
 ) {
+    fun executeAuthenticatedLanRequest(
+        endpointUrl: String,
+        method: String,
+        requestNonce: String,
+        sessionKey: ByteArray,
+        requestBodyUtf8: String? = null,
+        lanTlsPin: LanTlsServerPin? = this.lanTlsPin
+    ): VerifiedLanHttpResponse = SovereignLanChannelValidator.executeAuthenticatedLanRequest(
+        endpointUrl = endpointUrl,
+        method = method,
+        requestNonce = requestNonce,
+        sessionKey = sessionKey,
+        requestBodyUtf8 = requestBodyUtf8,
+        policyController = policyController,
+        dnsResolver = dnsResolver,
+        connectionFactory = connectionFactory,
+        lanTlsPin = lanTlsPin,
+        onRecordNetworkOutcome = { outcome ->
+            if (onRecordNetworkOutcome != null) {
+                onRecordNetworkOutcome.invoke(outcome)
+            } else {
+                networkController.emitOutcome(outcome)
+            }
+        }
+    )
+
     fun fetchVerifiedPendingApprovals(
         pairedEndpoint: String,
         sessionKey: ByteArray,
-        requestNonce: String = generateFreshNonceHex()
+        requestNonce: String = generateFreshNonceHex(),
+        lanTlsPin: LanTlsServerPin? = this.lanTlsPin
     ): List<MobilePendingApproval> {
         val base = pairedEndpoint.trim().trimEnd('/')
-        val resp = SovereignLanChannelValidator.executeAuthenticatedLanRequest(
+        val resp = executeAuthenticatedLanRequest(
             endpointUrl = "$base/api/mesh/approvals",
             method = "GET",
             requestNonce = requestNonce,
             sessionKey = sessionKey,
             requestBodyUtf8 = null,
-            policyController = policyController,
-            dnsResolver = dnsResolver,
-            connectionFactory = connectionFactory
+            lanTlsPin = lanTlsPin
         )
         if (!resp.is2xx) {
             throw SecurityException("LAN approvals poll failed with HTTP ${resp.statusCode}.")
@@ -742,7 +784,8 @@ class SovereignLanControlClient(
         approval: MobilePendingApproval,
         decision: String,
         assertion: HardwareApprovalAssertion,
-        modifyNote: String? = null
+        modifyNote: String? = null,
+        lanTlsPin: LanTlsServerPin? = this.lanTlsPin
     ): VerifiedLanHttpResponse {
         val base = pairedEndpoint.trim().trimEnd('/')
         val nonce = approval.effectiveNonce.trim()
@@ -761,15 +804,13 @@ class SovereignLanControlClient(
             }
         }.toString()
 
-        return SovereignLanChannelValidator.executeAuthenticatedLanRequest(
+        return executeAuthenticatedLanRequest(
             endpointUrl = "$base/api/mesh/approvals/${approval.approvalId}/decide",
             method = "POST",
             requestNonce = nonce,
             sessionKey = sessionKey,
             requestBodyUtf8 = bodyJson,
-            policyController = policyController,
-            dnsResolver = dnsResolver,
-            connectionFactory = connectionFactory
+            lanTlsPin = lanTlsPin
         )
     }
 
@@ -1260,6 +1301,11 @@ class ControlPlaneCoordinator(
     val displayedIsPaused: Boolean
         get() = if (previewSandboxMode) previewIsPaused else liveIsPaused
 
+    private val reconciledTerminalStates = mutableMapOf<String, LiveApprovalLifecycleState>()
+
+    fun reconciledLifecycleStateFor(approvalId: String): LiveApprovalLifecycleState? =
+        reconciledTerminalStates[approvalId]
+
     fun setPreviewMode(enabled: Boolean) {
         previewSandboxMode = enabled
         if (enabled && _previewApprovals.isEmpty()) {
@@ -1367,6 +1413,27 @@ class ControlPlaneCoordinator(
                     errorMessage = err.message ?: "Remote approval failed; approval kept pending."
                 )
             }
+            if (!outcome.keepPending && outcome.reconciledViaSignedPoll && outcome.reconciledTerminalState != null) {
+                val terminalLifecycle = if (outcome.reconciledTerminalState.equals("EXPIRED", ignoreCase = true)) {
+                    LiveApprovalLifecycleState.EXPIRED
+                } else {
+                    LiveApprovalLifecycleState.ALREADY_DECIDED
+                }
+                reconciledTerminalStates[approval.approvalId] = terminalLifecycle
+                val syncedRemaining = outcome.reconciledRemainingApprovals?.map(MobilePendingApproval::fromRemoteCard)
+                if (syncedRemaining != null) {
+                    _liveApprovals.clear()
+                    _liveApprovals.addAll(syncedRemaining.filter { !it.isLocalPreview })
+                } else {
+                    _liveApprovals.removeAll { it.approvalId == approval.approvalId }
+                }
+                if (!outcome.committed) {
+                    liveErrorNote = null
+                    liveLastReceipt =
+                        "RECONCILED (${terminalLifecycle.name}): ${approval.toolName} confirmed no longer pending via signed desktop poll."
+                    return false
+                }
+            }
             if (!outcome.committed || outcome.keepPending) {
                 liveLastReceipt = null
                 val rawErr = outcome.errorMessage
@@ -1417,8 +1484,16 @@ class ControlPlaneCoordinator(
                 return false
             }
             _liveApprovals.removeAll { it.approvalId == approval.approvalId }
-            liveLastReceipt =
-                "Desktop committed ${canonical.uppercase(Locale.US)}: ${approval.toolName} (sha256 ${approval.payloadSha256.take(12)}…)"
+            if (ack.idempotentReplay) {
+                reconciledTerminalStates[approval.approvalId] = LiveApprovalLifecycleState.ALREADY_DECIDED
+                liveLastReceipt =
+                    "RECONCILED (ALREADY_DECIDED · IDEMPOTENT REPLAY): ${approval.toolName} (sha256 ${approval.payloadSha256.take(12)}…)"
+            } else {
+                reconciledTerminalStates[approval.approvalId] =
+                    if (canonical == "deny") LiveApprovalLifecycleState.DENIED else LiveApprovalLifecycleState.APPROVED
+                liveLastReceipt =
+                    "Desktop committed ${canonical.uppercase(Locale.US)}: ${approval.toolName} (sha256 ${approval.payloadSha256.take(12)}…)"
+            }
             return true
         }
 
@@ -1640,14 +1715,21 @@ fun ControlPlaneScreen(
                 } ?: emptyList()
             )
         }
-        var selectedPairedEndpoint by remember(pairedEndpoint) {
-            mutableStateOf(sanitizePairedDesktopEndpointOrNull(pairedEndpoint))
+        val sanitizedPropPairedEndpoint = sanitizePairedDesktopEndpointOrNull(pairedEndpoint)
+        val propEndpointIsVerified = when (desktopAckVerified) {
+            true -> sanitizedPropPairedEndpoint != null
+            false -> false
+            null -> sanitizedPropPairedEndpoint != null &&
+                (onDecideLiveApproval != null || (lanSessionKey != null && onSignHardwareApproval != null))
+        }
+        var selectedPairedEndpoint by remember(pairedEndpoint, desktopAckVerified) {
+            mutableStateOf(if (propEndpointIsVerified) sanitizedPropPairedEndpoint else null)
         }
         var nodeSwitchNotice by remember { mutableStateOf<String?>(null) }
 
-        LaunchedEffect(pairedEndpoint, pairedNodePrefs) {
+        LaunchedEffect(pairedEndpoint, desktopAckVerified, pairedNodePrefs) {
             val cleanPropEndpoint = sanitizePairedDesktopEndpointOrNull(pairedEndpoint)
-            if (cleanPropEndpoint != null) {
+            if (cleanPropEndpoint != null && propEndpointIsVerified) {
                 selectedPairedEndpoint = cleanPropEndpoint
                 val candidate = PairedDesktopNodeSummary.fromEndpoint(
                     endpoint = cleanPropEndpoint,
@@ -1655,20 +1737,34 @@ fun ControlPlaneScreen(
                 )
                 if (candidate != null) {
                     val updated = if (pairedNodePrefs != null) {
-                        runCatching { recordPairedDesktopNodeInPrefs(pairedNodePrefs, candidate) }
-                            .getOrElse { upsertRecentPairedDesktopNode(persistedPairedNodes, candidate) }
+                        runCatching {
+                            recordPairedDesktopNodeInPrefs(
+                                prefs = pairedNodePrefs,
+                                candidate = candidate,
+                                desktopAckVerified = true
+                            )
+                        }.getOrElse { upsertRecentPairedDesktopNode(persistedPairedNodes, candidate) }
                     } else {
                         upsertRecentPairedDesktopNode(persistedPairedNodes, candidate)
                     }
                     persistedPairedNodes = updated
                 }
+            } else {
+                selectedPairedEndpoint = null
+                if (pairedNodePrefs != null && desktopAckVerified == false) {
+                    runCatching { clearActivePairedDesktopEndpointInPrefs(pairedNodePrefs) }
+                }
             }
         }
 
-        val effectivePairedNodes = remember(recentPairedNodes, persistedPairedNodes, pairedEndpoint) {
+        val effectivePairedNodes = remember(recentPairedNodes, persistedPairedNodes, pairedEndpoint, propEndpointIsVerified) {
             val merged = mutableListOf<PairedDesktopNodeSummary>()
-            val propSummary = sanitizePairedDesktopEndpointOrNull(pairedEndpoint)?.let { ep ->
-                PairedDesktopNodeSummary.fromEndpoint(endpoint = ep, lastSelectedAtUnixMs = 0L)
+            val propSummary = if (propEndpointIsVerified) {
+                sanitizedPropPairedEndpoint?.let { ep ->
+                    PairedDesktopNodeSummary.fromEndpoint(endpoint = ep, lastSelectedAtUnixMs = 0L)
+                }
+            } else {
+                null
             }
             for (item in (recentPairedNodes + persistedPairedNodes + listOfNotNull(propSummary))) {
                 val clean = sanitizePairedDesktopNodeSummaryOrNull(item) ?: continue
@@ -1679,16 +1775,12 @@ fun ControlPlaneScreen(
             merged.take(MAX_RECENT_PAIRED_DESKTOP_NODES)
         }
 
-        val effectivePairedEndpoint = selectedPairedEndpoint ?: sanitizePairedDesktopEndpointOrNull(pairedEndpoint)
-        val sanitizedPropPairedEndpoint = sanitizePairedDesktopEndpointOrNull(pairedEndpoint)
-        val hasActiveVerifiedDesktopSession = when {
-            desktopAckVerified != null -> desktopAckVerified
-            effectivePairedEndpoint == null -> false
+        val effectivePairedEndpoint = selectedPairedEndpoint
+            ?: if (propEndpointIsVerified) sanitizedPropPairedEndpoint else null
+        val hasActiveVerifiedDesktopSession = !effectivePairedEndpoint.isNullOrBlank() &&
+            propEndpointIsVerified &&
             sanitizedPropPairedEndpoint != null &&
-                effectivePairedEndpoint.equals(sanitizedPropPairedEndpoint, ignoreCase = true) ->
-                (onDecideLiveApproval != null || (lanSessionKey != null && onSignHardwareApproval != null))
-            else -> (lanSessionKey != null && onSignHardwareApproval != null)
-        }
+            effectivePairedEndpoint.equals(sanitizedPropPairedEndpoint, ignoreCase = true)
 
         val effectiveInitialLive = if (liveApprovals.isNotEmpty()) liveApprovals else initialLiveApprovals
         val coordinator = remember {
@@ -1795,9 +1887,15 @@ fun ControlPlaneScreen(
                     decision = cleanDecision,
                     onDecideLiveApproval = onDecideLiveApproval
                 )
+                val reconciledTerminal = coordinator.reconciledLifecycleStateFor(approval.approvalId)
                 if (committed) {
-                    liveLifecycleStates[approval.approvalId] =
-                        if (cleanDecision == "deny") LiveApprovalLifecycleState.DENIED else LiveApprovalLifecycleState.APPROVED
+                    liveLifecycleStates[approval.approvalId] = reconciledTerminal
+                        ?: if (cleanDecision == "deny") LiveApprovalLifecycleState.DENIED else LiveApprovalLifecycleState.APPROVED
+                    blockedBanner = null
+                } else if (reconciledTerminal == LiveApprovalLifecycleState.ALREADY_DECIDED ||
+                    reconciledTerminal == LiveApprovalLifecycleState.EXPIRED
+                ) {
+                    liveLifecycleStates[approval.approvalId] = reconciledTerminal
                     blockedBanner = null
                 } else {
                     liveLifecycleStates[approval.approvalId] = LiveApprovalLifecycleState.PENDING
@@ -1983,7 +2081,6 @@ fun ControlPlaneScreen(
                                 isPaired && (onPollLiveApprovals != null || lanSessionKey != null) -> "LAN PAIRED · PINNED"
                                 isPaired -> "LAN PAIRED"
                                 airGapHardLock -> "AIR-GAP · LOCKED"
-                                !effectivePairedEndpoint.isNullOrBlank() -> "LAN TARGET · RE-PAIR ACK"
                                 else -> "UNPAIRED"
                             },
                             level = when {
@@ -2149,7 +2246,8 @@ fun ControlPlaneScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 effectivePairedNodes.forEach { node ->
-                                    val isNodeSelected = effectivePairedEndpoint != null &&
+                                    val isNodeVerifiedActive = isPaired &&
+                                        effectivePairedEndpoint != null &&
                                         node.endpoint.equals(effectivePairedEndpoint, ignoreCase = true)
                                     val fpBadge = if (node.desktopFingerprintPrefix.isNotEmpty()) {
                                         " · ${node.desktopFingerprintPrefix.take(8)}"
@@ -2157,27 +2255,34 @@ fun ControlPlaneScreen(
                                         ""
                                     }
                                     FilterChip(
-                                        selected = isNodeSelected,
+                                        selected = isNodeVerifiedActive,
                                         onClick = {
                                             SelfwareHaptics.selection(view)
                                             val selectedNode = node.copy(
                                                 lastSelectedAtUnixMs = System.currentTimeMillis()
                                             )
+                                            val matchesVerifiedActive = propEndpointIsVerified &&
+                                                sanitizedPropPairedEndpoint != null &&
+                                                selectedNode.endpoint.equals(sanitizedPropPairedEndpoint, ignoreCase = true)
                                             selectedPairedEndpoint = selectedNode.endpoint
-                                            val updatedList = if (pairedNodePrefs != null) {
-                                                runCatching {
-                                                    recordPairedDesktopNodeInPrefs(pairedNodePrefs, selectedNode)
-                                                }.getOrElse {
-                                                    upsertRecentPairedDesktopNode(effectivePairedNodes, selectedNode)
-                                                }
-                                            } else {
-                                                upsertRecentPairedDesktopNode(effectivePairedNodes, selectedNode)
+                                            if (matchesVerifiedActive && pairedNodePrefs != null) {
+                                                persistedPairedNodes = runCatching {
+                                                    recordPairedDesktopNodeInPrefs(
+                                                        prefs = pairedNodePrefs,
+                                                        candidate = selectedNode,
+                                                        desktopAckVerified = true
+                                                    )
+                                                }.getOrDefault(persistedPairedNodes)
+                                            } else if (!matchesVerifiedActive && pairedNodePrefs != null) {
+                                                runCatching { clearActivePairedDesktopEndpointInPrefs(pairedNodePrefs) }
                                             }
-                                            persistedPairedNodes = updatedList
-                                            nodeSwitchNotice = if (airGapHardLock) {
-                                                "Selected ${selectedNode.displayName} (${selectedNode.endpoint}) — unlock Air-Gap Hard Lock to poll LAN."
-                                            } else {
-                                                "Switched active desktop target to ${selectedNode.displayName} (${selectedNode.endpoint})."
+                                            nodeSwitchNotice = when {
+                                                airGapHardLock ->
+                                                    "Selected ${selectedNode.displayName} (${selectedNode.endpoint}) — unlock Air-Gap Hard Lock to pair/poll LAN."
+                                                matchesVerifiedActive ->
+                                                    "Active verified desktop node: ${selectedNode.displayName} (${selectedNode.endpoint})."
+                                                else ->
+                                                    "${selectedNode.displayName} (${selectedNode.endpoint}) is UNPAIRED — scan QR in Models tab to verify desktop ack."
                                             }
                                             onSelectPairedNode?.invoke(selectedNode)
                                         },
@@ -2197,7 +2302,7 @@ fun ControlPlaneScreen(
                                         ),
                                         border = FilterChipDefaults.filterChipBorder(
                                             enabled = true,
-                                            selected = isNodeSelected,
+                                            selected = isNodeVerifiedActive,
                                             borderColor = SelfwareColors.OledHairline,
                                             selectedBorderColor = SelfwareColors.StateRunning
                                         ),

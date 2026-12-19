@@ -347,10 +347,15 @@ data class SovereignHeartbeatContext(
     val taintPresent: Boolean = false,
     val requestedLevel: HeartbeatAutonomyLevel = HeartbeatAutonomyLevel.L1_SAFE_TRANSFORM,
     val liveHumanBiometricApproved: Boolean = false,
-    val llmTokenCap: Int = SovereignHeartbeatEvaluator.MAX_HEARTBEAT_LLM_TOKENS
+    val llmTokenCap: Int = SovereignHeartbeatEvaluator.MAX_HEARTBEAT_LLM_TOKENS,
+    val cryptographicBiometricReceiptSha256: String? = null
 ) {
     val clampedThermalState: Int get() = thermalState.coerceIn(0, 4)
     val clampedBatteryPct: Int get() = batteryPct.coerceIn(0, 100)
+    val hasCryptographicBiometricReceipt: Boolean
+        get() = cryptographicBiometricReceiptSha256?.trim()?.let { raw ->
+            raw.length == 64 && raw.all { ch -> ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F' }
+        } == true
 }
 
 enum class SovereignHeartbeatOutcome(val wireName: String) {
@@ -511,7 +516,10 @@ object SovereignHeartbeatEvaluator {
         }
 
         // Stage 2: Headless L3 hard block
-        if (ctx.requestedLevel == HeartbeatAutonomyLevel.L3_IRREVERSIBLE_OR_VALUE && !ctx.liveHumanBiometricApproved) {
+        if (ctx.requestedLevel == HeartbeatAutonomyLevel.L3_IRREVERSIBLE_OR_VALUE &&
+            !ctx.liveHumanBiometricApproved &&
+            !ctx.hasCryptographicBiometricReceipt
+        ) {
             return SovereignHeartbeatResult(
                 outcome = SovereignHeartbeatOutcome.BLOCKED_AUTONOMOUS_L3,
                 llmTokensUsed = 0,
@@ -587,16 +595,30 @@ object SovereignHeartbeatEvaluator {
                 secondaryReasonBadge = if (ctx.taintPresent) "TAINTED -> HUMAN REVIEW · 0 MUTATIONS" else "PROPOSAL CARD · 0 MUTATIONS",
                 explanation = "Surfaced a non-mutating L2 Quiet Pulse proposal card ($bounded local tokens). Canonical vault remains untouched until the human explicitly approves."
             )
-            HeartbeatAutonomyLevel.L3_IRREVERSIBLE_OR_VALUE -> SovereignHeartbeatResult(
-                outcome = SovereignHeartbeatOutcome.EXECUTED_LOCAL_ZERO_EGRESS,
-                llmTokensUsed = bounded,
-                ambientEgressBytes = 0,
-                mutatedLocalState = true,
-                executedL3 = true,
-                honestBadgeLabel = "EXECUTED LOCAL (${HeartbeatStudioTokens.ZERO_BYTES_CLOUD_NBSP})",
-                secondaryReasonBadge = "L3 BIOMETRIC-VERIFIED · $bounded TOK",
-                explanation = "Untainted L3 action approved via live human hardware biometric executed strictly locally ($bounded tokens, ${HeartbeatStudioTokens.ZERO_BYTES_CLOUD_NBSP})."
-            )
+            HeartbeatAutonomyLevel.L3_IRREVERSIBLE_OR_VALUE -> if (ctx.hasCryptographicBiometricReceipt) {
+                SovereignHeartbeatResult(
+                    outcome = SovereignHeartbeatOutcome.EXECUTED_LOCAL_ZERO_EGRESS,
+                    llmTokensUsed = bounded,
+                    ambientEgressBytes = 0,
+                    mutatedLocalState = true,
+                    executedL3 = true,
+                    honestBadgeLabel = "EXECUTED LOCAL (${HeartbeatStudioTokens.ZERO_BYTES_CLOUD_NBSP})",
+                    secondaryReasonBadge = "L3 BIOMETRIC-VERIFIED · $bounded TOK",
+                    explanation = "Untainted L3 action approved via verified hardware CryptoObject biometric receipt executed strictly locally ($bounded tokens, ${HeartbeatStudioTokens.ZERO_BYTES_CLOUD_NBSP})."
+                )
+            } else {
+                // B-P1-5: Plain UI checkbox toggle without a real cryptographic BiometricPrompt receipt is strictly a non-mutating simulation preview!
+                SovereignHeartbeatResult(
+                    outcome = SovereignHeartbeatOutcome.SURFACED_REVIEW_CARD,
+                    llmTokensUsed = bounded,
+                    ambientEgressBytes = 0,
+                    mutatedLocalState = false,
+                    executedL3 = false,
+                    honestBadgeLabel = "[SIMULATED PREVIEW] L3 DRY-RUN (${HeartbeatStudioTokens.ZERO_BYTES_CLOUD_NBSP})",
+                    secondaryReasonBadge = "[SIMULATED PREVIEW] NO CRYPTO RECEIPT · 0 MUTATIONS",
+                    explanation = "[SIMULATED PREVIEW] Manual UI toggle simulates L3 policy path with 0 state mutations and executedL3=false; real L3 execution strictly requires a cryptographic BiometricPrompt receipt."
+                )
+            }
         }
     }
 
@@ -607,7 +629,12 @@ object SovereignHeartbeatEvaluator {
         appendLine("circuit_breaker: thermal >= 3 || (!plugged_in && battery < 15%)")
         appendLine("autonomy_level: ${ctx.requestedLevel.wireName}")
         appendLine("taint_policy: fail_closed_quarantine (taint=${ctx.taintPresent})")
-        appendLine("biometric_l3_gate: ${if (ctx.liveHumanBiometricApproved) "LIVE_HUMAN_APPROVED" else "LOCKED_NO_HEADLESS_L3"}")
+        val bioGateLabel = when {
+            ctx.hasCryptographicBiometricReceipt -> "CRYPTO_RECEIPT_VERIFIED"
+            ctx.liveHumanBiometricApproved -> "SIMULATED_PREVIEW_DRY_RUN_ONLY"
+            else -> "LOCKED_NO_HEADLESS_L3"
+        }
+        appendLine("biometric_l3_gate: $bioGateLabel")
         appendLine("max_llm_tokens: ${boundedHeartbeatTokens(ctx.llmTokenCap)} / $MAX_HEARTBEAT_LLM_TOKENS")
         appendLine("ambient_cloud_egress: ${HeartbeatStudioTokens.ZERO_BYTES_NBSP}")
         append("last_verdict: ${result.outcome.wireName}")
@@ -1857,7 +1884,16 @@ private fun HeartbeatTabSection(
                 HbStudioKeyValueRow("Local LLM Tokens", "${result.llmTokensUsed} / ${SovereignHeartbeatEvaluator.MAX_HEARTBEAT_LLM_TOKENS}", isLargeFont)
                 HbStudioKeyValueRow("Ambient Cloud Egress", HeartbeatStudioTokens.ZERO_BYTES_NBSP, isLargeFont)
                 HbStudioKeyValueRow("Local State Mutated", if (result.mutatedLocalState) "YES (Verified Local)" else "NO (0 Mutations)", isLargeFont)
-                HbStudioKeyValueRow("Executed L3 Irreversible", if (result.executedL3) "YES (Live Biometric)" else "NO", isLargeFont)
+                HbStudioKeyValueRow(
+                    "Executed L3 Irreversible",
+                    when {
+                        result.executedL3 -> "YES (Crypto Biometric Receipt)"
+                        state.heartbeatContext.requestedLevel == HeartbeatAutonomyLevel.L3_IRREVERSIBLE_OR_VALUE &&
+                            state.heartbeatContext.liveHumanBiometricApproved -> "NO ([SIMULATED PREVIEW] Dry-Run)"
+                        else -> "NO"
+                    },
+                    isLargeFont
+                )
             }
         },
         // Card 2: 4 One-Tap Quick Tests
@@ -2048,16 +2084,24 @@ private fun HeartbeatTabSection(
                 )
                 HbToggleRow(
                     tag = "hb_toggle_live_biometric",
-                    title = "Live Human Biometric Approved",
-                    subtitle = if (state.heartbeatContext.liveHumanBiometricApproved) "StrongBox / BiometricPrompt live presence confirmed" else "Headless background tick (L3 strictly blocked)",
+                    title = "[SIMULATED PREVIEW] Simulate Biometric Gate",
+                    subtitle = when {
+                        state.heartbeatContext.hasCryptographicBiometricReceipt ->
+                            "Hardware CryptoObject biometric receipt verified"
+                        state.heartbeatContext.liveHumanBiometricApproved ->
+                            "[SIMULATED PREVIEW] Dry-run only — 0 mutations, L3 not executed without real BiometricPrompt receipt"
+                        else ->
+                            "Headless background tick (L3 strictly blocked)"
+                    },
                     isOn = state.heartbeatContext.liveHumanBiometricApproved,
-                    activeColor = HbStudioEmeraldFill,
+                    activeColor = HbStudioAmberFill,
                     icon = Icons.Default.Fingerprint,
                     onToggle = {
                         onStateChange(
                             state.copy(
                                 heartbeatContext = state.heartbeatContext.copy(
-                                    liveHumanBiometricApproved = !state.heartbeatContext.liveHumanBiometricApproved
+                                    liveHumanBiometricApproved = !state.heartbeatContext.liveHumanBiometricApproved,
+                                    cryptographicBiometricReceiptSha256 = null
                                 ),
                                 activeQuickTest = null
                             )

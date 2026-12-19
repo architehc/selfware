@@ -55,7 +55,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -173,18 +175,71 @@ data class DirectAppEditPatchDraft(
 }
 
 /**
+ * Structured outcome delivered asynchronously after `sw_mobile_rollback_micro_app` completes (`Pass-2 P0 #3`).
+ * Prevents premature `"Rolled back cleanly..."` banners before the native coroutine finishes.
+ */
+data class AsyncRollbackOutcome(
+    val ok: Boolean,
+    val restoredVersion: Int? = null,
+    val errorMessage: String? = null
+)
+
+/**
+ * Pure state machine governing `CustomizeAppSheet` async rollback (`Pass-2 P0 #3`, `AGENTS.md` Rule 3).
+ * Never displays `"Rolled back cleanly..."` until the async native rollback callback confirms `ok == true`.
+ */
+class CustomizeAppRollbackStateMachine(
+    val targetPrevVersion: Int
+) {
+    var isRollingBack: Boolean = false
+        private set
+
+    var statusMessage: String? = null
+        private set
+
+    var statusIsError: Boolean = false
+        private set
+
+    var rollbackInvocationCount: Int = 0
+        private set
+
+    fun beginRollback(): Boolean {
+        if (isRollingBack) return false
+        isRollingBack = true
+        statusIsError = false
+        statusMessage = "Rolling back to v$targetPrevVersion…"
+        rollbackInvocationCount += 1
+        return true
+    }
+
+    fun completeRollback(outcome: AsyncRollbackOutcome) {
+        isRollingBack = false
+        if (outcome.ok) {
+            val actualRestoredVer = (outcome.restoredVersion ?: targetPrevVersion).coerceAtLeast(1)
+            statusIsError = false
+            statusMessage = "Rolled back cleanly to v$actualRestoredVer (100% records preserved)"
+        } else {
+            statusIsError = true
+            statusMessage = outcome.errorMessage?.takeIf { it.isNotBlank() }
+                ?: "Rollback to v$targetPrevVersion failed."
+        }
+    }
+}
+
+/**
  * Native Material 3 1-Tap "Customize App" visual sheet wired directly to Rust
  * `sw_mobile_edit_micro_app_direct_json` (<2 ms, zero 1.7B rebuild, 100% preserved records)
- * and atomic `rollbackMicroApp`.
+ * and atomic async `rollbackMicroApp`.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun CustomizeAppSheet(
     bundle: MicroAppBundle,
     onApplyPatchJson: (appId: String, patchJson: String) -> String?,
-    onRollback: (appId: String) -> Unit,
+    onRollback: (appId: String) -> Unit = {},
     onClose: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onRollbackAsync: ((appId: String, onComplete: (AsyncRollbackOutcome) -> Unit) -> Unit)? = null
 ) {
     val initial = remember(bundle.appId, bundle.version) { DirectAppEditPatchDraft.fromBundle(bundle) }
     var title by remember(bundle.appId, bundle.version) { mutableStateOf(initial.title) }
@@ -200,6 +255,7 @@ fun CustomizeAppSheet(
     var quickCardDuration by remember(bundle.appId) { mutableIntStateOf(300) }
     var statusMessage by remember(bundle.appId) { mutableStateOf<String?>(null) }
     var statusIsError by remember(bundle.appId) { mutableStateOf(false) }
+    var isRollingBack by remember(bundle.appId) { mutableStateOf(false) }
 
     val isLocked = remember(bundle.appId) { DirectAppEditPatchDraft.isLayoutLocked(bundle.appId) }
     val previewAccent = parseHexColorOrAccent(accentHex)
@@ -574,7 +630,7 @@ fun CustomizeAppSheet(
                         statusIsError = false
                     }
                 },
-                enabled = !isLocked,
+                enabled = !isLocked && !isRollingBack,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = previewAccent,
                     contentColor = Color.White
@@ -599,14 +655,34 @@ fun CustomizeAppSheet(
                 val prevVer = bundle.previousVersions.lastOrNull() ?: max(1, bundle.version - 1)
                 OutlinedButton(
                     onClick = {
-                        onRollback(bundle.appId)
-                        statusMessage = "Rolled back cleanly to v$prevVer (100% records preserved)"
+                        if (isRollingBack) return@OutlinedButton
+                        isRollingBack = true
                         statusIsError = false
+                        statusMessage = "Rolling back to v$prevVer…"
+                        val asyncHandler = onRollbackAsync
+                        if (asyncHandler != null) {
+                            asyncHandler(bundle.appId) { outcome ->
+                                isRollingBack = false
+                                if (outcome.ok) {
+                                    val actualRestoredVer = (outcome.restoredVersion ?: prevVer).coerceAtLeast(1)
+                                    statusIsError = false
+                                    statusMessage = "Rolled back cleanly to v$actualRestoredVer (100% records preserved)"
+                                } else {
+                                    statusIsError = true
+                                    statusMessage = outcome.errorMessage?.takeIf { it.isNotBlank() }
+                                        ?: "Rollback to v$prevVer failed."
+                                }
+                            }
+                        } else {
+                            onRollback(bundle.appId)
+                        }
                     },
+                    enabled = !isRollingBack,
                     border = BorderStroke(1.dp, previewAccent.copy(alpha = 0.6f)),
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 48.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite }
                         .testTag("customize_rollback_button")
                 ) {
                     Icon(
@@ -617,7 +693,11 @@ fun CustomizeAppSheet(
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        text = "Undo / Rollback to v$prevVer",
+                        text = if (isRollingBack) {
+                            "Rolling back to v$prevVer…"
+                        } else {
+                            "Undo / Rollback to v$prevVer"
+                        },
                         color = previewAccent,
                         maxLines = 2,
                         softWrap = true,

@@ -130,14 +130,24 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         for approval: MobilePendingApproval,
         decision: String = "once",
         deviceId: String = "ios-selfware-mobile",
+        toctouMode: String? = nil,
         toctouVerified: Bool = true,
         workspaceToctouVerified: Bool? = nil,
         closureToctouVerified: Bool? = nil,
+        idempotentReplay: Bool = false,
         decidedAtMs: UInt64? = nil,
         includeDesktopSignature: Bool = true,
         cloudBytesSent: UInt64 = 0
     ) throws -> Data {
         let resolvedTs = decidedAtMs ?? UInt64(Date().timeIntervalSince1970 * 1000)
+        let resolvedMode: String = {
+            if let explicit = toctouMode { return explicit }
+            if closureToctouVerified == true && workspaceToctouVerified == false { return "closure" }
+            if !toctouVerified && workspaceToctouVerified != true && closureToctouVerified != true { return "none" }
+            return "workspace_files"
+        }()
+        let wsVerified = workspaceToctouVerified ?? (resolvedMode == "workspace_files" && toctouVerified)
+        let clVerified = closureToctouVerified ?? ((resolvedMode == "workspace_files" || resolvedMode == "closure") && toctouVerified)
         let desktopSigHex: String?
         if includeDesktopSignature {
             let tx = MeshProtocolSchemas.buildDecideAckTranscript(
@@ -146,9 +156,14 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
                 decision: decision,
                 permissionAnswer: decision,
                 payloadSha256: approval.payloadSha256,
+                toctouMode: resolvedMode,
                 toctouVerified: toctouVerified,
+                workspaceToctouVerified: wsVerified,
+                closureToctouVerified: clVerified,
+                idempotentReplay: idempotentReplay,
                 hardwareAttestationVerified: true,
-                decidedAtUnixMs: resolvedTs
+                decidedAtUnixMs: resolvedTs,
+                cloudBytesSent: cloudBytesSent
             )
             let sig = try testDesktopSigningKey.signature(for: Data(tx.utf8))
             desktopSigHex = MeshHexCodec.encodeHex(sig)
@@ -157,14 +172,16 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         }
         let ack = MeshDecideAckEnvelope(
             status: "decided",
+            idempotentReplay: idempotentReplay,
             approvalId: approval.approvalId,
             decision: decision,
             permissionAnswer: decision,
             payloadSha256: approval.payloadSha256,
             decidedByDeviceId: deviceId,
+            toctouMode: resolvedMode,
             toctouVerified: toctouVerified,
-            workspaceToctouVerified: workspaceToctouVerified,
-            closureToctouVerified: closureToctouVerified,
+            workspaceToctouVerified: wsVerified,
+            closureToctouVerified: clVerified,
             biometricKeySignatureValid: true,
             hardwareAttestationVerified: true,
             biometricVerified: true,
@@ -176,6 +193,143 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             cloudBytesSent: cloudBytesSent
         )
         return try JSONEncoder().encode(ack)
+    }
+
+    private final class PairedTransportApprovalMockClient: SelfwareSubstrateManaging, @unchecked Sendable {
+        let deviceKey = Curve25519.Signing.PrivateKey()
+        let endpoint: String
+        let desktopPubHex: String
+        let desktopFpHex: String
+        var recordedOutcomes: [NetworkSocketOutcome] = []
+
+        init(endpoint: String, desktopPubHex: String, desktopFpHex: String) {
+            self.endpoint = endpoint
+            self.desktopPubHex = desktopPubHex
+            self.desktopFpHex = String(desktopFpHex.prefix(16))
+        }
+
+        var currentQrPinnedSession: QrPinnedMeshSession? {
+            QrPinnedMeshSession(
+                endpoint: endpoint,
+                desktopPubkeyHex: desktopPubHex,
+                desktopFingerprintHex: desktopFpHex,
+                deviceId: "ios-selfware-mobile",
+                pinnedAtUnixMs: 1_760_000_000_000,
+                desktopAckVerified: true
+            )
+        }
+        func reloadNativePairedMeshSession() -> QrPinnedMeshSession? { currentQrPinnedSession }
+        func probeDevice() throws -> DeviceProbeReport { throw SelfwareCoreError.handleDestroyed }
+        func loadModels(modelsDir: URL) throws -> LoadedModelsReport { throw SelfwareCoreError.handleDestroyed }
+        func voiceCommand(transcript: String, activeAppId: String?, onToken: ((String) -> Void)?) throws -> VoiceCommandResult { throw SelfwareCoreError.handleDestroyed }
+        func dispatchAction(appId: String, actionId: String, inputs: [String: Any], searchQuery: String?, activeTab: String?) throws -> ActionDispatchResult { throw SelfwareCoreError.handleDestroyed }
+        func routeVoiceIntent(transcript: String) throws -> VoiceIntentResult { throw SelfwareCoreError.handleDestroyed }
+        func buildOrEditMicroApp(appId: String, voiceInstruction: String, onToken: @escaping (String) -> Bool) throws -> MicroAppBundle { throw SelfwareCoreError.handleDestroyed }
+        func listMicroApps() throws -> [MicroAppBundle] { [] }
+        func getMicroApp(appId: String) throws -> MicroAppBundle { throw SelfwareCoreError.handleDestroyed }
+        func rollbackMicroApp(appId: String) throws -> MicroAppBundle { throw SelfwareCoreError.handleDestroyed }
+        func privacyLedger() throws -> PrivacyLedger {
+            PrivacyLedger(privacyMode: .allowPrivateLanPairing, airGapLocked: false, cloudBytesSent: 0, lanBytesSent: 0, activeModels: [])
+        }
+        func onLifecycleEvent(_ event: MobileLifecycleEvent, thermalLevel: MobileThermalLevel) {}
+        func signMeshPollHeaders(endpoint: String, deviceId: String, timestampMs: UInt64) throws -> MeshSignedPollHeaders {
+            try MeshSignedPollHeaders.signWithEd25519(privateKey: deviceKey, deviceId: deviceId, timestampMs: timestampMs)
+        }
+        func decideRemoteApproval(
+            approvalId: String,
+            payloadSha256: String,
+            decision: String,
+            biometricModality: String,
+            deviceId: String,
+            endpoint: String?,
+            timestampMs: UInt64,
+            biometricChallengeNonce: String?,
+            hardwareAssertion: BiometricHardwareAssertion
+        ) throws -> MeshApprovalDecisionBundle {
+            guard let assertionB64 = hardwareAssertion.appAttestAssertionB64?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !assertionB64.isEmpty
+            else {
+                throw MeshProtocolError.missingBiometricSignature("Missing app_attest_assertion_b64")
+            }
+            let devPubHex = MeshHexCodec.encodeHex(deviceKey.publicKey.rawRepresentation)
+            let sig = try deviceKey.signature(for: Data("\(approvalId):\(payloadSha256):\(decision):\(timestampMs)".utf8))
+            let obj: [String: Any] = [
+                "approval_id": approvalId,
+                "decision": decision,
+                "biometric_modality": biometricModality,
+                "device_id": deviceId,
+                "device_public_key_hex": devPubHex,
+                "timestamp_ms": timestampMs,
+                "request_body": [
+                    "approval_id": approvalId,
+                    "device_id": deviceId,
+                    "payload_sha256": payloadSha256,
+                    "decision": decision,
+                    "timestamp_ms": timestampMs,
+                    "biometric_modality": biometricModality,
+                    "signature_hex": MeshHexCodec.encodeHex(sig),
+                    "biometric_challenge_nonce": biometricChallengeNonce ?? "",
+                    "app_attest_assertion_b64": assertionB64,
+                    "biometric_p256_sig_der_hex": hardwareAssertion.signatureDerHex,
+                ],
+                "cloud_bytes_sent": 0,
+            ]
+            return try JSONDecoder().decode(MeshApprovalDecisionBundle.self, from: JSONSerialization.data(withJSONObject: obj))
+        }
+        func recordNetworkOutcome(_ outcome: NetworkSocketOutcome) throws -> PrivacyLedger? {
+            recordedOutcomes.append(outcome)
+            return try privacyLedger()
+        }
+    }
+
+    private struct StaticTestBiometricSigner: BiometricAssertionSigning {
+        let key = P256.Signing.PrivateKey()
+        func enrollHardwareBiometricKey(deviceId: String, timestampMs: UInt64) async throws -> BiometricHardwareEnrollment {
+            throw MeshProtocolError.appAttestUnsupported("unused in decision-only test double")
+        }
+        func signApprovalAssertion(
+            deviceId: String,
+            approval: MobilePendingApproval,
+            decision: String,
+            timestampMs: UInt64
+        ) async throws -> BiometricHardwareAssertion {
+            let tx = MeshProtocolSchemas.buildBiometricAssertionTranscript(
+                deviceId: deviceId,
+                approvalId: approval.approvalId,
+                biometricChallengeNonce: approval.biometricChallengeNonce,
+                payloadSha256: approval.payloadSha256,
+                decision: decision,
+                timestampMs: timestampMs,
+                biometricModality: "face_id"
+            )
+            let sig = try key.signature(for: Data(tx.utf8))
+            return BiometricHardwareAssertion(
+                provenance: .secureEnclaveHardware,
+                biometricModality: "face_id",
+                p256PublicKeyX963Hex: MeshHexCodec.encodeHex(key.publicKey.x963Representation),
+                p256PublicKeyDerHex: MeshHexCodec.encodeHex(key.publicKey.derRepresentation),
+                signatureDerHex: MeshHexCodec.encodeHex(sig.derRepresentation),
+                signatureRawHex: MeshHexCodec.encodeHex(sig.rawRepresentation),
+                transcript: tx,
+                timestampMs: timestampMs,
+                appAttestAssertionB64: Data("cbor-assertion-\(approval.approvalId)-\(decision)".utf8).base64EncodedString()
+            )
+        }
+    }
+
+    @MainActor
+    private func attachPairedApprovalTestClient(to store: ControlPlaneStore, endpoint: String) throws {
+        let mockClient = PairedTransportApprovalMockClient(
+            endpoint: endpoint,
+            desktopPubHex: testDesktopPubkeyHex,
+            desktopFpHex: testDesktopFingerprintHex
+        )
+        store.configureDependencies(client: mockClient, biometricSigner: StaticTestBiometricSigner())
+        try store.setVerifiedPairedSession(
+            endpoint: endpoint,
+            sessionSecret: testSessionSecret,
+            desktopPubkeyHex: testDesktopPubkeyHex
+        )
     }
 
     override func tearDown() {
@@ -794,11 +948,7 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
                 )
             }
         )
-        try store.setVerifiedPairedSession(
-            endpoint: "http://192.168.1.42:8080",
-            sessionSecret: testSessionSecret,
-            desktopPubkeyHex: testDesktopPubkeyHex
-        )
+        try attachPairedApprovalTestClient(to: store, endpoint: "http://192.168.1.42:8080")
         let liveApproval = makeValidLiveApproval()
         store.livePendingApprovals = [liveApproval]
 
@@ -880,11 +1030,7 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
                 )
             }
         )
-        try store.setVerifiedPairedSession(
-            endpoint: "http://workstation.local:8080",
-            sessionSecret: testSessionSecret,
-            desktopPubkeyHex: testDesktopPubkeyHex
-        )
+        try attachPairedApprovalTestClient(to: store, endpoint: "http://workstation.local:8080")
         let liveApproval = makeValidLiveApproval()
         store.livePendingApprovals = [liveApproval]
         store.activeApprovalSheet = liveApproval
@@ -939,11 +1085,7 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
                 return try? self.makeSignedHardwareAssertion(privateKey: key, approval: appr, decision: dec, modifyNote: note)
             }
         )
-        try store.setVerifiedPairedSession(
-            endpoint: "http://192.168.1.42:8080",
-            sessionSecret: testSessionSecret,
-            desktopPubkeyHex: testDesktopPubkeyHex
-        )
+        try attachPairedApprovalTestClient(to: store, endpoint: "http://192.168.1.42:8080")
 
         let sharedNonce = "abcdef0123456789abcdef0123456789"
         let first = makeValidLiveApproval(id: "appr_1", nonce: sharedNonce)
@@ -1334,7 +1476,8 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         XCTAssertNil(store.pairedEndpoint)
 
         let pairingSecretHex = MeshHexCodec.encodeHex(testSessionSecret)
-        let pairingUri = "selfware://mesh/pair?v=1&ep=http%3A%2F%2Fmacbox.local%3A8080&pk=\(testDesktopPubkeyHex)&sec=\(pairingSecretHex)&fp=\(String(testDesktopFingerprintHex.prefix(16)))"
+        // AGENTS.md Rule-2 / P0-1 Alignment: QR pairing URIs require full 64-hex SHA-256 `fp=` matching `desktop_fingerprint_hex` (truncated 16-hex fingerprints are rejected fail-closed).
+        let pairingUri = "selfware://mesh/pair?v=1&ep=http%3A%2F%2Fmacbox.local%3A8080&pk=\(testDesktopPubkeyHex)&sec=\(pairingSecretHex)&fp=\(testDesktopFingerprintHex)"
 
         // 1. Server returns unauthenticated response -> pairing MUST fail and pairedEndpoint stays nil!
         MockSovereignLanUrlProtocol.configure { req in
@@ -1815,7 +1958,8 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
                 privateKey: key,
                 provenance: .secureEnclaveHardware,
                 modality: "face_id"
-            )
+            ),
+            appAttestAppId: "A1B2C3D4E5.design.selfware.substrate"
         )
 
         do {
@@ -1871,7 +2015,8 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
                 privateKey: key,
                 provenance: .secureEnclaveHardware,
                 modality: "face_id"
-            )
+            ),
+            appAttestAppId: "A1B2C3D4E5.design.selfware.substrate"
         )
 
         let nonceHex = "deadbeefcafebabe0123456789abcdef"
@@ -1930,6 +2075,33 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             isLocalPreview: false
         )
 
+        let verifyDevId = "ios-selfware-mobile"
+        func signV2TestAck(
+            approvalId: String,
+            toctouMode: String,
+            toctouVerified: Bool,
+            decidedAtMs: UInt64
+        ) throws -> String {
+            let ws = (toctouMode == "workspace_files" && toctouVerified)
+            let cl = ((toctouMode == "workspace_files" || toctouMode == "closure") && toctouVerified)
+            let tx = MeshProtocolSchemas.buildDecideAckTranscript(
+                approvalId: approvalId,
+                deviceId: verifyDevId,
+                decision: "once",
+                permissionAnswer: "once",
+                payloadSha256: payloadSha,
+                toctouMode: toctouMode,
+                toctouVerified: toctouVerified,
+                workspaceToctouVerified: ws,
+                closureToctouVerified: cl,
+                idempotentReplay: false,
+                hardwareAttestationVerified: true,
+                decidedAtUnixMs: decidedAtMs,
+                cloudBytesSent: 0
+            )
+            return MeshHexCodec.encodeHex(try testDesktopSigningKey.signature(for: Data(tx.utf8)))
+        }
+
         // 1. toctouVerified == false MUST throw .toctouUnverified
         let unverifiedAck = MeshDecideAckEnvelope(
             status: "decided",
@@ -1937,18 +2109,30 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             decision: "once",
             permissionAnswer: "once",
             payloadSha256: payloadSha,
+            decidedByDeviceId: verifyDevId,
+            toctouMode: "none",
             toctouVerified: false,
             biometricKeySignatureValid: true,
             hardwareAttestationVerified: true,
             biometricVerified: true,
             decidedAtUnixMs: nowMs,
+            desktopPublicKeyHex: testDesktopPubkeyHex,
+            desktopFingerprintHex: testDesktopFingerprintHex,
+            desktopSignatureHex: try signV2TestAck(
+                approvalId: validApproval.approvalId,
+                toctouMode: "none",
+                toctouVerified: false,
+                decidedAtMs: nowMs
+            ),
             cloudBytesSent: 0
         )
         XCTAssertThrowsError(
             try unverifiedAck.verifyForCommit(
                 expectedApproval: validApproval,
                 requestedDecision: "once",
-                nowUnixMs: nowMs
+                nowUnixMs: nowMs,
+                expectedDesktopPubkeyHex: testDesktopPubkeyHex,
+                deviceId: verifyDevId
             )
         ) { err in
             XCTAssertEqual(err as? MeshProtocolError, .toctouUnverified)
@@ -1973,18 +2157,30 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             decision: "once",
             permissionAnswer: "once",
             payloadSha256: payloadSha,
+            decidedByDeviceId: verifyDevId,
+            toctouMode: "workspace_files",
             toctouVerified: true,
             biometricKeySignatureValid: true,
             hardwareAttestationVerified: true,
             biometricVerified: true,
             decidedAtUnixMs: nowMs,
+            desktopPublicKeyHex: testDesktopPubkeyHex,
+            desktopFingerprintHex: testDesktopFingerprintHex,
+            desktopSignatureHex: try signV2TestAck(
+                approvalId: expiredApproval.approvalId,
+                toctouMode: "workspace_files",
+                toctouVerified: true,
+                decidedAtMs: nowMs
+            ),
             cloudBytesSent: 0
         )
         XCTAssertThrowsError(
             try expiredAck.verifyForCommit(
                 expectedApproval: expiredApproval,
                 requestedDecision: "once",
-                nowUnixMs: nowMs
+                nowUnixMs: nowMs,
+                expectedDesktopPubkeyHex: testDesktopPubkeyHex,
+                deviceId: verifyDevId
             )
         ) { err in
             if case .approvalExpired = (err as? MeshProtocolError) {} else {
@@ -1992,25 +2188,49 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             }
         }
 
-        // 3. decidedAtUnixMs outside bounded skew or >= expiresAtUnixMs MUST throw .decisionTimestampOutOfWindow
+        // 3. decidedAtUnixMs outside bounded skew (>= nowUnixMs + maxDecisionClockSkewMs) MUST throw .decisionTimestampOutOfWindow
+        let longLivedApproval = MobilePendingApproval(
+            approvalId: validApproval.approvalId,
+            toolName: validApproval.toolName,
+            riskLabel: validApproval.riskLabel,
+            summary: validApproval.summary,
+            diffOrPreview: validApproval.diffOrPreview,
+            payloadSha256: payloadSha,
+            biometricChallengeNonce: validApproval.biometricChallengeNonce,
+            createdAtMs: nowMs - 2_000,
+            expiresAtMs: nowMs + 900_000,
+            isLocalPreview: false
+        )
         let outOfWindowAck = MeshDecideAckEnvelope(
             status: "decided",
-            approvalId: validApproval.approvalId,
+            approvalId: longLivedApproval.approvalId,
             decision: "once",
             permissionAnswer: "once",
             payloadSha256: payloadSha,
+            decidedByDeviceId: verifyDevId,
+            toctouMode: "workspace_files",
             toctouVerified: true,
             biometricKeySignatureValid: true,
             hardwareAttestationVerified: true,
             biometricVerified: true,
             decidedAtUnixMs: nowMs + 600_000,
+            desktopPublicKeyHex: testDesktopPubkeyHex,
+            desktopFingerprintHex: testDesktopFingerprintHex,
+            desktopSignatureHex: try signV2TestAck(
+                approvalId: longLivedApproval.approvalId,
+                toctouMode: "workspace_files",
+                toctouVerified: true,
+                decidedAtMs: nowMs + 600_000
+            ),
             cloudBytesSent: 0
         )
         XCTAssertThrowsError(
             try outOfWindowAck.verifyForCommit(
-                expectedApproval: validApproval,
+                expectedApproval: longLivedApproval,
                 requestedDecision: "once",
-                nowUnixMs: nowMs
+                nowUnixMs: nowMs,
+                expectedDesktopPubkeyHex: testDesktopPubkeyHex,
+                deviceId: verifyDevId
             )
         ) { err in
             if case .decisionTimestampOutOfWindow = (err as? MeshProtocolError) {} else {
@@ -2033,11 +2253,7 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
                 try? self?.makeSignedHardwareAssertion(privateKey: key, approval: appr, decision: dec, modifyNote: note)
             }
         )
-        try store.setVerifiedPairedSession(
-            endpoint: "http://192.168.1.42:8080",
-            sessionSecret: testSessionSecret,
-            desktopPubkeyHex: testDesktopPubkeyHex
-        )
+        try attachPairedApprovalTestClient(to: store, endpoint: "http://192.168.1.42:8080")
         store.livePendingApprovals = [validApproval]
 
         let secret = testSessionSecret
@@ -2794,6 +3010,41 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         cborHead(major: 2, len: b.count) + b
     }
 
+    /// Canonical CBOR COSE_Key (`{1: 2, 3: -7, -1: 1, -2: x_32b, -3: y_32b}`) for an uncompressed P-256 X9.63 public key (`0x04 || x || y`).
+    private static func cborCoseP256PublicKey(x963: Data) -> [UInt8] {
+        let bytes = Array(x963)
+        precondition(bytes.count == 65 && bytes[0] == 0x04, "Expected 65-byte uncompressed P-256 X9.63 key")
+        let x32 = Array(bytes[1..<33])
+        let y32 = Array(bytes[33..<65])
+        var out: [UInt8] = []
+        out.append(contentsOf: cborHead(major: 5, len: 5)) // map(5)
+        out.append(contentsOf: [0x01, 0x02]) // 1 (kty): 2 (EC2)
+        out.append(contentsOf: [0x03, 0x26]) // 3 (alg): -7 (ES256)
+        out.append(contentsOf: [0x20, 0x01]) // -1 (crv): 1 (P-256)
+        out.append(0x21) // -2 (x)
+        out.append(contentsOf: cborBytes(x32))
+        out.append(0x22) // -3 (y)
+        out.append(contentsOf: cborBytes(y32))
+        return out
+    }
+
+    /// Valid DER CMS ContentInfo (`0x30...`) wrapping PKCS#7 `signedData` (`1.2.840.113549.1.7.2`) for Apple App Attest `receipt`.
+    private static func derCmsSignedDataReceipt(appId: String) -> [UInt8] {
+        let pkcs7SignedDataOid: [UInt8] = [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02]
+        let pkcs7DataOid: [UInt8] = [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x01]
+        let payloadOctets = derTlv(0x04, Array(appId.utf8))
+        var encapContentInfo = pkcs7DataOid
+        encapContentInfo.append(contentsOf: derTlv(0xA0, payloadOctets))
+        var signedDataBody = derTlv(0x02, [0x01]) // CMSVersion = 1 (ASN.1 INTEGER)
+        signedDataBody.append(contentsOf: derTlv(0x31, [])) // digestAlgorithms SET
+        signedDataBody.append(contentsOf: derTlv(0x30, encapContentInfo)) // encapContentInfo SEQUENCE
+        signedDataBody.append(contentsOf: derTlv(0x31, [])) // signerInfos SET
+        let signedDataSeq = derTlv(0x30, signedDataBody)
+        var contentInfo = pkcs7SignedDataOid
+        contentInfo.append(contentsOf: derTlv(0xA0, signedDataSeq))
+        return derTlv(0x30, contentInfo)
+    }
+
     private struct RealCborX509AppAttestProvider: AppAttestProviding {
         let appId: String
         var aaguid: [UInt8] = Array("appattest\0\0\0\0\0\0\0".utf8)
@@ -2845,7 +3096,12 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             authData.append(contentsOf: [0x00, 0x00, 0x00, 0x00]) // signCount == 0
             authData.append(contentsOf: aaguid) // 16B AAGUID (production: "appattest\0\0\0\0\0\0\0")
             authData.append(contentsOf: [0x00, 0x20]) // credIdLen == 32
-            authData.append(contentsOf: keyIdBytes) // 32B credentialId == SHA256(credPubX963)
+            authData.append(contentsOf: keyIdBytes) // 32B credentialId == SHA256(credPubX963) (ends at byte 87)
+            // authData[87..]: CBOR COSE_Key matching `credCert`'s P-256 public key!
+            let coseKeyBytes = ControlPlaneP0P1SecurityTests.cborCoseP256PublicKey(
+                x963: credKey.publicKey.x963Representation
+            )
+            authData.append(contentsOf: coseKeyBytes)
 
             var nonceInput = Data(authData)
             nonceInput.append(clientDataHash)
@@ -2863,6 +3119,7 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
                 issuerKey: appleInterKey
             )
 
+            let cmsReceipt = ControlPlaneP0P1SecurityTests.derCmsSignedDataReceipt(appId: appId)
             var cbor: [UInt8] = []
             cbor.append(contentsOf: ControlPlaneP0P1SecurityTests.cborHead(major: 5, len: 3))
             cbor.append(contentsOf: ControlPlaneP0P1SecurityTests.cborText("fmt"))
@@ -2875,7 +3132,7 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             cbor.append(contentsOf: ControlPlaneP0P1SecurityTests.cborBytes(interCert))
             cbor.append(contentsOf: ControlPlaneP0P1SecurityTests.cborBytes(rootCert))
             cbor.append(contentsOf: ControlPlaneP0P1SecurityTests.cborText("receipt"))
-            cbor.append(contentsOf: ControlPlaneP0P1SecurityTests.cborBytes(Array("apple-receipt".utf8)))
+            cbor.append(contentsOf: ControlPlaneP0P1SecurityTests.cborBytes(cmsReceipt))
             cbor.append(contentsOf: ControlPlaneP0P1SecurityTests.cborText("authData"))
             cbor.append(contentsOf: ControlPlaneP0P1SecurityTests.cborBytes(authData))
 
@@ -2936,7 +3193,7 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         defer { client.close() }
         XCTAssertEqual(client.measuredBackupExcluded, true, "Vault and models directories must measure isExcludedFromBackup == true")
 
-        let appId = "SELFWARE10.design.selfware.substrate"
+        let appId = "A1B2C3D4E5.design.selfware.substrate"
         let enclaveKey = P256.Signing.PrivateKey()
         let cborProvider = RealCborX509AppAttestProvider(appId: appId)
         let bioManager = SecureEnclaveBiometricKeyManager(
@@ -2966,7 +3223,7 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         let desktopFp16 = String(desktopFpFull.prefix(16))
         let pairingSecretHex = String(repeating: "5c", count: 32)
         let pairingUri =
-            "selfware://mesh/pair?v=1&ep=http%3A%2F%2F192.168.1.42%3A7777&pk=\(desktopPubHex)&sec=\(pairingSecretHex)&fp=\(desktopFp16)"
+            "selfware://mesh/pair?v=1&ep=http%3A%2F%2F192.168.1.42%3A7777&pk=\(desktopPubHex)&sec=\(pairingSecretHex)&fp=\(desktopFpFull)"
 
         // Call REAL native `sw_mobile_pair_lan_node` FFI (not a mock!)
         let handshake = try client.pairLanNode(
@@ -2998,7 +3255,8 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             "Native Rust Ed25519 biometric_key_bind_sig_hex must cryptographically verify under device transport pubkey"
         )
 
-        // 2. Verify nested `biometric_hardware_attestation` matches Desktop `DeviceMeshHub`'s `PairDeviceRequest`
+        // 2. Verify nested `biometric_hardware_attestation` matches Desktop `DeviceMeshHub`'s `PairDeviceRequest` (and omits legacy flattened `biometric_p256_pubkey_hex`)
+        XCTAssertNil(handshake.requestBody["biometric_p256_pubkey_hex"], "pairLanNode must NOT emit flattened top-level biometric_p256_pubkey_hex")
         guard case .object(let nestedHw) = handshake.requestBody["biometric_hardware_attestation"] else {
             XCTFail("Expected nested biometric_hardware_attestation object in requestBody")
             return
@@ -3036,7 +3294,7 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             devicePublicKeyHex: handshake.devicePublicKeyHex,
             timestampMs: handshake.timestampMs,
             desktopPublicKeyHex: desktopPubHex,
-            desktopFingerprintHex: desktopFp16,
+            desktopFingerprintHex: desktopFpFull,
             desktopSignatureHex: String(repeating: "ab", count: 64)
         )
         XCTAssertThrowsError(try client.recordNetworkOutcome(forgedAckOutcome)) { err in
@@ -3046,8 +3304,151 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         }
         XCTAssertEqual(client.currentQrPinnedSession?.desktopAckVerified, false)
 
-        // 4. Re-stage pending handshake (since forged desktop ack intentionally burned the previous pending session in Rust)
-        // and verify valid desktop Ed25519 ack persists `VaultPairedMeshSession` across vault reopen!
+        // 3b. CM-4/6: Truncated 16-hex `desktop_fingerprint_hex` MUST also fail closed even when Ed25519 signature is valid!
+        let handshakeTruncFp = try client.pairLanNode(
+            pairingUri: pairingUri,
+            deviceId: deviceId,
+            deviceName: "Ivo iPhone 16 Pro",
+            platform: "ios",
+            timestampMs: nowMs + 5,
+            hardwareEnrollment: enrollment
+        )
+        let truncAckTx = MeshProtocolSchemas.buildPairedAckTranscript(
+            deviceId: handshakeTruncFp.deviceId,
+            devicePublicKeyHex: handshakeTruncFp.devicePublicKeyHex,
+            timestampMs: handshakeTruncFp.timestampMs
+        )
+        let truncValidDesktopSig = try desktopKey.signature(for: Data(truncAckTx.utf8))
+        let truncatedFpAckOutcome = NetworkSocketOutcome(
+            purpose: "lan_pairing_verified",
+            url: handshakeTruncFp.pairUrl,
+            resolvedIp: "192.168.1.42",
+            method: "POST",
+            statusCode: 200,
+            txBytes: 512,
+            rxBytes: 256,
+            blocked: false,
+            hardLocked: false,
+            deviceId: handshakeTruncFp.deviceId,
+            devicePublicKeyHex: handshakeTruncFp.devicePublicKeyHex,
+            timestampMs: handshakeTruncFp.timestampMs,
+            desktopPublicKeyHex: desktopPubHex,
+            desktopFingerprintHex: desktopFp16,
+            desktopSignatureHex: MeshHexCodec.encodeHex(truncValidDesktopSig)
+        )
+        XCTAssertThrowsError(try client.recordNetworkOutcome(truncatedFpAckOutcome)) { err in
+            if case MeshProtocolError.desktopSignatureInvalid = err {} else {
+                XCTFail("Expected desktopSignatureInvalid on truncated 16-hex desktop_fingerprint_hex, got \(err)")
+            }
+        }
+        XCTAssertEqual(client.currentQrPinnedSession?.desktopAckVerified, false)
+
+        // 4a. CM-3 / Urgent Addendum P1 #1: Without an enrolled trusted root anchor matching the test P-384 Root CA,
+        // `sw_mobile_pair_lan_node` stages `pending_desktop_root_verification` (`biometric_hardware_attested == false`)
+        // and `decideRemoteApproval` MUST fail closed (`biometric_hardware_attestation_required`)!
+        let unanchoredHandshake = try client.pairLanNode(
+            pairingUri: pairingUri,
+            deviceId: deviceId,
+            deviceName: "Ivo iPhone 16 Pro",
+            platform: "ios",
+            timestampMs: nowMs + 8,
+            hardwareEnrollment: enrollment
+        )
+        let unanchoredAckTx = MeshProtocolSchemas.buildPairedAckTranscript(
+            deviceId: unanchoredHandshake.deviceId,
+            devicePublicKeyHex: unanchoredHandshake.devicePublicKeyHex,
+            timestampMs: unanchoredHandshake.timestampMs
+        )
+        let unanchoredDesktopSig = try desktopKey.signature(for: Data(unanchoredAckTx.utf8))
+        _ = try client.recordNetworkOutcome(
+            NetworkSocketOutcome(
+                purpose: "lan_pairing_verified",
+                url: unanchoredHandshake.pairUrl,
+                resolvedIp: "192.168.1.42",
+                method: "POST",
+                statusCode: 200,
+                txBytes: 512,
+                rxBytes: 256,
+                blocked: false,
+                hardLocked: false,
+                deviceId: unanchoredHandshake.deviceId,
+                devicePublicKeyHex: unanchoredHandshake.devicePublicKeyHex,
+                timestampMs: unanchoredHandshake.timestampMs,
+                desktopPublicKeyHex: desktopPubHex,
+                desktopFingerprintHex: desktopFpFull,
+                desktopSignatureHex: MeshHexCodec.encodeHex(unanchoredDesktopSig)
+            )
+        )
+        let unanchoredApproval = MobilePendingApproval(
+            approvalId: "appr_unanchored_01",
+            toolName: "shell_exec",
+            riskLabel: "[executes command]",
+            summary: "cargo check",
+            diffOrPreview: "cargo check",
+            payloadSha256: MobilePendingApproval.computeCanonicalPayloadSha256(
+                toolName: "shell_exec",
+                diffOrPreview: "cargo check"
+            ),
+            biometricChallengeNonce: "nonce_unanchored_approval_123456",
+            createdAtMs: nowMs - 500,
+            expiresAtMs: nowMs + 120_000,
+            isLocalPreview: false
+        )
+        let unanchoredAssertion = try await bioManager.signApprovalAssertion(
+            deviceId: deviceId,
+            approval: unanchoredApproval,
+            decision: "once",
+            timestampMs: nowMs + 90
+        )
+        XCTAssertThrowsError(
+            try client.decideRemoteApproval(
+                approvalId: unanchoredApproval.approvalId,
+                payloadSha256: unanchoredApproval.payloadSha256,
+                decision: "once",
+                biometricModality: unanchoredAssertion.biometricModality,
+                deviceId: deviceId,
+                endpoint: "http://192.168.1.42:7777",
+                timestampMs: nowMs + 90,
+                biometricChallengeNonce: unanchoredApproval.biometricChallengeNonce,
+                hardwareAssertion: unanchoredAssertion
+            ),
+            "Unenrolled self-signed App Attest root must fail closed on decideRemoteApproval"
+        )
+
+        // 4b. Pre-enroll the trusted P-384 App Attest Root CA SPKI SHA-256 anchor (`00 || sha256(spki) || sha256(spki)`)
+        // into `<vault>/mesh_biometric.enc` (`SWMV` v1 AES-256-GCM), re-stage `handshake2`, and verify valid desktop
+        // Ed25519 ack with full 64-hex `desktopFpFull` enrolls the hardware key and persists `VaultPairedMeshSession`!
+        do {
+            let rootSpkiShaHex = SovereignLanTranscriptAuthenticator.sha256Hex(
+                cborProvider.appleRootKey.publicKey.derRepresentation
+            )
+            let taggedRoot65Hex = "00" + rootSpkiShaHex + rootSpkiShaHex
+            let enrolledRootJson: [String: Any] = [
+                "device_id": deviceId,
+                "platform": "ios",
+                "algorithm": "p256_ecdsa_sha256",
+                "key_provenance": "secure_enclave",
+                "biometric_pubkey_uncompressed_hex": enrollment.p256PublicKeyX963Hex.lowercased(),
+                "attestation_root_pubkey_uncompressed_hex": taggedRoot65Hex,
+                "enrolled_at_ms": nowMs,
+                "attestation_format": "apple_app_attest_cbor_v1",
+                "last_app_attest_sign_count": 0,
+            ]
+            let plaintext = try JSONSerialization.data(withJSONObject: enrolledRootJson, options: [])
+            var rawKey = try keychain.loadOrCreateKey32Serialized(in: vaultDir).key
+            defer { rawKey.resetBytes(in: 0..<rawKey.count) }
+            let symKey = SymmetricKey(data: rawKey)
+            let nonce = AES.GCM.Nonce()
+            let aad = Data("selfware-mobile:v1:_mesh_biometric:p256_enrollment".utf8)
+            let sealed = try AES.GCM.seal(plaintext, using: symKey, nonce: nonce, authenticating: aad)
+            var blob = Data("SWMV".utf8)
+            blob.append(0x01)
+            blob.append(Data(nonce))
+            blob.append(sealed.ciphertext)
+            blob.append(sealed.tag)
+            try blob.write(to: vaultDir.appendingPathComponent("mesh_biometric.enc"), options: .atomic)
+        }
+
         let handshake2 = try client.pairLanNode(
             pairingUri: pairingUri,
             deviceId: deviceId,
@@ -3076,7 +3477,7 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             devicePublicKeyHex: handshake2.devicePublicKeyHex,
             timestampMs: handshake2.timestampMs,
             desktopPublicKeyHex: desktopPubHex,
-            desktopFingerprintHex: desktopFp16,
+            desktopFingerprintHex: desktopFpFull,
             desktopSignatureHex: MeshHexCodec.encodeHex(validDesktopSig)
         )
         let postPairLedger = try client.recordNetworkOutcome(validAckOutcome)
@@ -3211,7 +3612,7 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             )
         )
 
-        // Operator `deny` with `toctouVerified == false` MUST succeed once `verifyDesktopSignature` succeeds!
+        // Operator `deny` with `toctouVerified == false` (`toctouMode == "none"`) MUST succeed once `verifyDesktopSignature` + hardware attestation succeed!
         let denyAtMs = nowMs + 40
         let denyTx = MeshProtocolSchemas.buildDecideAckTranscript(
             approvalId: card.approvalId,
@@ -3219,21 +3620,31 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             decision: "deny",
             permissionAnswer: "deny",
             payloadSha256: card.payloadSha256,
+            toctouMode: "none",
             toctouVerified: false,
-            hardwareAttestationVerified: false,
-            decidedAtUnixMs: denyAtMs
+            workspaceToctouVerified: false,
+            closureToctouVerified: false,
+            idempotentReplay: false,
+            hardwareAttestationVerified: true,
+            decidedAtUnixMs: denyAtMs,
+            cloudBytesSent: 0
         )
         let denySigHex = MeshHexCodec.encodeHex(try desktopKey.signature(for: Data(denyTx.utf8)))
         let signedDenyAck = MeshDecideAckEnvelope(
             status: "decided",
+            idempotentReplay: false,
             approvalId: card.approvalId,
             decision: "deny",
             permissionAnswer: "deny",
             payloadSha256: card.payloadSha256,
+            decidedByDeviceId: deviceId,
+            toctouMode: "none",
             toctouVerified: false,
+            workspaceToctouVerified: false,
+            closureToctouVerified: false,
             biometricKeySignatureValid: true,
-            hardwareAttestationVerified: false,
-            biometricVerified: false,
+            hardwareAttestationVerified: true,
+            biometricVerified: true,
             decidedAtUnixMs: denyAtMs,
             desktopPublicKeyHex: desktopPubHex,
             desktopFingerprintHex: desktopFp,
@@ -3249,25 +3660,35 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             )
         )
 
-        // Conversely, `"once"` with `toctouVerified == false` MUST STILL fail closed even with a valid desktop signature!
+        // Conversely, `"once"` with `toctouVerified == false` (`toctouMode == "none"`) MUST STILL fail closed even with a valid desktop signature!
         let onceBadTx = MeshProtocolSchemas.buildDecideAckTranscript(
             approvalId: card.approvalId,
             deviceId: deviceId,
             decision: "once",
             permissionAnswer: "once",
             payloadSha256: card.payloadSha256,
+            toctouMode: "none",
             toctouVerified: false,
+            workspaceToctouVerified: false,
+            closureToctouVerified: false,
+            idempotentReplay: false,
             hardwareAttestationVerified: true,
-            decidedAtUnixMs: denyAtMs
+            decidedAtUnixMs: denyAtMs,
+            cloudBytesSent: 0
         )
         let onceBadSigHex = MeshHexCodec.encodeHex(try desktopKey.signature(for: Data(onceBadTx.utf8)))
         let signedOnceWithoutToctou = MeshDecideAckEnvelope(
             status: "decided",
+            idempotentReplay: false,
             approvalId: card.approvalId,
             decision: "once",
             permissionAnswer: "once",
             payloadSha256: card.payloadSha256,
+            decidedByDeviceId: deviceId,
+            toctouMode: "none",
             toctouVerified: false,
+            workspaceToctouVerified: false,
+            closureToctouVerified: false,
             biometricKeySignatureValid: true,
             hardwareAttestationVerified: true,
             biometricVerified: true,
@@ -3430,10 +3851,11 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             XCTAssertEqual(error as? AirGapNetworkError, .hardLockEngaged)
         }
 
-        // 3. Model-download HTTP request TX persisted in `PrivacyLedger` (`estimated_headers_measured_body`)
+        // 3a. P0 #4 / #10 Sticky Air-Gap Hard Lock (`crates/selfware-mobile/src/ffi.rs:24248`):
+        // Once hard-locked in section 2 above, socket outcomes on `client` MUST NOT reopen the verified download window!
         let mockCfg = URLSessionConfiguration.ephemeral
         mockCfg.protocolClasses = [MockSovereignLanUrlProtocol.self]
-        let dlController = AirGapNetworkController(
+        let stickyHardLockedDlController = AirGapNetworkController(
             initiallyHardLocked: false,
             configuration: mockCfg,
             dnsResolver: { _ in ["18.160.200.50"] },
@@ -3444,6 +3866,48 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             let resp = HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
             return (resp, Data(), nil)
         }
+        let stickyDlDone = expectation(description: "Sticky hard-locked handle refuses unblocked download TX accrual")
+        _ = try stickyHardLockedDlController.startModelDownload(
+            modelId: catalogItem.id,
+            url: catalogItem.downloadURL,
+            expectedSizeBytes: nil,
+            callbacks: AirGapNetworkController.DownloadCallbacks(
+                onProgress: { _, _ in },
+                onFinishedFile: { _, _ in },
+                onCompleteError: { _, _, _ in stickyDlDone.fulfill() }
+            )
+        )
+        await fulfillment(of: [stickyDlDone], timeout: 3.0)
+        let stickyHardLockedLedger = try client.privacyLedger()
+        XCTAssertTrue(stickyHardLockedLedger.airGapLocked, "Sticky Air-Gap Hard Lock must remain engaged")
+        XCTAssertEqual(
+            stickyHardLockedLedger.verifiedDownloadBytesSent,
+            0,
+            "Sticky hard-locked handle must keep verifiedDownloadBytesSent == 0"
+        )
+
+        // 3b. On a separate fresh `allowPrivateLanPairing` handle (`crates/selfware-mobile/src/ffi.rs:24303`),
+        // non-blocked model-download HTTP request TX is persisted in `PrivacyLedger` (`"estimated"` header-only GET basis).
+        let dlVaultDir = tempDir.appendingPathComponent("vault_dl_tx", isDirectory: true)
+        let dlModelsDir = tempDir.appendingPathComponent("models_dl_tx", isDirectory: true)
+        let dlKeychain = SelfwareKeychainVaultKey(
+            service: "design.selfware.tests.p15.dl.\(UUID().uuidString)",
+            account: "vault_key"
+        )
+        defer { try? dlKeychain.deleteKey(fallbackFileURL: SelfwareSubstrateClient.developmentFallbackKeyURL(in: dlVaultDir)) }
+        let dlClient = try SelfwareSubstrateClient(
+            modelsDirectory: dlModelsDir,
+            vaultDirectory: dlVaultDir,
+            keychain: dlKeychain,
+            privacyMode: .allowPrivateLanPairing
+        )
+        defer { dlClient.close() }
+        let dlController = AirGapNetworkController(
+            initiallyHardLocked: false,
+            configuration: mockCfg,
+            dnsResolver: { _ in ["18.160.200.50"] },
+            nativeClient: dlClient
+        )
         let dlDone = expectation(description: "Catalog model download completed with 404 after request TX persisted")
         _ = try dlController.startModelDownload(
             modelId: catalogItem.id,
@@ -3456,11 +3920,11 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             )
         )
         await fulfillment(of: [dlDone], timeout: 3.0)
-        let ledgerAfterDl = try client.privacyLedger()
+        let ledgerAfterDl = try dlClient.privacyLedger()
         XCTAssertGreaterThan(
             ledgerAfterDl.verifiedDownloadBytesSent,
             0,
-            "Model download HTTP request TX must be persisted in PrivacyLedger"
+            "Model download HTTP request TX must be persisted in PrivacyLedger on non-hard-locked handle"
         )
         // P1 #6: Header-only GET download (`estimated_header_tx_bytes > 0`, `measured_body_tx_bytes == 0`)
         // honestly reports `"estimated"` basis in Rust (rising to `"estimated_headers_measured_body"` when body TX > 0).
@@ -3825,30 +4289,49 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         )
 
         func makeSignedAck(
+            toctouMode: String? = nil,
             toctouVerified: Bool,
             workspaceToctouVerified: Bool? = nil,
             closureToctouVerified: Bool? = nil,
+            idempotentReplay: Bool = false,
             decidedAtMs: UInt64
         ) throws -> MeshDecideAckEnvelope {
+            let resolvedMode: String = {
+                if let explicit = toctouMode { return explicit }
+                if closureToctouVerified == true && workspaceToctouVerified == false { return "closure" }
+                if !toctouVerified && workspaceToctouVerified != true && closureToctouVerified != true { return "none" }
+                return "workspace_files"
+            }()
+            let wsVal = workspaceToctouVerified ?? (resolvedMode == "workspace_files" && toctouVerified)
+            let clVal = closureToctouVerified ?? ((resolvedMode == "workspace_files" || resolvedMode == "closure") && toctouVerified)
             let tx = MeshProtocolSchemas.buildDecideAckTranscript(
                 approvalId: coreCard.approvalId,
                 deviceId: deviceId,
                 decision: "once",
                 permissionAnswer: "once",
                 payloadSha256: shaHex,
+                toctouMode: resolvedMode,
                 toctouVerified: toctouVerified,
+                workspaceToctouVerified: wsVal,
+                closureToctouVerified: clVal,
+                idempotentReplay: idempotentReplay,
                 hardwareAttestationVerified: true,
-                decidedAtUnixMs: decidedAtMs
+                decidedAtUnixMs: decidedAtMs,
+                cloudBytesSent: 0
             )
             let sig = try testDesktopSigningKey.signature(for: Data(tx.utf8))
-            var obj: [String: Any] = [
+            let obj: [String: Any] = [
                 "status": "decided",
+                "idempotent_replay": idempotentReplay,
                 "approval_id": coreCard.approvalId,
                 "decided_by_device_id": deviceId,
                 "decision": "once",
                 "permission_answer": "once",
                 "payload_sha256": shaHex,
+                "toctou_mode": resolvedMode,
                 "toctou_verified": toctouVerified,
+                "workspace_toctou_verified": wsVal,
+                "closure_toctou_verified": clVal,
                 "biometric_key_signature_valid": true,
                 "hardware_attestation_verified": true,
                 "biometric_verified": true,
@@ -3859,8 +4342,6 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
                 "desktop_signature_hex": MeshHexCodec.encodeHex(sig),
                 "cloud_bytes_sent": 0,
             ]
-            if let ws = workspaceToctouVerified { obj["workspace_toctou_verified"] = ws }
-            if let cl = closureToctouVerified { obj["closure_toctou_verified"] = cl }
             let data = try JSONSerialization.data(withJSONObject: obj)
             return try JSONDecoder().decode(MeshDecideAckEnvelope.self, from: data)
         }
@@ -3968,12 +4449,16 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         // missing decided_by_device_id, missing/mismatched server_commit_timestamp_ms, or missing Bool flags MUST fail decode!
         let validBase: [String: Any] = [
             "status": "decided",
+            "idempotent_replay": false,
             "approval_id": coreCard.approvalId,
             "decided_by_device_id": deviceId,
             "decision": "once",
             "permission_answer": "once",
             "payload_sha256": shaHex,
+            "toctou_mode": "workspace_files",
             "toctou_verified": true,
+            "workspace_toctou_verified": true,
+            "closure_toctou_verified": true,
             "biometric_key_signature_valid": true,
             "hardware_attestation_verified": true,
             "biometric_verified": true,
@@ -3985,7 +4470,10 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             "permission_answer",
             "cloud_bytes_sent",
             "decided_by_device_id",
+            "toctou_mode",
             "toctou_verified",
+            "workspace_toctou_verified",
+            "closure_toctou_verified",
             "biometric_key_signature_valid",
             "hardware_attestation_verified",
             "biometric_verified",
@@ -4300,12 +4788,30 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         let pinnedSession = URLSession(configuration: pinnedCfg)
         defer { pinnedSession.invalidateAndCancel() }
 
+        // Default `enforceGlobalHardLock: true` blocks before 1 byte is sent when global Hard Lock is active.
+        var lockedReq = URLRequest(url: URL(string: "https://\(sniHostname):\(port)/api/mesh/approvals")!)
+        lockedReq.timeoutInterval = 1.5
+        SovereignIpPinnedHttpsURLProtocol.pin(
+            &lockedReq,
+            validatedIp: "127.0.0.1",
+            originalHostname: sniHostname
+        )
+        if AirGapTransferPolicyController.shared.airGapHardLocked {
+            do {
+                _ = try await pinnedSession.data(for: lockedReq)
+                XCTFail("Expected default enforceGlobalHardLock: true to block while AirGapTransferPolicyController.shared is hard-locked")
+            } catch {
+                // Expected fail-closed block with 0 bytes sent to listener
+            }
+        }
+
         var pinnedReq = URLRequest(url: URL(string: "https://\(sniHostname):\(port)/api/mesh/approvals")!)
         pinnedReq.timeoutInterval = 3.0
         SovereignIpPinnedHttpsURLProtocol.pin(
             &pinnedReq,
             validatedIp: "127.0.0.1",
-            originalHostname: sniHostname
+            originalHostname: sniHostname,
+            enforceGlobalHardLock: false
         )
         _ = try? await pinnedSession.data(for: pinnedReq)
         await fulfillment(of: [clientHelloExp], timeout: 4.0)
@@ -4458,11 +4964,7 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
                 return try? self.makeSignedHardwareAssertion(privateKey: p256Key, approval: appr, decision: dec, modifyNote: note)
             }
         )
-        try store.setVerifiedPairedSession(
-            endpoint: "http://192.168.1.42:8080",
-            sessionSecret: testSessionSecret,
-            desktopPubkeyHex: testDesktopPubkeyHex
-        )
+        try attachPairedApprovalTestClient(to: store, endpoint: "http://192.168.1.42:8080")
 
         // 1. P1 #9c: `refreshFromDesktopMeshAsync` MUST reject unsigned `MeshApprovalsPollEnvelope`!
         let secret = testSessionSecret
@@ -4591,7 +5093,8 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
                 PrivacyLedger(privacyMode: .allowPrivateLanPairing, airGapLocked: false, cloudBytesSent: 0, lanBytesSent: 0, activeModels: [])
             }
             func jepaSuggestNextSteps(transcript: String, activeAppId: String?, topK: UInt32) throws -> JepaPredictionReport { JepaPredictionReport() }
-            func pairLanNode(pairingUri: String, deviceId: String, deviceName: String, platform: String, timestampMs: UInt64, hardwareEnrollment: BiometricHardwareEnrollment?) throws -> MeshPairHandshakeBundle {
+            func pairLanNode(pairingUri: String, deviceId: String, deviceName: String, platform: String, timestampMs: UInt64, hardwareEnrollment: BiometricHardwareEnrollment) throws -> MeshPairHandshakeBundle {
+                _ = hardwareEnrollment
                 // Simulates native `pairLanNode` overwriting pending handshake (`desktopAckVerified = false`)
                 simulatedSession = QrPinnedMeshSession(
                     endpoint: "http://192.168.1.99:7777",
@@ -4606,8 +5109,12 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             func signMeshPollHeaders(endpoint: String, deviceId: String, timestampMs: UInt64) throws -> MeshSignedPollHeaders {
                 throw SelfwareCoreError.backendError("unused")
             }
-            func decideRemoteApproval(approvalId: String, payloadSha256: String, decision: String, biometricModality: String, deviceId: String, endpoint: String?, timestampMs: UInt64, biometricChallengeNonce: String?, hardwareAssertion: BiometricHardwareAssertion?) throws -> MeshApprovalDecisionBundle {
+            func decideRemoteApproval(approvalId: String, payloadSha256: String, decision: String, biometricModality: String, deviceId: String, endpoint: String?, timestampMs: UInt64, biometricChallengeNonce: String?, hardwareAssertion: BiometricHardwareAssertion) throws -> MeshApprovalDecisionBundle {
+                _ = hardwareAssertion
                 throw SelfwareCoreError.backendError("unused")
+            }
+            func clearQrPinnedSession() {
+                simulatedSession = nil
             }
             func recordNetworkOutcome(_ outcome: NetworkSocketOutcome) throws -> PrivacyLedger? { try privacyLedger() }
             func onLifecycleEvent(_ event: MobileLifecycleEvent, thermalLevel: MobileThermalLevel) {}
@@ -4679,7 +5186,7 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         // MUST clear `qrPinnedSession` instead of showing stale paired UI!
         let repairSecretHex = String(repeating: "7e", count: 32)
         let failedRepair = await rehydratedStore.pairDesktopNode(
-            pairingUri: "selfware://mesh/pair?v=1&ep=http%3A%2F%2F192.168.1.99%3A7777&pk=\(testDesktopPubkeyHex)&sec=\(repairSecretHex)&fp=\(String(testDesktopFingerprintHex.prefix(16)))"
+            pairingUri: "selfware://mesh/pair?v=1&ep=http%3A%2F%2F192.168.1.99%3A7777&pk=\(testDesktopPubkeyHex)&sec=\(repairSecretHex)&fp=\(testDesktopFingerprintHex)"
         )
         if case .success = failedRepair {
             XCTFail("Expected simulated re-pair failure")
@@ -5045,7 +5552,8 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         XCTAssertEqual(unreviewedPayload["prev_reps"] as? Int, 0)
         XCTAssertEqual(unreviewedPayload["prev_lapses"] as? Int, 0)
         XCTAssertEqual(unreviewedPayload["elapsed_days"] as? Double, 0.0)
-        XCTAssertEqual(unreviewedPayload["current_day"] as? Double, 12.0)
+        XCTAssertEqual(unreviewedPayload["current_day"] as? UInt64, 12)
+        XCTAssertEqual(unreviewedPayload["last_review_day"] as? UInt64, 12)
         XCTAssertEqual(unreviewedPayload["stability_field"] as? String, "custom_s")
         XCTAssertEqual(unreviewedPayload["difficulty_field"] as? String, "custom_d")
         XCTAssertEqual(unreviewedPayload["due_field"] as? String, "custom_due")
@@ -5081,7 +5589,8 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         XCTAssertEqual(reviewedPayload["prev_reps"] as? Int, 2)
         XCTAssertEqual(reviewedPayload["prev_lapses"] as? Int, 1)
         XCTAssertEqual(reviewedPayload["elapsed_days"] as? Double ?? -1, 8.0, accuracy: 1e-9)
-        XCTAssertEqual(reviewedPayload["current_day"] as? Double ?? -1, 18.0, accuracy: 1e-9)
+        XCTAssertEqual(reviewedPayload["current_day"] as? UInt64, 18)
+        XCTAssertEqual(reviewedPayload["last_review_day"] as? UInt64, 18)
 
         // 4. Thread `widgetKind` end-to-end through `SubstrateAppCoordinator.dispatchWidgetActionFenced` -> `SelfwareSubstrateManaging`!
         final class WidgetCaptureClient: @unchecked Sendable, SelfwareSubstrateManaging {
@@ -5143,13 +5652,15 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
                 PrivacyLedger(privacyMode: .sovereignDeviceOnly, airGapLocked: true, cloudBytesSent: 0, lanBytesSent: 0, activeModels: [])
             }
             func jepaSuggestNextSteps(transcript: String, activeAppId: String?, topK: UInt32) throws -> JepaPredictionReport { JepaPredictionReport() }
-            func pairLanNode(pairingUri: String, deviceId: String, deviceName: String, platform: String, timestampMs: UInt64, hardwareEnrollment: BiometricHardwareEnrollment?) throws -> MeshPairHandshakeBundle {
+            func pairLanNode(pairingUri: String, deviceId: String, deviceName: String, platform: String, timestampMs: UInt64, hardwareEnrollment: BiometricHardwareEnrollment) throws -> MeshPairHandshakeBundle {
+                _ = hardwareEnrollment
                 throw SelfwareCoreError.backendError("unused")
             }
             func signMeshPollHeaders(endpoint: String, deviceId: String, timestampMs: UInt64) throws -> MeshSignedPollHeaders {
                 throw SelfwareCoreError.backendError("unused")
             }
-            func decideRemoteApproval(approvalId: String, payloadSha256: String, decision: String, biometricModality: String, deviceId: String, endpoint: String?, timestampMs: UInt64, biometricChallengeNonce: String?, hardwareAssertion: BiometricHardwareAssertion?) throws -> MeshApprovalDecisionBundle {
+            func decideRemoteApproval(approvalId: String, payloadSha256: String, decision: String, biometricModality: String, deviceId: String, endpoint: String?, timestampMs: UInt64, biometricChallengeNonce: String?, hardwareAssertion: BiometricHardwareAssertion) throws -> MeshApprovalDecisionBundle {
+                _ = hardwareAssertion
                 throw SelfwareCoreError.backendError("unused")
             }
             func recordNetworkOutcome(_ outcome: NetworkSocketOutcome) throws -> PrivacyLedger? { try privacyLedger() }
@@ -5178,5 +5689,617 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         XCTAssertEqual(captureClient.capturedExpectedVersion, 5)
         XCTAssertEqual(captureClient.capturedOpGeneration, 33)
         XCTAssertEqual(captureClient.capturedWidgetKind, "FlashcardDeck")
+    }
+
+    // MARK: - 25. Wave 20 Blindspots: App Attest Fail-Closed AppId, Both-Decision Assertions, v2 Dishonest TOCTOU & Poll Reconciliation, Policy Windows, If-Range Resume, & Real UTC Epoch Day FSRS
+
+    @MainActor
+    func testWave20Blindspots_AppAttestFailClosedAppIdDenyAssertionV2ReconciliationPolicyWindowsAndFsrsUtcDay() async throws {
+        // 1. P0 #2: `resolveAppleAppAttestAppId` MUST fail closed when unconfigured or given unresolved `$(...)` placeholders!
+        XCTAssertThrowsError(
+            try MeshProtocolSchemas.resolveAppleAppAttestAppId(
+                explicitAppId: nil,
+                bundle: Bundle(),
+                environment: [:]
+            )
+        )
+        XCTAssertThrowsError(
+            try MeshProtocolSchemas.resolveAppleAppAttestAppId(
+                explicitAppId: "$(AppIdentifierPrefix)design.selfware.substrate",
+                bundle: Bundle(),
+                environment: [:]
+            )
+        )
+        XCTAssertEqual(
+            try MeshProtocolSchemas.resolveAppleAppAttestAppId(
+                explicitAppId: "AB12.design.selfware.substrate",
+                bundle: Bundle(),
+                environment: [:]
+            ),
+            "AB12.design.selfware.substrate"
+        )
+        XCTAssertEqual(
+            try MeshProtocolSchemas.resolveAppleAppAttestAppId(
+                explicitAppId: "ABCDEFGHIJKLMNOP.design.selfware.substrate",
+                bundle: Bundle(),
+                environment: [:]
+            ),
+            "ABCDEFGHIJKLMNOP.design.selfware.substrate"
+        )
+
+        // 2. P0 #2: `SelfwareSubstrateClient.decideRemoteApproval` requires non-empty Base64 `appAttestAssertionB64` on BOTH `"once"` AND `"deny"`!
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sw-w20-blindspots-\(UUID().uuidString)", isDirectory: true)
+        let modelsDir = tempDir.appendingPathComponent("models", isDirectory: true)
+        let vaultDir = tempDir.appendingPathComponent("vault", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let keychain = SelfwareKeychainVaultKey(
+            service: "design.selfware.tests.w20.blindspots.\(UUID().uuidString)",
+            account: "vault_key"
+        )
+        defer { try? keychain.deleteKey(fallbackFileURL: SelfwareSubstrateClient.developmentFallbackKeyURL(in: vaultDir)) }
+        let client = try SelfwareSubstrateClient(
+            modelsDirectory: modelsDir,
+            vaultDirectory: vaultDir,
+            keychain: keychain,
+            privacyMode: .allowPrivateLanPairing
+        )
+        defer { client.close() }
+
+        let key = P256.Signing.PrivateKey()
+        let sig = try key.signature(for: Data("tx".utf8))
+        let missingAppAttestAssertion = BiometricHardwareAssertion(
+            provenance: .secureEnclaveHardware,
+            biometricModality: "face_id",
+            p256PublicKeyX963Hex: MeshHexCodec.encodeHex(key.publicKey.x963Representation),
+            p256PublicKeyDerHex: MeshHexCodec.encodeHex(key.publicKey.derRepresentation),
+            signatureDerHex: MeshHexCodec.encodeHex(sig.derRepresentation),
+            signatureRawHex: MeshHexCodec.encodeHex(sig.rawRepresentation),
+            transcript: "tx",
+            timestampMs: 1_760_000_000_000,
+            appAttestAssertionB64: nil
+        )
+        for dec in ["once", "deny"] {
+            XCTAssertThrowsError(
+                try client.decideRemoteApproval(
+                    approvalId: "appr_req_attest",
+                    payloadSha256: String(repeating: "aa", count: 32),
+                    decision: dec,
+                    biometricModality: "face_id",
+                    deviceId: "ios-selfware-mobile",
+                    endpoint: "http://192.168.1.42:7777",
+                    timestampMs: 1_760_000_000_000,
+                    biometricChallengeNonce: "nonce_1234567890",
+                    hardwareAssertion: missingAppAttestAssertion
+                ),
+                "decideRemoteApproval MUST require appAttestAssertionB64 on '\(dec)'"
+            )
+        }
+
+        // 3. P0 #3: Dishonest `toctouMode == "closure"` + `workspaceToctouVerified == true`, or missing `expectedDesktopPubkeyHex` / `deviceId`, MUST fail closed!
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let card = makeValidLiveApproval(id: "appr_dishonest_01")
+        let dishonestTx = MeshProtocolSchemas.buildDecideAckTranscript(
+            approvalId: card.approvalId,
+            deviceId: "ios-selfware-mobile",
+            decision: "once",
+            permissionAnswer: "once",
+            payloadSha256: card.payloadSha256,
+            toctouMode: "closure",
+            toctouVerified: true,
+            workspaceToctouVerified: true,
+            closureToctouVerified: true,
+            idempotentReplay: false,
+            hardwareAttestationVerified: true,
+            decidedAtUnixMs: nowMs,
+            cloudBytesSent: 0
+        )
+        let dishonestSig = MeshHexCodec.encodeHex(try testDesktopSigningKey.signature(for: Data(dishonestTx.utf8)))
+        let dishonestAck = MeshDecideAckEnvelope(
+            status: "decided",
+            idempotentReplay: false,
+            approvalId: card.approvalId,
+            decision: "once",
+            permissionAnswer: "once",
+            payloadSha256: card.payloadSha256,
+            decidedByDeviceId: "ios-selfware-mobile",
+            toctouMode: "closure",
+            toctouVerified: true,
+            workspaceToctouVerified: true,
+            closureToctouVerified: true,
+            biometricKeySignatureValid: true,
+            hardwareAttestationVerified: true,
+            biometricVerified: true,
+            decidedAtUnixMs: nowMs,
+            desktopPublicKeyHex: testDesktopPubkeyHex,
+            desktopFingerprintHex: testDesktopFingerprintHex,
+            desktopSignatureHex: dishonestSig
+        )
+        XCTAssertFalse(dishonestAck.hasVerifiedDualToctouProof)
+        XCTAssertThrowsError(
+            try dishonestAck.verifyForCommit(
+                expectedApproval: card,
+                requestedDecision: "once",
+                nowUnixMs: nowMs,
+                expectedDesktopPubkeyHex: testDesktopPubkeyHex,
+                deviceId: "ios-selfware-mobile"
+            )
+        )
+        XCTAssertThrowsError(
+            try dishonestAck.verifyForCommit(
+                expectedApproval: card,
+                requestedDecision: "once",
+                nowUnixMs: nowMs,
+                expectedDesktopPubkeyHex: nil,
+                deviceId: "ios-selfware-mobile"
+            )
+        )
+
+        // 4. P0 #3: `409` / `410` / `404` and `200 (idempotentReplay == true)` on `/decide` reconcile via desktop-signed `/approvals` poll into `.reconciled`!
+        let policy = AirGapTransferPolicyController(initialHardLocked: false, initialLanControlUnlocked: true)
+        let transport = SovereignLanPinnedTransport(
+            transferPolicy: policy,
+            resolver: { _ in ["192.168.1.42"] },
+            protocolClasses: [MockSovereignLanUrlProtocol.self]
+        )
+        let store = ControlPlaneStore(
+            transferPolicy: policy,
+            transport: transport,
+            hardwareApprovalSigner: { [weak self] appr, dec, note in
+                guard let self else { return nil }
+                return try? self.makeSignedHardwareAssertion(privateKey: key, approval: appr, decision: dec, modifyNote: note)
+            },
+            sessionSecretKeychainService: "design.selfware.tests.w20.secret.\(UUID().uuidString)"
+        )
+        try attachPairedApprovalTestClient(to: store, endpoint: "http://192.168.1.42:8080")
+        let card410 = makeValidLiveApproval(id: "appr_gone_410", nonce: "11112222333344445555666677778888")
+        let cardReplay = makeValidLiveApproval(id: "appr_replay_200", nonce: "88887777666655554444333322221111")
+        store.livePendingApprovals = [card410, cardReplay]
+
+        let secret = testSessionSecret
+        let desktopKey = testDesktopSigningKey
+        let desktopPub = testDesktopPubkeyHex
+        let desktopFp = testDesktopFingerprintHex
+        let remainingAfter410 = [cardReplay]
+
+        MockSovereignLanUrlProtocol.configure { [weak self] req in
+            if req.url?.path.hasSuffix("/decide") == true {
+                let errBody = Data(#"{"error":"approval_not_found","detail":"expired"}"#.utf8)
+                let resp = self!.makeAuthenticatedHttpResponse(
+                    for: req,
+                    statusCode: 410,
+                    body: errBody,
+                    secret: secret,
+                    approvalId: card410.approvalId,
+                    decision: "once"
+                )
+                return (resp, errBody, nil)
+            } else {
+                let reqTs = UInt64(req.value(forHTTPHeaderField: "x-selfware-mesh-ts") ?? "1760000000000") ?? 1_760_000_000_000
+                let polledAt = reqTs + 5
+                let digest = MeshProtocolSchemas.computeApprovalsDigestSha256(approvals: remainingAfter410)
+                let tx = MeshProtocolSchemas.buildPollAckTranscript(
+                    deviceId: "ios-selfware-mobile",
+                    requestTimestampMs: reqTs,
+                    polledAtUnixMs: polledAt,
+                    count: remainingAfter410.count,
+                    approvalsDigestSha256: digest
+                )
+                let sig = try desktopKey.signature(for: Data(tx.utf8))
+                let env = try MeshApprovalsPollEnvelope(
+                    approvals: remainingAfter410,
+                    count: remainingAfter410.count,
+                    polledAtUnixMs: polledAt,
+                    approvalsDigestSha256: digest,
+                    desktopPublicKeyHex: desktopPub,
+                    desktopFingerprintHex: desktopFp,
+                    desktopSignatureHex: MeshHexCodec.encodeHex(sig),
+                    cloudBytesSent: 0
+                )
+                let body = try JSONEncoder().encode(env)
+                let resp = self!.makeAuthenticatedHttpResponse(for: req, statusCode: 200, body: body, secret: secret)
+                return (resp, body, nil)
+            }
+        }
+        let reconciled410 = await store.submitLiveApprovalDecision(
+            for: card410,
+            decision: "once",
+            modifyNote: nil,
+            airGapHardLock: false
+        )
+        if case .reconciled = reconciled410 {} else {
+            XCTFail("Expected .reconciled on HTTP 410 confirmed evicted by signed poll, got \(reconciled410)")
+        }
+        XCTAssertEqual(store.submissionState(for: card410.approvalId), .reconciled)
+        XCTAssertEqual(store.livePendingApprovals.map(\.approvalId), [cardReplay.approvalId])
+
+        // 200 OK with `idempotentReplay == true` also reconciles via desktop-signed poll into `.reconciled`!
+        MockSovereignLanUrlProtocol.configure { [weak self] req in
+            if req.url?.path.hasSuffix("/decide") == true {
+                let body = try self!.makeVerifiedDecideAckData(
+                    for: cardReplay,
+                    decision: "once",
+                    idempotentReplay: true
+                )
+                let resp = self!.makeAuthenticatedHttpResponse(
+                    for: req,
+                    statusCode: 200,
+                    body: body,
+                    secret: secret,
+                    approvalId: cardReplay.approvalId,
+                    decision: "once"
+                )
+                return (resp, body, nil)
+            } else {
+                let reqTs = UInt64(req.value(forHTTPHeaderField: "x-selfware-mesh-ts") ?? "1760000000000") ?? 1_760_000_000_000
+                let polledAt = reqTs + 5
+                let digest = MeshProtocolSchemas.computeApprovalsDigestSha256(approvals: [])
+                let tx = MeshProtocolSchemas.buildPollAckTranscript(
+                    deviceId: "ios-selfware-mobile",
+                    requestTimestampMs: reqTs,
+                    polledAtUnixMs: polledAt,
+                    count: 0,
+                    approvalsDigestSha256: digest
+                )
+                let sig = try desktopKey.signature(for: Data(tx.utf8))
+                let env = try MeshApprovalsPollEnvelope(
+                    approvals: [],
+                    count: 0,
+                    polledAtUnixMs: polledAt,
+                    approvalsDigestSha256: digest,
+                    desktopPublicKeyHex: desktopPub,
+                    desktopFingerprintHex: desktopFp,
+                    desktopSignatureHex: MeshHexCodec.encodeHex(sig),
+                    cloudBytesSent: 0
+                )
+                let body = try JSONEncoder().encode(env)
+                let resp = self!.makeAuthenticatedHttpResponse(for: req, statusCode: 200, body: body, secret: secret)
+                return (resp, body, nil)
+            }
+        }
+        let reconciledReplay = await store.submitLiveApprovalDecision(
+            for: cardReplay,
+            decision: "once",
+            modifyNote: nil,
+            airGapHardLock: false
+        )
+        if case .reconciled = reconciledReplay {} else {
+            XCTFail("Expected .reconciled on 200 idempotent_replay == true, got \(reconciledReplay)")
+        }
+        XCTAssertEqual(store.submissionState(for: cardReplay.approvalId), .reconciled)
+        XCTAssertTrue(store.livePendingApprovals.isEmpty)
+
+        // 5. P1 #7: `AirGapTransferPolicyController.canAuthorize` rejects `.authorizedSocialAirlockPull` and WAN HTTPS `.authorizedEndpointProbe`
+        // when ONLY `lanControlExplicitlyUnlocked == true` (never allowing LAN unlock alone to open WAN/airlock transfers)!
+        let lanOnlyPolicy = AirGapTransferPolicyController(initialHardLocked: false, initialLanControlUnlocked: true)
+        XCTAssertTrue(
+            lanOnlyPolicy.canAuthorize(
+                purpose: .sovereignLanControl,
+                url: URL(string: "http://192.168.1.42:7777/api/mesh/approvals")!
+            )
+        )
+        XCTAssertTrue(
+            lanOnlyPolicy.canAuthorize(
+                purpose: .authorizedEndpointProbe,
+                url: URL(string: "http://127.0.0.1:8080/health")!
+            )
+        )
+        XCTAssertFalse(
+            lanOnlyPolicy.canAuthorize(
+                purpose: .authorizedSocialAirlockPull,
+                url: URL(string: "https://api.selfware.design/v1/airlock/feed")!
+            ),
+            "LAN control window alone MUST NOT authorize .authorizedSocialAirlockPull"
+        )
+        XCTAssertFalse(
+            lanOnlyPolicy.canAuthorize(
+                purpose: .authorizedEndpointProbe,
+                url: URL(string: "https://huggingface.co/models")!
+            ),
+            "LAN control window alone MUST NOT authorize WAN HTTPS .authorizedEndpointProbe"
+        )
+        lanOnlyPolicy.unlockDownloadWindow()
+        XCTAssertTrue(
+            lanOnlyPolicy.canAuthorize(
+                purpose: .authorizedSocialAirlockPull,
+                url: URL(string: "https://api.selfware.design/v1/airlock/feed")!
+            )
+        )
+        XCTAssertTrue(
+            lanOnlyPolicy.canAuthorize(
+                purpose: .authorizedEndpointProbe,
+                url: URL(string: "https://huggingface.co/models")!
+            )
+        )
+
+        // 6. P1/P2 #8: FSRS real UTC epoch day `UInt64` (NEVER derived from `dueDay`), `last_review_day` persistence,
+        // and top-level widget metadata forwarding in `buildWidgetActionJson`!
+        let fixedDate = Date(timeIntervalSince1970: 20_805.0 * 86_400.0 + 3_600.0)
+        XCTAssertEqual(SelfwareFsrs5.currentUtcEpochDay(now: fixedDate), 20_805)
+        let cardWithSmallDueDay: [String: JsonValue] = [
+            "id": .string("fc_utc_epoch"),
+            "stability_days": .number(3.0),
+            "difficulty": .number(5.2),
+            "due_day": .number(5), // Small legacy dueDay MUST NEVER override real UTC epoch day!
+            "reps": .number(1),
+            "lapses": .number(0),
+            "custom_last_rev": .number(20_800),
+        ]
+        let fsrsInputs = SelfwareFsrs5.buildCanonicalFlashcardReviewInputs(
+            record: cardWithSmallDueDay,
+            rating: 3,
+            stateCurrentDay: nil,
+            collection: "cards",
+            lastReviewField: "custom_last_rev",
+            now: fixedDate
+        )
+        XCTAssertEqual(fsrsInputs["current_day"] as? UInt64, 20_805, "current_day MUST be real UTC epoch day UInt64, never dueDay (5)!")
+        XCTAssertEqual(fsrsInputs["last_review_day"] as? UInt64, 20_805)
+        XCTAssertEqual(fsrsInputs["custom_last_rev"] as? UInt64, 20_805)
+        XCTAssertEqual(fsrsInputs["last_review_field"] as? String, "custom_last_rev")
+        XCTAssertEqual(fsrsInputs["elapsed_days"] as? Double ?? -1, 5.0, accuracy: 1e-9)
+
+        let builtActionStr = try SelfwareSubstrateClient.buildWidgetActionJson(
+            appId: "study_utc",
+            expectedVersion: 3,
+            opGeneration: 11,
+            actionId: "act_review",
+            inputs: fsrsInputs.mapValues { JsonValue.fromAny($0) },
+            widgetKind: "FlashcardDeck"
+        )
+        XCTAssertFalse(
+            builtActionStr.contains("\"current_day\":20805.0"),
+            "current_day MUST serialize as exact JSON integer 20805, never float 20805.0: \(builtActionStr)"
+        )
+        let sliderActionStr = try SelfwareSubstrateClient.buildWidgetActionJson(
+            appId: "controls_app",
+            expectedVersion: 1,
+            opGeneration: 2,
+            actionId: "act_set_volume",
+            inputs: [
+                "widget_kind": .string("Slider"),
+                "field": .string("volume"),
+                "value": .number(7.5),
+                "min": .number(0.0),
+                "max": .number(10.0),
+                "step": .number(0.5),
+            ],
+            widgetKind: "Slider"
+        )
+        XCTAssertTrue(sliderActionStr.contains("Slider"))
+    }
+
+    // MARK: - 26. Pass-2 P0 #2: Separate Client Operation IDs from Authoritative Core `opGeneration`
+
+    @MainActor
+    func testPass2P0_2_SequentialWidgetActionsAdvanceClientOpIdIndependentlyAndRejectPreCancelStaleCoreOpGeneration() async throws {
+        final class OpGenFencingMockClient: @unchecked Sendable, SelfwareSubstrateManaging {
+            var vaultKeyBackedByKeychain: Bool { true }
+            var vaultKeyProvenance: KeyOriginProvenance { .keychainSoftware }
+            var runtimeOpGen: UInt64 = 1
+            var currentRuntimeOpGeneration: UInt64 { runtimeOpGen }
+            var nextReservedOpId: UInt64 = 100
+            var activeVersion: Int = 1
+            var stateMutationsCount: Int = 0
+            var recordedDispatches: [(clientOpId: UInt64?, opGeneration: UInt64, expectedVersion: Int)] = []
+
+            var currentBundle: MicroAppBundle {
+                MicroAppBundle(
+                    appId: "fenced_counter_app",
+                    name: "Fenced Counter",
+                    version: activeVersion,
+                    summary: "Op-generation fencing test app",
+                    ui: UiNode(id: "root", kind: .card),
+                    state: ["count": "\(stateMutationsCount)"],
+                    renderedState: RenderedAppState(
+                        appId: "fenced_counter_app",
+                        version: activeVersion
+                    )
+                )
+            }
+
+            func reserveNativeOperation(kind: String) -> ReservedOperationReceipt {
+                nextReservedOpId += 1
+                return ReservedOperationReceipt(
+                    opId: nextReservedOpId,
+                    opGeneration: runtimeOpGen,
+                    kind: kind,
+                    isNativeReserved: true
+                )
+            }
+            func probeDevice() throws -> DeviceProbeReport {
+                DeviceProbeReport(totalRamBytes: 8_000_000_000, availableRamBytes: 4_000_000_000, jetsamTier: "pro", recommendedKvPrecision: .rotatedQ4_0, recommendedMaxContext: 4096, gpuBackend: "Metal")
+            }
+            func loadModels(modelsDir: URL) throws -> LoadedModelsReport {
+                LoadedModelsReport(ok: true, modelsDir: modelsDir.path, routerReady: false, builderReady: false, backend: "cpu")
+            }
+            func voiceCommand(transcript: String, activeAppId: String?, onToken: ((String) -> Void)?) throws -> VoiceCommandResult {
+                VoiceCommandResult(ok: true, inferenceMode: .offlineDeterministic, toolName: "noop", spokenReply: "")
+            }
+            func dispatchAction(appId: String, actionId: String, inputs: [String: Any], searchQuery: String?, activeTab: String?) throws -> ActionDispatchResult {
+                throw SelfwareCoreError.backendError("unversioned dispatchAction forbidden")
+            }
+            func dispatchFencedWidgetAction(
+                appId: String,
+                expectedVersion: Int,
+                opGeneration: UInt64,
+                actionId: String,
+                inputs: [String: JsonValue],
+                searchQuery: String?,
+                activeTab: String?,
+                widgetKind: String?
+            ) throws -> ActionDispatchResult {
+                try dispatchFencedWidgetAction(
+                    appId: appId,
+                    expectedVersion: expectedVersion,
+                    opGeneration: opGeneration,
+                    clientOpId: nil,
+                    actionId: actionId,
+                    inputs: inputs,
+                    searchQuery: searchQuery,
+                    activeTab: activeTab,
+                    widgetKind: widgetKind
+                )
+            }
+            func dispatchFencedWidgetAction(
+                appId: String,
+                expectedVersion: Int,
+                opGeneration: UInt64,
+                clientOpId: UInt64?,
+                actionId: String,
+                inputs: [String: JsonValue],
+                searchQuery: String?,
+                activeTab: String?,
+                widgetKind: String?
+            ) throws -> ActionDispatchResult {
+                guard opGeneration == runtimeOpGen else {
+                    throw SelfwareCoreError.backendError(
+                        "Stale core op_generation rejected (action op_generation=\(opGeneration), authoritative=\(runtimeOpGen))."
+                    )
+                }
+                guard expectedVersion == activeVersion else {
+                    throw SelfwareCoreError.backendError(
+                        "Version mismatch (expected=\(expectedVersion), current=\(activeVersion))."
+                    )
+                }
+                recordedDispatches.append((clientOpId: clientOpId, opGeneration: opGeneration, expectedVersion: expectedVersion))
+                stateMutationsCount += 1
+                activeVersion += 1
+                return ActionDispatchResult(
+                    ok: true,
+                    appId: appId,
+                    actionId: actionId,
+                    renderedState: RenderedAppState(
+                        appId: appId,
+                        version: activeVersion
+                    )
+                )
+            }
+            func routeVoiceIntent(transcript: String) throws -> VoiceIntentResult {
+                VoiceIntentResult(intent: "noop", targetAppId: nil, spokenReply: "", confidence: 1.0, routedByModel: "test")
+            }
+            func buildOrEditMicroApp(appId: String, voiceInstruction: String, onToken: @escaping (String) -> Bool) throws -> MicroAppBundle {
+                currentBundle
+            }
+            func cancelOperation(_ operationId: UInt64) -> Int32 {
+                // Core cancel increments authoritative core op_generation WITHOUT changing bundle.version!
+                runtimeOpGen += 1
+                return 0
+            }
+            func listMicroApps() throws -> [MicroAppBundle] { [currentBundle] }
+            func getMicroApp(appId: String) throws -> MicroAppBundle { currentBundle }
+            func rollbackMicroApp(appId: String) throws -> MicroAppBundle {
+                runtimeOpGen += 1
+                return currentBundle
+            }
+            func privacyLedger() throws -> PrivacyLedger {
+                PrivacyLedger(privacyMode: .sovereignDeviceOnly, airGapLocked: true, cloudBytesSent: 0, lanBytesSent: 0, activeModels: [])
+            }
+            func jepaSuggestNextSteps(transcript: String, activeAppId: String?, topK: UInt32) throws -> JepaPredictionReport {
+                JepaPredictionReport()
+            }
+            func pairLanNode(pairingUri: String, deviceId: String, deviceName: String, platform: String, timestampMs: UInt64, hardwareEnrollment: BiometricHardwareEnrollment) throws -> MeshPairHandshakeBundle {
+                throw SelfwareCoreError.backendError("unused")
+            }
+            func signMeshPollHeaders(endpoint: String, deviceId: String, timestampMs: UInt64) throws -> MeshSignedPollHeaders {
+                throw SelfwareCoreError.backendError("unused")
+            }
+            func decideRemoteApproval(approvalId: String, payloadSha256: String, decision: String, biometricModality: String, deviceId: String, endpoint: String?, timestampMs: UInt64, biometricChallengeNonce: String?, hardwareAssertion: BiometricHardwareAssertion) throws -> MeshApprovalDecisionBundle {
+                throw SelfwareCoreError.backendError("unused")
+            }
+            func recordNetworkOutcome(_ outcome: NetworkSocketOutcome) throws -> PrivacyLedger? { try privacyLedger() }
+            func onLifecycleEvent(_ event: MobileLifecycleEvent, thermalLevel: MobileThermalLevel) {}
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sw-p2-opgen-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let mockClient = OpGenFencingMockClient()
+        let coordinator = SubstrateAppCoordinator(
+            client: mockClient,
+            modelsDirectory: tempDir.appendingPathComponent("models", isDirectory: true),
+            vaultDirectory: tempDir.appendingPathComponent("vault", isDirectory: true),
+            airGapController: AirGapNetworkController(initiallyHardLocked: true)
+        )
+        coordinator.selectApp(mockClient.currentBundle)
+
+        // 1. Multiple sequential widget actions succeed cleanly: clientOperationId advances (1, 2, 3)
+        // while authoritative coreOpGeneration remains 1!
+        for expectedClientSeq in UInt64(1)...UInt64(3) {
+            let ok = await coordinator.dispatchWidgetActionFenced(
+                actionId: "increment_\(expectedClientSeq)",
+                inputs: ["step": .number(1)],
+                searchQuery: nil,
+                activeTab: nil,
+                widgetKind: "Button"
+            )
+            XCTAssertTrue(ok, "Sequential widget action #\(expectedClientSeq) should succeed")
+        }
+        XCTAssertEqual(mockClient.recordedDispatches.count, 3)
+        XCTAssertEqual(mockClient.recordedDispatches.map(\.clientOpId), [1, 2, 3])
+        XCTAssertEqual(mockClient.recordedDispatches.map(\.opGeneration), [1, 1, 1])
+        XCTAssertEqual(mockClient.stateMutationsCount, 3)
+        XCTAssertEqual(mockClient.activeVersion, 4)
+
+        // Verify JSON wire builder also serializes `client_op_id` separately from `op_generation`
+        let preCancelBundleVersion = mockClient.activeVersion // 4
+        let preCancelCoreOpGen = mockClient.currentRuntimeOpGeneration // 1
+        let preCancelFenceCoordinator = FencedWidgetActionCoordinator(
+            appId: "fenced_counter_app",
+            version: UInt64(preCancelBundleVersion),
+            coreOpGeneration: preCancelCoreOpGen
+        )
+        var optimisticState = ["count": "3"]
+        let preCancelToken = preCancelFenceCoordinator.beginOptimisticAction(
+            actionId: "stale_pre_cancel_tap",
+            appState: &optimisticState,
+            optimisticPatch: ["count": "102"]
+        )
+        XCTAssertEqual(preCancelToken.clientOperationId, 1)
+        XCTAssertEqual(preCancelToken.coreOpGeneration, 1)
+
+        let builtWireJson = try SelfwareSubstrateClient.buildWidgetActionJson(
+            appId: preCancelToken.appId,
+            expectedVersion: Int(preCancelToken.expectedVersion),
+            opGeneration: preCancelToken.coreOpGeneration,
+            clientOpId: preCancelToken.clientOperationId,
+            actionId: "stale_pre_cancel_tap",
+            inputs: ["step": .number(99)]
+        )
+        XCTAssertTrue(builtWireJson.contains("\"op_generation\":1"), "Expected op_generation=1 in \(builtWireJson)")
+        XCTAssertTrue(builtWireJson.contains("\"client_op_id\":1"), "Expected client_op_id=1 in \(builtWireJson)")
+
+        // 2. Start an operation and call `coordinator.cancelActiveOperation()` while `bundle.version` is UNCHANGED (still 4)!
+        _ = coordinator.operationController.beginOperation(kind: .voiceCommand, client: mockClient)
+        _ = coordinator.cancelActiveOperation()
+        XCTAssertEqual(mockClient.activeVersion, preCancelBundleVersion, "bundle.version must remain unchanged on cancel")
+        XCTAssertEqual(mockClient.currentRuntimeOpGeneration, 2, "cancelActiveOperation() must bump coreOpGeneration 1 -> 2")
+
+        // 3. The action created BEFORE `cancelActiveOperation()` (carrying opGeneration=1, even though expectedVersion=4 still matches!)
+        // MUST be rejected by both `dispatchFencedWidgetAction` AND `FencedWidgetActionCoordinator` with ZERO state mutation!
+        preCancelFenceCoordinator.syncCoreOpGeneration(mockClient.currentRuntimeOpGeneration)
+        let commitAllowed = preCancelFenceCoordinator.commitAsyncCompletion(
+            fence: preCancelToken,
+            committedState: ["count": "102"],
+            appState: &optimisticState
+        )
+        XCTAssertFalse(commitAllowed, "Pre-cancel widget action token MUST be rejected after coreOpGeneration bumped!")
+
+        XCTAssertThrowsError(
+            try mockClient.dispatchFencedWidgetAction(
+                appId: preCancelToken.appId,
+                expectedVersion: Int(preCancelToken.expectedVersion),
+                opGeneration: preCancelToken.coreOpGeneration,
+                clientOpId: preCancelToken.clientOperationId,
+                actionId: "stale_pre_cancel_tap",
+                inputs: ["step": .number(99)],
+                searchQuery: nil,
+                activeTab: nil,
+                widgetKind: "Button"
+            )
+        )
+        XCTAssertEqual(mockClient.stateMutationsCount, 3, "Rejected pre-cancel action MUST NOT mutate state!")
+        XCTAssertEqual(mockClient.activeVersion, preCancelBundleVersion)
     }
 }

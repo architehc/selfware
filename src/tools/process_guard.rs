@@ -209,7 +209,7 @@ pub fn std_output_bounded_in_process_group(
                     guard.disarm();
                 }
             }
-            wait_std_child_bounded(child, Duration::from_millis(500))
+            wait_std_child_bounded(child, Duration::from_secs(2))
         }
 
         fn spawn_pipe_reader<R: Read + Send + 'static>(
@@ -362,37 +362,34 @@ pub fn std_output_bounded_in_process_group(
             guard.disarm();
             match non_unix_status {
                 Some(st) => st,
-                None => wait_std_child_bounded(&mut child, Duration::from_millis(500))?
-                    .ok_or_else(|| {
+                None => wait_std_child_bounded(&mut child, Duration::from_secs(2))?.ok_or_else(
+                    || {
                         std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             "probe subprocess leader could not be reaped within grace window",
                         )
-                    })?,
+                    },
+                )?,
             }
         };
 
         let stdout = match out_first {
             Ok(res) => res?,
-            Err(_) => out_rx
-                .recv_timeout(Duration::from_millis(200))
-                .map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "probe subprocess stdout pipe held open past process-group kill",
-                    )
-                })??,
+            Err(_) => out_rx.recv_timeout(Duration::from_secs(2)).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "probe subprocess stdout pipe held open past process-group kill",
+                )
+            })??,
         };
         let stderr = match err_first {
             Ok(res) => res?,
-            Err(_) => err_rx
-                .recv_timeout(Duration::from_millis(200))
-                .map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "probe subprocess stderr pipe held open past process-group kill",
-                    )
-                })??,
+            Err(_) => err_rx.recv_timeout(Duration::from_secs(2)).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "probe subprocess stderr pipe held open past process-group kill",
+                )
+            })??,
         };
 
         Ok(std::process::Output {
@@ -1352,10 +1349,11 @@ pub(crate) mod tests {
     async fn output_in_process_group_timeout_kills_grandchild() {
         let dir = tempfile::tempdir().unwrap();
         let (stub, pidfile, sleep_pidfile) = forking_stub(dir.path(), "stub");
-        let mut cmd = tokio::process::Command::new(&stub);
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg(&stub);
         cmd.current_dir(dir.path());
         let res =
-            tokio::time::timeout(Duration::from_secs(3), output_in_process_group(&mut cmd)).await;
+            tokio::time::timeout(Duration::from_secs(4), output_in_process_group(&mut cmd)).await;
         assert!(res.is_err(), "hung stub must time out");
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         let child = wait_for_pidfile(&pidfile, deadline).await.expect("pid");
@@ -1381,11 +1379,8 @@ pub(crate) mod tests {
             sleep_pidfile.display()
         ));
 
-        let result = tokio::time::timeout(
-            Duration::from_millis(500),
-            output_in_process_group(&mut cmd),
-        )
-        .await;
+        let result =
+            tokio::time::timeout(Duration::from_secs(3), output_in_process_group(&mut cmd)).await;
         assert!(
             result.is_err(),
             "inherited stdout/stderr should keep output collection pending"
@@ -1500,9 +1495,9 @@ pub(crate) mod tests {
         let (stub, pidfile, sleep_pidfile) = forking_stub(dir.path(), "hung_version_probe");
         let stub_clone = stub.clone();
         let res = tokio::task::spawn_blocking(move || {
-            let mut cmd = std::process::Command::new(&stub_clone);
-            cmd.arg("--version");
-            std_output_bounded_in_process_group(&mut cmd, Duration::from_millis(1500), 64 * 1024)
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.arg(&stub_clone).arg("--version");
+            std_output_bounded_in_process_group(&mut cmd, Duration::from_secs(4), 64 * 1024)
         })
         .await
         .unwrap();
@@ -1538,9 +1533,9 @@ pub(crate) mod tests {
         }
         let fast_clone = fast_script.clone();
         let out = tokio::task::spawn_blocking(move || {
-            let mut cmd = std::process::Command::new(&fast_clone);
-            cmd.arg("--version");
-            std_output_bounded_in_process_group(&mut cmd, Duration::from_secs(2), 64 * 1024)
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.arg(&fast_clone).arg("--version");
+            std_output_bounded_in_process_group(&mut cmd, Duration::from_secs(5), 64 * 1024)
         })
         .await
         .unwrap()

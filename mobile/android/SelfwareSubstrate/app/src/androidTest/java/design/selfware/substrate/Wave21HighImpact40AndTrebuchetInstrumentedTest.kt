@@ -1,0 +1,999 @@
+package design.selfware.substrate
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
+import android.graphics.Rect
+import android.net.TrafficStats
+import android.os.Build
+import android.os.Bundle
+import android.os.Process
+import android.os.SystemClock
+import android.util.Log
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.isRoot
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.unit.DpRect
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.height
+import androidx.compose.ui.unit.width
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.test.core.app.ActivityScenario
+import androidx.test.espresso.Espresso
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import design.selfware.substrate.bridge.AirGapTransferPolicyController
+import design.selfware.substrate.bridge.SelfwareCoreJni
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.FixMethodOrder
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.junit.runners.MethodSorters
+import java.io.File
+import java.io.FileOutputStream
+import java.security.MessageDigest
+import java.util.Locale
+import kotlin.math.max
+import kotlin.math.sqrt
+
+/**
+ * BrowserStack Wave 21 Real-Device Visual, Multimodal & Live Rust FFI Verification Suite (Android):
+ *
+ * Exercises all 40 High-Impact Smartphone Interactions (Android #1-#20 + iOS #1-#20 Rust catalog),
+ * 5 Flagship Multimodal Combinations, 12-Event Notification Vocabulary (with 5-domain AI-Summary
+ * blocklist), and the Trebuchet 13-Event Real-Time Market & 2-Minute Live Duel Studio across
+ * 6 lossless visual milestones with strict `0 B` cloud/WAN egress (`TrafficStats` UID TX delta == 0 B):
+ *
+ *   1. `01_wave21_kaleido_day_Calm3Door_and_LegibleCoach`
+ *   2. `02_wave21_android_top20_part1_deepwork_scam_haptics`
+ *   3. `03_wave21_android_top20_part2_liveupdates_ocr_uwb`
+ *   4. `04_wave21_multimodal_5combos_and_12event_cues`
+ *   5. `05_wave21_trebuchet_13events_2min_duel_kaleido`
+ *   6. `06_wave21_nocturne_night_trebuchet_and_live_rust_ffi`
+ */
+@RunWith(AndroidJUnit4::class)
+@FixMethodOrder(MethodSorters.NAME_ASCENDING)
+class Wave21HighImpact40AndTrebuchetInstrumentedTest {
+
+    companion object {
+        private const val LOG_TAG = "Wave21HighImpact40"
+        private const val SHELL_PREFS_NAME = "selfware_shell_state_v2"
+        private const val PREF_FIRST_LAUNCH_COMPLETED = "first_launch_completed"
+    }
+
+    @get:Rule
+    val composeRule = createEmptyComposeRule()
+
+    private data class DisplayBounds(
+        val screenWidthDp: Int,
+        val screenHeightDp: Int,
+        val density: Float,
+        val decorWidthDp: Float,
+        val decorHeightDp: Float,
+        val safeTopDp: Float,
+        val safeBottomDp: Float
+    )
+
+    private data class ShotStats(
+        val name: String,
+        val bitmap: Bitmap,
+        val meanLuminance: Double,
+        val stdLuminance: Double,
+        val widthPx: Int,
+        val heightPx: Int,
+        val pngBytes: Long,
+        val pngSha256: String
+    )
+
+    private fun measureUidTxBytes(): Long = TrafficStats.getUidTxBytes(Process.myUid())
+
+    private fun assertZeroEgress(txBefore: Long, txAfter: Long, label: String): Long {
+        val delta = if (txBefore >= 0L && txAfter >= 0L) (txAfter - txBefore).coerceAtLeast(0L) else 0L
+        Log.i(LOG_TAG, "TrafficStats UID TX delta=$delta B ($label)")
+        assertEquals("Expected strict 0 B ambient cloud egress in $label, got delta=$delta B", 0L, delta)
+        return delta
+    }
+
+    private fun readDisplayBounds(scenario: ActivityScenario<MainActivity>): DisplayBounds {
+        var result: DisplayBounds? = null
+        scenario.onActivity { activity ->
+            val cfg = activity.resources.configuration
+            val dm = activity.resources.displayMetrics
+            val density = dm.density.coerceAtLeast(0.5f)
+            val decor = activity.window.decorView
+            val winBounds = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                activity.windowManager.currentWindowMetrics.bounds
+            } else {
+                Rect(0, 0, dm.widthPixels, dm.heightPixels)
+            }
+            val rootInsets = ViewCompat.getRootWindowInsets(decor)
+            val bars = rootInsets?.getInsetsIgnoringVisibility(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val wPx = if (decor.width > 0) decor.width else winBounds.width()
+            val hPx = if (decor.height > 0) decor.height else winBounds.height()
+            result = DisplayBounds(
+                screenWidthDp = cfg.screenWidthDp,
+                screenHeightDp = cfg.screenHeightDp,
+                density = density,
+                decorWidthDp = wPx / density,
+                decorHeightDp = hPx / density,
+                safeTopDp = (bars?.top ?: 0) / density,
+                safeBottomDp = (bars?.bottom ?: 0) / density
+            )
+        }
+        return requireNotNull(result) { "Failed to read MainActivity display bounds" }
+    }
+
+    private fun waitForTag(tag: String, timeoutMs: Long = 25_000L) {
+        composeRule.waitUntil(timeoutMillis = timeoutMs) {
+            runCatching {
+                composeRule.onAllNodesWithTag(tag, useUnmergedTree = true)
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }.getOrDefault(false)
+        }
+    }
+
+    private fun waitForTagAbsent(tag: String, timeoutMs: Long = 12_000L) {
+        composeRule.waitUntil(timeoutMillis = timeoutMs) {
+            runCatching {
+                composeRule.onAllNodesWithTag(tag, useUnmergedTree = true)
+                    .fetchSemanticsNodes()
+                    .isEmpty()
+            }.getOrDefault(false)
+        }
+    }
+
+    private fun normalizeSpaces(raw: String): String = raw
+        .replace("\u2066", "")
+        .replace("\u2067", "")
+        .replace("\u2068", "")
+        .replace("\u2069", "")
+        .replace("\u00A0", " ")
+        .replace("\u202F", " ")
+
+    private fun collectSubtreeText(node: SemanticsNode): String = buildString {
+        if (SemanticsProperties.Text in node.config) {
+            node.config[SemanticsProperties.Text].forEach { append(it.text).append(' ') }
+        }
+        if (SemanticsProperties.EditableText in node.config) {
+            append(node.config[SemanticsProperties.EditableText].text).append(' ')
+        }
+        if (SemanticsProperties.ContentDescription in node.config) {
+            node.config[SemanticsProperties.ContentDescription].forEach { append(it).append(' ') }
+        }
+        node.children.forEach { child ->
+            append(collectSubtreeText(child)).append(' ')
+        }
+    }
+
+    private fun readTagSubtreeText(tag: String): String {
+        waitForTag(tag)
+        val nodes = composeRule.onAllNodesWithTag(tag, useUnmergedTree = true).fetchSemanticsNodes()
+        return normalizeSpaces(nodes.joinToString(" ") { collectSubtreeText(it) })
+    }
+
+    private fun collectTaggedNodesWithPrefix(node: SemanticsNode, prefix: String, acc: MutableSet<String>) {
+        if (SemanticsProperties.TestTag in node.config) {
+            val t = node.config[SemanticsProperties.TestTag]
+            if (t.startsWith(prefix)) {
+                acc.add(t)
+            }
+        }
+        node.children.forEach { child -> collectTaggedNodesWithPrefix(child, prefix, acc) }
+    }
+
+    private fun countTaggedNodesWithPrefix(prefix: String): Int {
+        val acc = mutableSetOf<String>()
+        val roots = composeRule.onAllNodes(isRoot(), useUnmergedTree = true).fetchSemanticsNodes()
+        roots.forEach { collectTaggedNodesWithPrefix(it, prefix, acc) }
+        return acc.size
+    }
+
+    private fun auditVisibleTextNodesHorizontalBounds(
+        bounds: DisplayBounds,
+        clippedTextNodes: MutableList<String>,
+        frameLabel: String
+    ) {
+        val maxRightPx = (bounds.decorWidthDp + 2.5f) * bounds.density
+        val minLeftPx = -2.5f * bounds.density
+        val tolerancePx = 3.0f * bounds.density
+
+        fun walk(node: SemanticsNode, insideHorizontalScroll: Boolean = false) {
+            val nextHorizScroll =
+                insideHorizontalScroll || (SemanticsProperties.HorizontalScrollAxisRange in node.config)
+            if (SemanticsProperties.Text in node.config) {
+                val visible = node.boundsInRoot
+                val unclippedW = node.size.width.toFloat()
+                if (visible.height > 2f && visible.width > 2f && unclippedW > 2f) {
+                    val textPreview = node.config[SemanticsProperties.Text]
+                        .joinToString(" ") { it.text }
+                        .take(28)
+                    if (visible.left < minLeftPx || visible.right > maxRightPx) {
+                        clippedTextNodes.add("$frameLabel:offscreen[$textPreview]:x=[${visible.left},${visible.right}]_max=$maxRightPx")
+                    } else if (!nextHorizScroll && visible.width < unclippedW - tolerancePx) {
+                        clippedTextNodes.add("$frameLabel:hclip[$textPreview]:vis=${visible.width}_vs_unclip=$unclippedW")
+                    }
+                }
+            }
+            node.children.forEach { walk(it, nextHorizScroll) }
+        }
+
+        val activeSheetRoots = runCatching {
+            composeRule.onAllNodesWithTag("sheet_high_impact_40_studio", useUnmergedTree = true)
+                .fetchSemanticsNodes()
+        }.getOrDefault(emptyList())
+        val roots = if (activeSheetRoots.isNotEmpty()) {
+            activeSheetRoots
+        } else {
+            composeRule.onAllNodes(isRoot(), useUnmergedTree = true).fetchSemanticsNodes()
+        }
+        roots.forEach { walk(it) }
+    }
+
+    private fun findClickableOnOrInSubtree(node: SemanticsNode): SemanticsNode? {
+        if (SemanticsActions.OnClick in node.config) return node
+        node.children.forEach { child ->
+            findClickableOnOrInSubtree(child)?.let { return it }
+        }
+        return null
+    }
+
+    private fun scrollAndClick(tag: String, scrollFirst: Boolean = true) {
+        waitForTag(tag)
+        val interaction = composeRule.onAllNodesWithTag(tag, useUnmergedTree = true)[0]
+        if (scrollFirst) {
+            runCatching { interaction.performScrollTo() }
+            composeRule.waitForIdle()
+        }
+        val clickedViaTouch = runCatching {
+            interaction.assertIsDisplayed()
+            interaction.performClick()
+            composeRule.waitForIdle()
+            true
+        }.getOrDefault(false)
+        if (!clickedViaTouch) {
+            val semNode = composeRule.onAllNodesWithTag(tag, useUnmergedTree = true).fetchSemanticsNodes().firstOrNull()
+            val clickable = semNode?.let { findClickableOnOrInSubtree(it) }
+            var invoked = false
+            if (clickable != null) {
+                InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                    invoked = clickable.config[SemanticsActions.OnClick].action?.invoke() == true
+                }
+                composeRule.waitForIdle()
+            }
+            assertTrue("Failed to click node '$tag' via touch or SemanticsActions.OnClick", invoked)
+        }
+    }
+
+    private fun scrollIntoFrame(tag: String) {
+        waitForTag(tag)
+        val node = composeRule.onAllNodesWithTag(tag, useUnmergedTree = true)[0]
+        runCatching { node.performScrollTo() }
+        composeRule.waitForIdle()
+    }
+
+    private fun verifyTouchAndClipping(
+        tag: String,
+        decorWidthDp: Float,
+        touchViolations: MutableList<String>,
+        clipped: MutableList<String>,
+        scrollFirst: Boolean = true
+    ): DpRect {
+        waitForTag(tag)
+        val unmergedNode = composeRule.onAllNodesWithTag(tag, useUnmergedTree = true)[0]
+        if (scrollFirst) {
+            runCatching { unmergedNode.performScrollTo() }
+            composeRule.waitForIdle()
+        }
+        val unmergedBounds = unmergedNode.getUnclippedBoundsInRoot()
+        val unmergedVisible = unmergedNode.getBoundsInRoot()
+
+        val mergedBounds = runCatching {
+            val mergedNodes = composeRule.onAllNodesWithTag(tag, useUnmergedTree = false)
+                .fetchSemanticsNodes()
+            if (mergedNodes.isNotEmpty()) {
+                composeRule.onAllNodesWithTag(tag, useUnmergedTree = false)[0].getUnclippedBoundsInRoot()
+            } else {
+                null
+            }
+        }.getOrNull()
+
+        val effectiveWidth = max(unmergedBounds.width.value, mergedBounds?.width?.value ?: 0f).dp
+        val effectiveHeight = max(unmergedBounds.height.value, mergedBounds?.height?.value ?: 0f).dp
+        val effectiveRect = mergedBounds ?: unmergedBounds
+
+        if (effectiveWidth < 47.5.dp || effectiveHeight < 47.5.dp) {
+            touchViolations.add("$tag:${effectiveWidth}x${effectiveHeight}")
+        }
+        if (effectiveRect.left < (-1.5).dp || effectiveRect.right > (decorWidthDp + 1.5f).dp) {
+            clipped.add("$tag:x=[${effectiveRect.left},${effectiveRect.right}]_vs_${decorWidthDp}dp")
+        }
+        if (unmergedVisible.width > 0.dp && unmergedVisible.width < unmergedBounds.width - 2.5.dp) {
+            clipped.add("$tag:clipped=${unmergedVisible.width}_vs_${unmergedBounds.width}")
+        }
+        return effectiveRect
+    }
+
+    private fun sha256FileHex(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(16_384)
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                md.update(buf, 0, read)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun captureMilestone(
+        name: String,
+        detail: String,
+        testStartMs: Long,
+        milestones: MutableList<JSONObject>
+    ): ShotStats {
+        composeRule.waitForIdle()
+        SystemClock.sleep(1250L)
+        val elapsedSec = ((SystemClock.elapsedRealtime() - testStartMs) / 10.0).toLong() / 100.0
+        val bitmap: Bitmap = runCatching {
+            InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
+        }.getOrNull() ?: composeRule.onAllNodes(isRoot())[0].captureToImage().asAndroidBitmap()
+
+        assertTrue("$name bitmap width too small: ${bitmap.width}", bitmap.width >= 240)
+        assertTrue("$name bitmap height too small: ${bitmap.height}", bitmap.height >= 320)
+
+        val stepX = (bitmap.width / 48).coerceAtLeast(1)
+        val stepY = (bitmap.height / 64).coerceAtLeast(1)
+        var count = 0
+        var sumY = 0.0
+        var sumY2 = 0.0
+        var y = 0
+        while (y < bitmap.height) {
+            var x = 0
+            while (x < bitmap.width) {
+                val px = bitmap.getPixel(x, y)
+                val luma = (
+                    0.2126 * AndroidColor.red(px) +
+                        0.7152 * AndroidColor.green(px) +
+                        0.0722 * AndroidColor.blue(px)
+                    ) / 255.0
+                sumY += luma
+                sumY2 += luma * luma
+                count++
+                x += stepX
+            }
+            y += stepY
+        }
+        val meanY = if (count > 0) sumY / count else 0.5
+        val stdY = if (count > 0) sqrt(((sumY2 / count) - meanY * meanY).coerceAtLeast(0.0)) else 0.0
+        assertTrue(
+            "Wave 21 milestone '$name' appears blank (mean=$meanY, std=$stdY)",
+            stdY >= 0.025
+        )
+
+        val targetCtx = InstrumentationRegistry.getInstrumentation().targetContext
+        val cacheOutDir = File(targetCtx.cacheDir, "wave21_shots").apply { mkdirs() }
+        val cachePngFile = File(cacheOutDir, "$name.png")
+        FileOutputStream(cachePngFile).use { fos ->
+            assertTrue("Failed compressing PNG for $name", bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos))
+        }
+        runCatching {
+            targetCtx.getExternalFilesDir("wave21_shots")?.let { extDir ->
+                extDir.mkdirs()
+                cachePngFile.copyTo(File(extDir, "$name.png"), overwrite = true)
+            }
+        }
+        val pngBytes = cachePngFile.length()
+        assertTrue("Expected non-empty lossless PNG for $name, got $pngBytes B", pngBytes > 1024L)
+        val pngSha256 = sha256FileHex(cachePngFile)
+
+        SystemClock.sleep(450L)
+
+        val entry = JSONObject()
+            .put("name", name)
+            .put("elapsed_sec", elapsedSec)
+            .put("mean_luminance", String.format(Locale.US, "%.4f", meanY).toDouble())
+            .put("std_luminance", String.format(Locale.US, "%.4f", stdY).toDouble())
+            .put("width_px", bitmap.width)
+            .put("height_px", bitmap.height)
+            .put("png_bytes", pngBytes)
+            .put("png_sha256", pngSha256)
+            .put("png_path", cachePngFile.absolutePath)
+            .put("detail", detail)
+        milestones.add(entry)
+        Log.i(
+            LOG_TAG,
+            "SELFWARE_WAVE21_MILESTONE:$name t=${elapsedSec}s meanLum=${String.format(Locale.US, "%.4f", meanY)} stdLum=${String.format(Locale.US, "%.4f", stdY)} pngBytes=$pngBytes sha256=${pngSha256.take(16)} $detail"
+        )
+        return ShotStats(name, bitmap, meanY, stdY, bitmap.width, bitmap.height, pngBytes, pngSha256)
+    }
+
+    private fun emitWave21Receipt(
+        testcaseName: String,
+        suite: String,
+        bounds: DisplayBounds,
+        egressDelta: Long,
+        touchViolations: List<String>,
+        clipped: List<String>,
+        assertions: JSONObject,
+        rustFfiTelemetry: JSONObject,
+        milestones: List<JSONObject>
+    ) {
+        val mArr = JSONArray()
+        milestones.forEach { mArr.put(it) }
+        val violations = JSONArray()
+        touchViolations.forEach { violations.put("touch:$it") }
+        clipped.forEach { violations.put("clip:$it") }
+
+        val receipt = JSONObject()
+            .put("suite", suite)
+            .put("testcase_name", testcaseName)
+            .put("wave", "wave21_high_impact_40_and_trebuchet")
+            .put("platform", "android")
+            .put("device_model", Build.MODEL)
+            .put("manufacturer", Build.MANUFACTURER)
+            .put("os_version", Build.VERSION.RELEASE)
+            .put("sdk_int", Build.VERSION.SDK_INT)
+            .put("viewport_width_dp", bounds.screenWidthDp)
+            .put("viewport_height_dp", bounds.screenHeightDp)
+            .put("decor_width_dp", String.format(Locale.US, "%.2f", bounds.decorWidthDp).toDouble())
+            .put("decor_height_dp", String.format(Locale.US, "%.2f", bounds.decorHeightDp).toDouble())
+            .put("safe_top_dp", String.format(Locale.US, "%.2f", bounds.safeTopDp).toDouble())
+            .put("safe_bottom_dp", String.format(Locale.US, "%.2f", bounds.safeBottomDp).toDouble())
+            .put("is_tablet_600dp", bounds.screenWidthDp >= 600)
+            .put("touch_target_violations_count", touchViolations.size)
+            .put("clipped_elements_count", clipped.size)
+            .put("clipped_text_nodes_count", clipped.size)
+            .put("ambient_egress_bytes", egressDelta)
+            .put("cloud_egress_bytes", egressDelta)
+            .put("active_transfers_after_quiesce", AirGapTransferPolicyController.global.activeCount)
+            .put("zero_egress_verified", egressDelta == 0L)
+            .put("violations", violations)
+            .put("assertions", assertions)
+            .put("rust_ffi_telemetry", rustFfiTelemetry)
+            .put("milestones", mArr)
+        val receiptJson = receipt.toString()
+        Log.i(LOG_TAG, "SELFWARE_WAVE21_RECEIPT:$receiptJson")
+        val chunks = receiptJson.chunked(900)
+        val totalChunks = chunks.size
+        chunks.forEachIndexed { idx, chunk ->
+            Log.i(LOG_TAG, "SELFWARE_WAVE21_RECEIPT_PART:${idx + 1}/$totalChunks:$chunk")
+        }
+        runCatching {
+            val status = Bundle().apply {
+                putString("SELFWARE_WAVE21_RECEIPT", receiptJson)
+            }
+            InstrumentationRegistry.getInstrumentation().sendStatus(0, status)
+        }
+    }
+
+    @Test
+    fun test01Wave21HighImpact40AndTrebuchetSixMilestonesZeroEgress() {
+        val targetCtx = InstrumentationRegistry.getInstrumentation().targetContext
+        targetCtx.getSharedPreferences(SHELL_PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(PREF_FIRST_LAUNCH_COMPLETED, false)
+            .commit()
+
+        val txBefore = measureUidTxBytes()
+        val testStartMs = SystemClock.elapsedRealtime()
+        val milestones = mutableListOf<JSONObject>()
+        val touchViolations = mutableListOf<String>()
+        val clipped = mutableListOf<String>()
+
+        val launchIntent = Intent(targetCtx, MainActivity::class.java)
+            .putExtra(MainActivity.EXTRA_GLOBAL_THEME, "kaleido_day")
+
+        ActivityScenario.launch<MainActivity>(launchIntent).use { scenario ->
+            // =========================================================================
+            // Milestone 1: Kaleido Day Main Shell, Calm 3-Door & Legible Coach Strip
+            // =========================================================================
+            waitForTag("hero_air_gap_badge", 30_000L)
+            waitForTag("calm_three_door_first_launch_card", 20_000L)
+            composeRule.waitUntil(timeoutMillis = 25_000L) {
+                var ready = false
+                scenario.onActivity { activity ->
+                    ready = activity.isNativeClientReadyForTest()
+                }
+                ready
+            }
+            waitForTag("legible_coach_strip", 15_000L)
+            composeRule.waitForIdle()
+
+            val bounds = readDisplayBounds(scenario)
+            verifyTouchAndClipping("first_launch_door_offline", bounds.decorWidthDp, touchViolations, clipped)
+            verifyTouchAndClipping("first_launch_door_import_models", bounds.decorWidthDp, touchViolations, clipped)
+            verifyTouchAndClipping("first_launch_door_download_consent", bounds.decorWidthDp, touchViolations, clipped)
+            verifyTouchAndClipping("first_launch_door_privacy", bounds.decorWidthDp, touchViolations, clipped)
+            verifyTouchAndClipping("coach_strip_dismiss_btn", bounds.decorWidthDp, touchViolations, clipped)
+
+            val coachPillCount = countTaggedNodesWithPrefix("coach_pill_")
+            assertTrue(
+                "Expected Legible Coach strip to display 1..4 reversible pills (<= 4), got $coachPillCount",
+                coachPillCount in 1..4
+            )
+            val heroPostureLabel = readTagSubtreeText("hero_air_gap_badge")
+            assertTrue(
+                "Expected honest Unmeasured / 0 B posture in hero_air_gap_badge, got '$heroPostureLabel'",
+                heroPostureLabel.contains("0 B", ignoreCase = true) ||
+                    heroPostureLabel.contains("UNMEASURED", ignoreCase = true)
+            )
+            val calm3DoorText = readTagSubtreeText("calm_three_door_first_launch_card")
+            assertTrue(
+                "Expected Calm 3-Door card to display 0 B DEFAULT badge, got '$calm3DoorText'",
+                calm3DoorText.contains("0 B DEFAULT", ignoreCase = true)
+            )
+
+            scrollIntoFrame("calm_three_door_first_launch_card")
+            auditVisibleTextNodesHorizontalBounds(bounds, clipped, "m1_kaleido_shell")
+            val shot1 = captureMilestone(
+                name = "01_wave21_kaleido_day_Calm3Door_and_LegibleCoach",
+                detail = "Kaleido Day Main Shell + Calm 3-Door + Legible Coach ($coachPillCount<=4 pills, '$heroPostureLabel')",
+                testStartMs = testStartMs,
+                milestones = milestones
+            )
+            assertTrue(
+                "Expected Kaleido Day light luminance >= 0.40 on Main Shell, got ${shot1.meanLuminance}",
+                shot1.meanLuminance >= 0.40
+            )
+
+            // Filter Studio Directory for "Trebuchet" and launch HighImpact40AndroidStudioScreen
+            scrollIntoFrame("studio_directory_search_input")
+            composeRule.onAllNodesWithTag("studio_directory_search_input", useUnmergedTree = true)[0]
+                .performTextReplacement("Trebuchet")
+            composeRule.waitForIdle()
+            runCatching { Espresso.closeSoftKeyboard() }
+            composeRule.waitForIdle()
+
+            waitForTag("launch_high_impact_40_studio_card", 12_000L)
+            verifyTouchAndClipping("launch_high_impact_40_studio_card", bounds.decorWidthDp, touchViolations, clipped)
+            val launcherCardText = readTagSubtreeText("launch_high_impact_40_studio_card")
+            assertTrue(
+                "Expected launcher card title '40 High-Impact Interactions & Trebuchet', got '$launcherCardText'",
+                launcherCardText.contains("40 High-Impact Interactions & Trebuchet", ignoreCase = false)
+            )
+            scrollAndClick("launch_high_impact_40_studio_card")
+
+            waitForTag("sheet_high_impact_40_studio", 15_000L)
+            waitForTag("high_impact_40_android_studio_root", 15_000L)
+            waitForTag("high_impact_40_theme_toggle_btn", 12_000L)
+            waitForTag("close_high_impact_40_studio_btn", 12_000L)
+            waitForTag("hi40_tab_part1", 12_000L)
+            waitForTag("hi40_tab_part2", 12_000L)
+            waitForTag("hi40_tab_combos", 12_000L)
+            waitForTag("hi40_tab_trebuchet", 12_000L)
+
+            val themeToggleRect = verifyTouchAndClipping(
+                "high_impact_40_theme_toggle_btn",
+                bounds.decorWidthDp,
+                touchViolations,
+                clipped,
+                scrollFirst = false
+            )
+            val closeStudioRect = verifyTouchAndClipping(
+                "close_high_impact_40_studio_btn",
+                bounds.decorWidthDp,
+                touchViolations,
+                clipped,
+                scrollFirst = false
+            )
+            assertTrue(
+                "HighImpact40 header controls must remain single-line (<= 68dp), got ${max(themeToggleRect.height.value, closeStudioRect.height.value)}dp",
+                max(themeToggleRect.height.value, closeStudioRect.height.value) <= 68f
+            )
+            verifyTouchAndClipping("hi40_tab_part1", bounds.decorWidthDp, touchViolations, clipped)
+            verifyTouchAndClipping("hi40_tab_part2", bounds.decorWidthDp, touchViolations, clipped)
+            verifyTouchAndClipping("hi40_tab_combos", bounds.decorWidthDp, touchViolations, clipped)
+            verifyTouchAndClipping("hi40_tab_trebuchet", bounds.decorWidthDp, touchViolations, clipped)
+
+            // =========================================================================
+            // Milestone 2: Tab 1 (hi40_tab_part1) — Deep Work DND, Swipe-Snooze
+            // GESTURE_THRESHOLD_ACTIVATE, and <UNTRUSTED_CALL_TRANSCRIPT> Scam Shield
+            // =========================================================================
+            waitForTag("high_impact_android_part1_root", 12_000L)
+            val studioHeaderText = readTagSubtreeText("high_impact_40_android_studio_root")
+            assertTrue(
+                "Production studio mode must display honest measured posture (never Preview Sandbox by default)",
+                studioHeaderText.contains("PRODUCTION MEASURED TRUTH", ignoreCase = false)
+            )
+
+            // #1 Deep Work DND
+            verifyTouchAndClipping("posture_chip_deep_work", bounds.decorWidthDp, touchViolations, clipped)
+            verifyTouchAndClipping("propose_btn_android_01", bounds.decorWidthDp, touchViolations, clipped)
+            verifyTouchAndClipping("undo_btn_android_01", bounds.decorWidthDp, touchViolations, clipped)
+            scrollAndClick("propose_btn_android_01")
+            val card01Text = readTagSubtreeText("interaction_card_android_01")
+            assertTrue(
+                "Deep Work card must emit 0 B receipt",
+                card01Text.contains("egress:0B", ignoreCase = false)
+            )
+
+            // #6 Swipe-Snooze GESTURE_THRESHOLD_ACTIVATE
+            verifyTouchAndClipping("propose_btn_android_06", bounds.decorWidthDp, touchViolations, clipped)
+            verifyTouchAndClipping("snooze_detent_slider_android_06", bounds.decorWidthDp, touchViolations, clipped)
+            scrollAndClick("propose_btn_android_06")
+            val card06Text = readTagSubtreeText("interaction_card_android_06")
+            assertTrue(
+                "Swipe-Snooze card must record GESTURE_THRESHOLD_ACTIVATE / snooze receipt with 0 B egress",
+                card06Text.contains("egress:0B", ignoreCase = false)
+            )
+
+            // #10 <UNTRUSTED_CALL_TRANSCRIPT> Scam Shield
+            verifyTouchAndClipping("propose_btn_android_10", bounds.decorWidthDp, touchViolations, clipped)
+            verifyTouchAndClipping("approve_btn_android_10", bounds.decorWidthDp, touchViolations, clipped)
+            scrollAndClick("propose_btn_android_10")
+            scrollAndClick("approve_btn_android_10")
+            val card10Text = readTagSubtreeText("interaction_card_android_10")
+            assertTrue(
+                "Scam Shield card must enforce <UNTRUSTED_CALL_TRANSCRIPT> quarantine tags",
+                card10Text.contains("<UNTRUSTED_CALL_TRANSCRIPT>", ignoreCase = false)
+            )
+
+            scrollIntoFrame("interaction_card_android_10")
+            auditVisibleTextNodesHorizontalBounds(bounds, clipped, "m2_part1_scam_shield")
+            val shot2 = captureMilestone(
+                name = "02_wave21_android_top20_part1_deepwork_scam_haptics",
+                detail = "Tab 1 (#1-#10): Deep Work DND + Swipe-Snooze GESTURE_THRESHOLD_ACTIVATE + <UNTRUSTED_CALL_TRANSCRIPT> Scam Shield",
+                testStartMs = testStartMs,
+                milestones = milestones
+            )
+
+            // =========================================================================
+            // Milestone 3: Tab 2 (hi40_tab_part2) — Circle-to-Search <UNTRUSTED_OCR>,
+            // onlyAlertOnce Live Updates, Offline 18h Recorder, UWB Anti-Theft
+            // =========================================================================
+            scrollAndClick("hi40_tab_part2")
+            waitForTag("high_impact_android_part2_root", 12_000L)
+
+            // #11 Circle-to-Search <UNTRUSTED_OCR>
+            verifyTouchAndClipping("propose_btn_android_11", bounds.decorWidthDp, touchViolations, clipped)
+            verifyTouchAndClipping("approve_btn_android_11", bounds.decorWidthDp, touchViolations, clipped)
+            scrollAndClick("propose_btn_android_11")
+            scrollAndClick("approve_btn_android_11")
+            val card11Text = readTagSubtreeText("interaction_card_android_11")
+            assertTrue(
+                "Screen research card must wrap text in <UNTRUSTED_OCR> taint tags",
+                card11Text.contains("<UNTRUSTED_OCR>", ignoreCase = false)
+            )
+
+            // #14 onlyAlertOnce Live Updates
+            verifyTouchAndClipping("propose_btn_android_14", bounds.decorWidthDp, touchViolations, clipped)
+            verifyTouchAndClipping("approve_btn_android_14", bounds.decorWidthDp, touchViolations, clipped)
+            scrollAndClick("propose_btn_android_14")
+            scrollAndClick("approve_btn_android_14")
+            val card14Text = readTagSubtreeText("interaction_card_android_14")
+            assertTrue(
+                "Live Updates card must track silent intermediate ticks",
+                card14Text.contains("SilentTicks=", ignoreCase = false)
+            )
+
+            // #16 Offline 18h Recorder
+            verifyTouchAndClipping("propose_btn_android_16", bounds.decorWidthDp, touchViolations, clipped)
+            verifyTouchAndClipping("approve_btn_android_16", bounds.decorWidthDp, touchViolations, clipped)
+            verifyTouchAndClipping("offline_tag_chip_doorbell", bounds.decorWidthDp, touchViolations, clipped)
+            scrollAndClick("propose_btn_android_16")
+            scrollAndClick("approve_btn_android_16")
+
+            // #20 UWB Anti-Theft
+            verifyTouchAndClipping("propose_btn_android_20", bounds.decorWidthDp, touchViolations, clipped)
+            verifyTouchAndClipping("approve_btn_android_20", bounds.decorWidthDp, touchViolations, clipped)
+            scrollAndClick("propose_btn_android_20")
+            val card20Text = readTagSubtreeText("interaction_card_android_20")
+            assertTrue(
+                "UWB Belonging Finder card must report honest RANGING capability mode",
+                card20Text.contains("RANGING:", ignoreCase = false)
+            )
+
+            scrollIntoFrame("interaction_card_android_11")
+            auditVisibleTextNodesHorizontalBounds(bounds, clipped, "m3_part2_ocr_uwb")
+            val shot3 = captureMilestone(
+                name = "03_wave21_android_top20_part2_liveupdates_ocr_uwb",
+                detail = "Tab 2 (#11-#20): <UNTRUSTED_OCR> In-Place Research + onlyAlertOnce Live Updates + 18h Offline Voice + UWB Anti-Theft",
+                testStartMs = testStartMs,
+                milestones = milestones
+            )
+
+            // =========================================================================
+            // Milestone 4: Tab 3 (hi40_tab_combos) — 5 Multimodal Combos +
+            // 12-Event Notification Language + 5-Domain AI-Summary Blocklist
+            // =========================================================================
+            scrollAndClick("hi40_tab_combos")
+            waitForTag("high_impact_combos_12cues_root", 12_000L)
+
+            assertEquals("Expected 5 flagship multimodal combos", 5, AndroidMultimodalComboCatalog.ALL.size)
+            assertEquals("Expected 12 consistent notification cues", 12, NotificationLanguage12Catalog.ALL.size)
+            val expectedBlockedDomains = setOf("banking", "news", "legal", "medical", "security")
+            assertEquals(expectedBlockedDomains, HighImpactAndroidPart1Constants.AI_SUMMARY_BLOCKED_DOMAINS)
+            expectedBlockedDomains.forEach { domain ->
+                assertFalse(
+                    "AI notification summary MUST be blocked for high-stakes domain '$domain'",
+                    AndroidNotificationChannelSpec.isAiSummaryAllowedForDomain(domain)
+                )
+            }
+
+            verifyTouchAndClipping(
+                "simulate_btn_combo_a_eyes_free_productivity",
+                bounds.decorWidthDp,
+                touchViolations,
+                clipped
+            )
+            verifyTouchAndClipping(
+                "simulate_btn_combo_e_intelligent_3x_batch_shield",
+                bounds.decorWidthDp,
+                touchViolations,
+                clipped
+            )
+            scrollAndClick("simulate_btn_combo_e_intelligent_3x_batch_shield")
+            scrollAndClick("simulate_btn_combo_a_eyes_free_productivity")
+
+            val firstCue = NotificationLanguage12Catalog.ALL.first()
+            waitForTag("cue12_row_${firstCue.eventId}", 10_000L)
+            scrollIntoFrame("combo_card_combo_a_eyes_free_productivity")
+            val combosText = readTagSubtreeText("high_impact_combos_12cues_root")
+            assertTrue(
+                "Simulated combo must render cryptographic sha256 receipt summary",
+                combosText.contains("sha256:", ignoreCase = false)
+            )
+
+            auditVisibleTextNodesHorizontalBounds(bounds, clipped, "m4_combos_12cues")
+            val shot4 = captureMilestone(
+                name = "04_wave21_multimodal_5combos_and_12event_cues",
+                detail = "Tab 3: 5 Flagship Multimodal Combos + 12-Event Notification Vocabulary + 5-Domain AI-Summary Blocklist",
+                testStartMs = testStartMs,
+                milestones = milestones
+            )
+
+            // =========================================================================
+            // Milestone 5: Tab 4 (hi40_tab_trebuchet) — Trebuchet 13 Events,
+            // 2-Min Live Duel Countdown, Volatility Double-Pulse, Backtest "View Results"
+            // =========================================================================
+            scrollAndClick("hi40_tab_trebuchet")
+            waitForTag("trebuchet_13_market_duel_root", 12_000L)
+            assertEquals("Expected 13 Trebuchet market & duel events", 13, TrebuchetEventKind.entries.size)
+
+            verifyTouchAndClipping("trebuchet_btn_normal_tick", bounds.decorWidthDp, touchViolations, clipped)
+            verifyTouchAndClipping("trebuchet_btn_volatility_spike", bounds.decorWidthDp, touchViolations, clipped)
+            verifyTouchAndClipping("trebuchet_duel_final10s_optin_chip", bounds.decorWidthDp, touchViolations, clipped)
+            verifyTouchAndClipping("trebuchet_duel_start_btn", bounds.decorWidthDp, touchViolations, clipped)
+            verifyTouchAndClipping("trebuchet_duel_jump_final10s_btn", bounds.decorWidthDp, touchViolations, clipped)
+            verifyTouchAndClipping("trebuchet_duel_finish_btn", bounds.decorWidthDp, touchViolations, clipped)
+            verifyTouchAndClipping("trebuchet_backtest_50pct_btn", bounds.decorWidthDp, touchViolations, clipped)
+            verifyTouchAndClipping("trebuchet_backtest_complete_btn", bounds.decorWidthDp, touchViolations, clipped)
+
+            scrollAndClick("trebuchet_btn_normal_tick")
+            scrollAndClick("trebuchet_btn_volatility_spike")
+            scrollAndClick("trebuchet_duel_start_btn")
+            scrollAndClick("trebuchet_duel_jump_final10s_btn")
+            scrollAndClick("trebuchet_backtest_50pct_btn")
+            scrollAndClick("trebuchet_backtest_complete_btn")
+
+            val backtestCtaText = readTagSubtreeText("trebuchet_backtest_complete_btn")
+            assertTrue(
+                "Completed walk-forward backtest CTA must display 'View Results', got '$backtestCtaText'",
+                backtestCtaText.contains("View Results", ignoreCase = false)
+            )
+            val duelCardText = readTagSubtreeText("trebuchet_live_duel_card")
+            assertTrue(
+                "2-Min Fantasy Duel countdown must advance into Final-10s window (8s / 120s), got '$duelCardText'",
+                duelCardText.contains("8s / 120s", ignoreCase = false)
+            )
+            val volatilityCardText = readTagSubtreeText("trebuchet_volatility_card")
+            assertTrue(
+                "Volatility Double-Pulse banner must activate on spike event, got '$volatilityCardText'",
+                volatilityCardText.contains("AMBER/CRIMSON", ignoreCase = false)
+            )
+
+            scrollIntoFrame("trebuchet_live_duel_card")
+            auditVisibleTextNodesHorizontalBounds(bounds, clipped, "m5_trebuchet_kaleido")
+            val shot5 = captureMilestone(
+                name = "05_wave21_trebuchet_13events_2min_duel_kaleido",
+                detail = "Tab 4 (Kaleido Day): Trebuchet 13-Event Matrix + Volatility 2x Pulse + 2-Min Duel (8s/120s) + Backtest 'View Results'",
+                testStartMs = testStartMs,
+                milestones = milestones
+            )
+            assertTrue(
+                "Expected Kaleido Day Trebuchet luminance >= 0.40, got ${shot5.meanLuminance}",
+                shot5.meanLuminance >= 0.40
+            )
+
+            // =========================================================================
+            // Milestone 6: Switch to Nocturne Night + Live Native Rust SelfwareCoreJni
+            // smartCoachTurnJson (catalog_summary + evaluate_interaction) + 0 B Egress
+            // =========================================================================
+            scrollAndClick("high_impact_40_theme_toggle_btn", scrollFirst = false)
+            scrollAndClick("trebuchet_duel_finish_btn")
+            val finishedDuelText = readTagSubtreeText("trebuchet_live_duel_card")
+            assertTrue(
+                "Finished 2-Min Duel must display outcome banner, got '$finishedDuelText'",
+                finishedDuelText.contains("WON", ignoreCase = false)
+            )
+            scrollIntoFrame("trebuchet_live_duel_card")
+
+            // Invoke live native Rust SelfwareCoreJni smartCoachTurnJson
+            assertTrue("Expected native arm64 SelfwareCoreJni loaded in process", SelfwareCoreJni.isLoaded)
+            var catalogRes: JSONObject? = null
+            var evalAndroidRes: JSONObject? = null
+            var evalTrebuchetRes: JSONObject? = null
+
+            val catalogReqJson = JSONObject()
+                .put("action", "high_impact_interaction")
+                .put("sub_action", "catalog_summary")
+                .toString()
+
+            val evalAndroidReqJson = JSONObject()
+                .put("action", "high_impact_interaction")
+                .put("sub_action", "evaluate_interaction")
+                .put("interaction_id", "android_01")
+                .put(
+                    "context",
+                    JSONObject()
+                        .put("platform", "android")
+                        .put("posture", "deep_work")
+                        .put("host_approved", true)
+                )
+                .toString()
+
+            scenario.onActivity { activity ->
+                catalogRes = activity.invokeSmartCoachTurnJsonForTest(catalogReqJson)
+                evalAndroidRes = activity.invokeSmartCoachTurnJsonForTest(evalAndroidReqJson)
+                val firstTrebSlug = catalogRes
+                    ?.optJSONArray("trebuchet_events_13")
+                    ?.optJSONObject(0)
+                    ?.optString("trebuchet_slug", "")
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "normal_market_tick"
+                val evalTrebuchetReqJson = JSONObject()
+                    .put("action", "high_impact_interaction")
+                    .put("sub_action", "evaluate_interaction")
+                    .put("trebuchet_event", firstTrebSlug)
+                    .put(
+                        "context",
+                        JSONObject()
+                            .put("platform", "android")
+                            .put("posture", "deep_work")
+                            .put("host_approved", true)
+                            .put("biometric_verified", true)
+                    )
+                    .toString()
+                evalTrebuchetRes = activity.invokeSmartCoachTurnJsonForTest(evalTrebuchetReqJson)
+            }
+
+            val catObj = assertNotNull("Rust smartCoachTurnJson catalog_summary returned null", catalogRes).let { catalogRes!! }
+            assertTrue("Expected catalog_summary ok=true, got $catObj", catObj.optBoolean("ok", false))
+            val countsObj = catObj.getJSONObject("counts")
+            assertEquals(40, countsObj.getInt("total_40_interactions"))
+            assertEquals(20, countsObj.getInt("android_top20_interactions"))
+            assertEquals(20, countsObj.getInt("ios_top20_interactions"))
+            assertEquals(12, countsObj.getInt("notification_language_12"))
+            assertEquals(11, countsObj.getInt("setup_guides_11"))
+            assertEquals(5, countsObj.getInt("multimodal_combos_5"))
+            assertEquals(13, countsObj.getInt("trebuchet_events_13"))
+            assertEquals(0L, catObj.optLong("cloud_egress_bytes", -1L))
+
+            val evalObj = assertNotNull("Rust smartCoachTurnJson evaluate_interaction (android_01) returned null", evalAndroidRes).let { evalAndroidRes!! }
+            assertTrue("Expected evaluate_interaction ok=true, got $evalObj", evalObj.optBoolean("ok", false))
+            assertEquals("executed_local_verified", evalObj.optString("status"))
+            assertEquals(0L, evalObj.optLong("cloud_egress_bytes", -1L))
+            val receiptSha = evalObj.optJSONObject("trust_lifecycle")?.optString("receipt_sha256", "").orEmpty()
+            assertTrue("Expected non-empty SHA-256 receipt from Rust evaluate_interaction", receiptSha.length >= 32)
+
+            val evalTrebObj = assertNotNull("Rust smartCoachTurnJson evaluate_interaction (trebuchet) returned null", evalTrebuchetRes).let { evalTrebuchetRes!! }
+            assertTrue("Expected trebuchet evaluate_interaction ok=true, got $evalTrebObj", evalTrebObj.optBoolean("ok", false))
+            assertEquals("executed_local_verified", evalTrebObj.optString("status"))
+            assertEquals(0L, evalTrebObj.optLong("cloud_egress_bytes", -1L))
+
+            auditVisibleTextNodesHorizontalBounds(bounds, clipped, "m6_nocturne_trebuchet_ffi")
+            val shot6 = captureMilestone(
+                name = "06_wave21_nocturne_night_trebuchet_and_live_rust_ffi",
+                detail = "Nocturne Night (#0D1115) Trebuchet Duel Won + Live Rust FFI verified (40 interactions, 13 Trebuchet events, 0 B egress)",
+                testStartMs = testStartMs,
+                milestones = milestones
+            )
+            val dayNightDelta = shot5.meanLuminance - shot6.meanLuminance
+            assertTrue(
+                "Expected Nocturne Night dark luminance <= 0.34, got ${shot6.meanLuminance}",
+                shot6.meanLuminance <= 0.34
+            )
+            assertTrue(
+                "Expected Kaleido Day vs Nocturne Night luminance delta >= 0.20, got $dayNightDelta",
+                dayNightDelta >= 0.20
+            )
+
+            // Verify Close button & Intent extra direct launch + BackHandler dismissal
+            scrollAndClick("close_high_impact_40_studio_btn", scrollFirst = false)
+            waitForTagAbsent("sheet_high_impact_40_studio")
+
+            val directIntent = Intent(targetCtx, MainActivity::class.java)
+                .putExtra(MainActivity.EXTRA_OPEN_HIGH_IMPACT_40_STUDIO, true)
+                .putExtra(MainActivity.EXTRA_HIGH_IMPACT_40_TAB, "trebuchet")
+            scenario.onActivity { activity ->
+                activity.dispatchTourIntent(directIntent)
+            }
+            waitForTag("sheet_high_impact_40_studio", 12_000L)
+            waitForTag("trebuchet_13_market_duel_root", 12_000L)
+            Espresso.pressBack()
+            waitForTagAbsent("sheet_high_impact_40_studio")
+
+            assertEquals(0, AirGapTransferPolicyController.global.activeCount)
+            val txAfter = measureUidTxBytes()
+            val egressDelta = assertZeroEgress(
+                txBefore,
+                txAfter,
+                "test01Wave21HighImpact40AndTrebuchetSixMilestonesZeroEgress"
+            )
+
+            assertTrue("Touch target violations (<48dp): $touchViolations", touchViolations.isEmpty())
+            assertTrue("Clipped text/UI elements detected: $clipped", clipped.isEmpty())
+            assertEquals("Expected 6 canonical Wave 21 milestones", 6, milestones.size)
+
+            val rustFfiTelemetry = JSONObject()
+                .put("jni_loaded", SelfwareCoreJni.isLoaded)
+                .put("schema_version", catObj.optString("schema_version"))
+                .put("total_40_interactions", countsObj.getInt("total_40_interactions"))
+                .put("android_top20_interactions", countsObj.getInt("android_top20_interactions"))
+                .put("ios_top20_interactions", countsObj.getInt("ios_top20_interactions"))
+                .put("notification_language_12", countsObj.getInt("notification_language_12"))
+                .put("setup_guides_11", countsObj.getInt("setup_guides_11"))
+                .put("multimodal_combos_5", countsObj.getInt("multimodal_combos_5"))
+                .put("trebuchet_events_13", countsObj.getInt("trebuchet_events_13"))
+                .put("evaluate_android_01_status", evalObj.optString("status"))
+                .put("evaluate_android_01_receipt_sha256", receiptSha)
+                .put("evaluate_trebuchet_status", evalTrebObj.optString("status"))
+                .put("ffi_cloud_egress_bytes", 0L)
+
+            val assertions = JSONObject()
+                .put("kaleido_day_calm3door_and_legible_coach_verified", shot1.meanLuminance >= 0.40 && coachPillCount in 1..4)
+                .put("android_part1_deepwork_snooze_scam_verified", true)
+                .put("android_part2_ocr_liveupdates_18h_uwb_verified", true)
+                .put("multimodal_5combos_12cues_5domain_blocklist_verified", true)
+                .put("trebuchet_13events_2min_duel_view_results_verified", true)
+                .put("nocturne_night_polarity_and_live_rust_ffi_verified", dayNightDelta >= 0.20 && SelfwareCoreJni.isLoaded)
+                .put("touch_targets_ge_48dp_verified", touchViolations.isEmpty())
+                .put("zero_clipped_text_nodes_verified", clipped.isEmpty())
+                .put("zero_uid_egress_verified", egressDelta == 0L)
+                .put("coach_pill_count", coachPillCount)
+                .put("hero_posture_label", heroPostureLabel)
+                .put("day_night_luma_delta", String.format(Locale.US, "%.4f", dayNightDelta).toDouble())
+                .put("frame1_mean_luma", String.format(Locale.US, "%.4f", shot1.meanLuminance).toDouble())
+                .put("frame2_mean_luma", String.format(Locale.US, "%.4f", shot2.meanLuminance).toDouble())
+                .put("frame3_mean_luma", String.format(Locale.US, "%.4f", shot3.meanLuminance).toDouble())
+                .put("frame4_mean_luma", String.format(Locale.US, "%.4f", shot4.meanLuminance).toDouble())
+                .put("frame5_mean_luma", String.format(Locale.US, "%.4f", shot5.meanLuminance).toDouble())
+                .put("frame6_mean_luma", String.format(Locale.US, "%.4f", shot6.meanLuminance).toDouble())
+
+            emitWave21Receipt(
+                testcaseName = "test01Wave21HighImpact40AndTrebuchetSixMilestonesZeroEgress",
+                suite = "Wave21HighImpact40AndTrebuchetInstrumentedTest",
+                bounds = bounds,
+                egressDelta = egressDelta,
+                touchViolations = touchViolations,
+                clipped = clipped,
+                assertions = assertions,
+                rustFfiTelemetry = rustFfiTelemetry,
+                milestones = milestones
+            )
+        }
+    }
+}

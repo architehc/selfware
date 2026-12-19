@@ -10,6 +10,7 @@
 //! and emits one JSON line per input to `stdout`.
 
 use std::io::{self, BufRead, Write};
+use std::process::ExitCode;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -221,13 +222,38 @@ fn process_line(raw: &str) -> OracleOutputLine {
                     ));
                     continue;
                 };
-                let idx_val = call
+                let is_full_chip_object =
+                    call.args.get("tool_name").is_some() && call.args.get("tool_args").is_some();
+                let res = if is_full_chip_object {
+                    match serde_json::from_value::<OneClickNextStepSuggestion>(call.args.clone()) {
+                        Ok(chip) => sess.apply_one_click(&chip),
+                        Err(e) => {
+                            errors.push(format!(
+                                "call[{idx}] apply_one_click_suggestion invalid OneClickNextStepSuggestion: {e}"
+                            ));
+                            continue;
+                        }
+                    }
+                } else if let Some(raw_idx) = call
                     .args
                     .get("index")
                     .or_else(|| call.args.get("suggestion_index"))
-                    .and_then(Value::as_u64)
-                    .map(|n| n as u8);
-                let res = if let Some(chip_idx) = idx_val {
+                {
+                    let Some(raw_u64) = raw_idx.as_u64() else {
+                        errors.push(format!(
+                            "call[{idx}] apply_one_click_suggestion index '{raw_idx}' must be a non-negative integer in 1..=4"
+                        ));
+                        continue;
+                    };
+                    let chip_idx = match u8::try_from(raw_u64) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            errors.push(format!(
+                                "call[{idx}] apply_one_click_suggestion index {raw_u64} out of u8 range (expected 1..=4)"
+                            ));
+                            continue;
+                        }
+                    };
                     sess.apply_one_click_index(chip_idx)
                 } else if let Ok(chip) =
                     serde_json::from_value::<OneClickNextStepSuggestion>(call.args.clone())
@@ -313,10 +339,11 @@ fn process_line(raw: &str) -> OracleOutputLine {
     }
 }
 
-fn main() -> io::Result<()> {
+fn run_jsonl_stream(fail_on_error: bool) -> Result<usize, io::Error> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
+    let mut failed_lines = 0usize;
 
     for line_res in stdin.lock().lines() {
         let line = line_res?;
@@ -325,10 +352,76 @@ fn main() -> io::Result<()> {
             continue;
         }
         let result = process_line(trimmed);
+        if !result.ok {
+            failed_lines = failed_lines.saturating_add(1);
+        }
         serde_json::to_writer(&mut out, &result).map_err(io::Error::other)?;
         out.write_all(b"\n")?;
         out.flush()?;
     }
 
-    Ok(())
+    if fail_on_error {
+        Ok(failed_lines)
+    } else {
+        Ok(0)
+    }
+}
+
+fn exit_code_for_failure_count(failed_lines: usize) -> ExitCode {
+    if failed_lines == 0 {
+        ExitCode::SUCCESS
+    } else {
+        // Never truncate `failed_lines as u8` (where 256 wraps to 0 / SUCCESS).
+        let code = u8::try_from(failed_lines)
+            .map(|c| c.clamp(1, 125))
+            .unwrap_or(125);
+        ExitCode::from(code)
+    }
+}
+
+fn main() -> ExitCode {
+    let fail_on_error = std::env::args().any(|a| a == "--fail-on-error" || a == "--strict");
+    match run_jsonl_stream(fail_on_error) {
+        Ok(failed_lines) => exit_code_for_failure_count(failed_lines),
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "selfware_ui_oracle error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue_27_checked_u8_conversion_rejects_overflowing_index_and_never_wraps_exit_code() {
+        let ok_line = r#"{"id":"ok_1","initial_archetype":"tiimo_visual_timeline","calls":[{"tool":"apply_one_click_suggestion","args":{"index":1}}]}"#;
+        let ok_out = process_line(ok_line);
+        assert!(
+            ok_out.ok,
+            "expected valid index=1 to succeed: {:?}",
+            ok_out.errors
+        );
+
+        // `257 as u8` previously truncated silently to `1` and succeeded; checked `u8::try_from` MUST reject!
+        let overflow_line = r#"{"id":"overflow_257","initial_archetype":"tiimo_visual_timeline","calls":[{"tool":"apply_one_click_suggestion","args":{"index":257}}]}"#;
+        let overflow_out = process_line(overflow_line);
+        assert!(!overflow_out.ok, "index=257 must not truncate to 1");
+        assert!(
+            overflow_out
+                .errors
+                .iter()
+                .any(|e| e.contains("out of u8 range")),
+            "expected clean u8 range error, got {:?}",
+            overflow_out.errors
+        );
+
+        let negative_line = r#"{"id":"neg_1","initial_archetype":"tiimo_visual_timeline","calls":[{"tool":"apply_one_click_suggestion","args":{"index":-1}}]}"#;
+        let neg_out = process_line(negative_line);
+        assert!(!neg_out.ok);
+
+        assert_eq!(exit_code_for_failure_count(0), ExitCode::SUCCESS);
+        assert_ne!(exit_code_for_failure_count(256), ExitCode::SUCCESS);
+    }
 }

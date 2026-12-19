@@ -16,6 +16,7 @@ import design.selfware.substrate.bridge.DeviceMeshHubClient
 import design.selfware.substrate.bridge.HardwareBiometricSignedAssertion
 import design.selfware.substrate.bridge.InferenceMode
 import design.selfware.substrate.bridge.KvPrecision
+import design.selfware.substrate.bridge.LanTlsServerPin
 import design.selfware.substrate.bridge.MapIntentExtrasReader
 import design.selfware.substrate.bridge.MeshApprovalDecisionBundle
 import design.selfware.substrate.bridge.MeshBiometricHardwareProvider
@@ -75,12 +76,18 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.security.KeyPair
 import java.security.KeyPairGenerator
+import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.PrivateKey
 import java.security.PublicKey
+import java.security.SecureRandom
 import java.security.Signature
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
 import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
 import java.text.SimpleDateFormat
 import java.util.Base64
 import java.util.Collections
@@ -684,7 +691,7 @@ class AirGapHonestyAndIntentGuardTest {
         val drainerReport = SelfwareCoreJni.seekerTxPreflight(
             """{"instructions":[{"program_id":"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA","instruction_kind":"Approve","amount":999999999999999}]}"""
         )
-        assertEquals("block", drainerReport.verdict)
+        assertEquals("UNKNOWN_BLOCKED", drainerReport.verdict)
         assertTrue(drainerReport.requiresExplicitBlock)
         assertEquals("warning_double", drainerReport.hapticTrigger?.pattern)
 
@@ -695,10 +702,14 @@ class AirGapHonestyAndIntentGuardTest {
             .joinToString("") { b -> String.format("%02x", b.toInt() and 0xff) }
         val secHex = "12345678901234567890123456789012".toByteArray(Charsets.US_ASCII)
             .joinToString("") { b -> String.format("%02x", b.toInt() and 0xff) }
-        val uri = "selfware://mesh/pair?v=1&ep=http%3A%2F%2F192.168.1.42%3A7777&pk=$pkHex&sec=$secHex&fp=$fpHex"
+        val cleartextUri = "selfware://mesh/pair?v=1&ep=http%3A%2F%2F192.168.1.42%3A7777&pk=$pkHex&sec=$secHex&fp=$fpHex"
+        assertThrows(IllegalArgumentException::class.java) {
+            SelfwareCoreJni.meshParsePairingUri(cleartextUri, 1_234_567_890_000L)
+        }
+        val uri = "selfware://mesh/pair?v=1&ep=https%3A%2F%2F192.168.1.42%3A7777&pk=$pkHex&sec=$secHex&fp=$fpHex"
         val parsed = SelfwareCoreJni.meshParsePairingUri(uri, 1_234_567_890_000L)
         assertTrue(parsed.fingerprintVerified)
-        assertEquals("http://192.168.1.42:7777", parsed.endpoint)
+        assertEquals("https://192.168.1.42:7777", parsed.endpoint)
         assertEquals("819424", parsed.totpCode)
         assertEquals("private_lan_compute", parsed.privacyTier)
     }
@@ -1317,10 +1328,7 @@ class AirGapHonestyAndIntentGuardTest {
                 keyProvenance: StrongBoxKeystoreManager.KeyProvenance?,
                 p256PublicKeyX963Hex: String?,
                 p256PublicKeyDerHex: String?,
-                p256SignatureDerHex: String?,
-                attestationChainDerBase64: List<String>,
-                ed25519BiometricPubkeyHex: String?,
-                ed25519AssertionSigHex: String?
+                p256SignatureDerHex: String?
             ): MeshApprovalDecisionBundle = error("Must not be called without QR-pinned session")
 
             override fun recordNetworkOutcome(outcome: NetworkSocketOutcome): PrivacyLedger? {
@@ -1369,8 +1377,8 @@ class AirGapHonestyAndIntentGuardTest {
         )
         // 2. Desktop pairing ack without staged QR-pinned pending session MUST be refused!
         val dummyHandshake = MeshPairHandshakeBundle(
-            endpoint = "http://192.168.1.55:8844",
-            pairUrl = "http://192.168.1.55:8844/api/mesh/pair",
+            endpoint = "https://192.168.1.55:8844",
+            pairUrl = "https://192.168.1.55:8844/api/mesh/pair",
             desktopPublicKeyHex = "c".repeat(64),
             desktopFingerprintHex = "d".repeat(64),
             deviceId = "android-selfware-dev",
@@ -1402,9 +1410,10 @@ class AirGapHonestyAndIntentGuardTest {
         assertFalse(unpinnedDecision.committed)
         assertTrue(unpinnedDecision.keepPending)
 
-        // 4. Single HTTP socket request emits outcome strictly ONCE with tx_accounting_basis = "estimated_headers_measured_body"
+        // 4. Single HTTPS socket request emits outcome strictly ONCE with tx_accounting_basis = "estimated_headers_measured_body"
+        // and omits os_socket_measured when null so Rust preserves estimated_headers_measured_body!
         val resp = net.performMeshRequest(
-            url = "http://192.168.1.55:8844/api/mesh/approvals",
+            url = "https://192.168.1.55:8844/api/mesh/approvals",
             method = "GET",
             headers = mapOf("X-Test" to "1"),
             purpose = "mesh_poll_approvals"
@@ -1412,11 +1421,14 @@ class AirGapHonestyAndIntentGuardTest {
         assertEquals(200, resp.statusCode)
         assertEquals(1, outcomes.size)
         val recorded = outcomes.single()
+        assertNull(recorded.osSocketMeasured)
         assertEquals(
             NetworkSocketOutcome.TX_ACCOUNTING_BASIS_ESTIMATED_HEADERS_MEASURED_BODY,
             recorded.txAccountingBasis
         )
-        assertTrue(JSONObject(recorded.toJsonString()).getString("tx_accounting_basis") == "estimated_headers_measured_body")
+        val recordedJson = JSONObject(recorded.toJsonString())
+        assertEquals("estimated_headers_measured_body", recordedJson.getString("tx_accounting_basis"))
+        assertFalse("os_socket_measured must be omitted when null", recordedJson.has("os_socket_measured"))
         assertEquals(recorded.txBytes, net.telemetrySnapshot.lanTxBytes)
 
         // 5. PrivacyLedgerScreen authoritative LAN byte accounting NEVER double-sums native + controller totals!
@@ -1655,6 +1667,119 @@ internal object TestAndroidKeyAttestationChainBuilder {
 
     // OID 2.5.29.19 (basicConstraints)
     private val OID_BASIC_CONSTRAINTS = byteArrayOf(0x55, 0x1D, 0x13)
+
+    // OID 2.5.29.17 (subjectAltName)
+    private val OID_SUBJECT_ALT_NAME = byteArrayOf(0x55, 0x1D, 0x11)
+
+    // OID 1.3.101.112 (Ed25519)
+    private val OID_ED25519 = byteArrayOf(0x2B, 0x65, 0x70)
+
+    data class SelfSignedLanTlsBundle(
+        val keyPair: KeyPair,
+        val certificate: X509Certificate,
+        val certDer: ByteArray,
+        val certSha256Hex: String,
+        val spkiSha256Hex: String,
+        val serverSslContext: SSLContext,
+        val lanTlsPin: LanTlsServerPin
+    )
+
+    fun buildSelfSignedLanTlsBundle(
+        commonName: String = "selfware-desktop-hub",
+        ipSans: List<String> = listOf("127.0.0.1"),
+        dnsSans: List<String> = listOf("localhost", "workstation.local"),
+        ed25519KeyPair: KeyPair? = null,
+        desktopPubkeyHex: String? = null
+    ): SelfSignedLanTlsBundle {
+        val kp = ed25519KeyPair ?: newP256KeyPair()
+        val isEd25519 = kp.public.algorithm.equals("Ed25519", ignoreCase = true) ||
+            kp.public.algorithm.equals("EdDSA", ignoreCase = true)
+        val sigAlgId = if (isEd25519) {
+            derSequence(derTlv(0x06, OID_ED25519))
+        } else {
+            derSequence(derTlv(0x06, OID_ECDSA_WITH_SHA256))
+        }
+        val jcaSigAlg = if (isEd25519) "Ed25519" else "SHA256withECDSA"
+
+        val now = Date()
+        val notBefore = Date(now.time - 3_600_000L)
+        val notAfter = Date(now.time + 86_400_000L)
+
+        val extensionsList = mutableListOf<ByteArray>()
+        extensionsList += derSequence(
+            derTlv(0x06, OID_BASIC_CONSTRAINTS),
+            derTlv(0x01, byteArrayOf(0xFF.toByte())),
+            derOctetString(derSequence())
+        )
+        val sanItems = mutableListOf<ByteArray>()
+        for (dns in dnsSans) {
+            sanItems += derTlv(0x82, dns.toByteArray(StandardCharsets.US_ASCII)) // dNSName [2]
+        }
+        for (ip in ipSans) {
+            val addrBytes = InetAddress.getByName(ip).address
+            sanItems += derTlv(0x87, addrBytes) // iPAddress [7]
+        }
+        if (sanItems.isNotEmpty()) {
+            extensionsList += derSequence(
+                derTlv(0x06, OID_SUBJECT_ALT_NAME),
+                derOctetString(derSequence(*sanItems.toTypedArray()))
+            )
+        }
+        val extensionsExplicit = derTlv(0xA3, derSequence(*extensionsList.toTypedArray()))
+        val tbs = derSequence(
+            derTlv(0xA0, derInteger(2L)),
+            derInteger(System.nanoTime() and 0x7FFF_FFFFL),
+            sigAlgId,
+            derDistinguishedName(commonName),
+            derSequence(derGeneralizedTime(notBefore), derGeneralizedTime(notAfter)),
+            derDistinguishedName(commonName),
+            kp.public.encoded,
+            extensionsExplicit
+        )
+        val sigBytes = Signature.getInstance(jcaSigAlg).run {
+            initSign(kp.private)
+            update(tbs)
+            sign()
+        }
+        val bitStringBody = ByteArray(1 + sigBytes.size)
+        bitStringBody[0] = 0x00
+        System.arraycopy(sigBytes, 0, bitStringBody, 1, sigBytes.size)
+        val certDer = derSequence(tbs, sigAlgId, derTlv(0x03, bitStringBody))
+        val cert = CertificateFactory.getInstance("X.509")
+            .generateCertificate(ByteArrayInputStream(certDer)) as X509Certificate
+
+        val certShaHex = MeshWireValidator.sha256Hex(certDer)
+        val spkiShaHex = MeshWireValidator.sha256Hex(kp.public.encoded)
+        val pwd = "selfware-test-tls".toCharArray()
+        val ks = KeyStore.getInstance("PKCS12").apply {
+            load(null, null)
+            setKeyEntry("server", kp.private, pwd, arrayOf(cert))
+        }
+        val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
+            init(ks, pwd)
+        }
+        val sslCtx = SSLContext.getInstance("TLS").apply {
+            init(kmf.keyManagers, null, SecureRandom())
+        }
+        val pin = if (isEd25519 && desktopPubkeyHex != null) {
+            LanTlsServerPin(desktopPubkeyHex = desktopPubkeyHex)
+        } else {
+            LanTlsServerPin(
+                desktopPubkeyHex = desktopPubkeyHex,
+                tlsCertSha256Hex = certShaHex,
+                tlsSpkiSha256Hex = spkiShaHex
+            )
+        }
+        return SelfSignedLanTlsBundle(
+            keyPair = kp,
+            certificate = cert,
+            certDer = certDer,
+            certSha256Hex = certShaHex,
+            spkiSha256Hex = spkiShaHex,
+            serverSslContext = sslCtx,
+            lanTlsPin = pin
+        )
+    }
 
     // OID 1.3.6.1.4.1.11129.2.1.17 (Android Key Attestation KeyDescription)
     private val OID_ANDROID_KEY_ATTESTATION = byteArrayOf(

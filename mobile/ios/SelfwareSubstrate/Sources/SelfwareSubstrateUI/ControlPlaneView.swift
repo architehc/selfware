@@ -825,6 +825,9 @@ public final class SovereignLanPinnedTransport: @unchecked Sendable {
         guard !transferPolicy.airGapHardLocked else {
             return .failure(.airGapHardLocked)
         }
+        guard transferPolicy.canAuthorize(purpose: .sovereignLanControl, url: url) else {
+            return .failure(.transferBlockedByAirGapPolicy)
+        }
         guard sessionSecret.count >= 16 else {
             return .failure(.missingPairedSessionKey)
         }
@@ -857,25 +860,36 @@ public final class SovereignLanPinnedTransport: @unchecked Sendable {
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
         config.urlCache = nil
+        config.connectionProxyDictionary = [:]
+        let schemeLower = url.scheme?.lowercased() ?? ""
+        let isHttps = (schemeLower == "https")
         if let protocolClasses {
             config.protocolClasses = protocolClasses
-        } else if url.scheme?.lowercased() == "https",
-                  let tlsHost = url.host?.trimmingCharacters(in: CharacterSet(charactersIn: "[] ")).lowercased(),
-                  !tlsHost.isEmpty
+        } else if (schemeLower == "https" || schemeLower == "http"),
+                  let cleanHost = url.host?.trimmingCharacters(in: CharacterSet(charactersIn: "[] ")).lowercased(),
+                  !cleanHost.isEmpty
         {
             config.protocolClasses = [SovereignIpPinnedHttpsURLProtocol.self]
             let port: UInt16 = {
                 if let p = url.port, p > 0, p <= 65535 {
                     return UInt16(p)
                 }
-                return 443
+                return isHttps ? 443 : 80
             }()
+            let authorizedIps = Set(plan.allVerifiedIps.compactMap { AirGapNetworkController.canonicalizeIpAddress($0) })
             SovereignIpPinnedHttpsURLProtocol.pin(
                 &request,
                 validatedIp: plan.verifiedPrimaryIp,
-                originalHostname: tlsHost,
+                authorizedCanonicalIps: authorizedIps,
+                originalHostname: cleanHost,
                 port: port,
-                allowRedirects: false
+                useTls: isHttps,
+                requireMeshBoundary: true,
+                allowRedirects: false,
+                enforceGlobalHardLock: transferPolicy === AirGapTransferPolicyController.shared,
+                isHardLockedCheck: { [weak policy = self.transferPolicy] in
+                    policy?.airGapHardLocked ?? true
+                }
             )
         }
         let ownerKey = "SovereignLanTransport.\(UUID().uuidString)"
@@ -985,8 +999,13 @@ public final class SovereignLanPinnedTransport: @unchecked Sendable {
                     box.resumeOnce(.failure(.invalidResponseTranscriptMac))
                     return
                 }
+                let pinnedHeaderIp = http.value(forHTTPHeaderField: SovereignIpPinnedHttpsURLProtocol.pinnedIpResponseHeader)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedMeasuredIp = (pinnedHeaderIp?.isEmpty == false)
+                    ? pinnedHeaderIp
+                    : connTelemetry.measuredRemoteIp
                 let enrichedPlan = plan.withConnectionTelemetry(
-                    measuredRemoteIp: connTelemetry.measuredRemoteIp,
+                    measuredRemoteIp: resolvedMeasuredIp,
                     tlsPeerCertificateSummary: connTelemetry.tlsPeerCertificateSummary
                 )
                 box.resumeOnce(.success((payload, http, enrichedPlan)))
@@ -1158,8 +1177,8 @@ public enum HardwareApprovalKeyProvider {
         var accessError: Unmanaged<CFError>?
         guard let access = SecAccessControlCreateWithFlags(
             nil,
-            kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            [.privateKeyUsage],
+            kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly,
+            [.privateKeyUsage, .biometryCurrentSet],
             &accessError
         ) else {
             return nil
@@ -1306,6 +1325,7 @@ public enum ApprovalSubmissionState: String, Equatable, Sendable {
     case pending = "PENDING"
     case submitting = "SUBMITTING"
     case verifiedAccepted = "VERIFIED ACCEPTED"
+    case reconciled = "RECONCILED"
     case signingBlocked = "SIGNING BLOCKED"
     case serverRejected = "SERVER REJECTED"
 }
@@ -1313,12 +1333,96 @@ public enum ApprovalSubmissionState: String, Equatable, Sendable {
 /// Structured outcome of a remote approval decision attempt (`P0 #3`).
 public enum ApprovalDecisionOutcome: Equatable, Sendable {
     case verifiedAccepted(receipt: String)
+    case reconciled(receipt: String)
     case previewSandboxSimulated(receipt: String)
     case blockedPreviewCardInLiveQueue
     case blockedAirGapLocked
     case blockedInvalidChallenge(reason: String)
     case blockedSigningFailed(reason: String)
     case rejectedByServer(reason: String)
+}
+
+/// Per-`nodeId` `ThisDeviceOnly` Keychain store (`kSecAttrSynchronizable = false`, `SecItemUpdate`-or-add)
+/// for `pairedSessionSecret` persistence across app relaunches (`P1 #7`).
+public struct PairedSessionSecretKeychainStore: Sendable {
+    public static let defaultService = "design.selfware.substrate.mesh.paired-session-secret.v1"
+    public let service: String
+
+    public init(service: String = PairedSessionSecretKeychainStore.defaultService) {
+        self.service = service
+    }
+
+    @discardableResult
+    public func saveSecret(_ secret: Data, forNodeId nodeId: String) -> Bool {
+        let trimmedId = nodeId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard secret.count >= 16, !trimmedId.isEmpty else {
+            return false
+        }
+        let matchQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: trimmedId,
+            kSecAttrSynchronizable as String: false,
+        ]
+        let updateAttrs: [String: Any] = [
+            kSecValueData as String: secret,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updateStatus = SecItemUpdate(matchQuery as CFDictionary, updateAttrs as CFDictionary)
+        let writeStatus: OSStatus
+        if updateStatus == errSecItemNotFound {
+            var addQuery = matchQuery
+            addQuery[kSecValueData as String] = secret
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            writeStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        } else {
+            writeStatus = updateStatus
+        }
+        guard writeStatus == errSecSuccess else {
+            return false
+        }
+        return loadSecret(forNodeId: trimmedId) == secret
+    }
+
+    public func loadSecret(forNodeId nodeId: String) -> Data? {
+        let trimmedId = nodeId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmedId.isEmpty else { return nil }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: trimmedId,
+            kSecAttrSynchronizable as String: false,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess, let data = item as? Data, data.count >= 16 else {
+            return nil
+        }
+        return data
+    }
+
+    public func deleteSecret(forNodeId nodeId: String) {
+        let trimmedId = nodeId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmedId.isEmpty else { return }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: trimmedId,
+            kSecAttrSynchronizable as String: false,
+        ]
+        _ = SecItemDelete(query as CFDictionary)
+    }
+
+    public func deleteAllSecrets() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrSynchronizable as String: false,
+        ]
+        _ = SecItemDelete(query as CFDictionary)
+    }
 }
 
 /// Checkpoint entry for Frost Recovery (`selfware resume` / local encrypted vault rollback).
@@ -1595,6 +1699,7 @@ public final class ControlPlaneStore: ObservableObject {
     private let backgroundExecutor: SubstrateBackgroundExecutor
     private var pairedSessionSecret: Data? = nil
     private var inMemorySessionSecretsByNodeId: [String: Data] = [:]
+    private let sessionSecretStore: PairedSessionSecretKeychainStore
     private var verifiedNodeIdsInSession: Set<String> = []
     private let recentNodesDefaults: UserDefaults
     private let recentNodesStorageKey: String
@@ -1605,6 +1710,27 @@ public final class ControlPlaneStore: ObservableObject {
     public var onCancelActiveOperation: (() -> Void)?
     public var onLedgerUpdated: ((PrivacyLedger) -> Void)?
 
+    public nonisolated static func extractPairedSessionSecret(fromPairingUri rawUri: String) -> Data? {
+        let trimmed = rawUri.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let outer = URLComponents(string: trimmed),
+              let rawSecret = outer.queryItems?.first(where: {
+                  $0.name == "sec" || $0.name == "secret" || $0.name == "psk" || $0.name == "session_secret"
+              })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawSecret.isEmpty
+        else {
+            return nil
+        }
+        if rawSecret.count >= 32,
+           rawSecret.count.isMultiple(of: 2),
+           let decodedHex = MeshHexCodec.decodeHex(rawSecret),
+           decodedHex.count >= 16
+        {
+            return decodedHex
+        }
+        let utf8 = Data(rawSecret.utf8)
+        return utf8.count >= 16 ? utf8 : nil
+    }
+
     public init(
         arguments: [String] = ProcessInfo.processInfo.arguments,
         networkController: AirGapNetworkController? = nil,
@@ -1612,7 +1738,8 @@ public final class ControlPlaneStore: ObservableObject {
         biometricSigner: (any BiometricAssertionSigning)? = nil,
         backgroundExecutor: SubstrateBackgroundExecutor = SubstrateBackgroundExecutor(),
         userDefaults: UserDefaults = .standard,
-        recentNodesDefaultsKey: String = ControlPlaneStore.recentPairedNodesDefaultsKey
+        recentNodesDefaultsKey: String = ControlPlaneStore.recentPairedNodesDefaultsKey,
+        sessionSecretKeychainService: String = PairedSessionSecretKeychainStore.defaultService
     ) {
         self.isPreviewMode = arguments.contains(Self.previewLaunchArgument)
         self.transferPolicy = .shared
@@ -1628,6 +1755,7 @@ public final class ControlPlaneStore: ObservableObject {
         self.client = client
         self.biometricSigner = biometricSigner ?? SecureEnclaveBiometricKeyManager()
         self.backgroundExecutor = backgroundExecutor
+        self.sessionSecretStore = PairedSessionSecretKeychainStore(service: sessionSecretKeychainService)
         self.recentNodesDefaults = userDefaults
         self.recentNodesStorageKey = recentNodesDefaultsKey
         self.recentPairedNodes = Self.loadPersistedRecentNodes(
@@ -1643,7 +1771,8 @@ public final class ControlPlaneStore: ObservableObject {
         hardwareApprovalSigner: HardwareSignerHandler? = nil,
         arguments: [String] = [],
         userDefaults: UserDefaults = .standard,
-        recentNodesDefaultsKey: String = ControlPlaneStore.recentPairedNodesDefaultsKey
+        recentNodesDefaultsKey: String = ControlPlaneStore.recentPairedNodesDefaultsKey,
+        sessionSecretKeychainService: String = PairedSessionSecretKeychainStore.defaultService
     ) {
         self.isPreviewMode = arguments.contains(Self.previewLaunchArgument)
         self.transferPolicy = transferPolicy
@@ -1659,6 +1788,7 @@ public final class ControlPlaneStore: ObservableObject {
         self.client = nil
         self.biometricSigner = SecureEnclaveBiometricKeyManager()
         self.backgroundExecutor = SubstrateBackgroundExecutor()
+        self.sessionSecretStore = PairedSessionSecretKeychainStore(service: sessionSecretKeychainService)
         self.recentNodesDefaults = userDefaults
         self.recentNodesStorageKey = recentNodesDefaultsKey
         self.showsSegregatedPreviewSandboxSection = true
@@ -1715,13 +1845,11 @@ public final class ControlPlaneStore: ObservableObject {
         }
         let nativeSession = client.reloadNativePairedMeshSession()
         guard let nativeSession, nativeSession.isValidPinnedIdentity else {
-            if client is SelfwareSubstrateClient {
-                self.qrPinnedMeshSession = nil
-                self.pairedEndpoint = nil
-                self.pairedDesktopPublicKeyHex = nil
-                self.pairedDesktopFingerprintHex = nil
-                self.pairedSessionSecret = nil
-            }
+            self.qrPinnedMeshSession = nil
+            self.pairedEndpoint = nil
+            self.pairedDesktopPublicKeyHex = nil
+            self.pairedDesktopFingerprintHex = nil
+            self.pairedSessionSecret = nil
             return nil
         }
         let cleanEndpoint = nativeSession.endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
@@ -1747,14 +1875,22 @@ public final class ControlPlaneStore: ObservableObject {
                 pinnedAtUnixMs: nativeSession.pinnedAtUnixMs,
                 desktopAckVerified: true
             )
+            let canonicalId = PairedDesktopNodeSummary.canonicalNodeId(
+                endpoint: cleanEndpoint,
+                desktopPubkeyHex: cleanPk
+            )
+            let reloadedSecret = sessionSecretStore.loadSecret(forNodeId: canonicalId)
+                ?? inMemorySessionSecretsByNodeId[canonicalId]
             self.qrPinnedMeshSession = hydrated
             self.pairedEndpoint = cleanEndpoint
             self.pairedDesktopPublicKeyHex = cleanPk
             self.pairedDesktopFingerprintHex = resolvedFp
+            self.pairedSessionSecret = reloadedSecret
             self.recordVerifiedPairedNode(
                 endpoint: cleanEndpoint,
                 desktopPubkeyHex: cleanPk,
-                desktopFingerprintHex: resolvedFp
+                desktopFingerprintHex: resolvedFp,
+                inMemorySessionSecret: reloadedSecret
             )
             return hydrated
         } else {
@@ -1814,10 +1950,14 @@ public final class ControlPlaneStore: ObservableObject {
                    prevEp.caseInsensitiveCompare(cleanEp) == .orderedSame,
                    prevPk.caseInsensitiveCompare(cleanPk) == .orderedSame
                 {
+                    let nodeId = PairedDesktopNodeSummary.canonicalNodeId(endpoint: cleanEp, desktopPubkeyHex: cleanPk)
                     self.pairedSessionSecret = previousSecret
+                        ?? sessionSecretStore.loadSecret(forNodeId: nodeId)
+                        ?? inMemorySessionSecretsByNodeId[nodeId]
                 } else {
                     let nodeId = PairedDesktopNodeSummary.canonicalNodeId(endpoint: cleanEp, desktopPubkeyHex: cleanPk)
-                    self.pairedSessionSecret = inMemorySessionSecretsByNodeId[nodeId]
+                    self.pairedSessionSecret = sessionSecretStore.loadSecret(forNodeId: nodeId)
+                        ?? inMemorySessionSecretsByNodeId[nodeId]
                 }
                 return
             }
@@ -1827,7 +1967,7 @@ public final class ControlPlaneStore: ObservableObject {
             self.pairedDesktopPublicKeyHex = nil
             self.pairedDesktopFingerprintHex = nil
             self.pairedSessionSecret = nil
-            (client as? SelfwareSubstrateClient)?.clearQrPinnedSession()
+            client.clearQrPinnedSession()
             return
         }
 
@@ -1902,12 +2042,20 @@ public final class ControlPlaneStore: ObservableObject {
     }
 
     public func clearPairedSession() {
+        if let ep = self.pairedEndpoint, let pk = self.pairedDesktopPublicKeyHex {
+            let activeNodeId = PairedDesktopNodeSummary.canonicalNodeId(endpoint: ep, desktopPubkeyHex: pk)
+            sessionSecretStore.deleteSecret(forNodeId: activeNodeId)
+            inMemorySessionSecretsByNodeId.removeValue(forKey: activeNodeId)
+            verifiedNodeIdsInSession.remove(activeNodeId)
+        }
+        sessionSecretStore.deleteAllSecrets()
+        inMemorySessionSecretsByNodeId.removeAll()
         self.pairedEndpoint = nil
         self.pairedDesktopPublicKeyHex = nil
         self.pairedDesktopFingerprintHex = nil
         self.pairedSessionSecret = nil
         self.qrPinnedMeshSession = nil
-        (self.client as? SelfwareSubstrateClient)?.clearQrPinnedSession()
+        self.client?.clearQrPinnedSession()
     }
 
     // MARK: - Paired Desktop Node Switcher & Secret-Free `UserDefaults` History (`P1-2`)
@@ -1981,6 +2129,7 @@ public final class ControlPlaneStore: ObservableObject {
         )
         if let secret = inMemorySessionSecret, secret.count >= 16 {
             inMemorySessionSecretsByNodeId[summary.id] = secret
+            _ = sessionSecretStore.saveSecret(secret, forNodeId: summary.id)
         }
         verifiedNodeIdsInSession.insert(summary.id)
         _ = recordRecentPairedNode(summary)
@@ -2023,7 +2172,7 @@ public final class ControlPlaneStore: ObservableObject {
         }
 
         let vaultSessionVerified: Bool = {
-            guard let nativeSession = (client as? SelfwareSubstrateClient)?.currentQrPinnedSession else {
+            guard let nativeSession = client?.currentQrPinnedSession else {
                 return false
             }
             return nativeSession.desktopAckVerified
@@ -2032,10 +2181,15 @@ public final class ControlPlaneStore: ObservableObject {
         }()
         let isVerifiedInRuntime = verifiedNodeIdsInSession.contains(node.id) || vaultSessionVerified
 
+        let reloadedSecret = sessionSecretStore.loadSecret(forNodeId: node.id)
+            ?? inMemorySessionSecretsByNodeId[node.id]
+        if let reloadedSecret {
+            inMemorySessionSecretsByNodeId[node.id] = reloadedSecret
+        }
         self.pairedEndpoint = node.endpoint
         self.pairedDesktopPublicKeyHex = node.desktopPubkeyHex
         self.pairedDesktopFingerprintHex = node.desktopFingerprintHex
-        self.pairedSessionSecret = inMemorySessionSecretsByNodeId[node.id]
+        self.pairedSessionSecret = reloadedSecret
         self.qrPinnedMeshSession = QrPinnedMeshSession(
             endpoint: node.endpoint,
             desktopPubkeyHex: node.desktopPubkeyHex,
@@ -2065,6 +2219,7 @@ public final class ControlPlaneStore: ObservableObject {
     public func removeRecentPairedNode(id: String) {
         let removingActive = recentPairedNodes.first(where: { $0.id == id }).map(isActivePairedNode) ?? false
         recentPairedNodes.removeAll { $0.id == id }
+        sessionSecretStore.deleteSecret(forNodeId: id)
         inMemorySessionSecretsByNodeId.removeValue(forKey: id)
         verifiedNodeIdsInSession.remove(id)
         persistRecentNodesToDefaults(recentPairedNodes)
@@ -2075,6 +2230,7 @@ public final class ControlPlaneStore: ObservableObject {
 
     public func clearRecentPairedNodes() {
         recentPairedNodes.removeAll()
+        sessionSecretStore.deleteAllSecrets()
         inMemorySessionSecretsByNodeId.removeAll()
         verifiedNodeIdsInSession.removeAll()
         recentNodesDefaults.removeObject(forKey: recentNodesStorageKey)
@@ -2108,7 +2264,12 @@ public final class ControlPlaneStore: ObservableObject {
     }
 
     public var isAirGapHardLocked: Bool {
-        transferPolicy.airGapHardLocked || networkController.isHardLocked
+        if transferPolicy === AirGapTransferPolicyController.shared
+            && networkController !== AirGapNetworkController.shared
+        {
+            return networkController.isHardLocked
+        }
+        return transferPolicy.airGapHardLocked || networkController.isHardLocked
     }
 
     /// Evaluates the fail-closed `Approve` CTA state for `approval` (`P0-1`, `AGENTS.md` Rule 3).
@@ -2142,9 +2303,9 @@ public final class ControlPlaneStore: ObservableObject {
         else {
             return false
         }
-        // P1 #9d: Require `desktop_ack_verified == true` in native session state whenever a live native client is attached!
-        if let nativeClient = client as? SelfwareSubstrateClient {
-            guard let nativeSession = nativeClient.currentQrPinnedSession,
+        // P1 #7 & #9d: Require `desktop_ack_verified == true` via `SelfwareSubstrateManaging.currentQrPinnedSession` whenever a client is attached!
+        if let client {
+            guard let nativeSession = client.currentQrPinnedSession,
                   nativeSession.isValidPinnedIdentity,
                   nativeSession.desktopAckVerified,
                   nativeSession.endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
@@ -2181,7 +2342,7 @@ public final class ControlPlaneStore: ObservableObject {
     // MARK: - Honest Production vs Preview Display Projections
 
     public var isPairedOverLan: Bool {
-        guard !isPreviewMode else { return false }
+        guard !isPreviewMode, !isAirGapHardLocked else { return false }
         return hasVerifiedQrPinnedSession
     }
 
@@ -2471,6 +2632,48 @@ public final class ControlPlaneStore: ObservableObject {
 
     // MARK: - Mutually HMAC-Authenticated Pinned LAN Methods (`P0 #3` & `P0 #4`)
 
+    /// Reconciles `200 OK (idempotentReplay == true)` or terminal `409` / `410` / `404` on `/decide` (`P0 #3`):
+    /// Immediately runs a desktop-signed `GET /api/mesh/approvals` poll and evicts `approval.approvalId` into
+    /// `.reconciled` ONLY if the signed poll succeeds and confirms the card is no longer pending on the desktop hub.
+    private func reconcileTerminalApprovalViaSignedPoll(
+        approval: MobilePendingApproval,
+        preferHmacTransport: Bool,
+        triggerLabel: String
+    ) async -> String? {
+        let pollResult: Result<[MobilePendingApproval], Error>
+        if preferHmacTransport, let secret = pairedSessionSecret, secret.count >= 16 {
+            switch await refreshFromDesktopMeshAsync(airGapHardLock: false) {
+            case .success(let items):
+                pollResult = .success(items)
+            case .failure(let err):
+                pollResult = .failure(err)
+            }
+        } else {
+            pollResult = await pollDesktopApprovals(airGapHardLock: false)
+        }
+
+        guard case .success(let freshApprovals) = pollResult else {
+            return nil
+        }
+        guard !freshApprovals.contains(where: { $0.approvalId == approval.approvalId }) else {
+            return nil
+        }
+
+        consumedNonces.insert(approval.serverNonce)
+        pendingApprovals.removeAll { $0.approvalId == approval.approvalId }
+        if activeApprovalSheet?.approvalId == approval.approvalId {
+            activeApprovalSheet = nil
+        }
+        approvalSubmissionStates[approval.approvalId] = .reconciled
+        lastApprovalErrorBanner = nil
+        lastDecisionError = nil
+        let receipt = "Reconciled (\(triggerLabel), desktop-signed poll confirmed evicted): \(approval.toolName) (\(approval.approvalId.prefix(8)))"
+        lastDecisionReceipt = receipt
+        meshStatusNote = receipt
+        SelfwareHaptics.selection()
+        return receipt
+    }
+
     @discardableResult
     public func submitLiveApprovalDecision(
         for approval: MobilePendingApproval,
@@ -2555,51 +2758,102 @@ public final class ControlPlaneStore: ObservableObject {
         let rawAssertion = await hardwareApprovalSigner(approval, canonicalDecision, modifyNote)
         if let rawAssertion, (!rawAssertion.hardwareBacked || rawAssertion.injectedSoftwareSeed) {
             activeKeyProvenance = .keychainSoftware
+            approvalSubmissionStates[approval.approvalId] = .signingBlocked
+            lastApprovalErrorBanner = "SIGNING BLOCKED · Non-hardware or seed-injected approval assertion rejected."
+            lastDecisionError = lastApprovalErrorBanner
+            SelfwareHaptics.milestoneGuardrail()
+            return .blockedSigningFailed(reason: "Non-hardware or seed-injected assertion rejected")
         }
-        guard let assertion = rawAssertion,
-              HardwareApprovalKeyProvider.verifyAssertion(
-                  assertion,
-                  approval: approval,
-                  decision: canonicalDecision,
-                  modifyNote: modifyNote
-              )
-        else {
+        if let rawAssertion,
+           !HardwareApprovalKeyProvider.verifyAssertion(
+               rawAssertion,
+               approval: approval,
+               decision: canonicalDecision,
+               modifyNote: modifyNote
+           )
+        {
+            approvalSubmissionStates[approval.approvalId] = .signingBlocked
+            lastApprovalErrorBanner = "SIGNING BLOCKED · Hardware signature verification failed."
+            lastDecisionError = lastApprovalErrorBanner
+            SelfwareHaptics.milestoneGuardrail()
+            return .blockedSigningFailed(reason: "Hardware signature verification failed")
+        }
+
+        // P0 #2: Strictly route ALL live approval decisions through `sw_mobile_decide_remote_approval` (`client.decideRemoteApproval`)!
+        guard let client else {
+            approvalSubmissionStates[approval.approvalId] = .signingBlocked
+            lastApprovalErrorBanner = "SIGNING BLOCKED · Native substrate client required for sw_mobile_decide_remote_approval."
+            lastDecisionError = lastApprovalErrorBanner
+            SelfwareHaptics.milestoneGuardrail()
+            return .blockedSigningFailed(reason: "Missing native substrate client for sw_mobile_decide_remote_approval")
+        }
+
+        let deviceId = pairedDeviceId
+        let signer = biometricSigner
+        let exec = backgroundExecutor
+        let trimmedNonce = approval.biometricChallengeNonce.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let bodyData: Data
+        do {
+            let bioAssertion = try await signer.signApprovalAssertion(
+                deviceId: deviceId,
+                approval: approval,
+                decision: canonicalDecision,
+                timestampMs: preflightNowMs
+            )
+            guard modeTransitionGeneration == gen else {
+                return .rejectedByServer(reason: MeshProtocolError.modeTransitionFenced.localizedDescription)
+            }
+            self.activeKeyProvenance = bioAssertion.provenance
+            guard bioAssertion.provenance.isAllowedForRemoteApprovalRelease else {
+                throw MeshProtocolError.untrustedBiometricKeyProvenance(bioAssertion.provenance)
+            }
+            guard let appAttestAssertion = bioAssertion.appAttestAssertionB64?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !appAttestAssertion.isEmpty,
+                  Data(base64Encoded: appAttestAssertion)?.isEmpty == false
+            else {
+                throw MeshProtocolError.missingBiometricSignature(
+                    "Apple App Attest assertion (app_attest_assertion_b64) is mandatory on both 'once' and 'deny'."
+                )
+            }
+            let signedBundle = try await exec.run {
+                try client.decideRemoteApproval(
+                    approvalId: approval.approvalId,
+                    payloadSha256: approval.payloadSha256,
+                    decision: canonicalDecision,
+                    biometricModality: bioAssertion.biometricModality,
+                    deviceId: deviceId,
+                    endpoint: endpoint,
+                    timestampMs: preflightNowMs,
+                    biometricChallengeNonce: trimmedNonce,
+                    hardwareAssertion: bioAssertion
+                )
+            }
+            guard modeTransitionGeneration == gen else {
+                return .rejectedByServer(reason: MeshProtocolError.modeTransitionFenced.localizedDescription)
+            }
+            var wireBody = signedBundle.requestBody
+            if let note = modifyNote, !note.isEmpty, wireBody["modify_note"] == nil {
+                wireBody["modify_note"] = .string(note)
+            }
+            if wireBody["app_attest_assertion_b64"] == nil {
+                wireBody["app_attest_assertion_b64"] = .string(appAttestAssertion)
+            }
+            bodyData = try JSONEncoder().encode(wireBody)
+        } catch {
             guard modeTransitionGeneration == gen else {
                 return .rejectedByServer(reason: MeshProtocolError.modeTransitionFenced.localizedDescription)
             }
             approvalSubmissionStates[approval.approvalId] = .signingBlocked
-            lastApprovalErrorBanner = "SIGNING BLOCKED · Hardware signature missing, cancelled, or unverified."
+            lastApprovalErrorBanner = "SIGNING BLOCKED · \(error.localizedDescription)"
             lastDecisionError = lastApprovalErrorBanner
             SelfwareHaptics.milestoneGuardrail()
-            return .blockedSigningFailed(reason: "Hardware signature nil or verification failed")
-        }
-        activeKeyProvenance = .secureEnclaveHardware
-        guard modeTransitionGeneration == gen else {
-            return .rejectedByServer(reason: MeshProtocolError.modeTransitionFenced.localizedDescription)
+            return .blockedSigningFailed(reason: error.localizedDescription)
         }
 
         approvalSubmissionStates[approval.approvalId] = .submitting
         isSubmittingDecision = true
         defer { isSubmittingDecision = false }
-
-        let requestPayload: [String: Any] = [
-            "approval_id": approval.approvalId,
-            "decision": canonicalDecision,
-            "modify_note": modifyNote ?? "",
-            "device_id": pairedDeviceId,
-            "nonce": assertion.nonce,
-            "payload_sha256": assertion.payloadSha256,
-            "signature_base64": assertion.signatureBase64,
-            "public_key_base64": assertion.publicKeyBase64,
-            "hardware_backed": assertion.hardwareBacked,
-        ]
-        guard let bodyData = try? JSONSerialization.data(withJSONObject: requestPayload, options: [.sortedKeys]) else {
-            approvalSubmissionStates[approval.approvalId] = .signingBlocked
-            lastApprovalErrorBanner = "SIGNING BLOCKED · Failed to serialize approval payload."
-            lastDecisionError = lastApprovalErrorBanner
-            SelfwareHaptics.milestoneGuardrail()
-            return .blockedSigningFailed(reason: "JSON serialization failure")
-        }
 
         let transportResult = await transport.executeAuthenticatedRequest(
             url: decideUrl,
@@ -2616,13 +2870,22 @@ public final class ControlPlaneStore: ObservableObject {
 
         switch transportResult {
         case .failure(let err):
+            if case .non2xxStatus(let code) = err, (code == 409 || code == 410 || code == 404) {
+                if let reconciledReceipt = await reconcileTerminalApprovalViaSignedPoll(
+                    approval: approval,
+                    preferHmacTransport: true,
+                    triggerLabel: "HTTP \(code)"
+                ) {
+                    return .reconciled(receipt: reconciledReceipt)
+                }
+            }
             approvalSubmissionStates[approval.approvalId] = .serverRejected
             lastApprovalErrorBanner = "SERVER REJECTED · \(err.localizedDescription)"
             lastDecisionError = lastApprovalErrorBanner
             SelfwareHaptics.milestoneGuardrail()
             return .rejectedByServer(reason: err.localizedDescription)
 
-        case .success((let responseData, _, _)):
+        case .success((let responseData, let httpResp, let plan)):
             let commitNowMs = UInt64(Date().timeIntervalSince1970 * 1000)
             let verifiedAck: MeshDecideAckEnvelope
             do {
@@ -2636,21 +2899,69 @@ public final class ControlPlaneStore: ObservableObject {
                 }
                 try verifiedAck.verifyDesktopSignature(
                     expectedDesktopPubkeyHex: pinnedSession.desktopPubkeyHex,
-                    deviceId: pairedDeviceId
+                    deviceId: deviceId
                 )
                 try verifiedAck.verifyForCommit(
                     expectedApproval: approval,
                     requestedDecision: canonicalDecision,
                     nowUnixMs: commitNowMs,
                     expectedDesktopPubkeyHex: pinnedSession.desktopPubkeyHex,
-                    deviceId: pairedDeviceId
+                    deviceId: deviceId
                 )
+                let headerEst = UInt64(max(64, decideUrl.path.utf8.count + 160))
+                let bodyMeas = UInt64(bodyData.count)
+                let decideOutcome = NetworkSocketOutcome(
+                    purpose: "mesh_decide",
+                    url: decideUrl.absoluteString,
+                    resolvedIp: plan.measuredRemoteIp ?? plan.verifiedPrimaryIp,
+                    method: "POST",
+                    statusCode: httpResp.statusCode,
+                    txBytes: headerEst + bodyMeas,
+                    estimatedHeaderTxBytes: headerEst,
+                    measuredBodyTxBytes: bodyMeas,
+                    rxBytes: UInt64(responseData.count),
+                    txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                    blocked: false,
+                    hardLocked: false,
+                    deviceId: deviceId,
+                    desktopPublicKeyHex: verifiedAck.desktopPublicKeyHex,
+                    desktopFingerprintHex: verifiedAck.desktopFingerprintHex,
+                    desktopSignatureHex: verifiedAck.desktopSignatureHex,
+                    tlsPeerCertificateSummary: plan.tlsPeerCertificateSummary,
+                    decideResponseJson: String(data: responseData, encoding: .utf8),
+                    expectedApprovalId: approval.approvalId,
+                    expectedDecision: canonicalDecision,
+                    expectedPayloadSha256: approval.payloadSha256,
+                    expectedApprovalExpiresAtMs: approval.expiresAtUnixMs,
+                    clientNowUnixMs: commitNowMs
+                )
+                if let persisted = try await exec.run({ try client.recordNetworkOutcome(decideOutcome) }) {
+                    if modeTransitionGeneration == gen {
+                        onLedgerUpdated?(persisted)
+                    }
+                }
             } catch {
                 approvalSubmissionStates[approval.approvalId] = .serverRejected
                 lastApprovalErrorBanner = "SERVER REJECTED · \(error.localizedDescription)"
                 lastDecisionError = lastApprovalErrorBanner
                 SelfwareHaptics.milestoneGuardrail()
                 return .rejectedByServer(reason: error.localizedDescription)
+            }
+
+            if verifiedAck.idempotentReplay {
+                if let reconciledReceipt = await reconcileTerminalApprovalViaSignedPoll(
+                    approval: approval,
+                    preferHmacTransport: true,
+                    triggerLabel: "200 idempotent_replay"
+                ) {
+                    return .reconciled(receipt: reconciledReceipt)
+                }
+                let reason = "Idempotent replay ack could not be confirmed evicted by desktop-signed /api/mesh/approvals poll."
+                approvalSubmissionStates[approval.approvalId] = .serverRejected
+                lastApprovalErrorBanner = "SERVER REJECTED · \(reason)"
+                lastDecisionError = lastApprovalErrorBanner
+                SelfwareHaptics.milestoneGuardrail()
+                return .rejectedByServer(reason: reason)
             }
 
             consumedNonces.insert(approval.serverNonce)
@@ -2673,6 +2984,18 @@ public final class ControlPlaneStore: ObservableObject {
             lastDecisionReceipt = receipt
             return .verifiedAccepted(receipt: receipt)
         }
+    }
+
+    public func pairWithDesktopOverLanAsync(
+        pairingUri: String,
+        preSharedSecret: Data,
+        airGapHardLock: Bool
+    ) async -> Result<String, SovereignLanTransportError> {
+        await pairWithDesktopLanNode(
+            pairingUri: pairingUri,
+            preSharedSecret: preSharedSecret,
+            airGapHardLock: airGapHardLock
+        )
     }
 
     /// Hardware-attested LAN pairing (`P0 #1a` & `P1 #9d`):
@@ -2749,16 +3072,6 @@ public final class ControlPlaneStore: ObservableObject {
         let deviceId = pairedDeviceId
         let signer = biometricSigner
         let exec = backgroundExecutor
-
-        let pendingSession = QrPinnedMeshSession(
-            endpoint: endpointRaw,
-            desktopPubkeyHex: rawDesktopPk,
-            desktopFingerprintHex: String(computedFp.prefix(16)),
-            deviceId: deviceId,
-            pinnedAtUnixMs: nowMs,
-            desktopAckVerified: false
-        )
-        self.qrPinnedMeshSession = pendingSession
 
         let handshake: MeshPairHandshakeBundle
         let bodyData: Data
@@ -2908,18 +3221,18 @@ public final class ControlPlaneStore: ObservableObject {
                 guard modeTransitionGeneration == gen else {
                     throw MeshProtocolError.modeTransitionFenced
                 }
-                if let nativeClient = client as? SelfwareSubstrateClient {
-                    guard nativeClient.currentQrPinnedSession?.desktopAckVerified == true else {
-                        throw MeshProtocolError.desktopSignatureInvalid(
-                            "Native vault did not confirm desktop_ack_verified == true."
-                        )
-                    }
-                } else {
-                    guard persistedLedger != nil else {
-                        throw MeshProtocolError.desktopSignatureInvalid(
-                            "Native recordNetworkOutcome unavailable; refusing unpersisted desktop pairing ack."
-                        )
-                    }
+                guard persistedLedger != nil else {
+                    throw MeshProtocolError.desktopSignatureInvalid(
+                        "Native recordNetworkOutcome unavailable; refusing unpersisted desktop pairing ack."
+                    )
+                }
+                guard let durableSession = client.reloadNativePairedMeshSession(),
+                      durableSession.isValidPinnedIdentity,
+                      durableSession.desktopAckVerified
+                else {
+                    throw MeshProtocolError.desktopSignatureInvalid(
+                        "Native vault did not confirm durable paired_mesh_session.desktop_ack_verified == true."
+                    )
                 }
                 if let persistedLedger {
                     onLedgerUpdated?(persistedLedger)
@@ -2928,9 +3241,20 @@ public final class ControlPlaneStore: ObservableObject {
                 let verifiedFp = ack.desktopFingerprintHex.isEmpty
                     ? String(computedFp.prefix(16))
                     : ack.desktopFingerprintHex.lowercased()
-                var verifiedSession = pendingSession
-                verifiedSession.desktopAckVerified = true
-                self.qrPinnedMeshSession = verifiedSession
+                let canonicalId = PairedDesktopNodeSummary.canonicalNodeId(
+                    endpoint: endpointRaw,
+                    desktopPubkeyHex: ack.desktopPublicKeyHex.lowercased()
+                )
+                _ = self.sessionSecretStore.saveSecret(preSharedSecret, forNodeId: canonicalId)
+                self.inMemorySessionSecretsByNodeId[canonicalId] = preSharedSecret
+                self.qrPinnedMeshSession = QrPinnedMeshSession(
+                    endpoint: endpointRaw,
+                    desktopPubkeyHex: ack.desktopPublicKeyHex.lowercased(),
+                    desktopFingerprintHex: verifiedFp,
+                    deviceId: durableSession.deviceId.isEmpty ? deviceId : durableSession.deviceId,
+                    pinnedAtUnixMs: durableSession.pinnedAtUnixMs,
+                    desktopAckVerified: true
+                )
                 self.pairedEndpoint = endpointRaw
                 self.pairedDesktopPublicKeyHex = ack.desktopPublicKeyHex.lowercased()
                 self.pairedDesktopFingerprintHex = verifiedFp
@@ -3033,7 +3357,7 @@ public final class ControlPlaneStore: ObservableObject {
             meshStatusNote = err.localizedDescription
             return .failure(err)
 
-        case .success((let data, _, let plan)):
+        case .success((let data, let httpResp, let plan)):
             // 1. Inspect raw approval items first so tampered `payload_sha256` / `server_nonce` is surfaced explicitly.
             struct RawApprovalsProbe: Decodable {
                 let approvals: [MobilePendingApproval]
@@ -3055,8 +3379,8 @@ public final class ControlPlaneStore: ObservableObject {
                 }
             }
 
-            // 2. P1 #9c: Require canonical `MeshApprovalsPollEnvelope` (`cloud_bytes_sent == 0`) AND verified
-            // Ed25519 `desktopSignatureHex` over `selfware-mesh-poll-ack:v1:...` (rejecting unsigned or bad-sig polls!).
+            // 2. P0 #3 & P1 #9c: Require canonical `MeshApprovalsPollEnvelope` (`cloud_bytes_sent == 0`) AND verified
+            // Ed25519 `desktopSignatureHex` over `selfware-mesh-poll-ack:v1:...`, delegating to native `recordNetworkOutcome`!
             let envelope: MeshApprovalsPollEnvelope
             do {
                 envelope = try JSONDecoder().decode(MeshApprovalsPollEnvelope.self, from: data)
@@ -3065,6 +3389,36 @@ public final class ControlPlaneStore: ObservableObject {
                     deviceId: pollDeviceId,
                     requestTimestampMs: requestTimestampMs
                 )
+                if let client {
+                    let headerEst = UInt64(max(64, url.path.utf8.count + 160))
+                    let pollOutcome = NetworkSocketOutcome(
+                        purpose: "mesh_poll",
+                        url: url.absoluteString,
+                        resolvedIp: plan.measuredRemoteIp ?? plan.verifiedPrimaryIp,
+                        method: "GET",
+                        statusCode: httpResp.statusCode,
+                        txBytes: headerEst,
+                        estimatedHeaderTxBytes: headerEst,
+                        measuredBodyTxBytes: 0,
+                        rxBytes: UInt64(data.count),
+                        txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                        blocked: false,
+                        hardLocked: false,
+                        deviceId: pollDeviceId,
+                        desktopPublicKeyHex: envelope.desktopPublicKeyHex,
+                        desktopFingerprintHex: envelope.desktopFingerprintHex,
+                        desktopSignatureHex: envelope.desktopSignatureHex,
+                        tlsPeerCertificateSummary: plan.tlsPeerCertificateSummary,
+                        pollResponseJson: String(data: data, encoding: .utf8),
+                        expectedPollRequestTimestampMs: requestTimestampMs
+                    )
+                    let exec = backgroundExecutor
+                    if let persisted = try await exec.run({ try client.recordNetworkOutcome(pollOutcome) }) {
+                        if modeTransitionGeneration == gen {
+                            onLedgerUpdated?(persisted)
+                        }
+                    }
+                }
             } catch {
                 SelfwareHaptics.milestoneGuardrail()
                 meshStatusNote = "Rejected unsigned or invalid-signature approvals poll: \(error.localizedDescription)"
@@ -3149,15 +3503,7 @@ public final class ControlPlaneStore: ObservableObject {
                 )
             }
 
-            let pendingSession = QrPinnedMeshSession(
-                endpoint: pinnedQrEndpoint,
-                desktopPubkeyHex: pinnedQrDesktopPk,
-                desktopFingerprintHex: parsedQr.fingerprint,
-                deviceId: deviceId,
-                pinnedAtUnixMs: nowMs,
-                desktopAckVerified: false
-            )
-            self.qrPinnedMeshSession = pendingSession
+            let extractedQrSecret = Self.extractPairedSessionSecret(fromPairingUri: pairingUri)
 
             let enrollment = try await signer.enrollHardwareBiometricKey(
                 deviceId: deviceId,
@@ -3302,29 +3648,31 @@ public final class ControlPlaneStore: ObservableObject {
                 desktopSignatureHex: ack.desktopSignatureHex,
                 tlsPeerCertificateSummary: response.tlsPeerCertificateSummary
             )
-            // P1 #8 bullet 1: Require native `sw_mobile_record_network_outcome` to succeed with `ok == true`
-            // and `paired_ack_verified == true` (durably persisting `VaultPairedMeshSession`) BEFORE marking paired!
-            let persistedLedger = try await exec.run {
+            // P1 #7 & #8: Require native `sw_mobile_record_network_outcome` to succeed AND `reloadNativePairedMeshSession()`
+            // to confirm durable `paired_mesh_session.desktop_ack_verified == true` BEFORE promoting `qrPinnedMeshSession`!
+            var persistedLedger = try await exec.run {
                 try net.emitOutcomeChecked(verifiedOutcome)
             }
             guard modeTransitionGeneration == gen else {
                 throw MeshProtocolError.modeTransitionFenced
             }
-            if let nativeClient = client as? SelfwareSubstrateClient {
-                guard nativeClient.currentQrPinnedSession?.desktopAckVerified == true else {
-                    throw MeshProtocolError.desktopSignatureInvalid(
-                        "Native vault did not confirm paired_ack_verified == true."
-                    )
-                }
-            } else if persistedLedger == nil {
-                let directLedger = try await exec.run {
+            if persistedLedger == nil {
+                persistedLedger = try await exec.run {
                     try client.recordNetworkOutcome(verifiedOutcome)
                 }
-                guard directLedger != nil else {
-                    throw MeshProtocolError.desktopSignatureInvalid(
-                        "Native recordNetworkOutcome unavailable; refusing unpersisted desktop pairing ack."
-                    )
-                }
+            }
+            guard persistedLedger != nil else {
+                throw MeshProtocolError.desktopSignatureInvalid(
+                    "Native recordNetworkOutcome unavailable; refusing unpersisted desktop pairing ack."
+                )
+            }
+            guard let durableSession = client.reloadNativePairedMeshSession(),
+                  durableSession.isValidPinnedIdentity,
+                  durableSession.desktopAckVerified
+            else {
+                throw MeshProtocolError.desktopSignatureInvalid(
+                    "Native vault did not confirm durable paired_mesh_session.desktop_ack_verified == true."
+                )
             }
             let refreshedLedger: PrivacyLedger?
             if let persistedLedger {
@@ -3336,16 +3684,39 @@ public final class ControlPlaneStore: ObservableObject {
                 onLedgerUpdated?(refreshedLedger)
             }
 
-            var activeSession = pendingSession
-            activeSession.desktopAckVerified = true
-            self.qrPinnedMeshSession = activeSession
+            let cleanAckPk = ack.desktopPublicKeyHex.lowercased()
+            let cleanAckFp = ack.desktopFingerprintHex.isEmpty
+                ? parsedQr.fingerprint.lowercased()
+                : ack.desktopFingerprintHex.lowercased()
+            let canonicalId = PairedDesktopNodeSummary.canonicalNodeId(
+                endpoint: trimmedEndpoint,
+                desktopPubkeyHex: cleanAckPk
+            )
+            if let extractedQrSecret, extractedQrSecret.count >= 16 {
+                _ = self.sessionSecretStore.saveSecret(extractedQrSecret, forNodeId: canonicalId)
+                self.inMemorySessionSecretsByNodeId[canonicalId] = extractedQrSecret
+                self.pairedSessionSecret = extractedQrSecret
+            } else {
+                let reloaded = self.sessionSecretStore.loadSecret(forNodeId: canonicalId)
+                    ?? self.inMemorySessionSecretsByNodeId[canonicalId]
+                self.pairedSessionSecret = reloaded
+            }
+            self.qrPinnedMeshSession = QrPinnedMeshSession(
+                endpoint: trimmedEndpoint,
+                desktopPubkeyHex: cleanAckPk,
+                desktopFingerprintHex: cleanAckFp,
+                deviceId: durableSession.deviceId.isEmpty ? deviceId : durableSession.deviceId,
+                pinnedAtUnixMs: durableSession.pinnedAtUnixMs,
+                desktopAckVerified: true
+            )
             self.pairedEndpoint = trimmedEndpoint
-            self.pairedDesktopPublicKeyHex = ack.desktopPublicKeyHex.lowercased()
-            self.pairedDesktopFingerprintHex = ack.desktopFingerprintHex.lowercased()
+            self.pairedDesktopPublicKeyHex = cleanAckPk
+            self.pairedDesktopFingerprintHex = cleanAckFp
             self.recordVerifiedPairedNode(
                 endpoint: trimmedEndpoint,
-                desktopPubkeyHex: ack.desktopPublicKeyHex.lowercased(),
-                desktopFingerprintHex: ack.desktopFingerprintHex.lowercased()
+                desktopPubkeyHex: cleanAckPk,
+                desktopFingerprintHex: cleanAckFp,
+                inMemorySessionSecret: self.pairedSessionSecret
             )
             self.lastDecisionError = nil
             self.meshStatusNote =
@@ -3459,24 +3830,72 @@ public final class ControlPlaneStore: ObservableObject {
                 method: "GET",
                 headers: signedHeaders.httpHeaders,
                 body: nil,
-                purpose: "mesh_poll"
+                purpose: "mesh_poll",
+                recordOutcomeOnCompletion: false
             )
             guard modeTransitionGeneration == gen else {
                 throw MeshProtocolError.modeTransitionFenced
             }
             guard (200..<300).contains(response.statusCode) else {
                 let detail = Self.extractWireErrorDetail(from: response.body)
+                net.emitOutcome(
+                    NetworkSocketOutcome(
+                        purpose: "mesh_poll",
+                        url: url.absoluteString,
+                        resolvedIp: response.resolvedIp,
+                        method: "GET",
+                        statusCode: response.statusCode,
+                        txBytes: response.txBytes,
+                        estimatedHeaderTxBytes: response.estimatedHeaderTxBytes,
+                        measuredBodyTxBytes: response.measuredBodyTxBytes,
+                        rxBytes: response.rxBytes,
+                        txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                        blocked: false,
+                        blockReason: "http_status_\(response.statusCode)",
+                        hardLocked: false,
+                        tlsPeerCertificateSummary: response.tlsPeerCertificateSummary
+                    )
+                )
                 throw MeshProtocolError.httpStatusRejected(response.statusCode, detail: detail)
             }
 
             let envelope = try JSONDecoder().decode(MeshApprovalsPollEnvelope.self, from: response.body)
             // P0 #3 & P1 #8 bullet 2: Require valid Ed25519 `desktopSignatureHex` over `selfware-mesh-poll-ack:v1:...`
-            // bound to `requestTimestampMs` and `approvalsDigestSha256` before accepting any live approval queue!
+            // bound to `requestTimestampMs` and `approvalsDigestSha256`, AND delegate to native `sw_mobile_record_network_outcome`!
             try envelope.verifyDesktopSignature(
                 expectedDesktopPubkeyHex: pinnedSession.desktopPubkeyHex,
                 deviceId: signedHeaders.deviceId,
                 requestTimestampMs: signedHeaders.timestampMs
             )
+            let verifiedPollOutcome = NetworkSocketOutcome(
+                purpose: "mesh_poll",
+                url: url.absoluteString,
+                resolvedIp: response.resolvedIp,
+                method: "GET",
+                statusCode: response.statusCode,
+                txBytes: response.txBytes,
+                estimatedHeaderTxBytes: response.estimatedHeaderTxBytes,
+                measuredBodyTxBytes: response.measuredBodyTxBytes,
+                rxBytes: response.rxBytes,
+                txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                blocked: false,
+                hardLocked: false,
+                deviceId: signedHeaders.deviceId,
+                desktopPublicKeyHex: envelope.desktopPublicKeyHex,
+                desktopFingerprintHex: envelope.desktopFingerprintHex,
+                desktopSignatureHex: envelope.desktopSignatureHex,
+                tlsPeerCertificateSummary: response.tlsPeerCertificateSummary,
+                pollResponseJson: String(data: response.body, encoding: .utf8),
+                expectedPollRequestTimestampMs: signedHeaders.timestampMs
+            )
+            var persistedPollLedger = try await exec.run {
+                try net.emitOutcomeChecked(verifiedPollOutcome)
+            }
+            if persistedPollLedger == nil {
+                persistedPollLedger = try await exec.run {
+                    try client.recordNetworkOutcome(verifiedPollOutcome)
+                }
+            }
             let decodedApprovals = envelope.approvals
             for item in decodedApprovals {
                 if item.isLocalPreview
@@ -3691,20 +4110,53 @@ public final class ControlPlaneStore: ObservableObject {
                 url: decideUrl,
                 method: "POST",
                 body: bodyData,
-                purpose: "mesh_decide"
+                purpose: "mesh_decide",
+                recordOutcomeOnCompletion: false
             )
             guard modeTransitionGeneration == gen else {
                 throw MeshProtocolError.modeTransitionFenced
             }
             guard (200..<300).contains(response.statusCode) else {
                 let detail = Self.extractWireErrorDetail(from: response.body)
+                net.emitOutcome(
+                    NetworkSocketOutcome(
+                        purpose: "mesh_decide",
+                        url: decideUrl.absoluteString,
+                        resolvedIp: response.resolvedIp,
+                        method: "POST",
+                        statusCode: response.statusCode,
+                        txBytes: response.txBytes,
+                        estimatedHeaderTxBytes: response.estimatedHeaderTxBytes,
+                        measuredBodyTxBytes: response.measuredBodyTxBytes,
+                        rxBytes: response.rxBytes,
+                        txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                        blocked: false,
+                        blockReason: "http_status_\(response.statusCode)",
+                        hardLocked: false,
+                        tlsPeerCertificateSummary: response.tlsPeerCertificateSummary
+                    )
+                )
+                if response.statusCode == 409 || response.statusCode == 410 || response.statusCode == 404 {
+                    if let _ = await reconcileTerminalApprovalViaSignedPoll(
+                        approval: approval,
+                        preferHmacTransport: false,
+                        triggerLabel: "HTTP \(response.statusCode)"
+                    ) {
+                        return .failure(
+                            MeshProtocolError.httpStatusRejected(
+                                response.statusCode,
+                                detail: detail.isEmpty ? "reconciled_terminal" : "reconciled_terminal: \(detail)"
+                            )
+                        )
+                    }
+                }
                 throw MeshProtocolError.httpStatusRejected(response.statusCode, detail: detail)
             }
 
             let commitNowMs = UInt64(Date().timeIntervalSince1970 * 1000)
             let ack = try JSONDecoder().decode(MeshDecideAckEnvelope.self, from: response.body)
-            // P0 #3 & P1 #8 bullet 2: Require valid Ed25519 `desktopSignatureHex` over `selfware-mesh-decide-ack:v1:...`
-            // AND `verifyForCommit` (`toctouVerified == true` for `"once"`, `toctouVerified == false` allowed for `"deny"` once signed)!
+            // P0 #3: Require valid Ed25519 `desktopSignatureHex` over locked `selfware-mesh-decide-ack:v2:...`,
+            // `verifyForCommit`, AND native `sw_mobile_record_network_outcome` (`decide_ack_verified == true`)!
             try ack.verifyDesktopSignature(
                 expectedDesktopPubkeyHex: pinnedSession.desktopPubkeyHex,
                 deviceId: deviceId
@@ -3716,7 +4168,65 @@ public final class ControlPlaneStore: ObservableObject {
                 expectedDesktopPubkeyHex: pinnedSession.desktopPubkeyHex,
                 deviceId: deviceId
             )
+            let verifiedDecideOutcome = NetworkSocketOutcome(
+                purpose: "mesh_decide",
+                url: decideUrl.absoluteString,
+                resolvedIp: response.resolvedIp,
+                method: "POST",
+                statusCode: response.statusCode,
+                txBytes: response.txBytes,
+                estimatedHeaderTxBytes: response.estimatedHeaderTxBytes,
+                measuredBodyTxBytes: response.measuredBodyTxBytes,
+                rxBytes: response.rxBytes,
+                txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                blocked: false,
+                hardLocked: false,
+                deviceId: deviceId,
+                desktopPublicKeyHex: ack.desktopPublicKeyHex,
+                desktopFingerprintHex: ack.desktopFingerprintHex,
+                desktopSignatureHex: ack.desktopSignatureHex,
+                tlsPeerCertificateSummary: response.tlsPeerCertificateSummary,
+                decideResponseJson: String(data: response.body, encoding: .utf8),
+                expectedApprovalId: approval.approvalId,
+                expectedDecision: canonicalDecision,
+                expectedPayloadSha256: approval.payloadSha256,
+                expectedApprovalExpiresAtMs: approval.expiresAtUnixMs,
+                clientNowUnixMs: commitNowMs
+            )
+            var persistedDecideLedger = try await exec.run {
+                try net.emitOutcomeChecked(verifiedDecideOutcome)
+            }
+            if persistedDecideLedger == nil {
+                persistedDecideLedger = try await exec.run {
+                    try client.recordNetworkOutcome(verifiedDecideOutcome)
+                }
+            }
 
+            if ack.idempotentReplay {
+                guard let _ = await reconcileTerminalApprovalViaSignedPoll(
+                    approval: approval,
+                    preferHmacTransport: false,
+                    triggerLabel: "200 idempotent_replay"
+                ) else {
+                    throw MeshProtocolError.decideAckInvalid(
+                        "Idempotent replay ack could not be confirmed evicted by desktop-signed /api/mesh/approvals poll."
+                    )
+                }
+                let refreshedLedger: PrivacyLedger?
+                if let persistedDecideLedger {
+                    refreshedLedger = persistedDecideLedger
+                } else {
+                    refreshedLedger = try? await exec.run { try client.privacyLedger() }
+                }
+                if let refreshedLedger {
+                    if modeTransitionGeneration == gen {
+                        onLedgerUpdated?(refreshedLedger)
+                    }
+                }
+                return .success(ack)
+            }
+
+            consumedNonces.insert(approval.serverNonce)
             approvalSubmissionStates[approval.approvalId] = .verifiedAccepted
             pendingApprovals.removeAll { $0.approvalId == approval.approvalId }
             if activeApprovalSheet?.approvalId == approval.approvalId {
@@ -3735,7 +4245,13 @@ public final class ControlPlaneStore: ObservableObject {
                     "Rejected on desktop hub: \(approval.toolName) (\(approval.approvalId.prefix(8)))"
             }
 
-            if let refreshedLedger = try? await exec.run({ try client.privacyLedger() }) {
+            let refreshedLedger: PrivacyLedger?
+            if let persistedDecideLedger {
+                refreshedLedger = persistedDecideLedger
+            } else {
+                refreshedLedger = try? await exec.run { try client.privacyLedger() }
+            }
+            if let refreshedLedger {
                 if modeTransitionGeneration == gen {
                     onLedgerUpdated?(refreshedLedger)
                 }
@@ -3984,15 +4500,6 @@ public struct ControlPlaneView: View {
                             decision: decision,
                             modifyNote: note
                         )
-                    } else if store.hasMutualHmacPairedSession && store.showsSegregatedPreviewSandboxSection {
-                        Task { @MainActor in
-                            _ = await store.submitLiveApprovalDecision(
-                                for: approval,
-                                decision: decision,
-                                modifyNote: note,
-                                airGapHardLock: airGapHardLock
-                            )
-                        }
                     } else if let onSubmitApprovalDecision {
                         Task { @MainActor in
                             _ = await onSubmitApprovalDecision(approval, decision, note)
@@ -4138,9 +4645,23 @@ public struct ControlPlaneView: View {
                 if store.isPreviewMode {
                     HonestStatusBadge("PREVIEW SANDBOX", level: .partial)
                 } else {
+                    let effectiveHardLock = airGapHardLock || store.isAirGapHardLocked
+                    let activeLanPaired = !effectiveHardLock && store.hasMutualHmacPairedSession
+                    let badgeText: String = {
+                        if activeLanPaired {
+                            return "LAN PAIRED · PINNED"
+                        }
+                        if effectiveHardLock {
+                            return "AIR-GAP LOCKED"
+                        }
+                        if store.hasVerifiedQrPinnedSession {
+                            return "QR-PINNED · NO HMAC KEY"
+                        }
+                        return "UNPAIRED"
+                    }()
                     HonestStatusBadge(
-                        store.isPairedOverLan ? "LAN PAIRED · PINNED" : (airGapHardLock ? "AIR-GAP LOCKED" : "UNPAIRED"),
-                        level: store.isPairedOverLan ? .verified : .partial
+                        badgeText,
+                        level: activeLanPaired ? .verified : .partial
                     )
                 }
             }
@@ -4949,6 +5470,18 @@ public struct ApprovalDiffBottomSheet: View {
             )
         }
 
+        if submissionState == .reconciled {
+            return ApprovalCtaState(
+                isBlocked: false,
+                isDisabled: true,
+                label: "Reconciled",
+                accessibilityHint: "This approval gate was already resolved or expired on the desktop hub and reconciled via signed poll.",
+                blockReason: nil,
+                usesVerifiedGreenFill: false,
+                surfaceOpacity: 0.55
+            )
+        }
+
         return ApprovalCtaState(
             isBlocked: false,
             isDisabled: isSubmitting || submissionState == .submitting,
@@ -4989,6 +5522,8 @@ public struct ApprovalDiffBottomSheet: View {
                             HonestStatusBadge("SIGNING BLOCKED", level: .blocked)
                         } else if submissionState == .serverRejected {
                             HonestStatusBadge(submissionState.rawValue, level: .blocked)
+                        } else if submissionState == .reconciled {
+                            HonestStatusBadge(submissionState.rawValue, level: .info)
                         } else {
                             HonestStatusBadge("SE P-256 REQUIRED", level: .info)
                         }

@@ -41,7 +41,8 @@ use crate::health_diagnostics::{
 };
 use crate::vault::{
     atomic_write_file_confined, confined_path_exists, ensure_private_dir_confined,
-    read_regular_file_confined, wipe_tree_recursive, EncryptedVault, VaultError,
+    read_regular_file_confined, wipe_tree_recursive, EncryptedVault,
+    EnrolledHardwareBiometricRecord, VaultError, VaultLockMode,
 };
 
 /// Human-readable Bech32m prefix for offline Selfware Post-Quantum Recovery Keys (`swpq1...`).
@@ -71,6 +72,9 @@ pub const ML_DSA_65_SEED_BYTES: usize = 32;
 /// Portable `SWMV` v2 backup magic header.
 pub const SWMV_V2_MAGIC: &str = "SWMV";
 
+/// Legacy portable `SWMV` v1 format version (read-only authenticated recovery + mandatory v2 reseal).
+pub const SWMV_V1_VERSION: u8 = 1;
+
 /// Portable `SWMV` v2 format version.
 pub const SWMV_V2_VERSION: u8 = 2;
 
@@ -86,6 +90,7 @@ const INFO_VAULT_BACKUP_KEY: &[u8] = b"selfware:v2:vault-aes256gcm";
 const INFO_ML_KEM_768_SEED: &[u8] = b"selfware:v2:ml-kem-768-seed";
 const INFO_ML_DSA_65_SEED: &[u8] = b"selfware:v2:ml-dsa-65-seed";
 const INFO_RECOVERY_FINGERPRINT: &[u8] = b"selfware:v2:recovery-fp";
+const INFO_SWMV_V1_BACKUP_AEAD: &[u8] = b"selfware:v1:swmv-backup-aead";
 const INFO_SWMV_V2_BACKUP_AEAD: &[u8] = b"selfware:v2:swmv-backup-aead";
 const VAULT_IDENTITY_AAD: &str = "selfware-mobile:v2:pq-identity:root";
 const PQ_ROOT_FILENAME: &str = "pq_root_v2.enc";
@@ -254,13 +259,27 @@ impl PqIdentityMaterial {
     /// Generate a fresh device-unique 256-bit CSPRNG root `R_pq` and expand FIPS 203/204 keys.
     pub fn generate_random() -> Result<Self, PqIdentityError> {
         let mut root = Zeroizing::new([0u8; 32]);
-        rand::rng().fill_bytes(&mut *root);
+        loop {
+            rand::rng().fill_bytes(&mut *root);
+            if !crate::vault::is_forbidden_weak_or_example_key(&*root) {
+                break;
+            }
+        }
         Self::from_root_bytes(root)
     }
 
     /// Deterministically derive `VaultBackupKey`, `ML-KEM-768`, `ML-DSA-65`, and
     /// `RecoveryFingerprint` from a 256-bit `R_pq` root via HKDF-SHA256.
     pub fn from_root_bytes(root_pq: Zeroizing<[u8; 32]>) -> Result<Self, PqIdentityError> {
+        if crate::vault::is_forbidden_weak_or_example_key(&*root_pq) {
+            return Err(PqIdentityError::WeakOrInvalidRoot);
+        }
+        Self::from_root_bytes_unchecked_for_v1_recovery(root_pq)
+    }
+
+    fn from_root_bytes_unchecked_for_v1_recovery(
+        root_pq: Zeroizing<[u8; 32]>,
+    ) -> Result<Self, PqIdentityError> {
         if root_pq.iter().all(|&b| b == 0) {
             return Err(PqIdentityError::WeakOrInvalidRoot);
         }
@@ -278,14 +297,14 @@ impl PqIdentityMaterial {
         let dk = MlKemDecapsulationKey::<MlKem768>::from_seed(kem_seed_arr);
         let ek_bytes = dk.encapsulation_key().to_bytes();
         let ek_slice: &[u8] = ek_bytes.as_slice();
-        debug_assert_eq!(ek_slice.len(), ML_KEM_768_EK_BYTES);
+        assert_eq!(ek_slice.len(), ML_KEM_768_EK_BYTES);
 
         let dsa_seed_arr = MlDsaSeed::try_from(ml_dsa_65_seed.as_slice())
             .map_err(|_| PqIdentityError::WeakOrInvalidRoot)?;
         let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&dsa_seed_arr);
         let vk_bytes = sk.verifying_key().encode();
         let vk_slice: &[u8] = vk_bytes.as_slice();
-        debug_assert_eq!(vk_slice.len(), ML_DSA_65_VK_BYTES);
+        assert_eq!(vk_slice.len(), ML_DSA_65_VK_BYTES);
 
         let recovery_fingerprint_hex = hex::encode(recovery_fingerprint);
         let did_swpq1 = format!("did:swpq1:{recovery_fingerprint_hex}");
@@ -340,6 +359,7 @@ impl PqIdentityMaterial {
     pub fn load_or_create_in_vault(
         vault: &EncryptedVault,
     ) -> Result<(Self, bool), PqIdentityError> {
+        let _flock = vault.acquire_flock(VaultLockMode::Exclusive)?;
         let path = identity_root_path(vault);
         if confined_path_exists(vault.root_dir(), &path)? {
             let blob = read_regular_file_confined(vault.root_dir(), &path)?;
@@ -367,6 +387,7 @@ impl PqIdentityMaterial {
         vault: &EncryptedVault,
         swpq_key: &str,
     ) -> Result<Self, PqIdentityError> {
+        let _flock = vault.acquire_flock(VaultLockMode::Exclusive)?;
         let mat = Self::from_swpq_recovery_key(swpq_key)?;
         mat.persist_to_vault(vault)?;
         Ok(mat)
@@ -375,6 +396,7 @@ impl PqIdentityMaterial {
     /// Seal `R_pq` into `<vault_root>/identity/pq_root_v2.enc` using `EncryptedVault`'s
     /// hardware-wrapped AES-256-GCM key with crash-atomic, symlink-free I/O.
     pub fn persist_to_vault(&self, vault: &EncryptedVault) -> Result<(), PqIdentityError> {
+        let _flock = vault.acquire_flock(VaultLockMode::Exclusive)?;
         let id_dir = vault.root_dir().join("identity");
         ensure_private_dir_confined(vault.root_dir(), &id_dir)?;
         let path = identity_root_path(vault);
@@ -405,7 +427,7 @@ impl PqIdentityMaterial {
             })?;
         let sig_encoded = sig.encode();
         let sig_slice: &[u8] = sig_encoded.as_slice();
-        debug_assert_eq!(sig_slice.len(), ML_DSA_65_SIG_BYTES);
+        assert_eq!(sig_slice.len(), ML_DSA_65_SIG_BYTES);
 
         Ok(PqSignatureProof {
             algorithm: "ML-DSA-65".to_string(),
@@ -446,6 +468,7 @@ impl PqIdentityMaterial {
 pub fn shred_pq_identity_in_vault(
     vault: &EncryptedVault,
 ) -> Result<PqKeyShredReceipt, PqIdentityError> {
+    let _flock = vault.acquire_flock(VaultLockMode::Exclusive)?;
     let id_dir = vault.root_dir().join("identity");
     let files_shredded = if id_dir.exists() || id_dir.symlink_metadata().is_ok() {
         let (f, _) = wipe_tree_recursive(&id_dir)?;
@@ -589,42 +612,276 @@ pub fn seal_portable_backup(
     Ok(env)
 }
 
-/// Verify and decrypt a portable `SWMV` v2 post-quantum backup envelope using `identity`.
+/// Verify and decrypt a portable `SWMV` v2 (or authenticated legacy v1 via [`open_portable_backup_with_v1_reseal`])
+/// post-quantum backup envelope using `identity`, pinning any `ML-DSA-65` signature to `identity.public().dsa_public_key_hex`.
 pub fn open_portable_backup(
     identity: &PqIdentityMaterial,
     env: &PqPortableBackupEnvelope,
 ) -> Result<Zeroizing<Vec<u8>>, PqIdentityError> {
+    if env.magic == SWMV_V2_MAGIC && env.version == SWMV_V1_VERSION {
+        let (plain, _resealed) = open_portable_backup_with_v1_reseal(identity, identity, env)?;
+        return Ok(plain);
+    }
     if env.magic != SWMV_V2_MAGIC || env.version != SWMV_V2_VERSION {
         return Err(PqIdentityError::BackupEnvelopeError(format!(
             "unsupported backup envelope magic='{}' version={}",
             env.magic, env.version
         )));
     }
+    open_portable_backup_inner(identity, env, None, None, false)
+}
+
+/// Verify and decrypt a portable `SWMV` v2 (or authenticated legacy v1) backup envelope while
+/// enforcing an exact domain-separated `expected_aad_label` match fail-closed.
+pub fn open_portable_backup_with_aad(
+    identity: &PqIdentityMaterial,
+    env: &PqPortableBackupEnvelope,
+    expected_aad_label: &str,
+) -> Result<Zeroizing<Vec<u8>>, PqIdentityError> {
+    let exp_aad = expected_aad_label.trim();
+    if exp_aad.is_empty() || exp_aad.len() > 64 {
+        return Err(PqIdentityError::BackupEnvelopeError(
+            "expected_aad_label must be 1..=64 non-empty bytes".to_string(),
+        ));
+    }
+    if env.aad_label != exp_aad {
+        return Err(PqIdentityError::BackupEnvelopeError(format!(
+            "backup envelope aad_label '{}' mismatches expected '{exp_aad}'",
+            env.aad_label
+        )));
+    }
+    if env.magic == SWMV_V2_MAGIC && env.version == SWMV_V1_VERSION {
+        let (plain, _resealed) = open_portable_backup_with_v1_reseal(identity, identity, env)?;
+        return Ok(plain);
+    }
+    if env.magic != SWMV_V2_MAGIC || env.version != SWMV_V2_VERSION {
+        return Err(PqIdentityError::BackupEnvelopeError(format!(
+            "unsupported backup envelope magic='{}' version={}",
+            env.magic, env.version
+        )));
+    }
+    open_portable_backup_inner(identity, env, None, Some(exp_aad), false)
+}
+
+/// Verify and decrypt a portable `SWMV` v2 backup envelope signed by an explicitly pinned
+/// `expected_signer_dsa_vk_hex` (`ML-DSA-65` verifying key hex) and optional `expected_aad_label`.
+pub fn open_portable_backup_with_expected_signer(
+    identity: &PqIdentityMaterial,
+    env: &PqPortableBackupEnvelope,
+    expected_signer_dsa_vk_hex: &str,
+    expected_aad_label: Option<&str>,
+) -> Result<Zeroizing<Vec<u8>>, PqIdentityError> {
+    let pinned_vk = expected_signer_dsa_vk_hex.trim();
+    if pinned_vk.is_empty() {
+        return Err(PqIdentityError::BackupEnvelopeError(
+            "expected_signer_dsa_vk_hex must not be empty".to_string(),
+        ));
+    }
+    if env.magic != SWMV_V2_MAGIC || env.version != SWMV_V2_VERSION {
+        return Err(PqIdentityError::BackupEnvelopeError(format!(
+            "unsupported backup envelope magic='{}' version={}",
+            env.magic, env.version
+        )));
+    }
+    open_portable_backup_inner(identity, env, Some(pinned_vk), expected_aad_label, true)
+}
+
+/// Authenticate and decrypt a portable `SWMV` backup envelope (`version == 1` or `version == 2`),
+/// mandatorily resealing any `version == 1` envelope (or re-keyed recipient) into a fresh
+/// `SWMV` `v2` (`ML-KEM-768` + `AES-256-GCM` + `ML-DSA-65`) envelope under `reseal_identity` (`P1/P2 #8`).
+pub fn open_portable_backup_with_v1_reseal(
+    decrypt_identity: &PqIdentityMaterial,
+    reseal_identity: &PqIdentityMaterial,
+    env: &PqPortableBackupEnvelope,
+) -> Result<(Zeroizing<Vec<u8>>, Option<PqPortableBackupEnvelope>), PqIdentityError> {
+    if crate::vault::is_forbidden_weak_or_example_key(&*reseal_identity.root_pq) {
+        return Err(PqIdentityError::WeakOrInvalidRoot);
+    }
+    if env.magic != SWMV_V2_MAGIC
+        || (env.version != SWMV_V1_VERSION && env.version != SWMV_V2_VERSION)
+    {
+        return Err(PqIdentityError::BackupEnvelopeError(format!(
+            "unsupported backup envelope magic='{}' version={}",
+            env.magic, env.version
+        )));
+    }
+    let plain = open_portable_backup_inner(decrypt_identity, env, None, None, false)?;
+    let needs_reseal = env.version == SWMV_V1_VERSION
+        || decrypt_identity.public().kem_public_key_sha256
+            != reseal_identity.public().kem_public_key_sha256;
+    if needs_reseal {
+        let ek = hex::decode(&reseal_identity.public().kem_public_key_hex).map_err(|_| {
+            PqIdentityError::BackupEnvelopeError("invalid reseal KEM public key".to_string())
+        })?;
+        let resealed = seal_portable_backup(&ek, Some(reseal_identity), &plain, &env.aad_label)?;
+        Ok((plain, Some(resealed)))
+    } else {
+        Ok((plain, None))
+    }
+}
+
+/// Authenticate a legacy `SWMV` `v1` portable backup envelope sealed under a legacy weak/example
+/// 32-byte `R_pq` root, mandatorily resealing the recovered plaintext into a fresh `SWMV` `v2`
+/// envelope under a non-weak `fresh_identity` (`P1/P2 #8`).
+pub fn recover_and_reseal_legacy_swmv_v1_to_v2(
+    legacy_root: Zeroizing<[u8; 32]>,
+    fresh_identity: &PqIdentityMaterial,
+    env: &PqPortableBackupEnvelope,
+) -> Result<(Zeroizing<Vec<u8>>, PqPortableBackupEnvelope), PqIdentityError> {
+    if crate::vault::is_forbidden_weak_or_example_key(&*fresh_identity.root_pq) {
+        return Err(PqIdentityError::WeakOrInvalidRoot);
+    }
+    if env.magic != SWMV_V2_MAGIC || env.version != SWMV_V1_VERSION {
+        return Err(PqIdentityError::BackupEnvelopeError(format!(
+            "expected SWMV v1 envelope for legacy recovery, got magic='{}' version={}",
+            env.magic, env.version
+        )));
+    }
+    let legacy_id = PqIdentityMaterial::from_root_bytes_unchecked_for_v1_recovery(legacy_root)?;
+    let (plain, resealed_opt) =
+        open_portable_backup_with_v1_reseal(&legacy_id, fresh_identity, env)?;
+    let resealed = resealed_opt.ok_or_else(|| {
+        PqIdentityError::BackupEnvelopeError("mandatory SWMV v2 reseal missing".to_string())
+    })?;
+    Ok((plain, resealed))
+}
+
+/// Authenticate a legacy on-disk `SWMV` `v1` JSON backup file under `vault_root`, atomically write
+/// the upgraded `SWMV` `v2` envelope (`*.swmv2.json`), and unlink the legacy `v1` file (`P1/P2 #8`).
+pub fn migrate_portable_swmv_backup_file_v1_to_v2(
+    vault: &EncryptedVault,
+    v1_rel_under_exports: &std::path::Path,
+    legacy_root_or_none: Option<Zeroizing<[u8; 32]>>,
+    fresh_identity: &PqIdentityMaterial,
+) -> Result<(Zeroizing<Vec<u8>>, PathBuf, PqPortableBackupEnvelope), PqIdentityError> {
+    let _flock = vault.acquire_flock(VaultLockMode::Exclusive)?;
+    if crate::vault::is_forbidden_weak_or_example_key(&*fresh_identity.root_pq) {
+        return Err(PqIdentityError::WeakOrInvalidRoot);
+    }
+    let exports_dir = vault.root_dir().join("exports");
+    let v1_abs = exports_dir.join(v1_rel_under_exports);
+    let raw = read_regular_file_confined(vault.root_dir(), &v1_abs)?;
+    let env: PqPortableBackupEnvelope = serde_json::from_slice(&raw)
+        .map_err(|e| PqIdentityError::BackupEnvelopeError(format!("invalid SWMV JSON: {e}")))?;
+    let (plain, resealed) = if let Some(legacy_root) = legacy_root_or_none {
+        recover_and_reseal_legacy_swmv_v1_to_v2(legacy_root, fresh_identity, &env)?
+    } else {
+        let (pt, res_opt) =
+            open_portable_backup_with_v1_reseal(fresh_identity, fresh_identity, &env)?;
+        let res = match res_opt {
+            Some(r) => r,
+            None => {
+                let ek =
+                    hex::decode(&fresh_identity.public().kem_public_key_hex).map_err(|_| {
+                        PqIdentityError::BackupEnvelopeError("invalid KEM key".to_string())
+                    })?;
+                seal_portable_backup(&ek, Some(fresh_identity), &pt, &env.aad_label)?
+            }
+        };
+        (pt, res)
+    };
+    let rel_str = v1_rel_under_exports.to_string_lossy();
+    let v2_rel_name = if let Some(stem) = rel_str.strip_suffix(".swmv1.json") {
+        format!("{stem}.swmv2.json")
+    } else if let Some(stem) = rel_str.strip_suffix(".swmv1.enc") {
+        format!("{stem}.swmv2.enc")
+    } else {
+        format!("{rel_str}.swmv2.json")
+    };
+    let v2_bytes = serde_json::to_vec(&resealed)
+        .map_err(|e| PqIdentityError::BackupEnvelopeError(e.to_string()))?;
+    let written_v2 =
+        vault.write_export_file_atomic_locked(std::path::Path::new(&v2_rel_name), &v2_bytes)?;
+    if std::path::Path::new(&v2_rel_name) != v1_rel_under_exports {
+        let _ = vault.remove_export_file_atomic_locked(v1_rel_under_exports)?;
+    }
+    Ok((plain, written_v2, resealed))
+}
+
+fn open_portable_backup_inner(
+    identity: &PqIdentityMaterial,
+    env: &PqPortableBackupEnvelope,
+    expected_signer_vk_hex: Option<&str>,
+    expected_aad_label: Option<&str>,
+    require_signature: bool,
+) -> Result<Zeroizing<Vec<u8>>, PqIdentityError> {
+    let trimmed_aad = env.aad_label.trim();
+    if trimmed_aad.is_empty() || env.aad_label.len() > 64 || env.aad_label != trimmed_aad {
+        return Err(PqIdentityError::BackupEnvelopeError(
+            "aad_label must be non-empty trimmed 1..=64 bytes".to_string(),
+        ));
+    }
+    if let Some(raw_exp_aad) = expected_aad_label {
+        let exp_aad = raw_exp_aad.trim();
+        if exp_aad.is_empty() || env.aad_label != exp_aad {
+            return Err(PqIdentityError::BackupEnvelopeError(format!(
+                "backup envelope aad_label '{}' mismatches expected '{exp_aad}'",
+                env.aad_label
+            )));
+        }
+    }
+
     if env.kem_algorithm != "ML-KEM-768" || env.aead_algorithm != "AES-256-GCM" {
         return Err(PqIdentityError::BackupEnvelopeError(
             "unexpected PQ backup algorithm suite".to_string(),
         ));
     }
+    let has_sig_fields = env.signer_verifying_key_hex.is_some() || env.signature_hex.is_some();
+    if (env.version == SWMV_V2_VERSION || has_sig_fields) && env.sig_algorithm != "ML-DSA-65" {
+        return Err(PqIdentityError::BackupEnvelopeError(format!(
+            "unexpected PQ backup sig_algorithm '{}' (expected 'ML-DSA-65')",
+            env.sig_algorithm
+        )));
+    }
 
-    // Fail-closed ML-DSA-65 verification whenever signature fields are present (or half-present).
+    let pinned_vk_hex = expected_signer_vk_hex
+        .unwrap_or(&identity.public().dsa_public_key_hex)
+        .trim();
+
+    // Fail-closed pinned ML-DSA-65 verification whenever signature fields are present (or required).
     match (&env.signer_verifying_key_hex, &env.signature_hex) {
         (Some(vk_hex), Some(sig_hex)) => {
-            let vk_bytes = hex::decode(vk_hex).map_err(|_| {
+            let vk_norm = vk_hex.trim().to_ascii_lowercase();
+            let pinned_norm = pinned_vk_hex.to_ascii_lowercase();
+            if pinned_norm.is_empty()
+                || !crate::ed25519_mesh::ct_eq(vk_norm.as_bytes(), pinned_norm.as_bytes())
+            {
+                return Err(PqIdentityError::CryptoVerificationFailed(
+                    "backup envelope signer_verifying_key_hex does not match pinned ML-DSA-65 identity"
+                        .to_string(),
+                ));
+            }
+            let vk_bytes = hex::decode(vk_hex.trim()).map_err(|_| {
                 PqIdentityError::BackupEnvelopeError("invalid signer_verifying_key_hex".into())
             })?;
-            let sig_bytes = hex::decode(sig_hex).map_err(|_| {
+            let sig_bytes = hex::decode(sig_hex.trim()).map_err(|_| {
                 PqIdentityError::BackupEnvelopeError("invalid signature_hex".into())
             })?;
             let digest = canonical_backup_envelope_digest(env);
-            let verified =
-                verify_pq_signature(&vk_bytes, &digest, "selfware-swmv-v2-backup", &sig_bytes)?;
+            let verified = if env.version == SWMV_V1_VERSION {
+                verify_pq_signature(&vk_bytes, &digest, "selfware-swmv-v1-backup", &sig_bytes)?
+                    || verify_pq_signature(
+                        &vk_bytes,
+                        &digest,
+                        "selfware-swmv-v2-backup",
+                        &sig_bytes,
+                    )?
+            } else {
+                verify_pq_signature(&vk_bytes, &digest, "selfware-swmv-v2-backup", &sig_bytes)?
+            };
             if !verified {
                 return Err(PqIdentityError::CryptoVerificationFailed(
                     "ML-DSA-65 backup envelope signature failed verification".to_string(),
                 ));
             }
         }
-        (None, None) => {}
+        (None, None) => {
+            if require_signature {
+                return Err(PqIdentityError::BackupEnvelopeError(
+                    "missing required ML-DSA-65 signature on backup envelope".to_string(),
+                ));
+            }
+        }
         _ => {
             return Err(PqIdentityError::BackupEnvelopeError(
                 "incomplete ML-DSA-65 signature metadata on backup envelope".to_string(),
@@ -646,9 +903,33 @@ pub fn open_portable_backup(
 
     let shared_secret = identity.decapsulate_ml_kem_768(&kem_ct)?;
     let prk = hkdf_sha256_extract(HKDF_SALT_V2, &*shared_secret);
-    let aead_key = hkdf_expand_32(&prk, INFO_SWMV_V2_BACKUP_AEAD);
-
     let kem_ct_sha256 = hex::encode(Sha256::digest(&kem_ct));
+
+    if env.version == SWMV_V1_VERSION {
+        let aad_v1 = format!(
+            "SWMV1:{}:{}:{kem_ct_sha256}",
+            env.aad_label, env.recipient_kem_sha256
+        );
+        for info_label in [INFO_SWMV_V1_BACKUP_AEAD, INFO_SWMV_V2_BACKUP_AEAD] {
+            let key_cand = hkdf_expand_32(&prk, info_label);
+            let cipher = Aes256Gcm::new((&*key_cand).into());
+            if let Ok(plain) = cipher.decrypt(
+                Nonce::from_slice(&nonce_vec),
+                Payload {
+                    msg: &ciphertext,
+                    aad: aad_v1.as_bytes(),
+                },
+            ) {
+                return Ok(Zeroizing::new(plain));
+            }
+        }
+        return Err(PqIdentityError::BackupEnvelopeError(
+            "SWMV v1 AES-256-GCM authentication failed (wrong recovery key or tampered envelope)"
+                .to_string(),
+        ));
+    }
+
+    let aead_key = hkdf_expand_32(&prk, INFO_SWMV_V2_BACKUP_AEAD);
     let aad = format!(
         "SWMV2:{}:{}:{kem_ct_sha256}",
         env.aad_label, env.recipient_kem_sha256
@@ -758,8 +1039,17 @@ impl PostQuantumRecoveryProvider for Fips203Fips204PqRecoveryProvider {
             let env: PqPortableBackupEnvelope = serde_json::from_slice(&raw_json).map_err(|e| {
                 HealthDiagnosticsError::Recovery(format!("invalid SWPQ2 envelope JSON: {e}"))
             })?;
-            open_portable_backup(&identity, &env)
+            open_portable_backup_with_aad(&identity, &env, "health-timeline-snapshot")
                 .map_err(|e| HealthDiagnosticsError::Recovery(e.to_string()))
+        } else if trimmed_key.to_ascii_lowercase().starts_with("swpq1") {
+            let root = decode_swpq_recovery_key(trimmed_key)
+                .map_err(|e| HealthDiagnosticsError::Recovery(e.to_string()))?;
+            let hex_key = Zeroizing::new(hex::encode(*root));
+            crate::health_diagnostics::open_pq_recovery_snapshot_with_legacy_migration(
+                &hex_key,
+                trimmed_sealed,
+            )
+            .map(|(pt, _)| pt)
         } else {
             crate::health_diagnostics::open_pq_recovery_snapshot_with_legacy_migration(
                 trimmed_key,
@@ -779,6 +1069,17 @@ impl PostQuantumRecoveryProvider for Fips203Fips204PqRecoveryProvider {
         if trimmed_sealed.starts_with(&format!("{SWPQ2_SNAPSHOT_PREFIX}:")) {
             self.open_snapshot(trimmed_key, trimmed_sealed)
                 .map(|pt| (pt, None))
+        } else if trimmed_key.to_ascii_lowercase().starts_with("swpq1") {
+            let root = decode_swpq_recovery_key(trimmed_key)
+                .map_err(|e| HealthDiagnosticsError::Recovery(e.to_string()))?;
+            let hex_key = Zeroizing::new(hex::encode(*root));
+            let (pt, _) =
+                crate::health_diagnostics::open_pq_recovery_snapshot_with_legacy_migration(
+                    &hex_key,
+                    trimmed_sealed,
+                )?;
+            let upgraded_swpq2 = self.seal_snapshot(trimmed_key, &pt)?;
+            Ok((pt, Some(upgraded_swpq2)))
         } else {
             crate::health_diagnostics::open_pq_recovery_snapshot_with_legacy_migration(
                 trimmed_key,
@@ -863,7 +1164,7 @@ pub fn decode_swpq_recovery_key(encoded: &str) -> Result<Zeroizing<[u8; 32]>, Pq
             raw_bytes.len()
         )));
     }
-    if raw_bytes.iter().all(|&b| b == 0) {
+    if crate::vault::is_forbidden_weak_or_example_key(&raw_bytes) {
         return Err(PqIdentityError::WeakOrInvalidRoot);
     }
     let mut out = Zeroizing::new([0u8; 32]);
@@ -887,6 +1188,39 @@ pub fn verify_swpq_recovery_key(
 /// BIP-350 Bech32m Human-Readable Part for M-of-N Shamir recovery shares (`swpqs1...`).
 pub const SWPQS_SHAMIR_BECH32M_HRP: &str = "swpqs";
 
+/// Verified hardware security postures permitted for [`BiometricApprovalProof::hsm_posture`].
+pub const ALLOWED_BIOMETRIC_HSM_POSTURES: &[&str] = &[
+    "secure_enclave",
+    "strongbox",
+    "hardware_tee",
+    "titan_m2",
+    "seeker_seed_vault",
+];
+
+/// Return `true` ONLY when `posture` names an audited hardware-backed biometric keystore
+/// (`"secure_enclave"`, `"strongbox"`, `"hardware_tee"`, `"titan_m2"`, or `"seeker_seed_vault"`),
+/// rejecting empty, software, mock, or unverified postures fail-closed.
+pub fn is_hardware_attested_posture(posture: &str) -> bool {
+    let norm = posture.trim().to_ascii_lowercase();
+    ALLOWED_BIOMETRIC_HSM_POSTURES.contains(&norm.as_str())
+}
+
+/// Build the canonical P-256 ECDSA signing transcript for [`BiometricApprovalProof`].
+pub fn build_biometric_intent_approval_transcript(
+    challenge_nonce: &str,
+    intent_sha256: &str,
+    hsm_posture: &str,
+    verified_at_unix: u64,
+) -> String {
+    format!(
+        "selfware-biometric-intent:v1:{}:{}:{}:{}",
+        challenge_nonce.trim(),
+        intent_sha256.trim().to_ascii_lowercase(),
+        hsm_posture.trim().to_ascii_lowercase(),
+        verified_at_unix
+    )
+}
+
 /// Hardware-bound biometric confirmation proof required by sensitive PQ recovery
 /// export, wallet signing, or vault shred ceremonies (`AGENTS.md` Rule 3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -895,16 +1229,27 @@ pub struct BiometricApprovalProof {
     pub challenge_nonce: String,
     /// `SHA-256` hex digest binding approval to the exact pending operation/payload.
     pub intent_sha256: String,
-    /// Hardware root posture (`"secure_enclave"`, `"strongbox"`, `"tee"`, `"seed_vault"`).
+    /// Verified hardware root posture (`"secure_enclave"`, `"strongbox"`, `"hardware_tee"`, `"titan_m2"`, `"seeker_seed_vault"`).
     pub hsm_posture: String,
-    /// Native OS biometric attestation / signature payload (non-empty hex/base64).
+    /// Native OS biometric attestation / P-256 ECDSA signature payload (non-empty hex/base64).
     pub attestation_payload: String,
     /// Unix timestamp (seconds) when biometric ceremony succeeded.
     pub verified_at_unix: u64,
 }
 
 impl BiometricApprovalProof {
-    /// Fail-closed structural validation of a native biometric ceremony proof.
+    /// Return the canonical P-256 ECDSA signing transcript bound to this proof's fields.
+    pub fn signing_transcript(&self) -> String {
+        build_biometric_intent_approval_transcript(
+            &self.challenge_nonce,
+            &self.intent_sha256,
+            &self.hsm_posture,
+            self.verified_at_unix,
+        )
+    }
+
+    /// Fail-closed validation of a native hardware biometric ceremony proof against
+    /// `(expected_nonce, expected_intent_sha256, now_unix, max_age_secs)` without an enrolled key.
     pub fn validate_for_intent(
         &self,
         expected_nonce: &str,
@@ -912,26 +1257,144 @@ impl BiometricApprovalProof {
         now_unix: u64,
         max_age_secs: u64,
     ) -> Result<(), PqIdentityError> {
-        if self.challenge_nonce.trim().len() < 16 || self.challenge_nonce != expected_nonce {
+        self.validate_for_intent_with_enrolled_key(
+            expected_nonce,
+            expected_intent_sha256,
+            now_unix,
+            max_age_secs,
+            None,
+        )
+    }
+
+    /// Fail-closed validation of a native hardware biometric ceremony proof, additionally
+    /// verifying the NIST P-256 `ECDSA-SHA256` signature in `attestation_payload` against
+    /// `enrolled_biometric.biometric_pubkey_uncompressed_hex` whenever `enrolled_biometric` is `Some`.
+    pub fn validate_for_intent_with_enrolled_key(
+        &self,
+        expected_nonce: &str,
+        expected_intent_sha256: &str,
+        now_unix: u64,
+        max_age_secs: u64,
+        enrolled_biometric: Option<&EnrolledHardwareBiometricRecord>,
+    ) -> Result<(), PqIdentityError> {
+        let exp_nonce = expected_nonce.trim();
+        let got_nonce = self.challenge_nonce.trim();
+        if exp_nonce.len() < 16
+            || exp_nonce.chars().any(char::is_whitespace)
+            || expected_nonce != exp_nonce
+            || got_nonce.len() < 16
+            || self.challenge_nonce != got_nonce
+            || !crate::ed25519_mesh::ct_eq(got_nonce.as_bytes(), exp_nonce.as_bytes())
+        {
             return Err(PqIdentityError::InvalidRecoveryKey(
-                "biometric challenge nonce mismatch".to_string(),
+                "biometric challenge nonce missing or mismatched".to_string(),
             ));
         }
-        if self.intent_sha256.trim().len() != 64 || self.intent_sha256 != expected_intent_sha256 {
+
+        let exp_intent = expected_intent_sha256.trim();
+        let got_intent = self.intent_sha256.trim();
+        if exp_intent.len() != 64
+            || !exp_intent.bytes().all(|b| b.is_ascii_hexdigit())
+            || got_intent.len() != 64
+            || !got_intent.bytes().all(|b| b.is_ascii_hexdigit())
+            || !crate::ed25519_mesh::ct_eq(
+                got_intent.to_ascii_lowercase().as_bytes(),
+                exp_intent.to_ascii_lowercase().as_bytes(),
+            )
+        {
             return Err(PqIdentityError::InvalidRecoveryKey(
                 "biometric intent SHA-256 mismatch".to_string(),
             ));
         }
-        if self.attestation_payload.trim().len() < 16 {
+
+        if !is_hardware_attested_posture(&self.hsm_posture) {
+            return Err(PqIdentityError::InvalidRecoveryKey(format!(
+                "rejected unverified or non-hardware biometric hsm_posture '{}'",
+                self.hsm_posture
+            )));
+        }
+
+        let payload_trimmed = self.attestation_payload.trim();
+        if payload_trimmed.len() < 16 {
             return Err(PqIdentityError::InvalidRecoveryKey(
                 "biometric hardware attestation payload missing".to_string(),
             ));
         }
-        if now_unix.saturating_sub(self.verified_at_unix) > max_age_secs {
+
+        if self.verified_at_unix == 0 || self.verified_at_unix > now_unix {
+            return Err(PqIdentityError::InvalidRecoveryKey(
+                "biometric approval proof has invalid or future verified_at_unix timestamp"
+                    .to_string(),
+            ));
+        }
+        if now_unix - self.verified_at_unix > max_age_secs {
             return Err(PqIdentityError::InvalidRecoveryKey(
                 "biometric approval proof expired".to_string(),
             ));
         }
+
+        if let Some(enrolled) = enrolled_biometric {
+            if !is_hardware_attested_posture(&enrolled.key_provenance) {
+                return Err(PqIdentityError::CryptoVerificationFailed(format!(
+                    "enrolled biometric key_provenance '{}' is not a verified hardware posture",
+                    enrolled.key_provenance
+                )));
+            }
+            let pk_raw =
+                hex::decode(enrolled.biometric_pubkey_uncompressed_hex.trim()).map_err(|_| {
+                    PqIdentityError::CryptoVerificationFailed(
+                        "invalid hex in enrolled biometric_pubkey_uncompressed_hex".to_string(),
+                    )
+                })?;
+            let pk_uncompressed = crate::ed25519_mesh::p256_normalize_uncompressed_pubkey(&pk_raw)
+                .ok_or_else(|| {
+                    PqIdentityError::CryptoVerificationFailed(
+                        "enrolled biometric_pubkey_uncompressed_hex is not a valid NIST P-256 point"
+                            .to_string(),
+                    )
+                })?;
+            let sig_bytes = hex::decode(payload_trimmed)
+                .or_else(|_| crate::ed25519_mesh::base64_decode_flexible(payload_trimmed))
+                .map_err(|_| {
+                    PqIdentityError::CryptoVerificationFailed(
+                        "biometric attestation_payload is not valid hex or Base64 P-256 signature"
+                            .to_string(),
+                    )
+                })?;
+            let canonical_tx = self.signing_transcript();
+            let compact_colon_tx = format!(
+                "{}:{}:{}",
+                got_nonce,
+                got_intent.to_ascii_lowercase(),
+                self.verified_at_unix
+            );
+            let compact_pipe_tx = format!(
+                "{}|{}|{}",
+                got_nonce,
+                got_intent.to_ascii_lowercase(),
+                self.verified_at_unix
+            );
+            let sig_valid = crate::ed25519_mesh::p256_verify_sha256(
+                &pk_uncompressed,
+                canonical_tx.as_bytes(),
+                &sig_bytes,
+            ) || crate::ed25519_mesh::p256_verify_sha256(
+                &pk_uncompressed,
+                compact_colon_tx.as_bytes(),
+                &sig_bytes,
+            ) || crate::ed25519_mesh::p256_verify_sha256(
+                &pk_uncompressed,
+                compact_pipe_tx.as_bytes(),
+                &sig_bytes,
+            );
+            if !sig_valid {
+                return Err(PqIdentityError::CryptoVerificationFailed(
+                    "biometric approval P-256 ECDSA-SHA256 signature verification failed against enrolled hardware key"
+                        .to_string(),
+                ));
+            }
+        }
+
         Ok(())
     }
 }
@@ -1013,7 +1476,7 @@ pub fn split_swpq_shamir_shares(
             "invalid Shamir M-of-N parameters: {threshold_m}-of-{total_n} (expected 2 <= M <= N <= 7)"
         )));
     }
-    if root.iter().all(|&b| b == 0) {
+    if crate::vault::is_forbidden_weak_or_example_key(root) {
         return Err(PqIdentityError::WeakOrInvalidRoot);
     }
     let identity = PqIdentityMaterial::from_root_bytes(Zeroizing::new(*root))?;
@@ -1378,6 +1841,49 @@ fn identity_root_path(vault: &EncryptedVault) -> PathBuf {
 }
 
 #[cfg(test)]
+pub(crate) fn test_make_legacy_swmv_v1_envelope(
+    legacy_root: [u8; 32],
+    plaintext: &[u8],
+    aad_label: &str,
+) -> PqPortableBackupEnvelope {
+    let legacy_id =
+        PqIdentityMaterial::from_root_bytes_unchecked_for_v1_recovery(Zeroizing::new(legacy_root))
+            .expect("legacy v1 root");
+    let ek_bytes = hex::decode(&legacy_id.public().kem_public_key_hex).expect("kem ek");
+    let (kem_ct, shared_secret) = encapsulate_ml_kem_768(&ek_bytes).expect("kem encap");
+    let prk = hkdf_sha256_extract(HKDF_SALT_V2, &*shared_secret);
+    let aead_key = hkdf_expand_32(&prk, INFO_SWMV_V1_BACKUP_AEAD);
+    let nonce_bytes = [0x61u8; 12];
+    let recipient_kem_sha256 = hex::encode(Sha256::digest(&ek_bytes));
+    let kem_ct_sha256 = hex::encode(Sha256::digest(&kem_ct));
+    let aad = format!("SWMV1:{aad_label}:{recipient_kem_sha256}:{kem_ct_sha256}");
+    let ciphertext = Aes256Gcm::new((&*aead_key).into())
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad: aad.as_bytes(),
+            },
+        )
+        .expect("encrypt v1 swmv");
+    PqPortableBackupEnvelope {
+        magic: SWMV_V2_MAGIC.to_string(),
+        version: SWMV_V1_VERSION,
+        kem_algorithm: "ML-KEM-768".to_string(),
+        sig_algorithm: "ML-DSA-65".to_string(),
+        aead_algorithm: "AES-256-GCM".to_string(),
+        aad_label: aad_label.to_string(),
+        recipient_kem_sha256,
+        kem_ciphertext_hex: hex::encode(&kem_ct),
+        nonce_hex: hex::encode(nonce_bytes),
+        ciphertext_hex: hex::encode(&ciphertext),
+        signer_verifying_key_hex: None,
+        signature_hex: None,
+        cloud_bytes_sent: 0,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
@@ -1555,5 +2061,191 @@ mod tests {
             fresh.public().kem_public_key_sha256,
             dev1.public().kem_public_key_sha256
         );
+    }
+
+    #[test]
+    fn biometric_approval_proof_enforces_nonce_timestamp_posture_and_enrolled_p256_signature() {
+        let now_unix = 1_795_000_000u64;
+        let nonce = "swbio_nonce_0123456789abcdef";
+        let intent_sha = "b".repeat(64);
+        let bio_sk = [0x47u8; 32];
+        let bio_pk =
+            crate::ed25519_mesh::p256_public_key_uncompressed(&bio_sk).expect("bio p256 pk");
+        let root_pk =
+            crate::ed25519_mesh::p256_public_key_uncompressed(&[0x31u8; 32]).expect("root pk");
+
+        let enrolled = EnrolledHardwareBiometricRecord {
+            device_id: "iphone-16-pro".to_string(),
+            platform: "ios".to_string(),
+            algorithm: crate::ed25519_mesh::BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+            key_provenance: "secure_enclave".to_string(),
+            biometric_pubkey_uncompressed_hex: hex::encode(bio_pk),
+            attestation_root_pubkey_uncompressed_hex: hex::encode(root_pk),
+            enrolled_at_ms: now_unix * 1000,
+            attestation_format: "apple_app_attest_cbor_v1".to_string(),
+            app_attest_cred_p256_pubkey_hex: None,
+            app_attest_rp_id_hash_hex: None,
+            last_app_attest_sign_count: Some(0),
+        };
+
+        let tx = build_biometric_intent_approval_transcript(
+            nonce,
+            &intent_sha,
+            "secure_enclave",
+            now_unix,
+        );
+        let sig_raw = crate::ed25519_mesh::p256_sign_sha256_rfc6979(&bio_sk, tx.as_bytes())
+            .expect("sign intent");
+        let sig_der = crate::ed25519_mesh::p256_encode_der_signature(&sig_raw);
+
+        let valid_proof = BiometricApprovalProof {
+            challenge_nonce: nonce.to_string(),
+            intent_sha256: intent_sha.clone(),
+            hsm_posture: "secure_enclave".to_string(),
+            attestation_payload: hex::encode(&sig_der),
+            verified_at_unix: now_unix,
+        };
+
+        // Verified hardware postures accepted; software/mock/empty postures rejected.
+        for ok_posture in ALLOWED_BIOMETRIC_HSM_POSTURES {
+            assert!(is_hardware_attested_posture(ok_posture));
+        }
+        for bad_posture in [
+            "",
+            "   ",
+            "software",
+            "software_keystore",
+            "mock",
+            "none",
+            "tee",
+        ] {
+            assert!(!is_hardware_attested_posture(bad_posture));
+            let mut bad = valid_proof.clone();
+            bad.hsm_posture = bad_posture.to_string();
+            assert!(bad
+                .validate_for_intent(nonce, &intent_sha, now_unix, 60)
+                .is_err());
+        }
+
+        // Empty, whitespace, or mismatched expected_nonce MUST fail closed!
+        assert!(valid_proof
+            .validate_for_intent("", &intent_sha, now_unix, 60)
+            .is_err());
+        assert!(valid_proof
+            .validate_for_intent("   ", &intent_sha, now_unix, 60)
+            .is_err());
+        assert!(valid_proof
+            .validate_for_intent("swbio_other_0123456789abcdef", &intent_sha, now_unix, 60)
+            .is_err());
+
+        // Future `verified_at_unix` (both +1s and far-future +86400s) MUST fail closed!
+        for future_delta in [1u64, 10, 86_400, 1_000_000_000] {
+            let mut future_proof = valid_proof.clone();
+            future_proof.verified_at_unix = now_unix + future_delta;
+            assert!(future_proof
+                .validate_for_intent(nonce, &intent_sha, now_unix, 60)
+                .is_err());
+        }
+
+        // Enrolled P-256 signature verification succeeds for valid DER signature and rejects dummy/wrong-key signatures.
+        assert!(valid_proof
+            .validate_for_intent_with_enrolled_key(
+                nonce,
+                &intent_sha,
+                now_unix,
+                60,
+                Some(&enrolled),
+            )
+            .is_ok());
+
+        let mut dummy_sig_proof = valid_proof.clone();
+        dummy_sig_proof.attestation_payload = "se_sig_0123456789abcdef".to_string();
+        assert!(dummy_sig_proof
+            .validate_for_intent_with_enrolled_key(
+                nonce,
+                &intent_sha,
+                now_unix,
+                60,
+                Some(&enrolled),
+            )
+            .is_err());
+
+        let attacker_sk = [0x91u8; 32];
+        let attacker_sig = crate::ed25519_mesh::p256_encode_der_signature(
+            &crate::ed25519_mesh::p256_sign_sha256_rfc6979(&attacker_sk, tx.as_bytes()).unwrap(),
+        );
+        let mut wrong_key_proof = valid_proof;
+        wrong_key_proof.attestation_payload = hex::encode(attacker_sig);
+        assert!(wrong_key_proof
+            .validate_for_intent_with_enrolled_key(
+                nonce,
+                &intent_sha,
+                now_unix,
+                60,
+                Some(&enrolled),
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn open_portable_backup_pins_mldsa65_signer_and_enforces_aad_label() {
+        let recipient = PqIdentityMaterial::generate_random().expect("recipient");
+        let attacker = PqIdentityMaterial::generate_random().expect("attacker");
+        let recipient_ek = hex::decode(&recipient.public().kem_public_key_hex).unwrap();
+
+        // Attacker encapsulates to recipient's public ML-KEM-768 key, but signs with attacker's ML-DSA-65 key!
+        let cross_signed = seal_portable_backup(
+            &recipient_ek,
+            Some(&attacker),
+            b"poisoned-backup-payload",
+            "vault-export",
+        )
+        .expect("seal cross-signed");
+        assert!(
+            open_portable_backup(&recipient, &cross_signed).is_err(),
+            "unpinned stranger ML-DSA-65 signer MUST be rejected by open_portable_backup"
+        );
+        assert!(
+            open_portable_backup_with_aad(&recipient, &cross_signed, "vault-export").is_err(),
+            "unpinned stranger ML-DSA-65 signer MUST be rejected by open_portable_backup_with_aad"
+        );
+        // Explicit expected-signer helper succeeds ONLY when pinned to attacker's exact ML-DSA-65 key + AAD.
+        assert!(open_portable_backup_with_expected_signer(
+            &recipient,
+            &cross_signed,
+            &recipient.public().dsa_public_key_hex,
+            Some("vault-export"),
+        )
+        .is_err());
+        let cross_pt = open_portable_backup_with_expected_signer(
+            &recipient,
+            &cross_signed,
+            &attacker.public().dsa_public_key_hex,
+            Some("vault-export"),
+        )
+        .expect("explicit expected signer");
+        assert_eq!(&*cross_pt, b"poisoned-backup-payload");
+
+        // Self-signed envelope verifies with matching AAD, rejects wrong AAD, empty AAD, or non-ML-DSA-65 sig_algorithm.
+        let legit = seal_portable_backup(
+            &recipient_ek,
+            Some(&recipient),
+            b"sovereign-payload",
+            "swbk1-vault-backup-v1",
+        )
+        .expect("seal legit");
+        assert_eq!(
+            &*open_portable_backup_with_aad(&recipient, &legit, "swbk1-vault-backup-v1").unwrap(),
+            b"sovereign-payload"
+        );
+        assert!(open_portable_backup_with_aad(&recipient, &legit, "wrong-aad-domain").is_err());
+
+        let mut bad_alg = legit.clone();
+        bad_alg.sig_algorithm = "Ed25519".to_string();
+        assert!(open_portable_backup(&recipient, &bad_alg).is_err());
+
+        let mut empty_aad = legit;
+        empty_aad.aad_label = String::new();
+        assert!(open_portable_backup(&recipient, &empty_aad).is_err());
     }
 }

@@ -155,7 +155,7 @@ private final class MockBiometricSigner: BiometricAssertionSigning, @unchecked S
         let pubHex = MeshHexCodec.encodeHex(p256Key.publicKey.x963Representation)
         let derHex = MeshHexCodec.encodeHex(p256Key.publicKey.derRepresentation)
         let nonceHex = "0102030405060708090a0b0c0d0e0f10"
-        let appId = "SELFWARE10.design.selfware.substrate"
+        let appId = "A1B2C3D4E5.design.selfware.substrate"
         let challenge = MeshProtocolSchemas.buildBiometricEnrollmentChallengeTranscript(
             deviceId: deviceId,
             platform: "ios",
@@ -165,7 +165,7 @@ private final class MockBiometricSigner: BiometricAssertionSigning, @unchecked S
         )
         let sig = try p256Key.signature(for: Data(challenge.utf8))
         let enrollSigHex = MeshHexCodec.encodeHex(sig.derRepresentation)
-        let clientDataJson = MeshProtocolSchemas.buildAppAttestClientDataJson(
+        let clientDataJson = try MeshProtocolSchemas.buildAppAttestClientDataJson(
             deviceId: deviceId,
             platform: "ios",
             biometricPubkeyHex: pubHex,
@@ -214,6 +214,7 @@ private final class MockBiometricSigner: BiometricAssertionSigning, @unchecked S
             biometricModality: "face_id"
         )
         let sig = try p256Key.signature(for: Data(transcript.utf8))
+        let mockAssertionCbor = Data("apple-app-attest-assertion-\(approval.approvalId)".utf8).base64EncodedString()
         return BiometricHardwareAssertion(
             provenance: prov,
             biometricModality: "face_id",
@@ -222,7 +223,8 @@ private final class MockBiometricSigner: BiometricAssertionSigning, @unchecked S
             signatureDerHex: emptySig ? "" : MeshHexCodec.encodeHex(sig.derRepresentation),
             signatureRawHex: emptySig ? "" : MeshHexCodec.encodeHex(sig.rawRepresentation),
             transcript: transcript,
-            timestampMs: timestampMs
+            timestampMs: timestampMs,
+            appAttestAssertionB64: mockAssertionCbor
         )
     }
 
@@ -258,6 +260,10 @@ private final class SpySubstrateClient: SelfwareSubstrateManaging, @unchecked Se
 
     func reloadNativePairedMeshSession() -> QrPinnedMeshSession? {
         currentQrPinnedSession
+    }
+
+    func clearQrPinnedSession() {
+        withLock { simulatedQrPinnedSession = nil }
     }
 
     private func withLock<T>(_ body: () -> T) -> T {
@@ -449,10 +455,11 @@ private final class SpySubstrateClient: SelfwareSubstrateManaging, @unchecked Se
         deviceName: String,
         platform: String,
         timestampMs: UInt64,
-        hardwareEnrollment: BiometricHardwareEnrollment?
+        hardwareEnrollment: BiometricHardwareEnrollment
     ) throws -> MeshPairHandshakeBundle {
         withLock { pairCallCount += 1 }
-        if let hw = hardwareEnrollment, !hw.provenance.isAllowedForRemoteApprovalRelease {
+        let hw = hardwareEnrollment
+        if !hw.provenance.isAllowedForRemoteApprovalRelease {
             throw SelfwareCoreError.untrustedKeyProvenance(hw.provenance.rawValue)
         }
         let endpoint = "http://192.168.1.42:7777"
@@ -465,7 +472,7 @@ private final class SpySubstrateClient: SelfwareSubstrateManaging, @unchecked Se
             "totp_code": "123456",
             "timestamp_ms": ts,
         ]
-        if let hw = hardwareEnrollment {
+        do {
             let bindTx = MeshProtocolSchemas.buildBiometricKeyBindTranscript(
                 deviceId: deviceId,
                 devicePublicKeyHex: devicePubHex,
@@ -542,11 +549,16 @@ private final class SpySubstrateClient: SelfwareSubstrateManaging, @unchecked Se
         endpoint: String?,
         timestampMs: UInt64,
         biometricChallengeNonce: String?,
-        hardwareAssertion: BiometricHardwareAssertion?
+        hardwareAssertion: BiometricHardwareAssertion
     ) throws -> MeshApprovalDecisionBundle {
         withLock { decideCallCount += 1 }
         guard let nonce = biometricChallengeNonce, !nonce.isEmpty else {
             throw MeshProtocolError.missingBiometricChallengeNonce
+        }
+        guard let assertionB64 = hardwareAssertion.appAttestAssertionB64?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !assertionB64.isEmpty
+        else {
+            throw MeshProtocolError.missingBiometricSignature("Missing app_attest_assertion_b64")
         }
         let ts = timestampMs > 0 ? timestampMs : 1_760_000_001_000
         let transcript = "\(approvalId):\(payloadSha256.lowercased()):\(decision.lowercased()):\(ts):\(biometricModality)"
@@ -566,6 +578,8 @@ private final class SpySubstrateClient: SelfwareSubstrateManaging, @unchecked Se
                 "biometric_modality": biometricModality,
                 "signature_hex": MeshHexCodec.encodeHex(sig),
                 "biometric_challenge_nonce": nonce,
+                "app_attest_assertion_b64": assertionB64,
+                "biometric_p256_sig_der_hex": hardwareAssertion.signatureDerHex,
             ],
             "cloud_bytes_sent": 0,
         ]
@@ -576,7 +590,7 @@ private final class SpySubstrateClient: SelfwareSubstrateManaging, @unchecked Se
     func recordNetworkOutcome(_ outcome: NetworkSocketOutcome) throws -> PrivacyLedger? {
         withLock {
             networkOutcomes.append(outcome)
-            if outcome.purpose == "mesh_pair",
+            if (outcome.purpose == "mesh_pair" || outcome.purpose == "lan_pairing_verified"),
                !outcome.blocked,
                let status = outcome.statusCode,
                (200...299).contains(status),
@@ -659,31 +673,47 @@ private final class SpySubstrateClient: SelfwareSubstrateManaging, @unchecked Se
         decision: String,
         permissionAnswer: String,
         payloadSha256: String,
+        toctouMode: String? = nil,
         toctouVerified: Bool,
+        workspaceToctouVerified: Bool? = nil,
+        closureToctouVerified: Bool? = nil,
+        idempotentReplay: Bool = false,
         biometricKeySignatureValid: Bool = true,
         hardwareAttestationVerified: Bool,
         biometricVerified: Bool,
         decidedAtUnixMs: UInt64
     ) throws -> Data {
+        let resolvedMode = toctouMode ?? (toctouVerified ? "workspace_files" : "none")
+        let wsVerified = workspaceToctouVerified ?? (resolvedMode == "workspace_files" && toctouVerified)
+        let clVerified = closureToctouVerified ?? ((resolvedMode == "workspace_files" || resolvedMode == "closure") && toctouVerified)
         let tx = MeshProtocolSchemas.buildDecideAckTranscript(
             approvalId: approvalId,
             deviceId: deviceId,
             decision: decision,
             permissionAnswer: permissionAnswer,
             payloadSha256: payloadSha256,
+            toctouMode: resolvedMode,
             toctouVerified: toctouVerified,
+            workspaceToctouVerified: wsVerified,
+            closureToctouVerified: clVerified,
+            idempotentReplay: idempotentReplay,
             hardwareAttestationVerified: hardwareAttestationVerified,
-            decidedAtUnixMs: decidedAtUnixMs
+            decidedAtUnixMs: decidedAtUnixMs,
+            cloudBytesSent: 0
         )
         let sig = try desktopKey.signature(for: Data(tx.utf8))
         let payload: [String: Any] = [
             "status": "decided",
+            "idempotent_replay": idempotentReplay,
             "approval_id": approvalId,
             "decided_by_device_id": deviceId,
             "decision": decision,
             "permission_answer": permissionAnswer,
             "payload_sha256": payloadSha256,
+            "toctou_mode": resolvedMode,
             "toctou_verified": toctouVerified,
+            "workspace_toctou_verified": wsVerified,
+            "closure_toctou_verified": clVerified,
             "biometric_key_signature_valid": biometricKeySignatureValid,
             "hardware_attestation_verified": hardwareAttestationVerified,
             "biometric_verified": biometricVerified,
@@ -933,7 +963,7 @@ final class DesignSystemAccessibilityTests: XCTestCase {
             XCTAssertEqual(bindSigHex.count, 128)
             let nestedHw = try XCTUnwrap(bodyObj["biometric_hardware_attestation"] as? [String: Any])
             XCTAssertEqual(nestedHw["attestation_format"] as? String, MeshProtocolSchemas.appleAppAttestFormat)
-            XCTAssertEqual(nestedHw["app_attest_app_id"] as? String, "SELFWARE10.design.selfware.substrate")
+            XCTAssertEqual(nestedHw["app_attest_app_id"] as? String, "A1B2C3D4E5.design.selfware.substrate")
             XCTAssertNotNil(nestedHw["app_attest_object_b64"] as? String)
             XCTAssertNotNil(nestedHw["app_attest_key_id"] as? String)
             XCTAssertNotNil(nestedHw["app_attest_client_data_json"] as? String)

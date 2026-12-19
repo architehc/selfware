@@ -1,13 +1,18 @@
 package design.selfware.substrate.bridge
 
 import android.app.job.JobInfo
+import android.app.job.JobParameters
 import android.app.job.JobScheduler
+import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
 import android.os.PersistableBundle
+import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 // MARK: - 0. Canonical SADG v1 Background Scheduler Tokens (1:1 iOS Swift Parity)
 
@@ -380,10 +385,12 @@ data class SovereignRunLedgerEntry(
     val policySha256: String,
     val downshiftedToFallback: Boolean,
     val effectiveRamMb: Int,
-    val reason: String
+    val reason: String,
+    val prevEntrySha256: String? = null,
+    val entrySha256: String? = null
 ) {
-    /** Deterministic single-line JSON encoding with identical field order across Android & iOS. */
-    fun toJsonLine(): String {
+    /** Canonical 13-field JSON payload (bit-exact across Android & iOS). */
+    fun canonicalPayloadJsonLine(): String {
         val escapedReason = escapeJsonString(reason)
         val escapedRunId = escapeJsonString(runId)
         val escapedBlueprintId = escapeJsonString(blueprintId)
@@ -391,13 +398,133 @@ data class SovereignRunLedgerEntry(
         return "{\"seqNo\":$seqNo,\"runId\":\"$escapedRunId\",\"blueprintId\":\"$escapedBlueprintId\",\"triggerKind\":\"${triggerKind.wireName}\",\"decision\":\"${decision.wireName}\",\"durationMs\":$durationMs,\"cloudEgressBytes\":$cloudEgressBytes,\"biometricEgressBytes\":$biometricEgressBytes,\"timestampUnixMs\":$timestampUnixMs,\"policySha256\":\"$escapedPolicy\",\"downshiftedToFallback\":${if (downshiftedToFallback) "true" else "false"},\"effectiveRamMb\":$effectiveRamMb,\"reason\":\"$escapedReason\"}"
     }
 
+    /** Deterministic single-line JSON encoding (includes `prevEntrySha256` & `entrySha256` when hash-chained). */
+    fun toJsonLine(): String {
+        val base = canonicalPayloadJsonLine()
+        val prev = prevEntrySha256
+        val curr = entrySha256
+        if (prev == null || curr == null) {
+            return base
+        }
+        return base.dropLast(1) +
+            ",\"prevEntrySha256\":\"${escapeJsonString(prev)}\",\"entrySha256\":\"${escapeJsonString(curr)}\"}"
+    }
+
     override fun toString(): String =
         "SovereignRunLedgerEntry(seq=$seqNo, runId=$runId, blueprint=$blueprintId, decision=${decision.wireName}, durationMs=$durationMs, egress=${cloudEgressBytes}B)"
 
     companion object {
+        const val GENESIS_PREV_SHA256: String = "0000000000000000000000000000000000000000000000000000000000000000"
+
         fun deterministicRunId(seqNo: Int, blueprintId: String): String {
             val padded = String.format(Locale.US, "%06d", seqNo)
             return "run_${padded}_$blueprintId"
+        }
+
+        fun computeChainedEntrySha256(prevSha256: String, canonicalPayloadJson: String): String =
+            SovereignBackgroundPolicyEngine.sha256Hex("$prevSha256|$canonicalPayloadJson")
+
+        private fun isHex64(raw: String): Boolean =
+            raw.length == 64 && raw.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+
+        /** Parses and strictly validates a single `RUN_LEDGER.jsonl` entry line (including hash-chain verification). */
+        fun parseJsonLine(line: String): SovereignRunLedgerEntry {
+            val trimmed = line.trim()
+            require(trimmed.isNotEmpty()) { "RUN_LEDGER.jsonl line is blank" }
+            val obj = JSONObject(trimmed)
+            val requiredKeys = listOf(
+                "seqNo",
+                "runId",
+                "blueprintId",
+                "triggerKind",
+                "decision",
+                "durationMs",
+                "cloudEgressBytes",
+                "biometricEgressBytes",
+                "timestampUnixMs",
+                "policySha256",
+                "downshiftedToFallback",
+                "effectiveRamMb",
+                "reason"
+            )
+            for (key in requiredKeys) {
+                require(obj.has(key) && !obj.isNull(key)) {
+                    "RUN_LEDGER.jsonl schema violation: missing required field '$key'"
+                }
+            }
+            val seqNo = obj.getInt("seqNo")
+            require(seqNo >= 1) { "RUN_LEDGER.jsonl invalid seqNo=$seqNo" }
+            val runId = obj.getString("runId")
+            require(runId.isNotBlank()) { "RUN_LEDGER.jsonl blank runId" }
+            val blueprintId = obj.getString("blueprintId")
+            require(blueprintId.isNotBlank()) { "RUN_LEDGER.jsonl blank blueprintId" }
+            val triggerWire = obj.getString("triggerKind")
+            val triggerKind = SovereignBackgroundTriggerKind.entries.firstOrNull { it.wireName == triggerWire }
+                ?: throw IllegalArgumentException("Unknown triggerKind '$triggerWire'")
+            val decisionWire = obj.getString("decision")
+            val decision = SovereignScheduleDecision.entries.firstOrNull { it.wireName == decisionWire }
+                ?: throw IllegalArgumentException("Unknown decision '$decisionWire'")
+            val durationMs = obj.getInt("durationMs")
+            if (durationMs < 0) {
+                throw SovereignBackgroundSchedulerException.InvalidDuration(durationMs)
+            }
+            val cloudEgress = obj.getInt("cloudEgressBytes")
+            val bioEgress = obj.getInt("biometricEgressBytes")
+            if (cloudEgress != 0 || bioEgress != 0) {
+                throw SovereignBackgroundSchedulerException.NonZeroEgressViolation(
+                    location = "run_ledger:$runId",
+                    cloudBytes = cloudEgress,
+                    biometricBytes = bioEgress
+                )
+            }
+            val ts = obj.getLong("timestampUnixMs")
+            val policySha = obj.getString("policySha256")
+            require(isHex64(policySha)) { "RUN_LEDGER.jsonl policySha256 must be 64-hex" }
+            val downshifted = obj.getBoolean("downshiftedToFallback")
+            val effectiveRam = obj.getInt("effectiveRamMb")
+            require(effectiveRam >= 0) { "RUN_LEDGER.jsonl negative effectiveRamMb=$effectiveRam" }
+            val reason = obj.getString("reason")
+            val prevSha = if (obj.has("prevEntrySha256") && !obj.isNull("prevEntrySha256")) {
+                obj.getString("prevEntrySha256").also {
+                    require(isHex64(it)) { "RUN_LEDGER.jsonl prevEntrySha256 must be 64-hex" }
+                }
+            } else {
+                null
+            }
+            val entrySha = if (obj.has("entrySha256") && !obj.isNull("entrySha256")) {
+                obj.getString("entrySha256").also {
+                    require(isHex64(it)) { "RUN_LEDGER.jsonl entrySha256 must be 64-hex" }
+                }
+            } else {
+                null
+            }
+            require((prevSha == null) == (entrySha == null)) {
+                "RUN_LEDGER.jsonl must specify both prevEntrySha256 and entrySha256 or neither"
+            }
+            val parsed = SovereignRunLedgerEntry(
+                seqNo = seqNo,
+                runId = runId,
+                blueprintId = blueprintId,
+                triggerKind = triggerKind,
+                decision = decision,
+                durationMs = durationMs,
+                cloudEgressBytes = cloudEgress,
+                biometricEgressBytes = bioEgress,
+                timestampUnixMs = ts,
+                policySha256 = policySha,
+                downshiftedToFallback = downshifted,
+                effectiveRamMb = effectiveRam,
+                reason = reason,
+                prevEntrySha256 = prevSha,
+                entrySha256 = entrySha
+            )
+            if (prevSha != null && entrySha != null) {
+                val expectedSha = computeChainedEntrySha256(prevSha, parsed.canonicalPayloadJsonLine())
+                require(expectedSha.equals(entrySha, ignoreCase = true)) {
+                    "RUN_LEDGER.jsonl hash-chain tamper detected on seqNo=$seqNo: expected $expectedSha, got $entrySha"
+                }
+            }
+            return parsed
         }
 
         fun escapeJsonString(raw: String): String {
@@ -423,9 +550,54 @@ data class SovereignRunLedgerEntry(
     }
 }
 
-/** Strictly append-only, zero-egress-enforced `RUN_LEDGER.jsonl` store (`ADG4`). */
-class SovereignRunLedger {
+/** Strictly append-only, zero-egress-enforced, optionally file-backed & hash-chained `RUN_LEDGER.jsonl` store (`ADG4`). */
+class SovereignRunLedger(
+    val backingFile: File? = null,
+    val enableHashChain: Boolean = backingFile != null
+) {
     private val storedEntries = mutableListOf<SovereignRunLedgerEntry>()
+
+    init {
+        if (backingFile != null && backingFile.isFile && backingFile.length() > 0L) {
+            val existingLines = backingFile.readLines(Charsets.UTF_8)
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            var expectedPrevHash = SovereignRunLedgerEntry.GENESIS_PREV_SHA256
+            for ((index, line) in existingLines.withIndex()) {
+                val parsed = SovereignRunLedgerEntry.parseJsonLine(line)
+                val expectedSeq = index + 1
+                if (parsed.seqNo != expectedSeq) {
+                    throw SovereignBackgroundSchedulerException.NonMonotonicLedgerSequence(
+                        expected = expectedSeq,
+                        actual = parsed.seqNo
+                    )
+                }
+                val resolved = if (enableHashChain) {
+                    if (parsed.prevEntrySha256 != null && parsed.entrySha256 != null) {
+                        require(parsed.prevEntrySha256.equals(expectedPrevHash, ignoreCase = true)) {
+                            "RUN_LEDGER.jsonl broken prevEntrySha256 link at seqNo=${parsed.seqNo}"
+                        }
+                        expectedPrevHash = parsed.entrySha256
+                        parsed
+                    } else {
+                        val chainedHash = SovereignRunLedgerEntry.computeChainedEntrySha256(
+                            expectedPrevHash,
+                            parsed.canonicalPayloadJsonLine()
+                        )
+                        val upgraded = parsed.copy(
+                            prevEntrySha256 = expectedPrevHash,
+                            entrySha256 = chainedHash
+                        )
+                        expectedPrevHash = chainedHash
+                        upgraded
+                    }
+                } else {
+                    parsed
+                }
+                storedEntries.add(resolved)
+            }
+        }
+    }
 
     @get:Synchronized
     val entries: List<SovereignRunLedgerEntry>
@@ -438,6 +610,27 @@ class SovereignRunLedger {
     @get:Synchronized
     val nextSeqNo: Int
         get() = storedEntries.size + 1
+
+    @get:Synchronized
+    val chainTipSha256Hex: String
+        get() = storedEntries.lastOrNull()?.entrySha256 ?: SovereignRunLedgerEntry.GENESIS_PREV_SHA256
+
+    /** Verifies unbroken monotonic sequence numbers and SHA-256 hash chain across all stored entries. */
+    @Synchronized
+    fun verifyHashChain(): Boolean {
+        var expectedPrev = SovereignRunLedgerEntry.GENESIS_PREV_SHA256
+        for ((idx, item) in storedEntries.withIndex()) {
+            if (item.seqNo != idx + 1) return false
+            if (item.cloudEgressBytes != 0 || item.biometricEgressBytes != 0) return false
+            val prev = item.prevEntrySha256 ?: return false
+            val curr = item.entrySha256 ?: return false
+            if (!prev.equals(expectedPrev, ignoreCase = true)) return false
+            val expectedCurr = SovereignRunLedgerEntry.computeChainedEntrySha256(prev, item.canonicalPayloadJsonLine())
+            if (!curr.equals(expectedCurr, ignoreCase = true)) return false
+            expectedPrev = curr
+        }
+        return true
+    }
 
     /** Appends a verified zero-egress entry monotonically (`seqNo == count + 1`). */
     @Synchronized
@@ -459,7 +652,22 @@ class SovereignRunLedger {
                 actual = entry.seqNo
             )
         }
-        storedEntries.add(entry)
+        val toStore = if (enableHashChain) {
+            val prevHash = storedEntries.lastOrNull()?.entrySha256
+                ?: SovereignRunLedgerEntry.GENESIS_PREV_SHA256
+            val currHash = SovereignRunLedgerEntry.computeChainedEntrySha256(
+                prevHash,
+                entry.canonicalPayloadJsonLine()
+            )
+            entry.copy(prevEntrySha256 = prevHash, entrySha256 = currHash)
+        } else {
+            entry
+        }
+        storedEntries.add(toStore)
+        if (backingFile != null) {
+            backingFile.parentFile?.mkdirs()
+            writeJsonl(backingFile)
+        }
         return storedEntries.size
     }
 
@@ -474,11 +682,14 @@ class SovereignRunLedger {
     fun ledgerSha256Hex(): String = SovereignBackgroundPolicyEngine.sha256Hex(exportJsonl())
 
     /** Atomically writes `RUN_LEDGER.jsonl` to a local file (`0 B` cloud egress). */
+    @Synchronized
     fun writeJsonl(file: File) {
+        file.parentFile?.mkdirs()
+        val payload = exportJsonl()
         val tmp = File(file.parentFile, "${file.name}.tmp")
-        tmp.writeText(exportJsonl(), Charsets.UTF_8)
+        tmp.writeText(payload, Charsets.UTF_8)
         if (!tmp.renameTo(file)) {
-            file.writeText(exportJsonl(), Charsets.UTF_8)
+            file.writeText(payload, Charsets.UTF_8)
             tmp.delete()
         }
     }
@@ -1235,14 +1446,16 @@ class InMemoryWorkManagerDriver : SovereignWorkManagerDriver {
  * `PeriodicWorkRequestBuilder` with `Constraints.Builder().setRequiredNetworkType(NetworkType.NOT_REQUIRED)`.
  */
 class AndroidJobSchedulerWorkDriver(
-    private val context: Context,
-    private val jobServiceComponent: ComponentName
+    private val context: Context?,
+    private val jobServiceComponent: ComponentName,
+    private val scheduleInvokerOverride: ((JobInfo) -> Int)? = null,
+    private val cancelInvokerOverride: ((Int) -> Unit)? = null
 ) : SovereignWorkManagerDriver {
     private val activeByName = linkedMapOf<String, SovereignPeriodicWorkRequestSpec>()
     private val cancelledHistory = mutableListOf<String>()
 
     private val jobScheduler: JobScheduler?
-        get() = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
+        get() = context?.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
 
     @Synchronized
     override fun enqueueUniquePeriodicWork(spec: SovereignPeriodicWorkRequestSpec) {
@@ -1255,26 +1468,50 @@ class AndroidJobSchedulerWorkDriver(
             throw SovereignBackgroundSchedulerException.NetworkConnectivityForbidden(spec.uniqueWorkName)
         }
 
-        val extras = PersistableBundle().apply {
-            for ((k, v) in spec.inputData) {
-                putString(k, v)
+        val (repeatMs, flexMs) = computeClampedPeriodicTimingMs(
+            repeatIntervalMinutes = spec.repeatIntervalMinutes,
+            flexIntervalMinutes = spec.flexIntervalMinutes
+        )
+
+        val scheduleResult: Int = if (scheduleInvokerOverride != null && context == null) {
+            // Pure-JVM unit test path without Android framework JobInfo.Builder stubs
+            scheduleInvokerOverride.invoke(
+                JobInfo.Builder(spec.taskKind.androidJobId, jobServiceComponent).build()
+            )
+        } else {
+            val extras = PersistableBundle().apply {
+                for ((k, v) in spec.inputData) {
+                    putString(k, v)
+                }
+            }
+            val jobInfo = JobInfo.Builder(spec.taskKind.androidJobId, jobServiceComponent)
+                // Hard Sovereign Airlock: NETWORK_TYPE_NONE matches WorkManager NetworkType.NOT_REQUIRED (0 B egress).
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_NONE)
+                .setRequiresBatteryNotLow(spec.constraints.requiresBatteryNotLow)
+                .setRequiresCharging(spec.constraints.requiresCharging)
+                .setRequiresStorageNotLow(spec.constraints.requiresStorageNotLow)
+                .setPeriodic(repeatMs, flexMs)
+                .setPersisted(false)
+                .setExtras(extras)
+                .build()
+
+            val customInvoker = scheduleInvokerOverride
+            if (customInvoker != null) {
+                customInvoker(jobInfo)
+            } else {
+                val scheduler = jobScheduler
+                    ?: throw IllegalStateException(
+                        "OS JobScheduler unavailable while scheduling '${spec.uniqueWorkName}'"
+                    )
+                scheduler.schedule(jobInfo)
             }
         }
-        val repeatMs = spec.repeatIntervalMinutes.coerceAtLeast(15L) * 60_000L
-        val flexMs = spec.flexIntervalMinutes.coerceAtLeast(5L) * 60_000L
 
-        val jobInfo = JobInfo.Builder(spec.taskKind.androidJobId, jobServiceComponent)
-            // Hard Sovereign Airlock: NETWORK_TYPE_NONE matches WorkManager NetworkType.NOT_REQUIRED (0 B egress).
-            .setRequiredNetworkType(JobInfo.NETWORK_TYPE_NONE)
-            .setRequiresBatteryNotLow(spec.constraints.requiresBatteryNotLow)
-            .setRequiresCharging(spec.constraints.requiresCharging)
-            .setRequiresStorageNotLow(spec.constraints.requiresStorageNotLow)
-            .setPeriodic(repeatMs, flexMs)
-            .setPersisted(false)
-            .setExtras(extras)
-            .build()
-
-        jobScheduler?.schedule(jobInfo)
+        if (scheduleResult != JobScheduler.RESULT_SUCCESS) {
+            throw IllegalStateException(
+                "JobScheduler.schedule failed for '${spec.uniqueWorkName}' (result=$scheduleResult != RESULT_SUCCESS)"
+            )
+        }
         activeByName[spec.uniqueWorkName] = spec
     }
 
@@ -1282,7 +1519,12 @@ class AndroidJobSchedulerWorkDriver(
     override fun cancelUniqueWork(uniqueWorkName: String) {
         val kind = SovereignBackgroundTaskKind.entries.firstOrNull { it.androidUniqueWorkName == uniqueWorkName }
         if (kind != null) {
-            jobScheduler?.cancel(kind.androidJobId)
+            val cancelOverride = cancelInvokerOverride
+            if (cancelOverride != null) {
+                cancelOverride(kind.androidJobId)
+            } else {
+                jobScheduler?.cancel(kind.androidJobId)
+            }
         }
         activeByName.remove(uniqueWorkName)
         cancelledHistory.add(uniqueWorkName)
@@ -1291,7 +1533,12 @@ class AndroidJobSchedulerWorkDriver(
     @Synchronized
     override fun cancelAllWork() {
         for (kind in SovereignBackgroundTaskKind.entries) {
-            jobScheduler?.cancel(kind.androidJobId)
+            val cancelOverride = cancelInvokerOverride
+            if (cancelOverride != null) {
+                cancelOverride(kind.androidJobId)
+            } else {
+                jobScheduler?.cancel(kind.androidJobId)
+            }
         }
         cancelledHistory.addAll(activeByName.keys.sorted())
         activeByName.clear()
@@ -1303,6 +1550,134 @@ class AndroidJobSchedulerWorkDriver(
 
     @Synchronized
     override fun cancelledWorkHistory(): List<String> = cancelledHistory.toList()
+
+    companion object {
+        /**
+         * Clamps periodic `repeatMs` (`>= 15 min`) and `flexMs` (`5 min <= flexMs <= repeatMs`)
+         * so `JobInfo.Builder.setPeriodic(repeatMs, flexMs)` can never receive `flexMs > repeatMs` (`AN-2`).
+         */
+        fun computeClampedPeriodicTimingMs(
+            repeatIntervalMinutes: Long,
+            flexIntervalMinutes: Long
+        ): Pair<Long, Long> {
+            val minRepeatMin = SovereignBackgroundSchedulerTokens.ANDROID_MIN_PERIODIC_INTERVAL_MINUTES.toLong()
+            val minFlexMin = SovereignBackgroundSchedulerTokens.ANDROID_MIN_PERIODIC_FLEX_MINUTES.toLong()
+            val repeatMs = repeatIntervalMinutes.coerceAtLeast(minRepeatMin) * 60_000L
+            val flexMs = (flexIntervalMinutes.coerceAtLeast(minFlexMin) * 60_000L).coerceAtMost(repeatMs)
+            return repeatMs to flexMs
+        }
+
+        fun verifyScheduleResultOrThrow(uniqueWorkName: String, scheduleResult: Int) {
+            if (scheduleResult != JobScheduler.RESULT_SUCCESS) {
+                throw IllegalStateException(
+                    "JobScheduler.schedule failed for '$uniqueWorkName' (result=$scheduleResult != RESULT_SUCCESS)"
+                )
+            }
+        }
+
+        fun createProductionDriver(context: Context): AndroidJobSchedulerWorkDriver {
+            val appCtx = context.applicationContext ?: context
+            return AndroidJobSchedulerWorkDriver(
+                context = appCtx,
+                jobServiceComponent = ComponentName(appCtx, SovereignAutomationJobService::class.java)
+            )
+        }
+    }
+}
+
+/**
+ * Non-exported Android `JobService` (`android.permission.BIND_JOB_SERVICE`, `AN-2`) executing
+ * offline `SADG v1` periodic heartbeat & vault maintenance wakes off the Main thread (`0 B` cloud egress).
+ */
+class SovereignAutomationJobService : JobService() {
+    private val stoppedFlags = java.util.concurrent.ConcurrentHashMap<Int, AtomicBoolean>()
+
+    override fun onStartJob(params: JobParameters?): Boolean {
+        if (params == null) return false
+        val jobId = params.jobId
+        val stopFlag = AtomicBoolean(false)
+        stoppedFlags[jobId] = stopFlag
+        JOB_WORKER.execute {
+            var needsReschedule = false
+            try {
+                if (!stopFlag.get()) {
+                    executeScheduledJobWake(
+                        baseFilesDir = filesDir,
+                        jobId = jobId,
+                        stopFlag = stopFlag
+                    )
+                }
+            } catch (_: Throwable) {
+                needsReschedule = false
+            } finally {
+                stoppedFlags.remove(jobId)
+                runCatching { jobFinished(params, needsReschedule) }
+            }
+        }
+        return true
+    }
+
+    override fun onStopJob(params: JobParameters?): Boolean {
+        if (params != null) {
+            stoppedFlags[params.jobId]?.set(true)
+        }
+        return true
+    }
+
+    companion object {
+        private val LEDGER_FILE_LOCK = Any()
+        private val JOB_WORKER = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "sw-sadg-job-service").apply { isDaemon = true }
+        }
+
+        /**
+         * Executes an offline `SADG v1` `JobService` wake through [SovereignBackgroundScheduler]
+         * and appends real schema-valid, SHA-256 hash-chained [SovereignRunLedgerEntry] receipts
+         * to `automations/RUN_LEDGER.jsonl` via `SovereignRunLedger(ledgerFile)` (`P2 #1b`).
+         */
+        fun executeScheduledJobWake(
+            baseFilesDir: File,
+            jobId: Int,
+            snapshot: SovereignBackgroundDeviceSnapshot = SovereignBackgroundDeviceSnapshot.nominalFlagship(),
+            nowUnixMs: Long = System.currentTimeMillis(),
+            stopFlag: AtomicBoolean? = null
+        ): List<SovereignRunLedgerEntry> = synchronized(LEDGER_FILE_LOCK) {
+            if (stopFlag?.get() == true) return@synchronized emptyList()
+            val ledgerDir = File(baseFilesDir, "automations").apply { mkdirs() }
+            val ledgerFile = File(ledgerDir, "RUN_LEDGER.jsonl")
+            val kind = SovereignBackgroundTaskKind.entries.firstOrNull { it.androidJobId == jobId }
+                ?: SovereignBackgroundTaskKind.HEARTBEAT_REFRESH
+            val starters = SovereignBackgroundPolicyEngine.canonicalStarterBlueprints()
+            val policySha = SovereignBackgroundPolicyEngine.computeSchedulePolicySha256(starters)
+            val eligibleBlueprints = starters.filter {
+                it.taskKind == kind &&
+                    !it.autonomyTier.isBackgroundForbidden &&
+                    !it.isBurnableFlow &&
+                    !it.requiresForegroundBiometric
+            }
+            val ledger = SovereignRunLedger(backingFile = ledgerFile, enableHashChain = true)
+            val scheduler = SovereignBackgroundScheduler(
+                driver = InMemoryWorkManagerDriver(),
+                ledger = ledger
+            )
+            val appended = mutableListOf<SovereignRunLedgerEntry>()
+            for (bp in eligibleBlueprints) {
+                if (stopFlag?.get() == true) break
+                val startNs = System.nanoTime()
+                scheduler.executeBackgroundWake(
+                    job = bp,
+                    snapshot = snapshot,
+                    policySha256 = policySha,
+                    nowUnixMs = nowUnixMs,
+                    localExecutor = { _, _ ->
+                        ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceAtLeast(0)
+                    }
+                )
+                ledger.entries.lastOrNull()?.let { appended.add(it) }
+            }
+            appended
+        }
+    }
 }
 
 // MARK: - 6. SovereignBackgroundScheduler Coordinator

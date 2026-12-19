@@ -1770,14 +1770,73 @@ data class AutomationDataflowStudioState(
     val showHeartbeatMarkdown: Boolean = false,
     val isCompactDrawerExpanded: Boolean = true,
     val isChromeCollapsed: Boolean = false,
-    val statusBanner: String = "SADG v1 ready · 4 permanent blueprints · ${AutomationDataflowTokens.ZERO_BYTES_CLOUD_NBSP}"
+    val isPreviewSandbox: Boolean = false,
+    val osJobSchedulerBound: Boolean = false,
+    val osEnqueuedWorkCount: Int = 0,
+    val encryptedVaultPersisted: Boolean = false,
+    val statusBanner: String = "SADG v1 · OS JobScheduler Unscheduled · Vault Unpersisted · ${AutomationDataflowTokens.ZERO_BYTES_CLOUD_NBSP}"
 ) {
+    val runtimePersistenceBadgeLabel: String
+        get() = when {
+            isPreviewSandbox -> "PREVIEW SANDBOX · UNPERSISTED DEMO"
+            osJobSchedulerBound && encryptedVaultPersisted ->
+                "JOBSCHEDULER ACTIVE ($osEnqueuedWorkCount) · VAULT PERSISTED"
+            osJobSchedulerBound ->
+                "JOBSCHEDULER ACTIVE ($osEnqueuedWorkCount) · VAULT UNPERSISTED"
+            encryptedVaultPersisted ->
+                "JOBSCHEDULER UNSCHEDULED · VAULT PERSISTED"
+            else ->
+                "JOBSCHEDULER UNSCHEDULED · VAULT UNPERSISTED"
+        }
+
+    val runtimePersistenceBadgeLevel: HonestStatusLevel
+        get() = when {
+            isPreviewSandbox -> HonestStatusLevel.INFO
+            osJobSchedulerBound && encryptedVaultPersisted -> HonestStatusLevel.VERIFIED
+            osJobSchedulerBound || encryptedVaultPersisted -> HonestStatusLevel.PARTIAL
+            else -> HonestStatusLevel.PARTIAL
+        }
+
     companion object {
+        fun productionLiveState(
+            blueprint: AutomationBlueprintId = AutomationBlueprintId.RECEIPT_OCR_EXPENSE_VAULT,
+            devicePreset: AutomationDevicePreset = AutomationDevicePreset.FLAGSHIP_8GB,
+            osJobSchedulerBound: Boolean,
+            osEnqueuedWorkCount: Int,
+            encryptedVaultPersisted: Boolean
+        ): AutomationDataflowStudioState {
+            val builtins = AutomationDataflowEngine.builtInBlueprints()
+            val selected = builtins.firstOrNull { it.blueprintId == blueprint } ?: builtins.first()
+            val schedSummary = if (osJobSchedulerBound) {
+                "OS JobScheduler bound ($osEnqueuedWorkCount periodic job(s))"
+            } else {
+                "OS JobScheduler unscheduled"
+            }
+            val vaultSummary = if (encryptedVaultPersisted) {
+                "EncryptedVault persisted"
+            } else {
+                "EncryptedVault unpersisted"
+            }
+            return AutomationDataflowStudioState(
+                graphs = builtins,
+                selectedGraphId = selected.id,
+                selectedNodeId = selected.nodes.firstOrNull()?.id.orEmpty(),
+                globalKillSwitchActive = false,
+                simulationConfig = DryRunSimulationConfig(devicePreset = devicePreset),
+                isPreviewSandbox = false,
+                osJobSchedulerBound = osJobSchedulerBound,
+                osEnqueuedWorkCount = osEnqueuedWorkCount,
+                encryptedVaultPersisted = encryptedVaultPersisted,
+                statusBanner = "SADG v1 · $schedSummary · $vaultSummary · ${AutomationDataflowTokens.ZERO_BYTES_CLOUD_NBSP}"
+            )
+        }
+
         fun sampleDeterministicState(
             blueprint: AutomationBlueprintId = AutomationBlueprintId.RECEIPT_OCR_EXPENSE_VAULT,
             devicePreset: AutomationDevicePreset = AutomationDevicePreset.FLAGSHIP_8GB,
             showHeartbeatMarkdown: Boolean = false,
-            isCompactDrawerExpanded: Boolean = true
+            isCompactDrawerExpanded: Boolean = true,
+            isPreviewSandbox: Boolean = true
         ): AutomationDataflowStudioState {
             val builtins = AutomationDataflowEngine.builtInBlueprints()
             val selected = builtins.firstOrNull { it.blueprintId == blueprint } ?: builtins.first()
@@ -1788,7 +1847,16 @@ data class AutomationDataflowStudioState(
                 globalKillSwitchActive = false,
                 simulationConfig = DryRunSimulationConfig(devicePreset = devicePreset),
                 showHeartbeatMarkdown = showHeartbeatMarkdown,
-                isCompactDrawerExpanded = isCompactDrawerExpanded
+                isCompactDrawerExpanded = isCompactDrawerExpanded,
+                isPreviewSandbox = isPreviewSandbox,
+                osJobSchedulerBound = false,
+                osEnqueuedWorkCount = 0,
+                encryptedVaultPersisted = false,
+                statusBanner = if (isPreviewSandbox) {
+                    "PREVIEW SANDBOX · Unpersisted Demo Blueprints · ${AutomationDataflowTokens.ZERO_BYTES_CLOUD_NBSP}"
+                } else {
+                    "SADG v1 · OS JobScheduler Unscheduled · Vault Unpersisted · ${AutomationDataflowTokens.ZERO_BYTES_CLOUD_NBSP}"
+                }
             )
         }
     }
@@ -1896,10 +1964,15 @@ data class AutomationDataflowStudioState(
         val updatedUndo = undoStackByGraphId.toMutableMap().also { map ->
             map[prev.id] = map[prev.id].orEmpty() + prev
         }
+        val persistenceNote = if (encryptedVaultPersisted) {
+            "HEARTBEAT.md synced"
+        } else {
+            "Staged in memory (unsaved)"
+        }
         return copy(
             graphs = updatedGraphs,
             undoStackByGraphId = updatedUndo,
-            statusBanner = "Updated cooldown to ${clamped}s (v${prev.revision} -> v${nextGraph.revision} · HEARTBEAT.md synced)."
+            statusBanner = "Updated cooldown to ${clamped}s (v${prev.revision} -> v${nextGraph.revision} · $persistenceNote)."
         )
     }
 
@@ -2177,6 +2250,7 @@ private fun SadgHeaderSection(
                     color = SelfwareColors.TextMuted
                 )
                 HonestStatusBadge(AutomationDataflowTokens.ZERO_BYTES_CLOUD_NBSP, HonestStatusLevel.VERIFIED)
+                HonestStatusBadge(state.runtimePersistenceBadgeLabel, state.runtimePersistenceBadgeLevel)
             }
         } else {
             Row(
@@ -2199,6 +2273,7 @@ private fun SadgHeaderSection(
                         color = SelfwareColors.TextMuted
                     )
                 }
+                HonestStatusBadge(state.runtimePersistenceBadgeLabel, state.runtimePersistenceBadgeLevel)
                 HonestStatusBadge(AutomationDataflowTokens.ZERO_BYTES_CLOUD_NBSP, HonestStatusLevel.VERIFIED)
                 if (onClose != null) {
                     IconButton(
@@ -2979,7 +3054,14 @@ private fun SadgRightInspectorColumn(
                         color = SelfwareColors.TextMuted,
                         modifier = Modifier.align(Alignment.CenterVertically).semantics { heading() }
                     )
-                    HonestStatusBadge("v${graph.revision} · ${graph.shortDigestPrefix}", HonestStatusLevel.VERIFIED)
+                    HonestStatusBadge(
+                        if (state.encryptedVaultPersisted) {
+                            "v${graph.revision} · ${graph.shortDigestPrefix} · SAVED"
+                        } else {
+                            "v${graph.revision} · Staged in memory (unsaved)"
+                        },
+                        if (state.encryptedVaultPersisted) HonestStatusLevel.VERIFIED else HonestStatusLevel.PARTIAL
+                    )
                 }
                 Text(
                     text = ltrToken(state.activeHeartbeatMarkdown),

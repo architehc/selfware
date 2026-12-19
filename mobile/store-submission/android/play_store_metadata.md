@@ -31,7 +31,7 @@ Describe a tracker, timer, checklist, budget log, or private journal using your 
 CREATE PERSONAL MICRO-APPS ON-DEVICE
 • Voice or Text Morphing: Tap the Voice Morph Orb and describe what you want — such as "Become a Pomodoro focus timer," "Become a private migraine tracker," or "Become an encrypted expense log."
 • 28 Pre-Compiled Native Material 3 Widgets: Every micro-app renders using native 120 Hz Jetpack Compose components (cards, KPI metrics, line and bar charts, sliders, progress bars, checklists, numeric steppers, segmented buttons, date pickers, search bars, suggestion chips, Kanban boards, flashcard decks, forms, tables, timers, responsive grids, and multi-tab layouts) — with zero WebViews and zero downloaded executable scripts.
-• Safe Local Workflows & Guardrails: Micro-apps run 9 strictly local actions (append, update, delete, toggle, increment, set state, compute summary, speak locally, and export local CSV/JSON/Markdown) bounded by deterministic validation guardrails.
+• Safe Local Workflows & Guardrails: Micro-apps run 10 strictly local actions (append, update, delete, toggle, increment, set state, compute summary, speak locally, export local CSV/JSON/Markdown, and invoke approved local peripherals via InvokePeripheral) bounded by deterministic validation guardrails.
 • One-Tap Atomic Rollback: Every edit stores an immutable encrypted snapshot first so you can undo any change cleanly in one tap.
 
 PRIVACY VERIFIED AT THE OS KERNEL LEVEL
@@ -79,7 +79,7 @@ Initial release of Selfware v0.9.22 for Android (arm64-v8a, Android 10+ / API 29
 | **Data Collected** | **No data collected** | All voice transcripts, micro-app bundles, records, and peripheral readings remain strictly inside app-private storage (`no_backup` / files dir). |
 | **Data Shared with Third Parties** | **No data shared** | Under default `PrivacyMode.SOVEREIGN_DEVICE_ONLY` (Air-Gap Hard Lock ON), `TrafficStats.getUidTxBytes(Process.myUid()) == 0 B` (verified in `SelfwareSubstrateInstrumentedTest.kt` and `PrivacyLedgerScreen.kt`). |
 | **At-Rest Security & Backup Posture** | AES-256-GCM encrypted vault wrapped by Android Keystore **StrongBox** (TEE fallback); `allowBackup="false"`, `fullBackupContent="false"`, `data_extraction_rules.xml` excludes `root`, `file`, `database`, and `sharedpref` from both `cloud-backup` and `device-transfer`. | `StrongBoxKeystoreManager.kt`, `crates/selfware-mobile/src/vault.rs`, `data_extraction_rules.xml`. |
-| **Optional User-Initiated Downloads / LAN Sync** | Not developer data collection | `INTERNET` is disabled by default under Air-Gap Hard Lock. If the user explicitly disables Air-Gap Hard Lock to download open-weight GGUF models from Hugging Face, transfers use TLS (`usesCleartextTraffic="false"`, `network_security_config.xml`) with zero user accounts, cookies, or telemetry, and SHA-256 verification. Optional LAN pairing connects only to user-specified local RFC-1918 addresses. |
+| **Optional User-Initiated Downloads / LAN Sync** | Not developer data collection | `INTERNET` is disabled by default under Air-Gap Hard Lock. If the user explicitly disables Air-Gap Hard Lock to download open-weight GGUF models from Hugging Face, transfers use TLS (`usesCleartextTraffic="false"`, `network_security_config.xml`) with zero user accounts, cookies, or telemetry, and SHA-256 verification. Optional LAN pairing connects only to user-owned workstations over RFC-1918 / Tailscale LAN Pinned HTTPS + Ed25519 & Hardware-Attested P-256 Pairing. |
 | **Independent Security Review Badge** | **No** *(do not claim MASA unless formally audited)* | Honest status only (`AGENTS.md` Rule 3). |
 
 ---
@@ -106,13 +106,13 @@ Initial release of Selfware v0.9.22 for Android (arm64-v8a, Android 10+ / API 29
 Use these exact statements if Google Play Console prompts for permission justifications during App Content review:
 
 ### Currently Declared in `AndroidManifest.xml`
+*(See [`play_store_manifest_checklist.md`](play_store_manifest_checklist.md) for full `<uses-feature android:required="false" />` and manifest audit details.)*
 - **`android.permission.RECORD_AUDIO`**:
   > Requested at runtime only when the user taps the Voice Morph button to speak a micro-app instruction. Processed 100% on-device via Android's `SpeechRecognizer.createOnDeviceSpeechRecognizer` (guarded on API 31+) with a 16 kHz local PCM fallback on API 29–30 (`VoiceGuideManager.kt`). Fails closed if on-device speech recognition is unavailable; zero audio is uploaded or shared.
-- **`android.permission.INTERNET`**:
-  > Strictly idle under default Air-Gap Hard Lock (`0 B` TX verified via `TrafficStats`). Activated only when the user explicitly toggles off Air-Gap Hard Lock to (1) download SHA-256 verified open-weight GGUF models for local on-device inference, or (2) pair over local RFC-1918 LAN mTLS with a user-owned workstation. `usesCleartextTraffic="false"` is enforced app-wide.
-
-### Optional Peripheral Permissions (Only If Enabled in Release Manifest)
-*(See [`play_store_manifest_checklist.md`](play_store_manifest_checklist.md) — only declare permissions whose interactive user-facing triggers are enabled in the shipped build.)*
+- **`android.permission.INTERNET` + `android.permission.ACCESS_NETWORK_STATE`**:
+  > Strictly idle under default Air-Gap Hard Lock (`0 B` TX verified via `TrafficStats`). Activated only when the user explicitly toggles off Air-Gap Hard Lock to (1) download SHA-256 verified open-weight GGUF models for local on-device inference, or (2) pair over RFC-1918 / Tailscale LAN Pinned HTTPS + Ed25519 & Hardware-Attested P-256 Pairing with a user-owned workstation. `usesCleartextTraffic="false"` is enforced app-wide; `ACCESS_NETWORK_STATE` is used solely for local air-gap / offline connectivity posture checks.
+- **`android.permission.POST_NOTIFICATIONS`**:
+  > Requested only when the user enables local on-device timer, reminder, or offline briefing alerts inside a micro-app (zero remote push servers or FCM tokens).
 - **`android.permission.VIBRATE`** *(Normal permission — no runtime prompt)*:
   > Drives local tactile haptic feedback (`AndroidPeripheralBridge.triggerHaptic`) for timers, breathing pacers, and micro-app interactions.
 - **`android.permission.BLUETOOTH_SCAN` (with `android:usesPermissionFlags="neverForLocation"`) + `android.permission.BLUETOOTH_CONNECT`**:

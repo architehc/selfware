@@ -307,6 +307,7 @@ public enum DeviceJetsamTier: String, Sendable, Equatable {
 public enum ModelInstallState: Equatable, Sendable {
     case notInstalled
     case downloading(progress: Double, resumable: Bool)
+    case paused(progress: Double, savedBytes: UInt64)
     case verifyingSha256
     case installed(sha256Hex: String, matchesExpected: Bool)
     case failed(reason: String)
@@ -380,6 +381,32 @@ private enum ModelWriterLockTable {
 
 public typealias ModelDownloadManager = LocalModelInstaller
 
+/// Explicit user-consent preflight receipt shown before any recipe or model download starts (`P1`).
+/// Separates recipe/model selection from network download execution, surfacing exact byte size,
+/// network isolation posture, measured free disk space reserve, and `.bak` preservation guarantees.
+public struct DownloadApprovalPreflight: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let items: [MobileModelCatalogItem]
+    public let exactModelBytes: UInt64
+    public let requiredDiskReserveBytes: UInt64
+    public let measuredFreeDiskBytes: UInt64?
+    public let resumableSavedBytes: UInt64
+    public let networkPostureLabel: String
+    public let airGapLocked: Bool
+    public let preservesLastVerifiedBackupOnFailureOrCancel: Bool
+    public let existingVerifiedBackupCandidates: [String]
+
+    public var hasSufficientDiskSpace: Bool {
+        guard let free = measuredFreeDiskBytes else { return true }
+        let remainingNeeded = exactModelBytes > resumableSavedBytes
+            ? (exactModelBytes - resumableSavedBytes)
+            : 0
+        let requiredWithSafetyMargin = remainingNeeded &+ (64 * 1024 * 1024)
+        return free >= requiredWithSafetyMargin
+    }
+}
+
 /// Resumable, SHA-256 verified GGUF installer managed through both `AirGapNetworkController` (`P0 #3` / `P0 #4`)
 /// and `AirGapTransferPolicyController` (`P0 #2`) so engaging Air-Gap Hard Lock cancels all in-flight
 /// downloads and invalidates sessions immediately.
@@ -394,6 +421,8 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
     @Published public var lastSideloadReceipt: SideloadedModelReceipt? = nil
     @Published public var lastPurgedBytesReceipt: String? = nil
     @Published public var lastSideloadOrPurgeError: String? = nil
+    /// Measured `.part` bytes persisted across pause/cancel and app recreation (`P1`).
+    @Published public private(set) var resumablePartBytesByModelId: [String: UInt64] = [:]
 
     /// Invoked on the main actor immediately after a model finishes downloading and passes SHA-256 verification.
     public var onModelInstalled: ((String) -> Void)?
@@ -534,7 +563,111 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
             } else if currentState(forModelId: item.id) == nil {
                 setState(.notInstalled, forModelId: item.id)
             }
+            let savedPart = existingPartBytes(forModelId: item.id)
+            if savedPart > 0 {
+                resumablePartBytesByModelId[item.id] = savedPart
+            } else {
+                resumablePartBytesByModelId.removeValue(forKey: item.id)
+            }
         }
+    }
+
+    public func scanInstalledModels() {
+        scanInstalledModels(catalog: MobileModelCatalogItem.allCatalogItems)
+    }
+
+    /// Reads any persisted `<model>.part.meta.json` sidecar for `modelId` (`P1`).
+    public nonisolated func persistedPartMetadata(
+        forModelId modelId: String
+    ) -> AirGapNetworkController.ResumablePartMetadata? {
+        let partURL = deterministicPartFileURL(forModelId: modelId)
+        let metaURL = AirGapNetworkController.partMetadataFileURL(for: partURL)
+        guard !Self.isSymbolicLink(at: metaURL),
+              let raw = try? Data(contentsOf: metaURL)
+        else {
+            return nil
+        }
+        return try? JSONDecoder().decode(AirGapNetworkController.ResumablePartMetadata.self, from: raw)
+    }
+
+    /// Builds a measured `DownloadApprovalPreflight` without initiating any network socket (`P1`).
+    public func buildDownloadApprovalPreflight(
+        title: String? = nil,
+        items: [MobileModelCatalogItem],
+        airGapLocked: Bool
+    ) -> DownloadApprovalPreflight {
+        let exactBytes = items.reduce(UInt64(0)) { acc, item in
+            let itemBytes = item.expectedSizeBytes > 0 ? item.expectedSizeBytes : UInt64(max(0, item.approximateBytes))
+            return acc &+ itemBytes
+        }
+        let savedBytes = items.reduce(UInt64(0)) { acc, item in
+            acc &+ existingPartBytes(forModelId: item.id)
+        }
+        let reserveBytes = exactBytes &+ (64 * 1024 * 1024)
+        let measuredFree = Self.measureAvailableDiskBytes(in: modelsDirectory)
+        let isHardLocked = airGapLocked || networkController.isHardLocked || transferPolicy.airGapHardLocked
+        let posture: String
+        if isHardLocked {
+            posture = "Air-Gap Hard Locked (Unlock Verified Download Window First)"
+        } else if transferPolicy.downloadWindowExplicitlyUnlocked && transferPolicy.lanControlExplicitlyUnlocked {
+            posture = "LAN + Pinned HTTPS Download Window (SHA-256 Enforced)"
+        } else if transferPolicy.downloadWindowExplicitlyUnlocked {
+            posture = "Verified Pinned HTTPS Download Window (SHA-256 Enforced)"
+        } else {
+            posture = "Download Window Locked (Consent Required)"
+        }
+        var existingInstalled: [String] = []
+        let fm = FileManager.default
+        for item in items {
+            let dest = modelsDirectory.appendingPathComponent(item.filename)
+            if fm.fileExists(atPath: dest.path) {
+                existingInstalled.append(item.filename)
+            }
+        }
+        let resolvedTitle = title ?? (items.count == 1 ? items[0].displayName : "\(items.count) Models Selected")
+        let id = items.map(\.id).joined(separator: "+")
+        return DownloadApprovalPreflight(
+            id: id.isEmpty ? UUID().uuidString : id,
+            title: resolvedTitle,
+            items: items,
+            exactModelBytes: exactBytes,
+            requiredDiskReserveBytes: reserveBytes,
+            measuredFreeDiskBytes: measuredFree,
+            resumableSavedBytes: savedBytes,
+            networkPostureLabel: posture,
+            airGapLocked: isHardLocked,
+            preservesLastVerifiedBackupOnFailureOrCancel: true,
+            existingVerifiedBackupCandidates: existingInstalled
+        )
+    }
+
+    public nonisolated static func measureAvailableDiskBytes(in directory: URL) -> UInt64? {
+        let fm = FileManager.default
+        var probeURL = directory
+        if !fm.fileExists(atPath: probeURL.path) {
+            probeURL = directory.deletingLastPathComponent()
+        }
+        if !fm.fileExists(atPath: probeURL.path) {
+            probeURL = fm.temporaryDirectory
+        }
+        if let vals = try? probeURL.resourceValues(forKeys: [
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey,
+        ]) {
+            if let important = vals.volumeAvailableCapacityForImportantUsage, important > 0 {
+                return UInt64(important)
+            }
+            if let std = vals.volumeAvailableCapacity, std > 0 {
+                return UInt64(std)
+            }
+        }
+        if let attrs = try? fm.attributesOfFileSystem(forPath: probeURL.path),
+           let freeNum = attrs[.systemFreeSize] as? NSNumber,
+           freeNum.int64Value >= 0
+        {
+            return freeNum.uint64Value
+        }
+        return nil
     }
 
     /// Deterministic `.part` file path (`sw-stream-\(sanitizedModelId).gguf.part`) inside `modelsDirectory` (`P1 #9e`).
@@ -566,9 +699,18 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
     /// `AirGapTransferPolicyController`. Fails closed if Air-Gap Hard Lock is active or if the
     /// catalog entry has no pinned SHA-256 digest.
     public func startOrResumeDownload(item: MobileModelCatalogItem, airGapLocked: Bool) {
+        let expected = item.expectedSha256.trimmingCharacters(in: .whitespacesAndNewlines)
         let policyBlocked = enforcesTransferPolicyGate
-            && (transferPolicy.airGapHardLocked || !transferPolicy.downloadWindowExplicitlyUnlocked)
+            && !transferPolicy.canAuthorize(
+                purpose: .verifiedModelDownload,
+                url: item.downloadURL,
+                expectedSha256Pinned: !expected.isEmpty
+            )
         guard !airGapLocked && !networkController.isHardLocked && !policyBlocked else {
+            let isHard = airGapLocked
+                || networkController.isHardLocked
+                || (enforcesTransferPolicyGate && transferPolicy.airGapHardLocked)
+            let reasonCode = isHard ? "air_gap_hard_locked" : "transfer_window_locked"
             networkController.emitOutcome(
                 NetworkSocketOutcome(
                     purpose: "verified_model_download",
@@ -579,20 +721,21 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                     measuredBodyTxBytes: 0,
                     rxBytes: 0,
                     blocked: true,
-                    blockReason: "air_gap_hard_locked",
-                    hardLocked: true
+                    blockReason: reasonCode,
+                    hardLocked: isHard
                 )
             )
             setState(
                 .failed(
-                    reason: "Blocked by Air-Gap Hard Lock. Temporarily unlock Air-Gap in Privacy & Peripherals or sideload via Files/AirDrop."
+                    reason: isHard
+                        ? "Blocked by Air-Gap Hard Lock. Temporarily unlock Air-Gap in Privacy & Peripherals or sideload via Files/AirDrop."
+                        : "Blocked by Air-Gap Transfer Policy (\(reasonCode)). Unlock the Verified Download window before starting downloads."
                 ),
                 forModelId: item.id
             )
             return
         }
 
-        let expected = item.expectedSha256.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !expected.isEmpty else {
             setState(.failed(reason: "Missing pinned expected SHA-256."), forModelId: item.id)
             return
@@ -602,11 +745,29 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         if activeTasks[modelId] != nil {
             return
         }
-        _ = try? SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: modelsDirectory)
+        do {
+            let modelsExcluded = try SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: modelsDirectory)
+            guard modelsExcluded else {
+                setState(.failed(reason: "Models directory failed measured backup-exclusion verification."), forModelId: modelId)
+                return
+            }
+        } catch {
+            setState(.failed(reason: "Backup exclusion failed: \(error.localizedDescription)"), forModelId: modelId)
+            return
+        }
         pausedByUserModelIds.remove(modelId)
         let resumeData = resumeDataByModelId.removeValue(forKey: modelId)
         let streamingPartURL = deterministicPartFileURL(forModelId: modelId)
         let priorBytes = existingPartBytes(forModelId: modelId)
+        if persistedPartMetadata(forModelId: modelId) == nil {
+            try? AirGapNetworkController.persistPartMetadata(
+                AirGapNetworkController.ResumablePartMetadata(
+                    url: item.downloadURL.absoluteString,
+                    expectedTotalBytes: item.expectedSizeBytes > 0 ? item.expectedSizeBytes : nil
+                ),
+                for: streamingPartURL
+            )
+        }
         let initialProgress: Double = (item.expectedSizeBytes > 0 && priorBytes > 0)
             ? min(max(Double(priorBytes) / Double(item.expectedSizeBytes), 0.0), 1.0)
             : 0.0
@@ -682,6 +843,7 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         )
 
         do {
+            var registeredTokenBeforeResume: UUID?
             let task = try networkController.startModelDownload(
                 modelId: modelId,
                 url: item.downloadURL,
@@ -689,19 +851,28 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                 expectedSha256: expected,
                 partFileURL: streamingPartURL,
                 resumeData: resumeData,
+                beforeResume: { [weak self] createdTask in
+                    guard let self else { return false }
+                    guard self.enforcesTransferPolicyGate else { return true }
+                    guard self.transferPolicy.canAuthorize(
+                        purpose: .verifiedModelDownload,
+                        url: item.downloadURL,
+                        expectedSha256Pinned: true
+                    ),
+                    let token = self.transferPolicy.registerTransfer(
+                        task: createdTask,
+                        purpose: .verifiedModelDownload,
+                        url: item.downloadURL,
+                        expectedSha256Pinned: true
+                    ) else {
+                        return false
+                    }
+                    registeredTokenBeforeResume = token
+                    return true
+                },
                 callbacks: callbacks
             )
-            if enforcesTransferPolicyGate {
-                guard let token = transferPolicy.registerTransfer(
-                    task: task,
-                    purpose: .verifiedModelDownload,
-                    url: item.downloadURL,
-                    expectedSha256Pinned: true
-                ) else {
-                    task.cancel()
-                    setState(.failed(reason: "Blocked by Air-Gap transfer policy controller."), forModelId: modelId)
-                    return
-                }
+            if let token = registeredTokenBeforeResume {
                 activeTransferTokens[modelId] = token
             }
             activeTasks[modelId] = task
@@ -726,12 +897,15 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                         self.resumeDataByModelId[modelId] = resumeData
                     }
                     let savedBytes = self.existingPartBytes(forModelId: modelId)
+                    if savedBytes > 0 {
+                        self.resumablePartBytesByModelId[modelId] = savedBytes
+                    }
                     let totalBytes = catalogItem?.expectedSizeBytes ?? 0
                     let progress = (totalBytes > 0 && savedBytes > 0)
                         ? min(max(Double(savedBytes) / Double(totalBytes), 0.0), 1.0)
                         : 0.0
                     self.setState(
-                        .downloading(progress: progress, resumable: savedBytes > 0 || resumeData != nil),
+                        .paused(progress: progress, savedBytes: savedBytes),
                         forModelId: modelId
                     )
                 }
@@ -739,11 +913,14 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         } else {
             task.cancel()
             let savedBytes = existingPartBytes(forModelId: modelId)
+            if savedBytes > 0 {
+                resumablePartBytesByModelId[modelId] = savedBytes
+            }
             let totalBytes = catalogItem?.expectedSizeBytes ?? 0
             let progress = (totalBytes > 0 && savedBytes > 0)
                 ? min(max(Double(savedBytes) / Double(totalBytes), 0.0), 1.0)
                 : 0.0
-            setState(.downloading(progress: progress, resumable: savedBytes > 0), forModelId: modelId)
+            setState(.paused(progress: progress, savedBytes: savedBytes), forModelId: modelId)
         }
     }
 
@@ -756,6 +933,10 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         pausedByUserModelIds.insert(modelId)
         if let task = activeTasks.removeValue(forKey: modelId) {
             task.cancel()
+        }
+        let savedBytes = existingPartBytes(forModelId: modelId)
+        if savedBytes > 0 {
+            resumablePartBytesByModelId[modelId] = savedBytes
         }
         setState(.notInstalled, forModelId: modelId)
     }
@@ -994,7 +1175,7 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         }
     }
 
-    private nonisolated static func atomicRenameRegularFile(from stagedURL: URL, to destination: URL) throws {
+    public nonisolated static func atomicRenameRegularFile(from stagedURL: URL, to destination: URL) throws {
         guard !isSymbolicLink(at: stagedURL), !isSymbolicLink(at: destination) else {
             throw NSError(
                 domain: NSCocoaErrorDomain,
@@ -1109,6 +1290,27 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         fsyncModelsDirectory: (URL) throws -> Void,
         applyBackupExclusion: (URL) throws -> Bool = SelfwareKeychainVaultKey.applyAndMeasureBackupExclusion(at:)
     ) -> ModelInstallState {
+        Self.verifyAndInstallDownloadedFileOffMain(
+            modelsDirectory: modelsDirectory,
+            for: item,
+            tempLocation: tempLocation,
+            fsyncStagedFile: fsyncStagedFile,
+            promoteStagedItem: promoteStagedItem,
+            fsyncModelsDirectory: fsyncModelsDirectory,
+            applyBackupExclusion: applyBackupExclusion
+        )
+    }
+
+    /// Off-`@MainActor` streaming SHA-256 verification + durable `.bak` backup + atomic promotion (`P1`).
+    public nonisolated static func verifyAndInstallDownloadedFileOffMain(
+        modelsDirectory: URL,
+        for item: MobileModelCatalogItem,
+        tempLocation: URL,
+        fsyncStagedFile: (URL) throws -> Void = LocalModelInstaller.fsyncRegularFile(at:),
+        promoteStagedItem: (URL, URL) throws -> Void = LocalModelInstaller.atomicRenameRegularFile(from:to:),
+        fsyncModelsDirectory: (URL) throws -> Void = LocalModelInstaller.fsyncDirectory(at:),
+        applyBackupExclusion: (URL) throws -> Bool = SelfwareKeychainVaultKey.applyAndMeasureBackupExclusion(at:)
+    ) -> ModelInstallState {
         let destURL = modelsDirectory.appendingPathComponent(item.filename)
         return ModelWriterLockTable.withExclusivePathLock(for: destURL) {
             let backupURL = destURL.appendingPathExtension("bak")
@@ -1136,6 +1338,7 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
             let verifiedBytes = Int64(partStat.st_size)
             if item.expectedSizeBytes > 0 && UInt64(max(0, verifiedBytes)) != item.expectedSizeBytes {
                 Self.deleteRegularFileNoFollow(at: tempLocation)
+                AirGapNetworkController.unlinkPartMetadata(for: tempLocation)
                 return .failed(
                     reason: "Downloaded size mismatch for \(item.filename): expected \(item.expectedSizeBytes) bytes, observed \(verifiedBytes) bytes."
                 )
@@ -1149,6 +1352,7 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
             let expected = item.expectedSha256.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !expected.isEmpty else {
                 Self.deleteRegularFileNoFollow(at: tempLocation)
+                AirGapNetworkController.unlinkPartMetadata(for: tempLocation)
                 return .failed(reason: "Missing pinned expected SHA-256.")
             }
 
@@ -1170,6 +1374,7 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                 }
                 if digest.caseInsensitiveCompare(expected) != .orderedSame {
                     Self.deleteRegularFileNoFollow(at: tempLocation)
+                    AirGapNetworkController.unlinkPartMetadata(for: tempLocation)
                     return .failed(reason: "SHA-256 mismatch: file rejected and deleted.")
                 }
 
@@ -1181,6 +1386,7 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                 }
 
                 try FileManager.default.moveItem(at: tempLocation, to: stagedURL)
+                AirGapNetworkController.unlinkPartMetadata(for: tempLocation)
                 try fsyncStagedFile(stagedURL)
                 guard !Self.isSymbolicLink(at: destURL), !Self.isSymbolicLink(at: backupURL) else {
                     throw NSError(
@@ -1248,16 +1454,22 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         }
     }
 
-    /// Serialized async wrapper around `verifyAndInstallDownloadedFile` gated through `ModelInstallWriteCoordinator`.
+    /// Serialized async wrapper around `verifyAndInstallDownloadedFileOffMain` gated through `ModelInstallWriteCoordinator`,
+    /// running streaming SHA-256 hashing and file promotion strictly off `@MainActor` (`P1`).
     public func verifyAndInstallDownloadedFileSerialized(
         for item: MobileModelCatalogItem,
         tempLocation: URL
     ) async -> ModelInstallState {
-        let destKey = modelsDirectory.appendingPathComponent(item.filename).standardizedFileURL.path
-        return await ModelInstallWriteCoordinator.shared.runSerialized(key: destKey) { [self] in
-            await MainActor.run {
-                self.verifyAndInstallDownloadedFile(for: item, tempLocation: tempLocation)
-            }
+        let targetModelsDir = modelsDirectory
+        let destKey = targetModelsDir.appendingPathComponent(item.filename).standardizedFileURL.path
+        return await ModelInstallWriteCoordinator.shared.runSerialized(key: destKey) {
+            await Task.detached(priority: .userInitiated) {
+                Self.verifyAndInstallDownloadedFileOffMain(
+                    modelsDirectory: targetModelsDir,
+                    for: item,
+                    tempLocation: tempLocation
+                )
+            }.value
         }
     }
 
@@ -1333,14 +1545,32 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         }
         if networkController.isHardLocked || (enforcesTransferPolicyGate && transferPolicy.airGapHardLocked) {
             // P1 #9e: Preserve `.part` on Hard Lock cancellation — only unlink on explicit purge or SHA-256 mismatch!
+            let saved = existingPartBytes(forModelId: modelId)
+            if saved > 0 {
+                resumablePartBytesByModelId[modelId] = saved
+            }
             setState(.failed(reason: "Cancelled by Air-Gap Hard Lock before commit."), forModelId: modelId)
             return
         }
         setState(.verifyingSha256, forModelId: modelId)
-        let outcome = verifyAndInstallDownloadedFile(for: item, tempLocation: tempLocation)
-        setState(outcome, forModelId: modelId)
-        if case .installed(_, true) = outcome {
-            onModelInstalled?(modelId)
+        let targetModelsDir = modelsDirectory
+        let destKey = targetModelsDir.appendingPathComponent(item.filename).standardizedFileURL.path
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let outcome = await ModelInstallWriteCoordinator.shared.runSerialized(key: destKey) {
+                Self.verifyAndInstallDownloadedFileOffMain(
+                    modelsDirectory: targetModelsDir,
+                    for: item,
+                    tempLocation: tempLocation
+                )
+            }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.resumablePartBytesByModelId.removeValue(forKey: modelId)
+                self.setState(outcome, forModelId: modelId)
+                if case .installed(_, true) = outcome {
+                    self.onModelInstalled?(modelId)
+                }
+            }
         }
     }
 
@@ -1584,7 +1814,18 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                 stagedClosed = true
 
                 let computedSha256 = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-                if let expected = normalizedExpectedSha,
+                let catalogMatch = MobileModelCatalogItem.allCatalogItems.first(where: { $0.filename == rawFilename })
+                let catalogExpectedSha: String? = {
+                    guard let raw = catalogMatch?.expectedSha256.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !raw.isEmpty
+                    else {
+                        return nil
+                    }
+                    return raw
+                }()
+                // §4.2.2b: Verify `catalogMatch.expectedSha256` BEFORE overwriting any pinned catalog destination file!
+                let effectiveExpectedSha = normalizedExpectedSha ?? catalogExpectedSha
+                if let expected = effectiveExpectedSha,
                    computedSha256.caseInsensitiveCompare(expected) != .orderedSame
                 {
                     deleteRegularFileNoFollow(at: stagedURL)
@@ -1623,19 +1864,7 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                     hadDurableBackup = false
                 }
 
-                let catalogMatch = MobileModelCatalogItem.allCatalogItems.first(where: { $0.filename == rawFilename })
-                let verifiedAgainstExpected: Bool = {
-                    if normalizedExpectedSha != nil {
-                        return true
-                    }
-                    if let catalogMatch {
-                        return isExpectedSha256Matched(
-                            expectedSha256: catalogMatch.expectedSha256,
-                            actualSha256Hex: computedSha256
-                        )
-                    }
-                    return false
-                }()
+                let verifiedAgainstExpected = (effectiveExpectedSha != nil)
 
                 return SideloadedModelReceipt(
                     filename: rawFilename,
@@ -1850,6 +2079,10 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
             resumeDataByModelId.removeValue(forKey: item.id)
             var reclaimedTotal: UInt64 = 0
             let partURL = deterministicPartFileURL(forModelId: item.id)
+            let partMetaURL = AirGapNetworkController.partMetadataFileURL(for: partURL)
+            if FileManager.default.fileExists(atPath: partMetaURL.path) || Self.isSymbolicLink(at: partMetaURL) {
+                reclaimedTotal += try Self.purgeInstalledModel(at: partMetaURL, within: modelsDirectory)
+            }
             if FileManager.default.fileExists(atPath: partURL.path) || Self.isSymbolicLink(at: partURL) {
                 reclaimedTotal += try Self.purgeInstalledModel(at: partURL, within: modelsDirectory)
             }
@@ -2052,6 +2285,7 @@ public struct ModelManagerView: View {
     @State private var showGgufFileImporter: Bool = false
     @State private var isSideloadInFlight: Bool = false
     @State private var pendingPurgeTarget: PendingPurgeTarget? = nil
+    @State private var pendingDownloadPreflight: DownloadApprovalPreflight? = nil
 
     public init(
         installer: LocalModelInstaller,
@@ -2107,6 +2341,10 @@ public struct ModelManagerView: View {
         }
         .sheet(isPresented: $showLanPairingSheet) {
             lanPairingSheet
+                .selfwareResponsiveSheetPresentation(horizontalSizeClass: horizontalSizeClass)
+        }
+        .sheet(item: $pendingDownloadPreflight) { preflight in
+            downloadApprovalPreflightSheet(preflight)
                 .selfwareResponsiveSheetPresentation(horizontalSizeClass: horizontalSizeClass)
         }
         .fileImporter(
@@ -2393,8 +2631,8 @@ public struct ModelManagerView: View {
                     .foregroundStyle(SelfwarePalette.textMuted)
                 Spacer(minLength: 4)
                 HonestStatusBadge(
-                    pairedEndpoint != nil ? "LAN PAIRED" : (airGapHardLock ? "AIR-GAP LOCAL" : "LOCAL READY"),
-                    level: pairedEndpoint != nil ? .verified : (airGapHardLock ? .info : .partial)
+                    (pairedEndpoint != nil && !airGapHardLock) ? "LAN PAIRED" : (airGapHardLock ? "AIR-GAP LOCAL" : "LOCAL READY"),
+                    level: (pairedEndpoint != nil && !airGapHardLock) ? .verified : (airGapHardLock ? .info : .partial)
                 )
             }
 
@@ -2443,13 +2681,22 @@ public struct ModelManagerView: View {
                         pairingStatusMessage = nil
                         pairingVerifiedSuccess = false
                         showLanPairingSheet = true
-                    } else if !airGapHardLock {
-                        for modelId in recipe.modelIds {
-                            if let item = MobileModelCatalogItem.defaultCohort.first(where: { $0.id == modelId }),
-                               case .notInstalled = installer.state(for: item)
-                            {
-                                installer.startOrResumeDownload(item: item, airGapLocked: airGapHardLock)
-                            }
+                    } else {
+                        // P1: Separate recipe selection from download execution via explicit Download Approval Preflight!
+                        let pendingItems = recipe.modelIds.compactMap { modelId in
+                            MobileModelCatalogItem.defaultCohort.first(where: { $0.id == modelId })
+                        }.filter { item in
+                            if case .notInstalled = installer.state(for: item) { return true }
+                            if case .paused = installer.state(for: item) { return true }
+                            if case .failed = installer.state(for: item) { return true }
+                            return false
+                        }
+                        if !pendingItems.isEmpty {
+                            pendingDownloadPreflight = installer.buildDownloadApprovalPreflight(
+                                title: recipe.title,
+                                items: pendingItems,
+                                airGapLocked: airGapHardLock
+                            )
                         }
                     }
                 } label: {
@@ -2492,6 +2739,104 @@ public struct ModelManagerView: View {
                 .accessibilityIdentifier("sw.models.recipe.\(recipe.id)")
             }
         }
+    }
+
+    private func downloadApprovalPreflightSheet(_ preflight: DownloadApprovalPreflight) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("DOWNLOAD APPROVAL PREFLIGHT")
+                    .font(SelfwareTypography.sectionLabel)
+                    .foregroundStyle(SelfwarePalette.textMuted)
+                Spacer()
+                Button("Cancel") {
+                    pendingDownloadPreflight = nil
+                }
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                .higTouchTarget()
+                .accessibilityIdentifier("sw.models.preflightCancelButton")
+            }
+
+            Text(preflight.title)
+                .font(SelfwareTypography.cardTitle)
+                .foregroundStyle(SelfwarePalette.textPrimary)
+
+            VStack(alignment: .leading, spacing: 8) {
+                compatibilityRow(
+                    "Exact Download Size",
+                    value: LocalModelInstaller.formatByteCount(preflight.exactModelBytes)
+                )
+                if preflight.resumableSavedBytes > 0 {
+                    compatibilityRow(
+                        "Preserved .part Resume",
+                        value: LocalModelInstaller.formatByteCount(preflight.resumableSavedBytes)
+                    )
+                }
+                compatibilityRow(
+                    "Required Disk Reserve",
+                    value: LocalModelInstaller.formatByteCount(preflight.requiredDiskReserveBytes)
+                )
+                compatibilityRow(
+                    "Measured Free Storage",
+                    value: preflight.measuredFreeDiskBytes.map { LocalModelInstaller.formatByteCount($0) } ?? "Unmeasured"
+                )
+                compatibilityRow(
+                    "Network Posture",
+                    value: preflight.networkPostureLabel
+                )
+            }
+            .padding(12)
+            .background(SelfwarePalette.panelAlt)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "checkmark.shield.fill")
+                    .foregroundStyle(SelfwarePalette.statusVerifiedInk)
+                Text("Rollback protection (.bak): Any previously verified model file is staged to a durable .bak copy and automatically restored if download, cancel, or off-main SHA-256 verification fails.")
+                    .font(SelfwareTypography.bodySecondary)
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityIdentifier("sw.models.preflightBakNotice")
+
+            if !preflight.hasSufficientDiskSpace {
+                Text("Insufficient free storage for safe staged download and .bak reserve.")
+                    .font(SelfwareTypography.monoCode.weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.statusBlockedInk)
+            }
+
+            Spacer()
+
+            Button {
+                SelfwareHaptics.tap()
+                let approvedItems = preflight.items
+                pendingDownloadPreflight = nil
+                if !airGapHardLock {
+                    installer.transferPolicy.unlockDownloadWindow(
+                        preserveExistingLanWindow: installer.transferPolicy.lanControlExplicitlyUnlocked
+                    )
+                }
+                for item in approvedItems {
+                    installer.startOrResumeDownload(item: item, airGapLocked: airGapHardLock)
+                }
+            } label: {
+                Text(
+                    preflight.airGapLocked
+                        ? "Air-Gap Hard Locked (Unlock in Privacy First)"
+                        : "Approve & Start SHA-256 Pinned Download"
+                )
+                .font(SelfwareTypography.body.weight(.semibold))
+                .foregroundStyle(downloadButtonForeground)
+                .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
+            }
+            .selfwareProminentButton(tint: downloadButtonTint)
+            .disabled(preflight.airGapLocked || !preflight.hasSufficientDiskSpace)
+            .accessibilityIdentifier("sw.models.preflightApproveButton")
+        }
+        .padding(SelfwareMetrics.screenPadding)
+        .background(SelfwarePalette.panel.ignoresSafeArea())
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sw.models.downloadPreflightSheet")
     }
 
     // MARK: - Pair Desktop LAN Node Sheet (Real-iPad Visual Fix Finding B + P0 #4 / DeviceMeshHub Handshake)
@@ -2824,9 +3169,18 @@ public struct ModelManagerView: View {
 
             switch state {
             case .notInstalled:
+                if let savedPart = installer.resumablePartBytesByModelId[item.id], savedPart > 0 {
+                    Text("Resumable .part preserved: \(LocalModelInstaller.formatByteCount(savedPart))")
+                        .font(SelfwareTypography.monoCode)
+                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                }
                 Button {
                     SelfwareHaptics.tap()
-                    installer.startOrResumeDownload(item: item, airGapLocked: airGapHardLock)
+                    pendingDownloadPreflight = installer.buildDownloadApprovalPreflight(
+                        title: item.displayName,
+                        items: [item],
+                        airGapLocked: airGapHardLock
+                    )
                 } label: {
                     Label(
                         isIncompatible
@@ -2862,6 +3216,48 @@ public struct ModelManagerView: View {
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                    }
+                }
+
+            case .paused(let progress, let savedBytes):
+                VStack(alignment: .leading, spacing: 8) {
+                    ProgressView(value: progress)
+                        .tint(SelfwarePalette.textMuted)
+                    HStack {
+                        let savedNote = savedBytes > 0
+                            ? " · \(LocalModelInstaller.formatByteCount(savedBytes)) saved"
+                            : ""
+                        Text(String(format: "Paused %.0f%%%@", progress * 100, savedNote))
+                            .font(SelfwareTypography.monoCode)
+                            .monospacedDigit()
+                            .foregroundStyle(SelfwarePalette.textSecondary)
+                        Spacer()
+                        Button {
+                            SelfwareHaptics.tap()
+                            installer.startOrResumeDownload(item: item, airGapLocked: airGapHardLock)
+                        } label: {
+                            Text("Resume")
+                                .font(SelfwareTypography.monoBadge)
+                                .padding(.horizontal, 12)
+                                .higTouchTarget()
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                        .disabled(buttonDisabled || airGapHardLock)
+                        .accessibilityIdentifier("sw.models.resumeButton.\(item.id)")
+
+                        Button(role: .destructive) {
+                            SelfwareHaptics.tap()
+                            installer.cancelDownload(modelId: item.id)
+                        } label: {
+                            Text("Cancel")
+                                .font(SelfwareTypography.monoBadge)
+                                .padding(.horizontal, 12)
+                                .higTouchTarget()
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(SelfwarePalette.stateGuardrail)
+                        .accessibilityIdentifier("sw.models.cancelPausedButton.\(item.id)")
                     }
                 }
 
@@ -2926,6 +3322,6 @@ public struct ModelManagerView: View {
 
 internal extension AirGapTransferPolicyController {
     var airGapHardLockBlockedForLan: Bool {
-        airGapHardLocked || (!lanControlExplicitlyUnlocked && !downloadWindowExplicitlyUnlocked)
+        airGapHardLocked || !lanControlExplicitlyUnlocked
     }
 }

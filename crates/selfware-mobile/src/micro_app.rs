@@ -111,6 +111,15 @@ pub const MAX_ACTION_JSON_DEPTH: usize = 16;
 /// Maximum allowed input field count in an action dispatch or nested JSON object (`P2 #10a`).
 pub const MAX_ACTION_FIELDS: usize = 64;
 
+/// Maximum allowed items in any JSON array inside an action dispatch payload (`P1/P2 #8`).
+pub const MAX_ACTION_ARRAY_ITEMS: usize = 256;
+
+/// Maximum allowed UTF-8 byte length of any single string value inside an action dispatch payload (`P1/P2 #8`).
+pub const MAX_ACTION_STRING_BYTES: usize = 16 * 1024;
+
+/// Maximum allowed UTF-8 byte length of `action_id` and input field keys (`P1/P2 #8`).
+pub const MAX_ACTION_ID_BYTES: usize = 128;
+
 /// Maximum allowed distinct collections per Micro-App (`P2 #10a`).
 pub const MAX_COLLECTIONS_PER_APP: usize = 32;
 
@@ -123,8 +132,29 @@ pub const MAX_STATE_KV_ENTRIES: usize = 512;
 /// Maximum allowed items in Micro-App bundle lists (`actions`, `fields`, `triggers`, `guardrails`, `P2 #10a`).
 pub const MAX_BUNDLE_LIST_ITEMS: usize = 128;
 
-/// Validate that a JSON action input value does not exceed [`MAX_ACTION_JSON_DEPTH`] (`16`)
-/// or [`MAX_ACTION_FIELDS`] (`64`) keys in any nested object (`P2 #10a`).
+/// Validate that `action_id` is non-empty and within [`MAX_ACTION_ID_BYTES`] (`128` bytes).
+pub fn validate_action_id_bounds(action_id: &str) -> Result<(), MicroAppError> {
+    if action_id.trim().is_empty() {
+        return Err(MicroAppError::InvalidField {
+            field: "action_id".to_string(),
+            reason: "action_id must not be empty".to_string(),
+        });
+    }
+    if action_id.len() > MAX_ACTION_ID_BYTES {
+        return Err(MicroAppError::InvalidField {
+            field: "action_id".to_string(),
+            reason: format!(
+                "action_id byte length ({}) exceeds MAX_ACTION_ID_BYTES ({MAX_ACTION_ID_BYTES})",
+                action_id.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Validate that a JSON action input value does not exceed [`MAX_ACTION_JSON_DEPTH`] (`16`),
+/// [`MAX_ACTION_FIELDS`] (`64`) keys in any nested object, [`MAX_ACTION_ARRAY_ITEMS`] (`256`)
+/// elements in any array, or [`MAX_ACTION_STRING_BYTES`] (`16 KiB`) per string (`P1/P2 #8`).
 pub fn validate_action_json_depth_and_fields(
     field_path: &str,
     value: &serde_json::Value,
@@ -139,7 +169,27 @@ pub fn validate_action_json_depth_and_fields(
             });
         }
         match val {
+            serde_json::Value::String(s) => {
+                if s.len() > MAX_ACTION_STRING_BYTES {
+                    return Err(MicroAppError::InvalidField {
+                        field: path.to_string(),
+                        reason: format!(
+                            "action JSON string byte length ({}) exceeds MAX_ACTION_STRING_BYTES ({MAX_ACTION_STRING_BYTES})",
+                            s.len()
+                        ),
+                    });
+                }
+            }
             serde_json::Value::Array(items) => {
+                if items.len() > MAX_ACTION_ARRAY_ITEMS {
+                    return Err(MicroAppError::InvalidField {
+                        field: path.to_string(),
+                        reason: format!(
+                            "action JSON array item count ({}) exceeds MAX_ACTION_ARRAY_ITEMS ({MAX_ACTION_ARRAY_ITEMS})",
+                            items.len()
+                        ),
+                    });
+                }
                 for (idx, item) in items.iter().enumerate() {
                     walk(&format!("{path}[{idx}]"), item, depth + 1)?;
                 }
@@ -155,6 +205,15 @@ pub fn validate_action_json_depth_and_fields(
                     });
                 }
                 for (k, v) in map {
+                    if k.len() > MAX_ACTION_ID_BYTES {
+                        return Err(MicroAppError::InvalidField {
+                            field: format!("{path}.{k}"),
+                            reason: format!(
+                                "JSON object key byte length ({}) exceeds MAX_ACTION_ID_BYTES ({MAX_ACTION_ID_BYTES})",
+                                k.len()
+                            ),
+                        });
+                    }
                     walk(&format!("{path}.{k}"), v, depth + 1)?;
                 }
             }
@@ -338,6 +397,7 @@ impl ValidatedActionEnvelope {
         let app_id = app_id.into();
         validate_app_id(&app_id)?;
         let action_id = action_id.into();
+        validate_action_id_bounds(&action_id)?;
         check_identifier_field("action_id", &action_id)?;
 
         if inputs.len() > MAX_ACTION_FIELDS {
@@ -4463,7 +4523,13 @@ pub fn fsrs5_review_checked(
             ),
         });
     }
-    let prev_state = match (stability, difficulty) {
+    let is_unreviewed_zero_reps = prev_reps == Some(0) && stability.is_none_or(|s| s == 0.0);
+    let normalized_pair = if is_unreviewed_zero_reps {
+        (None, None)
+    } else {
+        (stability, difficulty)
+    };
+    let prev_state = match normalized_pair {
         (Some(s), Some(d)) => {
             if !s.is_finite() || s <= 0.0 {
                 return Err(MicroAppError::InvalidField {
@@ -4522,7 +4588,7 @@ pub fn fsrs5_review_checked(
 /// Centralizes action construction, input validation, FSRS-5 scheduling, slider/segmented bounds checking,
 /// SSRF/XSS/private-key screening, and `(op_generation, app_id, expected_version)` completion fencing so
 /// SwiftUI and Jetpack Compose emit 1:1 identical canonical JSON payloads.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WidgetActionBuildRequest {
     /// Target Micro-App identifier (`[a-z0-9_-]{1,48}`).
     #[serde(default, alias = "expected_app_id")]
@@ -4536,6 +4602,9 @@ pub struct WidgetActionBuildRequest {
     /// Handle-level operation/topology generation (`>= 1`) for completion fencing.
     #[serde(default)]
     pub op_generation: Option<u64>,
+    /// Optional client-assigned operation correlation identifier (separated from `op_generation`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_op_id: Option<u64>,
     /// Declared [`SwlAction`] identifier to execute.
     pub action_id: String,
     /// Optional interactive widget type (`KanbanBoard`, `FlashcardDeck`, `Checklist`, `Form`,
@@ -4615,6 +4684,18 @@ pub struct WidgetActionBuildRequest {
     /// Optional custom due field name for `FlashcardDeck` (default `"due_day"`).
     #[serde(default)]
     pub due_field: Option<String>,
+    /// Optional previous review day index/UTC epoch day for `FlashcardDeck` (`P1/P2 #8`).
+    #[serde(default, alias = "prev_review_day")]
+    pub last_review_day: Option<u64>,
+    /// Optional custom last-review-day field name for `FlashcardDeck` (default `"last_review_day"`).
+    #[serde(default)]
+    pub last_review_field: Option<String>,
+    /// Optional custom repetitions field name for `FlashcardDeck` (default `"reps"`).
+    #[serde(default)]
+    pub reps_field: Option<String>,
+    /// Optional custom lapses field name for `FlashcardDeck` (default `"lapses"`).
+    #[serde(default)]
+    pub lapses_field: Option<String>,
 }
 
 /// Canonical widget action payload produced by [`build_widget_action_payload`].
@@ -4624,6 +4705,9 @@ pub struct WidgetActionBuildResponse {
     pub ok: bool,
     /// Declared [`SwlAction`] identifier.
     pub action_id: String,
+    /// Canonical interactive widget kind when specified (top-level or via `inputs.widget_kind`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub widget_kind: Option<String>,
     /// Canonical sorted input map.
     pub inputs: BTreeMap<String, serde_json::Value>,
     /// Optional target `app_id` fence.
@@ -4638,6 +4722,9 @@ pub struct WidgetActionBuildResponse {
     /// Optional operation generation fence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op_generation: Option<u64>,
+    /// Optional client-assigned operation correlation identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_op_id: Option<u64>,
     /// Optional search query filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_query: Option<String>,
@@ -4738,6 +4825,7 @@ pub fn build_widget_action_payload(
     }
 
     let action_id = req.action_id.trim().to_string();
+    validate_action_id_bounds(&action_id)?;
     check_identifier_field("action_id", &action_id)?;
 
     if req.inputs.len() > MAX_ACTION_FIELDS {
@@ -4776,13 +4864,30 @@ pub fn build_widget_action_payload(
         );
     }
 
-    let normalized_kind = req
+    let raw_widget_kind = req
         .widget_kind
         .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            for k in ["widget_kind", "widget_type"] {
+                if let Some(v) = inputs.get(k).filter(|v| !v.is_null()) {
+                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        return Some(s.to_string());
+                    }
+                }
+            }
+            None
+        });
+    let normalized_kind = raw_widget_kind
+        .as_deref()
         .map(|s| s.trim().to_ascii_lowercase());
+    let mut canonical_widget_kind: Option<String> = None;
 
     match normalized_kind.as_deref() {
         Some("kanbanboard" | "kanban_board" | "kanban") => {
+            canonical_widget_kind = Some("KanbanBoard".to_string());
             let sf = req
                 .status_field
                 .as_deref()
@@ -4819,6 +4924,7 @@ pub fn build_widget_action_payload(
             }
         }
         Some("flashcarddeck" | "flashcard_deck" | "flashcard") => {
+            canonical_widget_kind = Some("FlashcardDeck".to_string());
             let stab_key = req
                 .stability_field
                 .as_deref()
@@ -4840,9 +4946,33 @@ pub fn build_widget_action_payload(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("due_day")
                 .to_string();
+            let last_review_key = req
+                .last_review_field
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("last_review_day")
+                .to_string();
+            let reps_key = req
+                .reps_field
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("reps")
+                .to_string();
+            let lapses_key = req
+                .lapses_field
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("lapses")
+                .to_string();
             check_identifier_field("stability_field", &stab_key)?;
             check_identifier_field("difficulty_field", &diff_key)?;
             check_identifier_field("due_field", &due_key)?;
+            check_identifier_field("last_review_field", &last_review_key)?;
+            check_identifier_field("reps_field", &reps_key)?;
+            check_identifier_field("lapses_field", &lapses_key)?;
 
             let parse_opt_u8 =
                 |field_name: &str, v: &serde_json::Value| -> Result<u8, MicroAppError> {
@@ -4873,55 +5003,6 @@ pub fn build_widget_action_payload(
                     }
                     Ok(num)
                 };
-
-            let raw_rating = if let Some(g) = req.fsrs_grade {
-                g
-            } else if let Some(v) = inputs
-                .get("rating")
-                .or_else(|| inputs.get("fsrs_grade"))
-                .or_else(|| inputs.get("grade"))
-            {
-                parse_opt_u8("rating", v)?
-            } else {
-                return Err(MicroAppError::InvalidField {
-                    field: "rating".to_string(),
-                    reason: "FlashcardDeck review requires canonical FSRS-5 rating (1..=4)"
-                        .to_string(),
-                });
-            };
-
-            let elapsed_days = if let Some(el) = req.elapsed_days {
-                el
-            } else if let Some(v) = inputs.get("elapsed_days") {
-                parse_opt_f64("elapsed_days", v)?
-            } else {
-                0.0
-            };
-
-            let stability = if let Some(s) = req.prev_stability_days {
-                Some(s)
-            } else if let Some(v) = inputs
-                .get("stability")
-                .or_else(|| inputs.get("prev_stability_days"))
-                .or_else(|| inputs.get(&stab_key))
-            {
-                Some(parse_opt_f64("stability", v)?)
-            } else {
-                None
-            };
-
-            let difficulty = if let Some(d) = req.prev_difficulty {
-                Some(d)
-            } else if let Some(v) = inputs
-                .get("difficulty")
-                .or_else(|| inputs.get("prev_difficulty"))
-                .or_else(|| inputs.get(&diff_key))
-            {
-                Some(parse_opt_f64("difficulty", v)?)
-            } else {
-                None
-            };
-
             let parse_opt_u64 =
                 |field_name: &str, v: &serde_json::Value| -> Result<u64, MicroAppError> {
                     if let Some(n) = v.as_u64() {
@@ -4948,29 +5029,121 @@ pub fn build_widget_action_payload(
                         reason: format!("{field_name} exceeds u32::MAX"),
                     })
                 };
+            fn non_null_in<'a>(
+                keys: &[&str],
+                map: &'a BTreeMap<String, serde_json::Value>,
+            ) -> Option<&'a serde_json::Value> {
+                for k in keys {
+                    if let Some(v) = map.get(*k).filter(|v| !v.is_null()) {
+                        return Some(v);
+                    }
+                }
+                None
+            }
 
-            let prev_reps = if let Some(r) = req.prev_reps {
+            let raw_rating = if let Some(g) = req.fsrs_grade {
+                g
+            } else if let Some(v) = non_null_in(&["rating", "fsrs_grade", "grade"], &inputs) {
+                parse_opt_u8("rating", v)?
+            } else {
+                return Err(MicroAppError::InvalidField {
+                    field: "rating".to_string(),
+                    reason: "FlashcardDeck review requires canonical FSRS-5 rating (1..=4)"
+                        .to_string(),
+                });
+            };
+
+            let raw_stability = if let Some(s) = req.prev_stability_days {
+                Some(s)
+            } else if let Some(v) = non_null_in(
+                &["stability", "prev_stability_days", stab_key.as_str()],
+                &inputs,
+            ) {
+                Some(parse_opt_f64("stability", v)?)
+            } else {
+                None
+            };
+
+            let raw_difficulty = if let Some(d) = req.prev_difficulty {
+                Some(d)
+            } else if let Some(v) = non_null_in(
+                &["difficulty", "prev_difficulty", diff_key.as_str()],
+                &inputs,
+            ) {
+                Some(parse_opt_f64("difficulty", v)?)
+            } else {
+                None
+            };
+
+            let raw_prev_reps = if let Some(r) = req.prev_reps {
                 Some(r)
-            } else if let Some(v) = inputs.get("prev_reps").or_else(|| inputs.get("reps")) {
+            } else if let Some(v) = non_null_in(&["prev_reps", "reps", reps_key.as_str()], &inputs)
+            {
                 Some(parse_opt_u32("prev_reps", v)?)
             } else {
                 None
             };
 
-            let prev_lapses = if let Some(l) = req.prev_lapses {
+            let raw_prev_lapses = if let Some(l) = req.prev_lapses {
                 Some(l)
-            } else if let Some(v) = inputs.get("prev_lapses").or_else(|| inputs.get("lapses")) {
+            } else if let Some(v) =
+                non_null_in(&["prev_lapses", "lapses", lapses_key.as_str()], &inputs)
+            {
                 Some(parse_opt_u32("prev_lapses", v)?)
             } else {
                 None
             };
 
+            let prev_last_review_day = if let Some(lrd) = req.last_review_day {
+                Some(lrd)
+            } else if let Some(v) = non_null_in(
+                &[
+                    "last_review_day",
+                    "prev_review_day",
+                    last_review_key.as_str(),
+                ],
+                &inputs,
+            ) {
+                Some(parse_opt_u64("last_review_day", v)?)
+            } else {
+                None
+            };
+
+            // Default omitted / `null` `current_day` to UTC epoch day (`unix_secs / 86_400`),
+            // while preserving an explicit `0` (`Some(0)` or `"current_day": 0`) (`P1/P2 #8`)!
             let current_day = if let Some(cd) = req.current_day {
                 cd
-            } else if let Some(v) = inputs.get("current_day") {
+            } else if let Some(v) = non_null_in(&["current_day"], &inputs) {
                 parse_opt_u64("current_day", v)?
             } else {
-                0
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() / 86_400)
+                    .unwrap_or(0)
+            };
+
+            // Treat `prev_reps == Some(0)` with unset or `0.0` stability as first review (`P1/P2 #8`).
+            let is_first_review =
+                raw_prev_reps == Some(0) && raw_stability.is_none_or(|s| s == 0.0);
+            let (stability, difficulty, prev_reps, prev_lapses) = if is_first_review {
+                (None, None, None, None)
+            } else {
+                (
+                    raw_stability,
+                    raw_difficulty,
+                    raw_prev_reps,
+                    raw_prev_lapses,
+                )
+            };
+
+            let elapsed_days = if let Some(el) = req.elapsed_days {
+                el
+            } else if let Some(v) = non_null_in(&["elapsed_days"], &inputs) {
+                parse_opt_f64("elapsed_days", v)?
+            } else if let (Some(prev_day), Some(_)) = (prev_last_review_day, stability) {
+                current_day.saturating_sub(prev_day) as f64
+            } else {
+                0.0
             };
 
             let outcome = fsrs5_review_checked(
@@ -4992,6 +5165,36 @@ pub fn build_widget_action_payload(
                             reason: format!("FSRS-5 produced non-finite {field_name}"),
                         })
                 };
+
+            // Strip any `Value::Null` optional FSRS input keys before writing canonical values.
+            inputs.retain(|k, v| {
+                !(v.is_null()
+                    && (matches!(
+                        k.as_str(),
+                        "rating"
+                            | "fsrs_grade"
+                            | "grade"
+                            | "elapsed_days"
+                            | "stability"
+                            | "prev_stability_days"
+                            | "difficulty"
+                            | "prev_difficulty"
+                            | "prev_reps"
+                            | "reps"
+                            | "prev_lapses"
+                            | "lapses"
+                            | "current_day"
+                            | "last_review_day"
+                            | "prev_review_day"
+                            | "widget_kind"
+                            | "widget_type"
+                    ) || k == &stab_key
+                        || k == &diff_key
+                        || k == &due_key
+                        || k == &last_review_key
+                        || k == &reps_key
+                        || k == &lapses_key))
+            });
 
             inputs.insert("rating".to_string(), serde_json::Value::from(raw_rating));
             inputs.insert(
@@ -5021,16 +5224,38 @@ pub fn build_widget_action_payload(
                 "reps".to_string(),
                 serde_json::Value::from(outcome.next_state.reps),
             );
+            inputs.insert(reps_key, serde_json::Value::from(outcome.next_state.reps));
             inputs.insert(
                 "lapses".to_string(),
                 serde_json::Value::from(outcome.next_state.lapses),
+            );
+            inputs.insert(
+                lapses_key,
+                serde_json::Value::from(outcome.next_state.lapses),
+            );
+            inputs.insert(
+                "last_review_day".to_string(),
+                serde_json::Value::from(current_day),
+            );
+            inputs.insert(last_review_key, serde_json::Value::from(current_day));
+            inputs.insert(
+                "current_day".to_string(),
+                serde_json::Value::from(current_day),
             );
             inputs.insert(
                 "scheduled_days".to_string(),
                 serde_json::Value::from(outcome.scheduled_days),
             );
         }
-        Some("slider" | "numberinput" | "number_input") => {
+        Some(kind_str @ ("slider" | "numberinput" | "number_input")) => {
+            canonical_widget_kind = Some(
+                if kind_str == "slider" {
+                    "Slider"
+                } else {
+                    "NumberInput"
+                }
+                .to_string(),
+            );
             let f = req
                 .field
                 .as_deref()
@@ -5112,6 +5337,7 @@ pub fn build_widget_action_payload(
             inputs.insert(f.to_string(), serde_json::Value::Number(json_num));
         }
         Some("segmentedcontrol" | "segmented_control") => {
+            canonical_widget_kind = Some("SegmentedControl".to_string());
             let f = req
                 .field
                 .as_deref()
@@ -5158,7 +5384,15 @@ pub fn build_widget_action_payload(
             }
             inputs.insert(f.to_string(), serde_json::Value::String(sel));
         }
-        Some("toggle" | "checklist") => {
+        Some(kind_str @ ("toggle" | "checklist")) => {
+            canonical_widget_kind = Some(
+                if kind_str == "checklist" {
+                    "Checklist"
+                } else {
+                    "Toggle"
+                }
+                .to_string(),
+            );
             let f = req
                 .field
                 .as_deref()
@@ -5195,6 +5429,21 @@ pub fn build_widget_action_payload(
             | "tabgroup"
             | "tab_group"),
         ) => {
+            canonical_widget_kind = Some(
+                match kind_str {
+                    "form" => "Form",
+                    "textinput" | "text_input" => "TextInput",
+                    "datepicker" | "date_picker" => "DatePicker",
+                    "button" => "Button",
+                    "timer" => "Timer",
+                    "suggestionchips" | "suggestion_chips" => "SuggestionChips",
+                    "voicepromptbutton" | "voice_prompt_button" => "VoicePromptButton",
+                    "searchbar" | "search_bar" => "SearchBar",
+                    "tabgroup" | "tab_group" => "TabGroup",
+                    _ => "Form",
+                }
+                .to_string(),
+            );
             if let Some(ref val) = req.value {
                 let default_field = match kind_str {
                     "textinput" | "text_input" => "text",
@@ -5289,11 +5538,21 @@ pub fn build_widget_action_payload(
 
     for (k, v) in &inputs {
         check_identifier_field(&format!("inputs.{k}"), k)?;
+        validate_action_json_depth_and_fields(&format!("inputs.{k}"), v)?;
         screen_widget_json_value(&format!("inputs.{k}"), v)?;
     }
 
     let search_query = match &req.search_query {
         Some(q) => {
+            if q.len() > MAX_ACTION_STRING_BYTES {
+                return Err(MicroAppError::InvalidField {
+                    field: "search_query".to_string(),
+                    reason: format!(
+                        "search_query byte length ({}) exceeds MAX_ACTION_STRING_BYTES ({MAX_ACTION_STRING_BYTES})",
+                        q.len()
+                    ),
+                });
+            }
             screen_widget_action_string("search_query", q)?;
             Some(q.clone())
         }
@@ -5303,6 +5562,15 @@ pub fn build_widget_action_payload(
     let active_tab = match &req.active_tab {
         Some(tab) => {
             let trimmed = tab.trim();
+            if trimmed.len() > MAX_ACTION_ID_BYTES {
+                return Err(MicroAppError::InvalidField {
+                    field: "active_tab".to_string(),
+                    reason: format!(
+                        "active_tab byte length ({}) exceeds MAX_ACTION_ID_BYTES ({MAX_ACTION_ID_BYTES})",
+                        trimmed.len()
+                    ),
+                });
+            }
             check_identifier_field("active_tab", trimmed)?;
             Some(trimmed.to_string())
         }
@@ -5323,6 +5591,9 @@ pub fn build_widget_action_payload(
     }
     if let Some(ref aid) = app_id {
         payload_map.insert("app_id".to_string(), serde_json::Value::String(aid.clone()));
+    }
+    if let Some(cid) = req.client_op_id {
+        payload_map.insert("client_op_id".to_string(), serde_json::Value::from(cid));
     }
     if let Some(rev) = req.expected_data_revision {
         payload_map.insert(
@@ -5345,19 +5616,37 @@ pub fn build_widget_action_payload(
             serde_json::Value::String(sq.clone()),
         );
     }
+    if let Some(ref wk) = canonical_widget_kind {
+        payload_map.insert(
+            "widget_kind".to_string(),
+            serde_json::Value::String(wk.clone()),
+        );
+    }
 
     let payload = serde_json::to_value(&payload_map).unwrap_or(serde_json::Value::Null);
     let action_payload_json =
         serde_json::to_string(&payload_map).unwrap_or_else(|_| "{}".to_string());
+    if action_payload_json.len() > crate::ffi::MAX_ACTION_PAYLOAD_JSON_BYTES {
+        return Err(MicroAppError::InvalidField {
+            field: "payload".to_string(),
+            reason: format!(
+                "widget action payload byte length ({}) exceeds MAX_ACTION_PAYLOAD_JSON_BYTES ({})",
+                action_payload_json.len(),
+                crate::ffi::MAX_ACTION_PAYLOAD_JSON_BYTES
+            ),
+        });
+    }
 
     Ok(WidgetActionBuildResponse {
         ok: true,
         action_id,
+        widget_kind: canonical_widget_kind,
         inputs,
         app_id,
         expected_version: req.expected_version,
         expected_data_revision: req.expected_data_revision,
         op_generation: req.op_generation,
+        client_op_id: req.client_op_id,
         search_query,
         active_tab,
         payload,
@@ -5575,6 +5864,7 @@ mod wip_widget_tests {
             expected_version: Some(2),
             expected_data_revision: Some(5),
             op_generation: Some(3),
+            client_op_id: None,
             action_id: "grade_card".to_string(),
             widget_kind: Some("FlashcardDeck".to_string()),
             inputs: BTreeMap::new(),
@@ -5601,6 +5891,10 @@ mod wip_widget_tests {
             stability_field: None,
             difficulty_field: None,
             due_field: None,
+            last_review_day: None,
+            last_review_field: None,
+            reps_field: None,
+            lapses_field: None,
         };
         let built = build_widget_action_payload(&flash_req).expect("valid FlashcardDeck action");
         assert!(built.ok);

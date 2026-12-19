@@ -658,7 +658,7 @@ class ControlPlaneP0P1SecurityUnitTest {
             onSubmitRemoteDecision = { _, _, _, _ ->
                 VerifiedLanHttpResponse(
                     statusCode = 200,
-                    bodyUtf8 = """{"status":"decided","approval_id":"${card.approvalId}","decision":"once","permission_answer":"once","payload_sha256":"${card.payloadSha256}","toctou_verified":true,"biometric_key_signature_valid":true,"hardware_attestation_verified":true,"biometric_verified":true,"decided_by_device_id":"android-strongbox-01","decided_at_unix_ms":${System.currentTimeMillis()},"cloud_bytes_sent":0,"receipt":"Desktop committed appr_verified_200"}""",
+                    bodyUtf8 = """{"status":"decided","approval_id":"${card.approvalId}","decision":"once","permission_answer":"once","payload_sha256":"${card.payloadSha256}","toctou_mode":"workspace_files","toctou_verified":true,"workspace_toctou_verified":true,"closure_toctou_verified":false,"biometric_key_signature_valid":true,"hardware_attestation_verified":true,"biometric_verified":true,"decided_by_device_id":"android-strongbox-01","decided_at_unix_ms":${System.currentTimeMillis()},"cloud_bytes_sent":0,"receipt":"Desktop committed appr_verified_200"}""",
                     bodySha256 = "c".repeat(64),
                     transcriptMacHex = "d".repeat(64),
                     pinnedIpLiteral = "192.168.1.10"
@@ -684,16 +684,17 @@ class ControlPlaneP0P1SecurityUnitTest {
     fun p0_4_syntacticValidatorBlocksCredentialsTraversalAndDottedIpHostSpoofing() {
         val forbiddenUrls = listOf(
             "ftp://192.168.1.10:8080/api",
-            "http://admin:secret@192.168.1.10:8080/api",
-            "http://192.168.1.10@evil.com:8080/api",
-            "http://10.1.2.3.attacker.com:8080/api",
-            "http://10.1.2.3.evil.local:8080/api",
-            "http://192.168.1.1.rebind.ts.net:8080/api",
-            "http://.local:8080/api",
-            "http://workstation..local:8080/api",
-            "http://192.168.1.10:8080/api/../../etc/passwd",
-            "http://0177.0.0.1:8080/api",
-            "http://2130706433:8080/api",
+            "http://192.168.1.10:8080/api",
+            "https://admin:secret@192.168.1.10:8080/api",
+            "https://192.168.1.10@evil.com:8080/api",
+            "https://10.1.2.3.attacker.com:8080/api",
+            "https://10.1.2.3.evil.local:8080/api",
+            "https://192.168.1.1.rebind.ts.net:8080/api",
+            "https://.local:8080/api",
+            "https://workstation..local:8080/api",
+            "https://192.168.1.10:8080/api/../../etc/passwd",
+            "https://0177.0.0.1:8080/api",
+            "https://2130706433:8080/api",
             "https://api.openai.com/v1/chat"
         )
         for (bad in forbiddenUrls) {
@@ -707,12 +708,12 @@ class ControlPlaneP0P1SecurityUnitTest {
     @Test
     fun p0_4_cloudMetadataImdsAddressesAreHardBlockedAcrossIpv4TailscaleCgnatAndIpv6() {
         val imdsEndpoints = listOf(
-            "http://169.254.169.254/latest/meta-data/",
-            "http://100.100.100.200/latest/meta-data/",
-            "http://[fd00:ec2::254]/latest/meta-data/",
-            "http://[::ffff:169.254.169.254]/latest/meta-data/",
-            "http://[::ffff:100.100.100.200]/latest/meta-data/",
-            "http://0.0.0.0:8080/"
+            "https://169.254.169.254/latest/meta-data/",
+            "https://100.100.100.200/latest/meta-data/",
+            "https://[fd00:ec2::254]/latest/meta-data/",
+            "https://[::ffff:169.254.169.254]/latest/meta-data/",
+            "https://[::ffff:100.100.100.200]/latest/meta-data/",
+            "https://0.0.0.0:8080/"
         )
         for (imds in imdsEndpoints) {
             assertThrows("IMDS endpoint must be blocked: $imds", SecurityException::class.java) {
@@ -738,16 +739,16 @@ class ControlPlaneP0P1SecurityUnitTest {
         val emptyResolver: (String) -> Array<InetAddress> = { emptyArray() }
 
         assertThrows(SecurityException::class.java) {
-            SovereignLanChannelValidator.resolveAndPinEndpoint("http://workstation.local:8080/api", dualRebindResolver)
+            SovereignLanChannelValidator.resolveAndPinEndpoint("https://workstation.local:8080/api", dualRebindResolver)
         }
         assertThrows(SecurityException::class.java) {
-            SovereignLanChannelValidator.resolveAndPinEndpoint("http://node.ts.net:8080/api", wanIpv6Resolver)
+            SovereignLanChannelValidator.resolveAndPinEndpoint("https://node.ts.net:8080/api", wanIpv6Resolver)
         }
         assertThrows(SecurityException::class.java) {
-            SovereignLanChannelValidator.resolveAndPinEndpoint("http://box.lan:8080/api", imdsRebindResolver)
+            SovereignLanChannelValidator.resolveAndPinEndpoint("https://box.lan:8080/api", imdsRebindResolver)
         }
         assertThrows(SecurityException::class.java) {
-            SovereignLanChannelValidator.resolveAndPinEndpoint("http://box.local:8080/api", emptyResolver)
+            SovereignLanChannelValidator.resolveAndPinEndpoint("https://box.local:8080/api", emptyResolver)
         }
     }
 
@@ -769,22 +770,22 @@ class ControlPlaneP0P1SecurityUnitTest {
         }
 
         val pinnedLan = SovereignLanChannelValidator.resolveAndPinEndpoint(
-            "http://mac-studio.local:8844/api/v1/mobile/approvals?limit=10",
+            "https://mac-studio.local:8844/api/v1/mobile/approvals?limit=10",
             privateResolver
         )
         assertEquals("192.168.50.12", pinnedLan.pinnedIpLiteral)
-        assertEquals("http://192.168.50.12:8844/api/v1/mobile/approvals?limit=10", pinnedLan.pinnedUrl)
+        assertEquals("https://mac-studio.local:8844/api/v1/mobile/approvals?limit=10", pinnedLan.pinnedUrl)
         assertEquals("mac-studio.local:8844", pinnedLan.hostHeader)
 
         val pinnedTailscale = SovereignLanChannelValidator.resolveAndPinEndpoint(
-            "http://devbox.tailnet.ts.net:9000/status",
+            "https://devbox.tailnet.ts.net:9000/status",
             privateResolver
         )
         assertEquals("100.96.14.8", pinnedTailscale.pinnedIpLiteral)
-        assertEquals("http://100.96.14.8:9000/status", pinnedTailscale.pinnedUrl)
+        assertEquals("https://devbox.tailnet.ts.net:9000/status", pinnedTailscale.pinnedUrl)
 
         val pinnedUla = SovereignLanChannelValidator.resolveAndPinEndpoint(
-            "http://ula-box.lan:8080/health",
+            "https://ula-box.lan:8080/health",
             privateResolver
         )
         assertTrue(pinnedUla.pinnedIpLiteral.startsWith("[fd12:"))
@@ -801,7 +802,7 @@ class ControlPlaneP0P1SecurityUnitTest {
 
         assertThrows(SecurityException::class.java) {
             SovereignLanChannelValidator.executeAuthenticatedLanRequest(
-                endpointUrl = "http://desktop.local:8080/api/v1/mobile/approvals",
+                endpointUrl = "https://desktop.local:8080/api/v1/mobile/approvals",
                 method = "GET",
                 requestNonce = nonce,
                 sessionKey = sessionKey,
@@ -825,7 +826,7 @@ class ControlPlaneP0P1SecurityUnitTest {
             )
         }
 
-        assertEquals("http://10.0.0.44:8080/api/v1/mobile/approvals", capturedConnectedUrl?.toString())
+        assertEquals("https://desktop.local:8080/api/v1/mobile/approvals", capturedConnectedUrl?.toString())
         assertEquals(false, capturedFollowRedirects)
         assertEquals("desktop.local:8080", capturedHostHeader)
     }
@@ -853,7 +854,7 @@ class ControlPlaneP0P1SecurityUnitTest {
         // 1. Missing MAC header -> rejected fail-closed
         assertThrows(SecurityException::class.java) {
             SovereignLanChannelValidator.executeAuthenticatedLanRequest(
-                endpointUrl = "http://192.168.1.25:8080$path",
+                endpointUrl = "https://192.168.1.25:8080$path",
                 method = "GET",
                 requestNonce = nonce,
                 sessionKey = sessionKey,
@@ -867,7 +868,7 @@ class ControlPlaneP0P1SecurityUnitTest {
         // 2. Tampered MAC header -> rejected fail-closed
         assertThrows(SecurityException::class.java) {
             SovereignLanChannelValidator.executeAuthenticatedLanRequest(
-                endpointUrl = "http://192.168.1.25:8080$path",
+                endpointUrl = "https://192.168.1.25:8080$path",
                 method = "GET",
                 requestNonce = nonce,
                 sessionKey = sessionKey,
@@ -885,7 +886,7 @@ class ControlPlaneP0P1SecurityUnitTest {
 
         // 3. Valid mutual transcript MAC -> verified 200 response
         val verified = SovereignLanChannelValidator.executeAuthenticatedLanRequest(
-            endpointUrl = "http://192.168.1.25:8080$path",
+            endpointUrl = "https://192.168.1.25:8080$path",
             method = "GET",
             requestNonce = nonce,
             sessionKey = sessionKey,
@@ -1346,14 +1347,14 @@ class ControlPlaneP0P1SecurityUnitTest {
                         put("totp_code", "424242")
                         put("timestamp_ms", tsMs)
                         put("signature_hex", "ee".repeat(64))
-                        put("biometric_p256_pubkey_hex", ffiIn.getString("biometric_p256_pubkey_hex"))
+                        put("biometric_pubkey_hex", hwIn.getString("biometric_pubkey_hex"))
                         put("biometric_key_bind_sig_hex", bindSigHex)
                         put("biometric_hardware_attestation", hwIn)
                     }
                     org.json.JSONObject().apply {
                         put("ok", true)
-                        put("endpoint", "http://192.168.1.50:8788")
-                        put("pair_url", "http://192.168.1.50:8788/api/mesh/pair")
+                        put("endpoint", "https://192.168.1.50:8788")
+                        put("pair_url", "https://192.168.1.50:8788/api/mesh/pair")
                         put("desktop_public_key_hex", desktopPkHex)
                         put("desktop_fingerprint_hex", desktopFpHex)
                         put("device_id", ffiIn.getString("device_id"))
@@ -1367,7 +1368,7 @@ class ControlPlaneP0P1SecurityUnitTest {
                 }
             )
 
-            val pairingUri = "selfware://mesh/pair?v=1&ep=http%3A%2F%2F192.168.1.50%3A8788&pk=$desktopPkHex&sec=${"22".repeat(32)}&fp=${desktopFpHex.take(32)}"
+            val pairingUri = "selfware://mesh/pair?v=1&ep=https%3A%2F%2F192.168.1.50%3A8788&pk=$desktopPkHex&sec=${"22".repeat(32)}&fp=${desktopFpHex.take(32)}"
             val bundle = client.pairLanNode(
                 pairingUri = pairingUri,
                 deviceId = deviceId,
@@ -1383,7 +1384,7 @@ class ControlPlaneP0P1SecurityUnitTest {
             assertEquals(pairingUri, ffiInput.getString("pairing_uri"))
             assertEquals(deviceId, ffiInput.getString("device_id"))
             assertEquals("android", ffiInput.getString("platform"))
-            assertEquals(enrolled.publicKeySec1UncompressedHex, ffiInput.getString("biometric_p256_pubkey_hex"))
+            assertFalse("Must NOT send flattened top-level biometric_p256_pubkey_hex", ffiInput.has("biometric_p256_pubkey_hex"))
             assertTrue("Must contain nested hardware_attestation JSONObject", ffiInput.has("hardware_attestation"))
             assertFalse("Must NOT send legacy unnested top-level x509_chain_der_hex", ffiInput.has("x509_chain_der_hex"))
             assertFalse("Must NOT send legacy unnested top-level key_provenance", ffiInput.has("key_provenance"))
@@ -1397,12 +1398,13 @@ class ControlPlaneP0P1SecurityUnitTest {
             assertEquals(StrongBoxKeystoreManager.ANDROID_KEY_ATTESTATION_FORMAT_V1, hwAttest.getString("attestation_format"))
             assertEquals(challengeNonceHex, hwAttest.getString("challenge_nonce_hex"))
             assertEquals(2, hwAttest.getJSONArray("x509_chain_der_hex").length())
-            assertEquals(enrolled.attestationRootPubkeyHex, hwAttest.getString("attestation_root_pubkey_hex"))
+            assertFalse("Must NOT send legacy attestation_root_pubkey_hex", hwAttest.has("attestation_root_pubkey_hex"))
+            assertFalse("Must NOT send legacy attestation_cert_signature_hex", hwAttest.has("attestation_cert_signature_hex"))
 
             // Verify request_body returned by Rust is preserved untouched with biometric_key_bind_sig_hex + biometric_hardware_attestation!
             val reqBody = org.json.JSONObject(bundle.requestBodyJson)
             assertEquals(128, reqBody.getString("biometric_key_bind_sig_hex").length)
-            assertEquals(enrolled.publicKeySec1UncompressedHex, reqBody.getString("biometric_p256_pubkey_hex"))
+            assertEquals(enrolled.publicKeySec1UncompressedHex, reqBody.getString("biometric_pubkey_hex"))
             val nestedOut = reqBody.getJSONObject("biometric_hardware_attestation")
             assertEquals("p256_ecdsa_sha256", nestedOut.getString("algorithm"))
             assertEquals("strongbox", nestedOut.getString("key_provenance"))
@@ -1769,7 +1771,11 @@ class ControlPlaneP0P1SecurityUnitTest {
             decision = "once",
             permissionAnswer = "once",
             payloadSha256 = payloadSha,
+            toctouMode = "workspace_files",
             toctouVerified = false,
+            workspaceToctouVerified = false,
+            closureToctouVerified = false,
+            idempotentReplay = false,
             hardwareAttestationVerified = true,
             decidedAtUnixMs = nowMs
         )
@@ -1779,7 +1785,11 @@ class ControlPlaneP0P1SecurityUnitTest {
             put("decision", "once")
             put("permission_answer", "once")
             put("payload_sha256", payloadSha)
+            put("toctou_mode", "workspace_files")
             put("toctou_verified", false)
+            put("workspace_toctou_verified", false)
+            put("closure_toctou_verified", false)
+            put("idempotent_replay", false)
             put("biometric_key_signature_valid", true)
             put("hardware_attestation_verified", true)
             put("biometric_verified", true)
@@ -1811,7 +1821,11 @@ class ControlPlaneP0P1SecurityUnitTest {
             decision = "deny",
             permissionAnswer = "deny",
             payloadSha256 = payloadSha,
+            toctouMode = "none",
             toctouVerified = false,
+            workspaceToctouVerified = false,
+            closureToctouVerified = false,
+            idempotentReplay = false,
             hardwareAttestationVerified = true,
             decidedAtUnixMs = nowMs
         )
@@ -1821,7 +1835,11 @@ class ControlPlaneP0P1SecurityUnitTest {
             put("decision", "deny")
             put("permission_answer", "deny")
             put("payload_sha256", payloadSha)
+            put("toctou_mode", "none")
             put("toctou_verified", false)
+            put("workspace_toctou_verified", false)
+            put("closure_toctou_verified", false)
+            put("idempotent_replay", false)
             put("biometric_key_signature_valid", true)
             put("hardware_attestation_verified", true)
             put("biometric_verified", true)

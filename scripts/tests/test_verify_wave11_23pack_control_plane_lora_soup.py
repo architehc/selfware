@@ -130,7 +130,7 @@ class TestVerifyWave11ControlPlaneLoraSoup(unittest.TestCase):
             self.assertNotIn(comp_id, w11.WAVE11_ATOMIC_SPECIALIST_PERMILLE_20)
 
         bench_files = sorted((REPO_ROOT / "scripts" / "benchmarks").glob("*.jsonl"))
-        self.assertEqual(len(bench_files), 40)
+        self.assertEqual(len(bench_files), 42)
         self.assertTrue(w11.PROMOTED_BENCH40_PATH.is_file())
         self.assertEqual(w11.PROMOTED_BENCH40_PATH.read_bytes(), cpar.DEFAULT_BENCH_PATH.read_bytes())
 
@@ -248,7 +248,7 @@ class TestVerifyWave11ControlPlaneLoraSoup(unittest.TestCase):
             summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
             self.assertTrue(summary["gates_passed"])
             self.assertEqual(summary["status"], "SNAPSHOT_DRY_RUN_PASS")
-            self.assertEqual(summary["sealed_benchmark_suites_count"], 40)
+            self.assertEqual(summary["sealed_benchmark_suites_count"], 42)
             self.assertEqual(summary["convex_weight_sum_permille"], 1000)
             self.assertEqual(summary["pack23_bytes"], 3_823_649)
             self.assertEqual(summary["soup23_bytes"], 3_823_649)

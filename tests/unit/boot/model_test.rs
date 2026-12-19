@@ -3219,6 +3219,8 @@ async fn grok_695bef47_exact_allowlist_private_dir_and_runtime_bin_sha256_enforc
                 );
                 let _ = stream.write_all(hdr.as_bytes()).await;
                 let _ = stream.write_all(&served_archive).await;
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
             }
         });
         let live_url: &'static str =

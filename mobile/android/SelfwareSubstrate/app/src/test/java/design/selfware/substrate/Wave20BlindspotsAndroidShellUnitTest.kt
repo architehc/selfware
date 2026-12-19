@@ -4,9 +4,18 @@ import android.content.pm.ApplicationInfo
 import design.selfware.substrate.bridge.AirGapNetworkController
 import design.selfware.substrate.bridge.AirGapTransferPolicyController
 import design.selfware.substrate.bridge.DeviceMeshHubClient
+import design.selfware.substrate.bridge.HardwareBiometricSignedAssertion
+import design.selfware.substrate.bridge.LanTlsServerPin
+import design.selfware.substrate.bridge.MeshApprovalDecisionBundle
 import design.selfware.substrate.bridge.MeshBiometricHardwareProvider
+import design.selfware.substrate.bridge.MeshCoreBridge
+import design.selfware.substrate.bridge.MeshPairHandshakeBundle
+import design.selfware.substrate.bridge.MeshProtocolVerificationException
+import design.selfware.substrate.bridge.MeshRemoteApprovalCard
+import design.selfware.substrate.bridge.MeshSignedPollHeaders
 import design.selfware.substrate.bridge.MeshWireValidator
 import design.selfware.substrate.bridge.NetworkSocketOutcome
+import design.selfware.substrate.bridge.PinnedLanServerTrustManager
 import design.selfware.substrate.bridge.PreflightFinding
 import design.selfware.substrate.bridge.PreflightSecurityVerdict
 import design.selfware.substrate.bridge.PrivacyLedger
@@ -21,8 +30,11 @@ import design.selfware.substrate.bridge.TransactionalDecisionOutcome
 import design.selfware.substrate.ui.AndroidModelCatalogEntry
 import design.selfware.substrate.ui.ControlPlaneCoordinator
 import design.selfware.substrate.ui.HonestStatusLevel
+import design.selfware.substrate.ui.LiveApprovalLifecycleState
 import design.selfware.substrate.ui.MobilePendingApproval
 import design.selfware.substrate.ui.ModelDownloadState
+import design.selfware.substrate.ui.PairedDesktopNodeSummary
+import design.selfware.substrate.ui.SovereignLanControlClient
 import design.selfware.substrate.ui.Swpqp1MultiQrEngine
 import design.selfware.substrate.ui.WidgetOptimisticStateReconciler
 import design.selfware.substrate.ui.buildCanonicalFsrs5ReviewInputs
@@ -31,9 +43,11 @@ import design.selfware.substrate.ui.estimateHttpRequestTxBytes
 import design.selfware.substrate.ui.recoverInterruptedModelInstallIfNeeded
 import design.selfware.substrate.ui.resolveAuthoritativeLanByteAccounting
 import design.selfware.substrate.ui.resolvePrivacyLedgerBadge
+import design.selfware.substrate.ui.sanitizePairedDesktopEndpointOrNull
 import design.selfware.substrate.ui.shouldRenderControlPreviewModeToggle
 import design.selfware.substrate.ui.verifyAndInstallDownloadedPartFile
 import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -167,7 +181,7 @@ class Wave20BlindspotsAndroidShellUnitTest {
             val desktopRawPk = desktopEdKp.public.encoded.takeLast(32).toByteArray()
             val desktopPkHex = MeshWireValidator.encodeHex(desktopRawPk)
             val desktopFpHex = MeshWireValidator.sha256Hex(desktopRawPk)
-            val pairUri = "selfware://mesh/pair?v=1&ep=http%3A%2F%2F192.168.1.50%3A8787&pk=$desktopPkHex&sec=${"11".repeat(32)}&fp=$desktopFpHex"
+            val pairUri = "selfware://mesh/pair?v=1&ep=https%3A%2F%2F192.168.1.50%3A8787&pk=$desktopPkHex&sec=${"11".repeat(32)}&fp=$desktopFpHex"
 
             val client = SelfwareSubstrateClient.createForJvmContractTest(
                 modelsDir = File(tempDir, "models"),
@@ -176,8 +190,8 @@ class Wave20BlindspotsAndroidShellUnitTest {
                 capturedNativeRequest.set(payloadJson)
                 JSONObject().apply {
                     put("ok", true)
-                    put("endpoint", "http://192.168.1.50:8787")
-                    put("pair_url", "http://192.168.1.50:8787/api/mesh/pair")
+                    put("endpoint", "https://192.168.1.50:8787")
+                    put("pair_url", "https://192.168.1.50:8787/api/mesh/pair")
                     put("device_id", deviceId)
                     put("device_public_key_hex", "22".repeat(32))
                     put("desktop_public_key_hex", desktopPkHex)
@@ -203,14 +217,15 @@ class Wave20BlindspotsAndroidShellUnitTest {
             val rawPayload = capturedNativeRequest.get()
             assertNotNull("pairLanNode must invoke native bridge with JSON payload", rawPayload)
             val root = JSONObject(rawPayload!!)
+            assertFalse("Top-level flattened biometric_p256_pubkey_hex must be omitted", root.has("biometric_p256_pubkey_hex"))
             assertTrue("Nested hardware_attestation JSON object is mandatory", root.has("hardware_attestation"))
             val hw = root.getJSONObject("hardware_attestation")
             assertEquals(StrongBoxKeystoreManager.ANDROID_KEY_ATTESTATION_FORMAT_V1, hw.getString("attestation_format"))
             assertEquals(challengeNonceHex, hw.getString("challenge_nonce_hex"))
             assertEquals(bioMaterial.biometricEnrollmentSignatureHex, hw.getString("biometric_enrollment_signature_hex"))
             assertEquals(bioMaterial.publicKeyUncompressedHex, hw.getString("biometric_pubkey_hex"))
-            assertEquals(bioMaterial.attestationRootPubkeyHex, hw.getString("attestation_root_pubkey_hex"))
-            assertTrue(hw.getString("attestation_cert_signature_hex").length >= 128)
+            assertFalse("Legacy attestation_root_pubkey_hex must be omitted from v1 hardware_attestation", hw.has("attestation_root_pubkey_hex"))
+            assertFalse("Legacy attestation_cert_signature_hex must be omitted from v1 hardware_attestation", hw.has("attestation_cert_signature_hex"))
             assertEquals(StrongBoxKeystoreManager.KeyProvenance.HARDWARE_STRONGBOX.wireValue, hw.getString("key_provenance"))
             assertTrue(hw.getBoolean("hardware_backed"))
             assertEquals(2, hw.getJSONArray("x509_chain_der_hex").length())
@@ -399,14 +414,27 @@ class Wave20BlindspotsAndroidShellUnitTest {
         // HTTP response arrives 30s AFTER expiresAtMs due to mobile network latency!
         val delayedClientArrivalMs = expiresAtMs + 30_000L
 
-        fun signTranscript(decision: String, answer: String, toctou: Boolean, commitTs: Long): String {
+        fun signTranscript(
+            decision: String,
+            answer: String,
+            toctou: Boolean,
+            commitTs: Long,
+            toctouMode: String = "closure",
+            workspaceToctou: Boolean = false,
+            closureToctou: Boolean = true,
+            idempotentReplay: Boolean = false
+        ): String {
             val transcript = MeshWireValidator.buildDecideAckTranscript(
                 approvalId = approvalId,
                 deviceId = deviceId,
                 decision = decision,
                 permissionAnswer = answer,
                 payloadSha256 = payloadSha,
+                toctouMode = toctouMode,
                 toctouVerified = toctou,
+                workspaceToctouVerified = workspaceToctou,
+                closureToctouVerified = closureToctou,
+                idempotentReplay = idempotentReplay,
                 hardwareAttestationVerified = true,
                 decidedAtUnixMs = commitTs
             )
@@ -417,7 +445,7 @@ class Wave20BlindspotsAndroidShellUnitTest {
             return MeshWireValidator.encodeHex(sig)
         }
 
-        // 1. P0 #2a + #2b: Generic closure approval (toctou_verified=true, workspace_toctou_verified=false,
+        // 1. P0 #2a + #2b: Generic closure approval (toctou_mode="closure", toctou_verified=true, workspace_toctou_verified=false,
         // closure_toctou_verified=true) arriving AFTER expiresAtMs when server_commit_timestamp_ms < expiresAtMs -> SUCCEEDS!
         val closureDelayedAckJson = JSONObject().apply {
             put("status", "decided")
@@ -425,9 +453,11 @@ class Wave20BlindspotsAndroidShellUnitTest {
             put("decision", "once")
             put("permission_answer", "once")
             put("payload_sha256", payloadSha)
+            put("toctou_mode", "closure")
             put("toctou_verified", true)
             put("workspace_toctou_verified", false)
             put("closure_toctou_verified", true)
+            put("idempotent_replay", false)
             put("biometric_key_signature_valid", true)
             put("hardware_attestation_verified", true)
             put("biometric_verified", true)
@@ -598,13 +628,14 @@ class Wave20BlindspotsAndroidShellUnitTest {
         // LAN purpose MUST continue emitting lan_bytes_sent / lan_bytes_received
         val lanOutcome = NetworkSocketOutcome(
             purpose = "mesh_lan_pair",
-            url = "http://192.168.1.50:8787/api/mesh/pair",
+            url = "https://192.168.1.50:8787/api/mesh/pair",
             method = "POST",
             estimatedHeaderTxBytes = 140L,
             measuredBodyTxBytes = 360L,
             rxBytes = 256L
         )
         val lanJson = JSONObject(lanOutcome.toJsonString())
+        assertFalse("Default null osSocketMeasured must omit os_socket_measured key", lanJson.has("os_socket_measured"))
         assertEquals(500L, lanJson.getLong("tx_bytes"))
         assertEquals(500L, lanJson.getLong("lan_bytes_sent"))
         assertEquals(256L, lanJson.getLong("lan_bytes_received"))
@@ -686,7 +717,7 @@ class Wave20BlindspotsAndroidShellUnitTest {
             )
             assertEquals("Failed HTTP attempt must still credit transmitted header TX bytes", expectedSingleHopTx, failedOutcome.estimatedHeaderTxBytes)
             assertEquals(expectedSingleHopTx, failedOutcome.txBytes)
-            assertFalse(failedOutcome.osSocketMeasured)
+            assertNull(failedOutcome.osSocketMeasured)
 
             // 3. Observable ledgerDegraded = true when recordNetworkOutcome returns ok=false or throws
             val client = SelfwareSubstrateClient.createForJvmContractTest(
@@ -937,8 +968,8 @@ class Wave20BlindspotsAndroidShellUnitTest {
                 val obj = JSONObject(payloadJson)
                 JSONObject().apply {
                     put("ok", true)
-                    put("endpoint", "http://192.168.1.60:8787")
-                    put("pair_url", "http://192.168.1.60:8787/api/mesh/pair")
+                    put("endpoint", "https://192.168.1.60:8787")
+                    put("pair_url", "https://192.168.1.60:8787/api/mesh/pair")
                     put("device_id", obj.optString("device_id", "dev1"))
                     put("device_public_key_hex", "22".repeat(32))
                     put("desktop_public_key_hex", desktopPkHex)
@@ -955,10 +986,10 @@ class Wave20BlindspotsAndroidShellUnitTest {
             var allowHttp200 = true
 
             pairClient.nativeRecordNetworkOutcomeOverride = { _, _ ->
-                """{"ok":true,"privacy_mode":"allow_private_lan_pairing","air_gap_locked":false,"cloud_bytes_sent":0,"lan_bytes_sent":100,"lan_bytes_received":100,"paired_mesh_session":{"endpoint":"http://192.168.1.60:8787","device_id":"dev1","desktop_public_key_hex":"$desktopPkHex","desktop_ack_verified":$nativeDesktopAckVerified}}"""
+                """{"ok":true,"privacy_mode":"allow_private_lan_pairing","air_gap_locked":false,"cloud_bytes_sent":0,"lan_bytes_sent":100,"lan_bytes_received":100,"paired_mesh_session":{"endpoint":"https://192.168.1.60:8787","device_id":"dev1","desktop_public_key_hex":"$desktopPkHex","desktop_ack_verified":$nativeDesktopAckVerified}}"""
             }
             pairClient.nativePrivacyLedgerOverride = {
-                """{"privacy_mode":"allow_private_lan_pairing","air_gap_locked":false,"cloud_bytes_sent":0,"lan_bytes_sent":100,"lan_bytes_received":100,"paired_mesh_session":{"endpoint":"http://192.168.1.60:8787","device_id":"dev1","desktop_public_key_hex":"$desktopPkHex","desktop_ack_verified":$nativeDesktopAckVerified}}"""
+                """{"privacy_mode":"allow_private_lan_pairing","air_gap_locked":false,"cloud_bytes_sent":0,"lan_bytes_sent":100,"lan_bytes_received":100,"paired_mesh_session":{"endpoint":"https://192.168.1.60:8787","device_id":"dev1","desktop_public_key_hex":"$desktopPkHex","desktop_ack_verified":$nativeDesktopAckVerified}}"""
             }
 
             val leafKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
@@ -1026,13 +1057,13 @@ class Wave20BlindspotsAndroidShellUnitTest {
                 biometricProvider = bioProvider,
                 clockMs = { nowMs }
             )
-            val validUri = "selfware://mesh/pair?v=1&ep=http%3A%2F%2F192.168.1.60%3A8787&pk=$desktopPkHex&sec=${"11".repeat(32)}&fp=$desktopFpHex"
+            val validUri = "selfware://mesh/pair?v=1&ep=https%3A%2F%2F192.168.1.60%3A8787&pk=$desktopPkHex&sec=${"11".repeat(32)}&fp=$desktopFpHex"
             val initialSession = pairClient.pairWithDesktopLan(
                 pairingUri = validUri,
                 deviceId = "dev1",
                 meshClient = meshClient
             )
-            assertEquals("http://192.168.1.60:8787", initialSession.endpoint)
+            assertEquals("https://192.168.1.60:8787", initialSession.endpoint)
             assertTrue(pairClient.isDesktopAckVerified)
 
             // Failed re-pair while native desktop_ack_verified == true -> restores verified prior session!
@@ -1153,6 +1184,719 @@ class Wave20BlindspotsAndroidShellUnitTest {
         assertEquals("custom_due", wireInputs.getString("due_field"))
         assertEquals("custom_reps", wireInputs.getString("reps_field"))
         assertEquals("custom_lapses", wireInputs.getString("lapses_field"))
+    }
+
+    @Test
+    fun wave20_p0_1_and_p0_3_nullBiometricFailClosedDecideAckV2AndSignedPollReconciliation(): Unit = runBlocking {
+        val tempDir = Files.createTempDirectory("sw_w20_p0_3_recon").toFile()
+        try {
+            val desktopEdKp = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+            val desktopRawPk = desktopEdKp.public.encoded.takeLast(32).toByteArray()
+            val desktopPkHex = MeshWireValidator.encodeHex(desktopRawPk)
+            val desktopFpHex = MeshWireValidator.sha256Hex(desktopRawPk)
+            val deviceId = "android-p03-recon-01"
+            val nowMs = 1_765_000_000_000L
+
+            // 1. P0 #1: pairLanNode MUST fail closed when biometricKeyMaterial is null!
+            val client = SelfwareSubstrateClient.createForJvmContractTest(
+                modelsDir = File(tempDir, "models"),
+                vaultDir = File(tempDir, "vault")
+            ) { _, _ -> error("must not invoke native bridge without biometricKeyMaterial") }
+            val pairUri = "selfware://mesh/pair?v=1&ep=https%3A%2F%2F192.168.1.77%3A8787&pk=$desktopPkHex&sec=${"11".repeat(32)}&fp=$desktopFpHex"
+            assertThrows(SecurityException::class.java) {
+                client.pairLanNode(
+                    pairingUri = pairUri,
+                    deviceId = deviceId,
+                    deviceName = "Pixel 9 Pro",
+                    platform = "android",
+                    timestampMs = nowMs,
+                    biometricKeyMaterial = null
+                )
+            }
+
+            // 2. P0 #3: Locked v2 decide-ack transcript string & dishonest toctou_mode rejections
+            val approvalId = "appr_v2_recon_01"
+            val payloadSha = SovereignLanChannelValidator.computeApprovalPayloadSha256("file_edit", "@@ -1 +1 @@\n-a\n+b")
+            val lockedTx = MeshWireValidator.buildDecideAckTranscript(
+                approvalId = approvalId,
+                deviceId = deviceId,
+                decision = "once",
+                permissionAnswer = "once",
+                payloadSha256 = payloadSha,
+                toctouMode = "closure",
+                toctouVerified = true,
+                workspaceToctouVerified = false,
+                closureToctouVerified = true,
+                idempotentReplay = true,
+                hardwareAttestationVerified = true,
+                decidedAtUnixMs = nowMs,
+                cloudBytesSent = 0L
+            )
+            assertEquals(
+                "selfware-mesh-decide-ack:v2:$approvalId:$deviceId:once:once:$payloadSha:closure:true:false:true:true:true:$nowMs:0",
+                lockedTx
+            )
+
+            fun signV2(
+                decision: String,
+                toctouMode: String,
+                toctouVerified: Boolean,
+                wsToctou: Boolean,
+                clToctou: Boolean,
+                replay: Boolean
+            ): String {
+                val tx = MeshWireValidator.buildDecideAckTranscript(
+                    approvalId = approvalId,
+                    deviceId = deviceId,
+                    decision = decision,
+                    permissionAnswer = decision,
+                    payloadSha256 = payloadSha,
+                    toctouMode = toctouMode,
+                    toctouVerified = toctouVerified,
+                    workspaceToctouVerified = wsToctou,
+                    closureToctouVerified = clToctou,
+                    idempotentReplay = replay,
+                    hardwareAttestationVerified = true,
+                    decidedAtUnixMs = nowMs,
+                    cloudBytesSent = 0L
+                )
+                return MeshWireValidator.encodeHex(
+                    java.security.Signature.getInstance("Ed25519").apply {
+                        initSign(desktopEdKp.private)
+                        update(tx.toByteArray(StandardCharsets.UTF_8))
+                    }.sign()
+                )
+            }
+
+            // 2a. toctou_mode == "none" MUST be rejected on "once"
+            val noneOnOnceJson = JSONObject().apply {
+                put("status", "decided")
+                put("approval_id", approvalId)
+                put("decision", "once")
+                put("permission_answer", "once")
+                put("payload_sha256", payloadSha)
+                put("toctou_mode", "none")
+                put("toctou_verified", false)
+                put("workspace_toctou_verified", false)
+                put("closure_toctou_verified", false)
+                put("idempotent_replay", false)
+                put("biometric_key_signature_valid", true)
+                put("hardware_attestation_verified", true)
+                put("biometric_verified", true)
+                put("decided_by_device_id", deviceId)
+                put("decided_at_unix_ms", nowMs)
+                put("desktop_public_key_hex", desktopPkHex)
+                put("desktop_fingerprint_hex", desktopFpHex)
+                put("desktop_signature_hex", signV2("once", "none", false, false, false, false))
+                put("cloud_bytes_sent", 0)
+            }.toString()
+            assertThrows(IllegalStateException::class.java) {
+                SelfwareJsonParser.parseAndVerifyMeshDecideAckEnvelope(
+                    json = noneOnOnceJson,
+                    expectedApprovalId = approvalId,
+                    expectedPayloadSha256 = payloadSha,
+                    requestedDecision = "once",
+                    approvalExpiresAtUnixMs = nowMs + 60_000L,
+                    nowUnixMs = nowMs,
+                    expectedDeviceId = deviceId,
+                    expectedDesktopPublicKeyHex = desktopPkHex
+                )
+            }
+
+            // 2b. Dishonest toctou_mode == "closure" && workspace_toctou_verified == true MUST be rejected!
+            val dishonestClosureJson = JSONObject().apply {
+                put("status", "decided")
+                put("approval_id", approvalId)
+                put("decision", "once")
+                put("permission_answer", "once")
+                put("payload_sha256", payloadSha)
+                put("toctou_mode", "closure")
+                put("toctou_verified", true)
+                put("workspace_toctou_verified", true)
+                put("closure_toctou_verified", true)
+                put("idempotent_replay", false)
+                put("biometric_key_signature_valid", true)
+                put("hardware_attestation_verified", true)
+                put("biometric_verified", true)
+                put("decided_by_device_id", deviceId)
+                put("decided_at_unix_ms", nowMs)
+                put("desktop_public_key_hex", desktopPkHex)
+                put("desktop_fingerprint_hex", desktopFpHex)
+                put("desktop_signature_hex", signV2("once", "closure", true, true, true, false))
+                put("cloud_bytes_sent", 0)
+            }.toString()
+            assertThrows(IllegalStateException::class.java) {
+                SelfwareJsonParser.parseAndVerifyMeshDecideAckEnvelope(
+                    json = dishonestClosureJson,
+                    expectedApprovalId = approvalId,
+                    expectedPayloadSha256 = payloadSha,
+                    requestedDecision = "once",
+                    approvalExpiresAtUnixMs = nowMs + 60_000L,
+                    nowUnixMs = nowMs,
+                    expectedDeviceId = deviceId,
+                    expectedDesktopPublicKeyHex = desktopPkHex
+                )
+            }
+
+            // 2c. Missing approvalExpiresAtUnixMs MUST be rejected!
+            val validClosureReplayJson = JSONObject().apply {
+                put("status", "decided")
+                put("approval_id", approvalId)
+                put("decision", "once")
+                put("permission_answer", "once")
+                put("payload_sha256", payloadSha)
+                put("toctou_mode", "closure")
+                put("toctou_verified", true)
+                put("workspace_toctou_verified", false)
+                put("closure_toctou_verified", true)
+                put("idempotent_replay", true)
+                put("biometric_key_signature_valid", true)
+                put("hardware_attestation_verified", true)
+                put("biometric_verified", true)
+                put("decided_by_device_id", deviceId)
+                put("decided_at_unix_ms", nowMs)
+                put("desktop_public_key_hex", desktopPkHex)
+                put("desktop_fingerprint_hex", desktopFpHex)
+                put("desktop_signature_hex", signV2("once", "closure", true, false, true, true))
+                put("cloud_bytes_sent", 0)
+            }.toString()
+            assertThrows(IllegalStateException::class.java) {
+                SelfwareJsonParser.parseAndVerifyMeshDecideAckEnvelope(
+                    json = validClosureReplayJson,
+                    expectedApprovalId = approvalId,
+                    expectedPayloadSha256 = payloadSha,
+                    requestedDecision = "once",
+                    approvalExpiresAtUnixMs = null,
+                    nowUnixMs = nowMs,
+                    expectedDeviceId = deviceId,
+                    expectedDesktopPublicKeyHex = desktopPkHex
+                )
+            }
+
+            // 3. P0 #3: Reconcile 200 OK (idempotent_replay=true), 409, 410, and 404 via desktop-signed pollPendingApprovals()!
+            val leafKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+            val enrolled = TestAndroidKeyAttestationChainBuilder.buildEnrolledKeyMaterial(leafKp, deviceId, "a".repeat(64))
+            var decideHttpStatus = 409
+            var decideHttpBody = """{"error":"approval_already_decided"}"""
+            var pollIncludesCard = false
+            val recordedBridgeOutcomes = java.util.Collections.synchronizedList(mutableListOf<NetworkSocketOutcome>())
+
+            val bridge = object : MeshCoreBridge {
+                override fun pairLanNode(
+                    pairingUri: String,
+                    deviceId: String,
+                    deviceName: String,
+                    platform: String,
+                    timestampMs: Long,
+                    biometricKeyMaterial: StrongBoxKeystoreManager.MeshBiometricKeyMaterial?
+                ): MeshPairHandshakeBundle = MeshPairHandshakeBundle(
+                    endpoint = "https://192.168.1.77:8787",
+                    pairUrl = "https://192.168.1.77:8787/api/mesh/pair",
+                    desktopPublicKeyHex = desktopPkHex,
+                    desktopFingerprintHex = desktopFpHex,
+                    deviceId = deviceId,
+                    devicePublicKeyHex = "22".repeat(32),
+                    deviceFingerprintHex = "33".repeat(32),
+                    totpCode = "123456",
+                    timestampMs = timestampMs,
+                    requestBodyJson = "{}"
+                )
+
+                override fun signMeshPollHeaders(endpoint: String, deviceId: String, timestampMs: Long): MeshSignedPollHeaders =
+                    MeshSignedPollHeaders(deviceId, timestampMs, "44".repeat(64))
+
+                override fun decideRemoteApproval(
+                    approvalId: String,
+                    payloadSha256: String,
+                    decision: String,
+                    biometricModality: String,
+                    deviceId: String,
+                    endpoint: String?,
+                    timestampMs: Long,
+                    biometricChallengeNonce: String?,
+                    keyProvenance: StrongBoxKeystoreManager.KeyProvenance?,
+                    p256PublicKeyX963Hex: String?,
+                    p256PublicKeyDerHex: String?,
+                    p256SignatureDerHex: String?
+                ): MeshApprovalDecisionBundle = MeshApprovalDecisionBundle(
+                    approvalId = approvalId,
+                    decision = decision,
+                    biometricModality = biometricModality,
+                    deviceId = deviceId,
+                    devicePublicKeyHex = "22".repeat(32),
+                    timestampMs = timestampMs,
+                    requestBodyJson = """{"approval_id":"$approvalId","decision":"$decision"}""",
+                    cloudBytesSent = 0L
+                )
+
+                override fun recordNetworkOutcome(outcome: NetworkSocketOutcome): PrivacyLedger? {
+                    recordedBridgeOutcomes += outcome
+                    return null
+                }
+
+                override fun cancelOperation(operationId: Long): Int = 0
+            }
+
+            val cardNonce = "nonce_p03_reconcile_1234"
+            val expiresAtMs = nowMs + 120_000L
+            val card = MeshRemoteApprovalCard(
+                approvalId = approvalId,
+                toolName = "file_edit",
+                riskLabel = "[fs]",
+                summary = "Patch file",
+                diffOrPreview = "@@ -1 +1 @@\n-a\n+b",
+                payloadSha256 = payloadSha,
+                biometricChallengeNonce = cardNonce,
+                createdAtMs = nowMs - 5_000L,
+                expiresAtMs = expiresAtMs
+            )
+
+            val net = AirGapNetworkController(
+                initiallyHardLocked = false,
+                dnsResolver = { arrayOf(InetAddress.getByName("192.168.1.77")) },
+                connectionOpener = { targetUrl ->
+                    when {
+                        targetUrl.path.endsWith("/api/mesh/pair") -> {
+                            val pairTx = MeshWireValidator.buildPairedAckTranscript(deviceId, "22".repeat(32), nowMs)
+                            val pairSig = MeshWireValidator.encodeHex(
+                                java.security.Signature.getInstance("Ed25519").apply {
+                                    initSign(desktopEdKp.private)
+                                    update(pairTx.toByteArray(StandardCharsets.UTF_8))
+                                }.sign()
+                            )
+                            val body = JSONObject().apply {
+                                put("status", "paired")
+                                put("device_id", deviceId)
+                                put("desktop_public_key_hex", desktopPkHex)
+                                put("desktop_fingerprint_hex", desktopFpHex)
+                                put("desktop_signature_hex", pairSig)
+                                put("cloud_bytes_sent", 0)
+                            }.toString().toByteArray(StandardCharsets.UTF_8)
+                            MiniStubHttpConnection(targetUrl, statusCode = 200, body = body)
+                        }
+                        targetUrl.path.endsWith("/api/mesh/approvals") -> {
+                            val cardsList = if (pollIncludesCard) listOf(card) else emptyList()
+                            val digest = MeshWireValidator.computeApprovalsDigestSha256Hex(cardsList)
+                            val pollTx = MeshWireValidator.buildPollAckTranscript(
+                                deviceId = deviceId,
+                                requestTsMs = nowMs,
+                                polledAtUnixMs = nowMs,
+                                count = cardsList.size,
+                                approvalsDigestSha256Lower = digest
+                            )
+                            val pollSig = MeshWireValidator.encodeHex(
+                                java.security.Signature.getInstance("Ed25519").apply {
+                                    initSign(desktopEdKp.private)
+                                    update(pollTx.toByteArray(StandardCharsets.UTF_8))
+                                }.sign()
+                            )
+                            val arr = JSONArray()
+                            if (pollIncludesCard) {
+                                arr.put(
+                                    JSONObject().apply {
+                                        put("approval_id", card.approvalId)
+                                        put("tool_name", card.toolName)
+                                        put("risk_label", card.riskLabel)
+                                        put("summary", card.summary)
+                                        put("diff_or_preview", card.diffOrPreview)
+                                        put("payload_sha256", card.payloadSha256)
+                                        put("biometric_challenge_nonce", card.biometricChallengeNonce)
+                                        put("created_at_ms", card.createdAtMs)
+                                        put("expires_at_ms", card.expiresAtMs)
+                                    }
+                                )
+                            }
+                            val body = JSONObject().apply {
+                                put("approvals", arr)
+                                put("count", cardsList.size)
+                                put("polled_at_unix_ms", nowMs)
+                                put("approvals_digest_sha256", digest)
+                                put("desktop_public_key_hex", desktopPkHex)
+                                put("desktop_fingerprint_hex", desktopFpHex)
+                                put("desktop_signature_hex", pollSig)
+                                put("cloud_bytes_sent", 0)
+                            }.toString().toByteArray(StandardCharsets.UTF_8)
+                            MiniStubHttpConnection(targetUrl, statusCode = 200, body = body)
+                        }
+                        else -> MiniStubHttpConnection(
+                            targetUrl,
+                            statusCode = decideHttpStatus,
+                            body = decideHttpBody.toByteArray(StandardCharsets.UTF_8)
+                        )
+                    }
+                }
+            ).also { it.bindCoreBridge(bridge) }
+
+            val bioProvider = object : MeshBiometricHardwareProvider {
+                override suspend fun enrollOrLoadHardwareBiometricKey(deviceId: String, attestationChallenge: ByteArray) = enrolled
+                override suspend fun enrollOrLoadHardwareBiometricKeyForChallengeNonce(deviceId: String, challengeNonceHex: String) =
+                    TestAndroidKeyAttestationChainBuilder.buildEnrolledKeyMaterial(leafKp, deviceId, challengeNonceHex)
+                override suspend fun signApprovalAssertion(
+                    transcriptUtf8: String,
+                    approvalId: String,
+                    toolName: String,
+                    decision: String
+                ) = HardwareBiometricSignedAssertion(
+                    provenance = StrongBoxKeystoreManager.KeyProvenance.HARDWARE_STRONGBOX,
+                    biometricModality = enrolled.biometricModality,
+                    p256PublicKeyX963Hex = enrolled.publicKeySec1UncompressedHex,
+                    p256PublicKeyDerHex = enrolled.publicKeySpkiDerHex,
+                    signatureDerHex = TestAndroidKeyAttestationChainBuilder.signTranscriptHex(leafKp.private, transcriptUtf8),
+                    attestationChainDerBase64 = enrolled.attestationChainDerBase64
+                )
+            }
+
+            val meshClient = DeviceMeshHubClient(
+                coreBridge = bridge,
+                networkController = net,
+                biometricProvider = bioProvider,
+                clockMs = { nowMs }
+            )
+            meshClient.pairWithDesktop(pairUri, deviceId)
+
+            // 3a. HTTP 409 when signed poll STILL lists card -> keepPending = true!
+            decideHttpStatus = 409
+            pollIncludesCard = true
+            val stillPending409 = meshClient.submitTransactionalDecision(card, "once")
+            assertTrue("Unsigned 409 contradicted by signed poll MUST stay keepPending=true", stillPending409.keepPending)
+            assertFalse(stillPending409.committed)
+
+            // 3b. HTTP 409 when signed poll confirms card is gone -> keepPending = false, ALREADY_DECIDED!
+            pollIncludesCard = false
+            val reconciled409 = meshClient.submitTransactionalDecision(card, "once")
+            assertFalse(reconciled409.keepPending)
+            assertTrue(reconciled409.reconciledViaSignedPoll)
+            assertEquals("ALREADY_DECIDED", reconciled409.reconciledTerminalState)
+
+            // Verify ControlPlaneCoordinator evicts reconciled 409 into LiveApprovalLifecycleState.ALREADY_DECIDED
+            val uiCard = MobilePendingApproval.fromRemoteCard(card)
+            val coord = ControlPlaneCoordinator(initialLiveApprovals = listOf(uiCard), clockMs = { nowMs })
+            assertFalse(coord.decideApproval(uiCard, "once", onDecideLiveApproval = { _, _ -> reconciled409 }))
+            assertTrue("Reconciled 409 card must be evicted from displayedApprovals", coord.displayedApprovals.isEmpty())
+            assertEquals(LiveApprovalLifecycleState.ALREADY_DECIDED, coord.reconciledLifecycleStateFor(card.approvalId))
+
+            // 3c. HTTP 410 when signed poll confirms card is gone -> EXPIRED!
+            decideHttpStatus = 410
+            decideHttpBody = """{"error":"approval_expired"}"""
+            val reconciled410 = meshClient.submitTransactionalDecision(card, "once")
+            assertFalse(reconciled410.keepPending)
+            assertEquals("EXPIRED", reconciled410.reconciledTerminalState)
+
+            // 3d. HTTP 200 with idempotent_replay == true -> triggers signed poll & reconciles ALREADY_DECIDED + forwards decide_response_json!
+            decideHttpStatus = 200
+            decideHttpBody = validClosureReplayJson
+            recordedBridgeOutcomes.clear()
+            val reconciledReplay = meshClient.submitTransactionalDecision(card, "once")
+            assertTrue(reconciledReplay.committed)
+            assertFalse(reconciledReplay.keepPending)
+            assertTrue(reconciledReplay.reconciledViaSignedPoll)
+            assertEquals("ALREADY_DECIDED", reconciledReplay.reconciledTerminalState)
+            assertTrue(
+                "recordNetworkOutcome must receive decide_response_json",
+                recordedBridgeOutcomes.any { !it.decideResponseJson.isNullOrBlank() && it.expectedApprovalId == card.approvalId }
+            )
+            assertTrue(
+                "recordNetworkOutcome must receive poll_response_json",
+                recordedBridgeOutcomes.any { !it.pollResponseJson.isNullOrBlank() && it.expectedPollRequestTimestampMs == nowMs }
+            )
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun wave20_p1_5_and_p1_6_pinnedLanTlsRollbackWorkerFirstCancelBakPreservationAndSeekerVerdicts(): Unit = runBlocking {
+        val tempDir = Files.createTempDirectory("sw_w20_p1_5_6").toFile()
+        try {
+            // 1. PinnedLanServerTrustManager + Pinned HostnameVerifier (Ed25519 SPKI pin & cert SHA-256 pin)
+            val edKp = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+            val edRawPk = edKp.public.encoded.takeLast(32).toByteArray()
+            val edPkHex = MeshWireValidator.encodeHex(edRawPk)
+            val edTlsBundle = TestAndroidKeyAttestationChainBuilder.buildSelfSignedLanTlsBundle(
+                ipSans = listOf("127.0.0.1"),
+                dnsSans = listOf("workstation.local"),
+                ed25519KeyPair = edKp,
+                desktopPubkeyHex = edPkHex
+            )
+            val trustMgr = PinnedLanServerTrustManager(
+                pin = LanTlsServerPin(desktopPubkeyHex = edPkHex),
+                expectedHost = "127.0.0.1"
+            )
+            trustMgr.checkServerTrusted(arrayOf(edTlsBundle.certificate), "UNKNOWN")
+
+            // Wrong Ed25519 key pin MUST reject!
+            val wrongPinMgr = PinnedLanServerTrustManager(
+                pin = LanTlsServerPin(desktopPubkeyHex = "ff".repeat(32)),
+                expectedHost = "127.0.0.1"
+            )
+            assertThrows(java.security.cert.CertificateException::class.java) {
+                wrongPinMgr.checkServerTrusted(arrayOf(edTlsBundle.certificate), "UNKNOWN")
+            }
+            // Wrong host against SAN MUST reject!
+            val wrongHostMgr = PinnedLanServerTrustManager(
+                pin = LanTlsServerPin(desktopPubkeyHex = edPkHex),
+                expectedHost = "192.168.99.99"
+            )
+            assertThrows(java.security.cert.CertificateException::class.java) {
+                wrongHostMgr.checkServerTrusted(arrayOf(edTlsBundle.certificate), "UNKNOWN")
+            }
+
+            // Cleartext http:// rejected by sanitizePairedDesktopEndpointOrNull
+            assertNull(sanitizePairedDesktopEndpointOrNull("http://192.168.1.42:8787"))
+            assertEquals("https://192.168.1.42:8787", sanitizePairedDesktopEndpointOrNull("https://192.168.1.42:8787/"))
+
+            // 2. recordNetworkOutcome: desktop_paired_ack_unverified with ledger_degraded=false MUST NOT poison ledgerDegraded!
+            val nonDegradedClient = SelfwareSubstrateClient.createForJvmContractTest(
+                modelsDir = File(tempDir, "nd_models"),
+                vaultDir = File(tempDir, "nd_vault")
+            ) { _, _ -> null }
+            nonDegradedClient.nativeRecordNetworkOutcomeOverride = { _, _ ->
+                """{"ok":false,"error":"desktop_paired_ack_unverified","detail":"forged desktop sig","ledger_degraded":false}"""
+            }
+            assertThrows(MeshProtocolVerificationException::class.java) {
+                nonDegradedClient.recordNetworkOutcome(
+                    NetworkSocketOutcome(purpose = "mesh_lan_pair", url = "https://192.168.1.42:8787/api/mesh/pair", method = "POST")
+                )
+            }
+            assertFalse("Protocol ack verification failure with ledger_degraded=false must NOT mark ledgerDegraded=true", nonDegradedClient.ledgerDegraded)
+
+            // 3. Worker-first cancellation race on AirGapTransferPolicyController: worker closes BEFORE engageHardLock snapshots!
+            val policy = AirGapTransferPolicyController(initialHardLocked = false, initialDownloadWindowUnlocked = true)
+            val handle = policy.beginTransferOrThrow("gguf_download", "https://huggingface.co/selfware/test/resolve/main/m.gguf")
+            // Simulate epoch bump seen by worker first before engageHardLockAndAwaitQuiescence snapshots activeTransfers
+            policy.hardLocked.set(true)
+            policy.downloadWindowUnlocked.set(false)
+            assertThrows(SecurityException::class.java) {
+                handle.ensurePermittedOrThrow()
+            }
+            handle.close()
+            assertEquals(0, policy.activeCount)
+            val receipt = policy.engageHardLockAndAwaitQuiescence(timeoutMs = 500L)
+            assertEquals("Worker-first epoch-invalidated cancellation must still be counted once", 1, receipt.cancelledCount)
+            val secondReceipt = policy.engageHardLockAndAwaitQuiescence(timeoutMs = 200L)
+            assertEquals("Already-counted transfer must not be double-counted", 0, secondReceipt.cancelledCount)
+
+            // ManagedTaskHandle.cancelForHardLock deduplication across repeated setHardLocked(true)
+            val netCtrl = AirGapNetworkController(initiallyHardLocked = false)
+            var cancelHookInvocations = 0
+            val managed = netCtrl.registerManagedTask("test_dedup", "https://127.0.0.1:8443/api/mesh/approvals") {
+                cancelHookInvocations += 1
+            }
+            netCtrl.setHardLocked(true)
+            netCtrl.setHardLocked(true)
+            assertEquals(1L, netCtrl.telemetrySnapshot.cancelledTasks)
+            assertEquals(1, cancelHookInvocations)
+            assertFalse(managed.cancelForHardLock())
+            netCtrl.unregisterManagedTask(managed)
+
+            // 4. SovereignLanControlClient.executeAuthenticatedLanRequest emits TX NetworkSocketOutcome (osSocketMeasured=null)
+            val lanClientOutcomes = mutableListOf<NetworkSocketOutcome>()
+            val lanPolicy = AirGapTransferPolicyController(initialHardLocked = false, initialDownloadWindowUnlocked = true)
+            val sessionKey = ByteArray(32) { (it + 7).toByte() }
+            val nonce = "nonce_lan_tx_accounting_001"
+            val respBody = """{"ok":true}""".toByteArray(StandardCharsets.UTF_8)
+            val respMac = SovereignLanChannelValidator.computeTranscriptMacHex(
+                sessionKey = sessionKey,
+                method = "POST",
+                pathWithQuery = "/api/mesh/test",
+                nonce = nonce,
+                bodySha256 = MeshWireValidator.sha256Hex(respBody)
+            )
+            val lanControlClient = SovereignLanControlClient(
+                policyController = lanPolicy,
+                dnsResolver = { arrayOf(InetAddress.getByName("192.168.1.44")) },
+                connectionFactory = { targetUrl ->
+                    MiniStubHttpConnection(
+                        url = targetUrl,
+                        statusCode = 200,
+                        body = respBody,
+                        headers = mapOf(SovereignLanChannelValidator.HEADER_TRANSCRIPT_MAC to respMac)
+                    )
+                },
+                onRecordNetworkOutcome = { lanClientOutcomes += it }
+            )
+            val reqJson = """{"ping":"pong"}"""
+            lanControlClient.executeAuthenticatedLanRequest(
+                endpointUrl = "https://192.168.1.44:8443/api/mesh/test",
+                method = "POST",
+                requestNonce = nonce,
+                sessionKey = sessionKey,
+                requestBodyUtf8 = reqJson
+            )
+            val lanTxOut = lanClientOutcomes.single()
+            assertTrue(lanTxOut.estimatedHeaderTxBytes > 0L)
+            assertEquals(reqJson.toByteArray(StandardCharsets.UTF_8).size.toLong(), lanTxOut.measuredBodyTxBytes)
+            assertEquals(lanTxOut.estimatedHeaderTxBytes + lanTxOut.measuredBodyTxBytes, lanTxOut.txBytes)
+            assertNull(lanTxOut.osSocketMeasured)
+
+            // 5. ModelManagerScreen: preserve pre-existing valid GGUF .bak when finalPath is corrupt + finalFsyncer failure rollback!
+            val modelsDir = File(tempDir, "gguf_models").apply { mkdirs() }
+            val validGgufV1 = "GGUF\u0003\u0000\u0000\u0000_VERIFIED_PRIOR_V1_WEIGHTS".toByteArray(StandardCharsets.UTF_8)
+            val validGgufV1Sha = MeshWireValidator.sha256Hex(validGgufV1)
+            val corruptFinal = "NOT_GGUF_TRUNCATED_GARBAGE".toByteArray(StandardCharsets.UTF_8)
+            val validGgufV2 = "GGUF\u0003\u0000\u0000\u0000_VERIFIED_NEXT_V2_WEIGHTS_OK".toByteArray(StandardCharsets.UTF_8)
+            val validGgufV2Sha = MeshWireValidator.sha256Hex(validGgufV2)
+
+            val finalModelFile = File(modelsDir, "preserve.gguf").apply { writeBytes(corruptFinal) }
+            val bakModelFile = File(modelsDir, "preserve.gguf.bak").apply { writeBytes(validGgufV1) }
+            val partModelFile = File(modelsDir, "preserve.gguf.part").apply { writeBytes(validGgufV2) }
+            val entry = AndroidModelCatalogEntry(
+                id = "preserve-test",
+                displayName = "Preserve Test",
+                filename = "preserve.gguf",
+                role = "Router",
+                quantization = "Q4_K_M",
+                approxSizeBytes = validGgufV2.size.toLong(),
+                minRamGiB = 4,
+                expectedSha256 = validGgufV2Sha,
+                expectedSizeBytes = validGgufV2.size.toLong(),
+                downloadUrl = "https://huggingface.co/selfware/test/resolve/main/preserve.gguf"
+            )
+            // Inject finalFsyncer failure: MUST NOT overwrite validGgufV1 .bak with corruptFinal, and MUST restore validGgufV1!
+            val fsyncFailedState = verifyAndInstallDownloadedPartFile(
+                entry = entry,
+                partFile = partModelFile,
+                finalFile = finalModelFile,
+                finalFsyncer = { throw IOException("simulated EIO during final fsync") }
+            )
+            assertTrue(fsyncFailedState is ModelDownloadState.Failed)
+            assertEquals(
+                "Pre-existing valid GGUF .bak must be preserved and restored when finalFsyncer fails",
+                validGgufV1Sha,
+                MeshWireValidator.sha256Hex(finalModelFile.readBytes())
+            )
+            assertFalse(bakModelFile.exists())
+
+            // Also verify recoverInterruptedModelInstallIfNeeded restores GGUF .bak when dest lacks GGUF magic even with empty expectedSha256!
+            finalModelFile.writeBytes(corruptFinal + corruptFinal) // larger than validGgufV1, but lacks GGUF magic!
+            bakModelFile.writeBytes(validGgufV1)
+            assertTrue(recoverInterruptedModelInstallIfNeeded(dest = finalModelFile.toPath(), expectedMinBytes = 4L, expectedSha256 = null))
+            assertEquals(validGgufV1Sha, MeshWireValidator.sha256Hex(finalModelFile.readBytes()))
+
+            // 6. SeekerTxPreflightReport: missing severity, 0 decoded instructions, unknown/drainer codes, contradictory BLOCK
+            try {
+                // Missing finding severity defaults to "unknown" -> UNKNOWN_BLOCKED when raw verdict claims "safe"
+                SelfwareCoreJni.nativeSeekerTxPreflightOverride = {
+                    """{"verdict":"safe","requires_explicit_block":false,"decoded_instruction_count":1,"findings":[{"code":"info_note","title":"t","explanation":"e"}]}"""
+                }
+                assertEquals(PreflightSecurityVerdict.UNKNOWN_BLOCKED, SelfwareCoreJni.seekerTxPreflight("{}").securityVerdict)
+
+                // decoded_instruction_count == 0 claiming "safe" -> UNKNOWN_BLOCKED
+                SelfwareCoreJni.nativeSeekerTxPreflightOverride = {
+                    """{"verdict":"safe","requires_explicit_block":false,"decoded_instruction_count":0,"findings":[]}"""
+                }
+                assertEquals(PreflightSecurityVerdict.UNKNOWN_BLOCKED, SelfwareCoreJni.seekerTxPreflight("{}").securityVerdict)
+
+                // Contradictory BLOCK + requires_explicit_block == false -> UNKNOWN_BLOCKED
+                SelfwareCoreJni.nativeSeekerTxPreflightOverride = {
+                    """{"verdict":"block","requires_explicit_block":false,"decoded_instruction_count":1,"findings":[{"code":"authority_hijack","severity":"critical","title":"t","explanation":"e"}]}"""
+                }
+                val coercedBlock = SelfwareCoreJni.seekerTxPreflight("{}")
+                assertEquals(PreflightSecurityVerdict.UNKNOWN_BLOCKED, coercedBlock.securityVerdict)
+                assertTrue(coercedBlock.requiresExplicitBlock)
+
+                // Unknown/raw/drainer finding code with "warn" verdict -> UNKNOWN_BLOCKED
+                SelfwareCoreJni.nativeSeekerTxPreflightOverride = {
+                    """{"verdict":"warn","requires_explicit_block":false,"decoded_instruction_count":1,"findings":[{"code":"raw_unparsed_ix","severity":"warn","title":"t","explanation":"e"}]}"""
+                }
+                assertEquals(PreflightSecurityVerdict.UNKNOWN_BLOCKED, SelfwareCoreJni.seekerTxPreflight("{}").securityVerdict)
+            } finally {
+                SelfwareCoreJni.nativeSeekerTxPreflightOverride = null
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun wave20_p1_p2_8_fsrsStaleZeroElapsedIgnoreValidPrevPairWidgetKindAliasesAndConcurrentReconciler() {
+        // 1. Stale elapsed_days == 0.0 on 2nd+ review is ignored when reviewed_at_day / last_review_day is known!
+        val reviewedCardRecord = mapOf<String, Any?>(
+            "id" to "card-2nd",
+            "reps" to 2L,
+            "lapses" to 0L,
+            "stability_days" to 4.5,
+            "difficulty" to 5.2,
+            "reviewed_at_day" to 20_100L,
+            "last_review_day" to 20_100L,
+            "current_day" to 20_100L, // stale persisted current_day from review 1
+            "elapsed_days" to 0.0     // stale persisted elapsed_days == 0.0 from review 1
+        )
+        val inputs = buildCanonicalFsrs5ReviewInputs(
+            cardId = "card-2nd",
+            grade = 3,
+            record = reviewedCardRecord,
+            appState = mapOf("current_day" to "20106")
+        )
+        assertEquals(20_106L, inputs["current_day"])
+        assertEquals(6.0, (inputs["elapsed_days"] as Number).toDouble(), 0.0001)
+        assertEquals(4.5, (inputs["prev_stability_days"] as Number).toDouble(), 0.0001)
+        assertEquals(5.2, (inputs["prev_difficulty"] as Number).toDouble(), 0.0001)
+
+        val wireAction = JSONObject(
+            SelfwareCoreJni.buildWidgetActionJson(
+                appId = "study_deck",
+                actionId = "review_card",
+                expectedVersion = 3,
+                opGeneration = 2L,
+                widgetKind = "flashcards",
+                inputs = inputs
+            )
+        )
+        assertEquals(6.0, wireAction.getDouble("elapsed_days"), 0.0001)
+        assertEquals(20_106L, wireAction.getLong("current_day"))
+        val persistedInputs = wireAction.getJSONObject("inputs")
+        assertEquals(20_106L, persistedInputs.getLong("reviewed_at_day"))
+        assertEquals(20_106L, persistedInputs.getLong("last_review_day"))
+        assertEquals(6.0, persistedInputs.getDouble("elapsed_days"), 0.0001)
+
+        // 2. Half-populated FSRS state (stability without difficulty) omits both so Rust runs clean first-review
+        val halfInputs = buildCanonicalFsrs5ReviewInputs(
+            cardId = "card-half",
+            grade = 4,
+            record = mapOf("reps" to 1L, "stability_days" to 3.2) // missing difficulty!
+        )
+        assertFalse(halfInputs.containsKey("prev_stability_days"))
+        assertFalse(halfInputs.containsKey("prev_difficulty"))
+        assertEquals(0L, halfInputs["prev_reps"])
+
+        // 3. Container/alias widget_kind normalization & top-level reqObj fields
+        assertEquals("DatePicker", SelfwareCoreJni.normalizeNativeWidgetKind("TimePicker"))
+        assertEquals("Button", SelfwareCoreJni.normalizeNativeWidgetKind("Card"))
+        assertEquals("Button", SelfwareCoreJni.normalizeNativeWidgetKind("List"))
+        assertEquals("Button", SelfwareCoreJni.normalizeNativeWidgetKind("Table"))
+        assertEquals("FlashcardDeck", SelfwareCoreJni.normalizeNativeWidgetKind("flashcards"))
+
+        val kanbanJson = JSONObject(
+            SelfwareCoreJni.buildWidgetActionJson(
+                appId = "board_app",
+                actionId = "move_card",
+                expectedVersion = 2,
+                opGeneration = 1L,
+                widgetKind = "KanbanBoard",
+                inputs = mapOf("id" to "task-7", "status_field" to "lane_state", "lane_state" to "Done")
+            )
+        )
+        assertEquals("task-7", kanbanJson.getString("record_id"))
+        assertEquals("lane_state", kanbanJson.getString("status_field"))
+        assertEquals("Done", kanbanJson.getString("selected"))
+        assertEquals("Done", kanbanJson.getString("value"))
+
+        // 4. Concurrent optimistic dispatches: acknowledgeServerStateSync() MUST NOT wipe in-flight pending tokens!
+        val reconciler = WidgetOptimisticStateReconciler("app_conc", initialVersion = 1, initialOpGeneration = 1L)
+        val p1 = reconciler.stageToggleChange("wifi", previousChecked = false, nextChecked = true, actionId = "toggle_wifi")
+        val p2 = reconciler.stageToggleChange("bt", previousChecked = false, nextChecked = true, actionId = "toggle_bt")
+        assertEquals(2, reconciler.pendingCount)
+
+        // Token 1 commits and server state syncs while Token 2 is still in flight!
+        assertTrue(reconciler.reconcileCompletion(p1.dispatchToken, dispatchSucceeded = true))
+        reconciler.acknowledgeServerStateSync()
+        assertEquals("In-flight Token 2 must NOT be wiped by Token 1 server state sync", 1, reconciler.pendingCount)
+
+        // Token 2 fails -> rolls back cleanly to false!
+        assertFalse(reconciler.reconcileCompletion(p2.dispatchToken, dispatchSucceeded = false))
+        assertNull(reconciler.toggleOverride("bt"))
+        assertEquals(0, reconciler.pendingCount)
     }
 
     private class MiniStubHttpConnection(

@@ -12,6 +12,7 @@
 
 #include <jni.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -29,6 +30,26 @@
 #include "selfware_mobile.h"
 
 #define UTF16_STACK_FASTPATH_UNITS 512u
+
+static void zeroize_bytes_volatile(void *buf, size_t byte_len) {
+    if (buf == NULL || byte_len == 0u) {
+        return;
+    }
+    volatile uint8_t *wipe = (volatile uint8_t *)buf;
+    for (size_t i = 0u; i < byte_len; ++i) {
+        wipe[i] = 0u;
+    }
+}
+
+static void zeroize_jchar_volatile(jchar *buf, size_t units) {
+    if (buf == NULL || units == 0u) {
+        return;
+    }
+    volatile jchar *wipe = (volatile jchar *)buf;
+    for (size_t i = 0u; i < units; ++i) {
+        wipe[i] = (jchar)0u;
+    }
+}
 
 typedef struct {
     JNIEnv *env;
@@ -55,6 +76,7 @@ static void throw_oom(JNIEnv *env, const char *msg_ascii) {
             }
         }
         jstring jmsg = (*env)->NewString(env, buf, n);
+        zeroize_jchar_volatile(buf, (size_t)n);
         if (jmsg != NULL) {
             jmethodID ctor = (*env)->GetMethodID(env, oom_cls, "<init>", "(Ljava/lang/String;)V");
             if (ctor != NULL) {
@@ -206,6 +228,7 @@ static jstring new_jstring_from_utf8(JNIEnv *env, const char *utf8) {
     }
 
     jstring result = (*env)->NewString(env, buf, (jsize)out_pos);
+    zeroize_jchar_volatile(buf, utf16_units);
     if (buf != stack_buf) {
         free(buf);
     }
@@ -398,6 +421,11 @@ static int32_t jni_token_trampoline_v2_i32(const char *token_utf8, void *user_da
     }
     return 1;
 }
+
+_Static_assert(
+    __builtin_types_compatible_p(SwMobileTokenCallback, void (*)(const char *, void *)),
+    "SwMobileTokenCallback C ABI must be void (*)(const char *, void *)"
+);
 
 _Static_assert(
     __builtin_types_compatible_p(SwMobileTokenCallbackV2, int32_t (*)(const char *, void *)),
@@ -2003,7 +2031,7 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeSocialStripImageMeta
     );
     (*env)->ReleaseByteArrayElements(env, image_bytes, in_elems, JNI_ABORT);
     if (stripped < 0 || out_ptr == NULL || out_len == 0 || out_len > (size_t)INT32_MAX) {
-        if (out_ptr != NULL && out_len > 0) {
+        if (out_ptr != NULL) {
             sw_mobile_free_bytes(out_ptr, out_len);
         }
         return NULL;
@@ -2684,6 +2712,85 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeSmartCoachUndoJson(
     return take_rust_json_to_jstring(env, raw);
 }
 
+/* Clamped formatted append helper preventing `cap - *pos` underflow on truncation (`AN-8` / Concurrent #29). */
+static void append_snprintf_clamped(char *buf, size_t cap, size_t *pos, const char *fmt, ...) {
+    if (buf == NULL || pos == NULL || fmt == NULL || cap == 0u || *pos >= cap - 1u) {
+        if (buf != NULL && cap > 0u) {
+            buf[cap - 1u] = '\0';
+        }
+        return;
+    }
+    size_t rem = cap - *pos;
+    va_list args;
+    va_start(args, fmt);
+    int n = vsnprintf(buf + *pos, rem, fmt, args);
+    va_end(args);
+    if (n <= 0) {
+        buf[*pos] = '\0';
+        return;
+    }
+    if ((size_t)n >= rem) {
+        *pos = cap - 1u;
+        buf[*pos] = '\0';
+    } else {
+        *pos += (size_t)n;
+    }
+}
+
+/* RFC 8259 JSON string content escaper escaping `"`, `\`, and ALL control chars `< 0x20` (`AN-8` / Concurrent #29). */
+static void append_json_escaped(char *buf, size_t cap, size_t *pos, const char *s) {
+    if (buf == NULL || pos == NULL || s == NULL || cap == 0u || *pos >= cap - 1u) {
+        return;
+    }
+    static const char kHexDigits[16] = {
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+    };
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; ++p) {
+        unsigned char c = *p;
+        if (c == '"' || c == '\\') {
+            if (*pos + 2u >= cap) break;
+            buf[(*pos)++] = '\\';
+            buf[(*pos)++] = (char)c;
+        } else if (c == '\b') {
+            if (*pos + 2u >= cap) break;
+            buf[(*pos)++] = '\\';
+            buf[(*pos)++] = 'b';
+        } else if (c == '\f') {
+            if (*pos + 2u >= cap) break;
+            buf[(*pos)++] = '\\';
+            buf[(*pos)++] = 'f';
+        } else if (c == '\n') {
+            if (*pos + 2u >= cap) break;
+            buf[(*pos)++] = '\\';
+            buf[(*pos)++] = 'n';
+        } else if (c == '\r') {
+            if (*pos + 2u >= cap) break;
+            buf[(*pos)++] = '\\';
+            buf[(*pos)++] = 'r';
+        } else if (c == '\t') {
+            if (*pos + 2u >= cap) break;
+            buf[(*pos)++] = '\\';
+            buf[(*pos)++] = 't';
+        } else if (c < 0x20u) {
+            if (*pos + 6u >= cap) break;
+            buf[(*pos)++] = '\\';
+            buf[(*pos)++] = 'u';
+            buf[(*pos)++] = '0';
+            buf[(*pos)++] = '0';
+            buf[(*pos)++] = kHexDigits[(c >> 4) & 0x0Fu];
+            buf[(*pos)++] = kHexDigits[c & 0x0Fu];
+        } else if (c < 0x7Fu) {
+            if (*pos + 1u >= cap) break;
+            buf[(*pos)++] = (char)c;
+        } else {
+            if (*pos + 1u >= cap) break;
+            buf[(*pos)++] = ' ';
+        }
+    }
+    buf[*pos] = '\0';
+}
+
 /* Live OpenCL 1024f vector-add GPU compute smoke via dlopen (zero compile-time OpenCL SDK dep). */
 JNIEXPORT jstring JNICALL
 Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRunOpenClComputeSmokeJson(
@@ -2761,22 +2868,29 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRunOpenClComputeSmok
     FnReleaseObj pRelCtx = (FnReleaseObj)dlsym(lib, "clReleaseContext");
 
     char out[2048];
+    memset(out, 0, sizeof(out));
     if (!pGetPlatforms || !pGetDevices || !pCreateContext || !pCreateQueue ||
         !pCreateBuffer || !pCreateProgram || !pBuildProgram || !pCreateKernel ||
         !pSetKernelArg || !pEnqueueND || !pReadBuf || !pFinish) {
-        snprintf(out, sizeof(out),
-                 "{\"ok\":true,\"available\":false,\"passed\":false,\"library\":\"%s\",\"reason\":\"missing OpenCL 1.2 entry points\"}",
-                 loaded_lib);
-        return new_jstring_from_utf8(env, out);
+        size_t pos = 0u;
+        append_snprintf_clamped(out, sizeof(out), &pos, "{\"ok\":true,\"available\":false,\"passed\":false,\"library\":\"");
+        append_json_escaped(out, sizeof(out), &pos, loaded_lib);
+        append_snprintf_clamped(out, sizeof(out), &pos, "\",\"reason\":\"missing OpenCL 1.2 entry points\"}");
+        jstring res = new_jstring_from_utf8(env, out);
+        zeroize_bytes_volatile(out, sizeof(out));
+        return res;
     }
 
     cl_platform_id plat = NULL;
     cl_uint nplat = 0;
     if (pGetPlatforms(1, &plat, &nplat) != 0 || nplat == 0 || !plat) {
-        snprintf(out, sizeof(out),
-                 "{\"ok\":true,\"available\":false,\"passed\":false,\"library\":\"%s\",\"reason\":\"no OpenCL platforms\"}",
-                 loaded_lib);
-        return new_jstring_from_utf8(env, out);
+        size_t pos = 0u;
+        append_snprintf_clamped(out, sizeof(out), &pos, "{\"ok\":true,\"available\":false,\"passed\":false,\"library\":\"");
+        append_json_escaped(out, sizeof(out), &pos, loaded_lib);
+        append_snprintf_clamped(out, sizeof(out), &pos, "\",\"reason\":\"no OpenCL platforms\"}");
+        jstring res = new_jstring_from_utf8(env, out);
+        zeroize_bytes_volatile(out, sizeof(out));
+        return res;
     }
 
     char plat_name[128] = "unknown";
@@ -2790,10 +2904,13 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRunOpenClComputeSmok
     /* Try CL_DEVICE_TYPE_GPU (1<<2 = 4), fallback CL_DEVICE_TYPE_ALL (0xFFFFFFFF) */
     if (pGetDevices(plat, 4ull, 1, &dev, &ndev) != 0 || ndev == 0 || !dev) {
         if (pGetDevices(plat, 0xFFFFFFFFull, 1, &dev, &ndev) != 0 || ndev == 0 || !dev) {
-            snprintf(out, sizeof(out),
-                     "{\"ok\":true,\"available\":false,\"passed\":false,\"library\":\"%s\",\"reason\":\"no OpenCL devices\"}",
-                     loaded_lib);
-            return new_jstring_from_utf8(env, out);
+            size_t pos = 0u;
+            append_snprintf_clamped(out, sizeof(out), &pos, "{\"ok\":true,\"available\":false,\"passed\":false,\"library\":\"");
+            append_json_escaped(out, sizeof(out), &pos, loaded_lib);
+            append_snprintf_clamped(out, sizeof(out), &pos, "\",\"reason\":\"no OpenCL devices\"}");
+            jstring res = new_jstring_from_utf8(env, out);
+            zeroize_bytes_volatile(out, sizeof(out));
+            return res;
         }
     }
 
@@ -2871,22 +2988,22 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRunOpenClComputeSmok
     if (q && pRelQueue) pRelQueue(q);
     if (ctx && pRelCtx) pRelCtx(ctx);
 
-    size_t pos = 0;
-    pos += (size_t)snprintf(
-        out + pos, sizeof(out) - pos,
+    size_t pos = 0u;
+    append_snprintf_clamped(
+        out, sizeof(out), &pos,
         "{\"ok\":true,\"available\":true,\"passed\":%s,\"cl_err\":%d,\"elements\":%d,"
-        "\"elapsed_ms\":%.2f,\"max_abs_err\":%.6f,\"library\":\"%s\",\"platform_name\":\"",
-        passed ? "true" : "false", (int)err, (int)N_ELEMS, elapsed_ms, (double)max_err, loaded_lib
+        "\"elapsed_ms\":%.2f,\"max_abs_err\":%.6f,\"library\":\"",
+        passed ? "true" : "false", (int)err, (int)N_ELEMS, elapsed_ms, (double)max_err
     );
-    for (const char *p = plat_name; *p && pos + 8 < sizeof(out); ++p) {
-        out[pos++] = (*p == '"' || *p == '\\') ? ' ' : *p;
-    }
-    pos += (size_t)snprintf(out + pos, sizeof(out) - pos, "\",\"device_name\":\"");
-    for (const char *p = dev_name; *p && pos + 8 < sizeof(out); ++p) {
-        out[pos++] = (*p == '"' || *p == '\\') ? ' ' : *p;
-    }
-    snprintf(out + pos, sizeof(out) - pos, "\"}");
-    return new_jstring_from_utf8(env, out);
+    append_json_escaped(out, sizeof(out), &pos, loaded_lib);
+    append_snprintf_clamped(out, sizeof(out), &pos, "\",\"platform_name\":\"");
+    append_json_escaped(out, sizeof(out), &pos, plat_name);
+    append_snprintf_clamped(out, sizeof(out), &pos, "\",\"device_name\":\"");
+    append_json_escaped(out, sizeof(out), &pos, dev_name);
+    append_snprintf_clamped(out, sizeof(out), &pos, "\"}");
+    jstring smoke_res = new_jstring_from_utf8(env, out);
+    zeroize_bytes_volatile(out, sizeof(out));
+    return smoke_res;
 }
 
 JNIEXPORT void JNICALL
@@ -2901,21 +3018,6 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeDestroy(
 }
 
 /* --- Live Hardware, CPU ISA, Vulkan, NNAPI & Dynamic Library Probe --- */
-
-static void append_json_escaped(char *buf, size_t cap, size_t *pos, const char *s) {
-    if (!s || *pos + 2 >= cap) return;
-    for (const unsigned char *p = (const unsigned char *)s; *p && *pos + 6 < cap; ++p) {
-        if (*p == '"' || *p == '\\') {
-            buf[(*pos)++] = '\\';
-            buf[(*pos)++] = (char)*p;
-        } else if (*p >= 0x20 && *p < 0x7f) {
-            buf[(*pos)++] = (char)*p;
-        } else {
-            buf[(*pos)++] = ' ';
-        }
-    }
-    buf[*pos] = '\0';
-}
 
 /* Minimal Vulkan ABI struct definitions to query physical GPU cleanly via dlsym without headers */
 typedef int32_t SwVkResult;
@@ -3038,8 +3140,8 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeProbeRuntimeLibrarie
     bool has_bf16    = (hwcap2 & (1UL << 14)) != 0;
     bool has_sme     = (hwcap2 & (1UL << 23)) != 0;
 
-    pos += (size_t)snprintf(
-        out + pos, cap - pos,
+    append_snprintf_clamped(
+        out, cap, &pos,
         "{\"page_size_bytes\":%ld,\"hwcap_hex\":\"0x%lx\",\"hwcap2_hex\":\"0x%lx\","
         "\"arm64_isa\":{\"asimd\":%s,\"fp16\":%s,\"dotprod\":%s,\"fp16_fml\":%s,"
         "\"i8mm\":%s,\"bf16\":%s,\"sve\":%s,\"sve2\":%s,\"sme\":%s,"
@@ -3078,20 +3180,20 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeProbeRuntimeLibrarie
     uint32_t opencl_platforms = 0;
 
     for (size_t i = 0; i < nlibs; ++i) {
-        if (i > 0 && pos + 2 < cap) out[pos++] = ',';
+        if (i > 0) append_snprintf_clamped(out, cap, &pos, ",");
         void *already = dlopen(kLibs[i], RTLD_NOLOAD | RTLD_LOCAL);
         void *h = already ? already : dlopen(kLibs[i], RTLD_NOW | RTLD_LOCAL);
         const char *err = h ? NULL : dlerror();
 
-        pos += (size_t)snprintf(out + pos, cap - pos, "\"");
+        append_snprintf_clamped(out, cap, &pos, "\"");
         append_json_escaped(out, cap, &pos, kLibs[i]);
-        pos += (size_t)snprintf(out + pos, cap - pos, "\":{\"loaded\":%s", h ? "true" : "false");
+        append_snprintf_clamped(out, cap, &pos, "\":{\"loaded\":%s", h ? "true" : "false");
         if (!h && err) {
-            pos += (size_t)snprintf(out + pos, cap - pos, ",\"error\":\"");
+            append_snprintf_clamped(out, cap, &pos, ",\"error\":\"");
             append_json_escaped(out, cap, &pos, err);
-            pos += (size_t)snprintf(out + pos, cap - pos, "\"");
+            append_snprintf_clamped(out, cap, &pos, "\"");
         }
-        if (pos + 2 < cap) out[pos++] = '}';
+        append_snprintf_clamped(out, cap, &pos, "}");
 
         if (h && strcmp(kLibs[i], "libvulkan.so") == 0) {
             typedef SwVkResult (*FnEnumVer)(uint32_t *);
@@ -3183,6 +3285,7 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeProbeRuntimeLibrarie
                                                 else if (strcmp(en, "VK_KHR_shader_subgroup_extended_types") == 0) vk_ext_subgroup_ext = true;
                                             }
                                         }
+                                        zeroize_bytes_volatile(exts, (size_t)ec * sizeof(SwVkExtensionProperties));
                                         free(exts);
                                     }
                                 }
@@ -3211,8 +3314,8 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeProbeRuntimeLibrarie
         }
     }
 
-    pos += (size_t)snprintf(
-        out + pos, cap - pos,
+    append_snprintf_clamped(
+        out, cap, &pos,
         "},\"vulkan\":{\"instance_version\":\"%u.%u.%u\",\"device_api_version\":\"%u.%u.%u\","
         "\"vendor_id_hex\":\"0x%x\",\"driver_version\":%u,\"device_type\":%u,"
         "\"subgroup_size\":%u,\"device_local_vram_mb\":%llu,\"extension_count\":%u,"
@@ -3231,13 +3334,14 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeProbeRuntimeLibrarie
         vk_ext_subgroup_ext ? "true" : "false"
     );
     append_json_escaped(out, cap, &pos, vk_dev_name);
-    pos += (size_t)snprintf(
-        out + pos, cap - pos,
+    append_snprintf_clamped(
+        out, cap, &pos,
         "\"},\"nnapi_runtime_feature_level\":%lld,\"opencl_platforms\":%u}",
         (long long)nnapi_feature_level, opencl_platforms
     );
 
     jstring res = new_jstring_from_utf8(env, out);
+    zeroize_bytes_volatile(out, cap);
     free(out);
     return res;
 }

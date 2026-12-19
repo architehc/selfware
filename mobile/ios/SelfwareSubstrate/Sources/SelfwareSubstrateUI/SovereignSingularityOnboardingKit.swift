@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import SelfwareCoreBridge
 import SwiftUI
@@ -386,26 +387,222 @@ public enum FirstBreathStepOutcome: String, CaseIterable, Codable, Hashable, Sen
 public struct FirstBreathHistorySnapshot: Equatable, Hashable, Codable, Sendable {
     public let outcomes: [FirstBreathOnboardingStep: FirstBreathStepOutcome]
     public let activeStep: FirstBreathOnboardingStep
+    public let receipts: FirstBreathVerificationReceipts
 
     public init(
         outcomes: [FirstBreathOnboardingStep: FirstBreathStepOutcome],
-        activeStep: FirstBreathOnboardingStep
+        activeStep: FirstBreathOnboardingStep,
+        receipts: FirstBreathVerificationReceipts = FirstBreathVerificationReceipts()
     ) {
         self.outcomes = outcomes
         self.activeStep = activeStep
+        self.receipts = receipts
+    }
+}
+
+/// Verifiable receipt proving Air-Gap Hard Lock & transactional privacy posture (`P0 #3`).
+public struct PrivacyReceipt: Equatable, Hashable, Codable, Sendable {
+    public let mode: String
+    public let airGapHardLocked: Bool
+    public let transferPolicyHardLocked: Bool
+    public let measuredAppCloudBytes: UInt64
+    public let receiptSha256: String
+
+    public init(
+        mode: String,
+        airGapHardLocked: Bool,
+        transferPolicyHardLocked: Bool,
+        measuredAppCloudBytes: UInt64,
+        receiptSha256: String? = nil
+    ) {
+        self.mode = mode
+        self.airGapHardLocked = airGapHardLocked
+        self.transferPolicyHardLocked = transferPolicyHardLocked
+        self.measuredAppCloudBytes = measuredAppCloudBytes
+        if let receiptSha256, !receiptSha256.isEmpty {
+            self.receiptSha256 = receiptSha256
+        } else {
+            let payload = "privacy|\(mode)|\(airGapHardLocked)|\(transferPolicyHardLocked)|\(measuredAppCloudBytes)"
+            self.receiptSha256 = SHA256.hash(data: Data(payload.utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+    }
+
+    public var isValidZeroEgressReceipt: Bool {
+        let lowerMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isSyntheticPreset = lowerMode.hasPrefix("preset_") || lowerMode.contains("simulated")
+        return !lowerMode.isEmpty
+            && !isSyntheticPreset
+            && airGapHardLocked
+            && transferPolicyHardLocked
+            && measuredAppCloudBytes == 0
+            && receiptSha256.count == 64
+    }
+}
+
+/// Verifiable receipt proving either deterministic offline readiness or a SHA-256-verified GGUF model (`P0 #3`).
+public struct ModelReadinessReceipt: Equatable, Hashable, Codable, Sendable {
+    public let posture: String
+    public let verifiedModelId: String?
+    public let verifiedSha256: String?
+    public let deterministicEngineReady: Bool
+    public let receiptSha256: String
+
+    public init(
+        posture: String,
+        verifiedModelId: String? = nil,
+        verifiedSha256: String? = nil,
+        deterministicEngineReady: Bool,
+        receiptSha256: String? = nil
+    ) {
+        self.posture = posture
+        self.verifiedModelId = verifiedModelId
+        self.verifiedSha256 = verifiedSha256
+        self.deterministicEngineReady = deterministicEngineReady
+        if let receiptSha256, !receiptSha256.isEmpty {
+            self.receiptSha256 = receiptSha256
+        } else {
+            let payload = "model|\(posture)|\(verifiedModelId ?? "none")|\(verifiedSha256 ?? "none")|\(deterministicEngineReady)"
+            self.receiptSha256 = SHA256.hash(data: Data(payload.utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+    }
+
+    public var isValidReadinessReceipt: Bool {
+        let lowerPosture = posture.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isSyntheticPreset = lowerPosture.hasPrefix("preset_") || lowerPosture.contains("simulated")
+        let modelOk = deterministicEngineReady || (verifiedSha256?.count == 64)
+        return !lowerPosture.isEmpty && !isSyntheticPreset && modelOk && receiptSha256.count == 64
+    }
+}
+
+/// Verifiable receipt proving a starter micro-app bundle was persisted inside `EncryptedVault` (`P0 #3`).
+public struct PersistedStarterAppReceipt: Equatable, Hashable, Codable, Sendable {
+    public let appId: String
+    public let version: Int
+    public let encryptedVaultRecordExists: Bool
+    public let ciphertextSha256: String
+
+    public init(
+        appId: String,
+        version: Int,
+        encryptedVaultRecordExists: Bool,
+        ciphertextSha256: String
+    ) {
+        self.appId = appId
+        self.version = version
+        self.encryptedVaultRecordExists = encryptedVaultRecordExists
+        self.ciphertextSha256 = ciphertextSha256
+    }
+
+    public var isValidVaultReceipt: Bool {
+        let lowerAppId = appId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isSyntheticPreset = lowerAppId.hasPrefix("preset_")
+        return !lowerAppId.isEmpty && !isSyntheticPreset && version >= 1 && encryptedVaultRecordExists && ciphertextSha256.count == 64
+    }
+}
+
+/// Verifiable receipt proving a real Undo/rollback restored a micro-app to its prior state (`P0 #3`).
+public struct VerifiedUndoRollbackReceipt: Equatable, Hashable, Codable, Sendable {
+    public let appId: String
+    public let fromVersion: Int
+    public let restoredVersion: Int
+    public let postRollbackTitle: String
+    public let expectedOriginalTitle: String
+    public let receiptSha256: String
+
+    public init(
+        appId: String,
+        fromVersion: Int,
+        restoredVersion: Int,
+        postRollbackTitle: String,
+        expectedOriginalTitle: String,
+        receiptSha256: String? = nil
+    ) {
+        self.appId = appId
+        self.fromVersion = fromVersion
+        self.restoredVersion = restoredVersion
+        self.postRollbackTitle = postRollbackTitle
+        self.expectedOriginalTitle = expectedOriginalTitle
+        if let receiptSha256, !receiptSha256.isEmpty {
+            self.receiptSha256 = receiptSha256
+        } else {
+            let payload = "undo|\(appId)|\(fromVersion)->\(restoredVersion)|\(postRollbackTitle)|\(expectedOriginalTitle)"
+            self.receiptSha256 = SHA256.hash(data: Data(payload.utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+    }
+
+    public var isValidRollbackReceipt: Bool {
+        let lowerAppId = appId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !lowerAppId.isEmpty
+            && !lowerAppId.hasPrefix("preset_")
+            && fromVersion > restoredVersion
+            && !postRollbackTitle.isEmpty
+            && postRollbackTitle == expectedOriginalTitle
+            && receiptSha256.count == 64
+    }
+}
+
+/// Bundle of verifiable receipts backing First-Breath onboarding milestone progression (`P0 #3`).
+public struct FirstBreathVerificationReceipts: Equatable, Hashable, Codable, Sendable {
+    public var privacyReceipt: PrivacyReceipt?
+    public var modelReadinessReceipt: ModelReadinessReceipt?
+    public var starterAppReceipt: PersistedStarterAppReceipt?
+    public var undoRollbackReceipt: VerifiedUndoRollbackReceipt?
+
+    public init(
+        privacyReceipt: PrivacyReceipt? = nil,
+        modelReadinessReceipt: ModelReadinessReceipt? = nil,
+        starterAppReceipt: PersistedStarterAppReceipt? = nil,
+        undoRollbackReceipt: VerifiedUndoRollbackReceipt? = nil
+    ) {
+        self.privacyReceipt = privacyReceipt
+        self.modelReadinessReceipt = modelReadinessReceipt
+        self.starterAppReceipt = starterAppReceipt
+        self.undoRollbackReceipt = undoRollbackReceipt
+    }
+
+    public func merging(_ other: FirstBreathVerificationReceipts) -> FirstBreathVerificationReceipts {
+        FirstBreathVerificationReceipts(
+            privacyReceipt: other.privacyReceipt ?? privacyReceipt,
+            modelReadinessReceipt: other.modelReadinessReceipt ?? modelReadinessReceipt,
+            starterAppReceipt: other.starterAppReceipt ?? starterAppReceipt,
+            undoRollbackReceipt: other.undoRollbackReceipt ?? undoRollbackReceipt
+        )
+    }
+
+    public func satisfiesRequirement(for step: FirstBreathOnboardingStep) -> Bool {
+        switch step {
+        case .sealYourBubble:
+            return privacyReceipt?.isValidZeroEgressReceipt == true
+                && modelReadinessReceipt?.isValidReadinessReceipt == true
+        case .speakYourFirstApp:
+            return starterAppReceipt?.isValidVaultReceipt == true
+        case .stampYourFoxWaxSeal:
+            return undoRollbackReceipt?.isValidRollbackReceipt == true
+        }
     }
 }
 
 /// Pure immutable state machine for the 3-card First-Breath flow with deterministic 1-tap `Skip` and `Undo`.
+///
+/// **Pass-2 `P0 #3` Honest Receipt Invariant:**
+/// In production (`isPreviewSandbox == false`), milestones advance ONLY when backed by real verifiable receipts
+/// (`PrivacyReceipt`, `ModelReadinessReceipt`, `PersistedStarterAppReceipt` from `EncryptedVault`, and
+/// `VerifiedUndoRollbackReceipt`). Local click-through without receipts is gated strictly behind `isPreviewSandbox == true`.
 public struct FirstBreathOnboardingState: Equatable, Hashable, Codable, Sendable {
     public let outcomes: [FirstBreathOnboardingStep: FirstBreathStepOutcome]
     public let activeStep: FirstBreathOnboardingStep
     public let history: [FirstBreathHistorySnapshot]
+    public let isPreviewSandbox: Bool
+    public let receipts: FirstBreathVerificationReceipts
+    public let lastBlockedStepReason: String?
 
     public init(
         outcomes: [FirstBreathOnboardingStep: FirstBreathStepOutcome]? = nil,
         activeStep: FirstBreathOnboardingStep = .sealYourBubble,
-        history: [FirstBreathHistorySnapshot] = []
+        history: [FirstBreathHistorySnapshot] = [],
+        isPreviewSandbox: Bool = false,
+        receipts: FirstBreathVerificationReceipts = FirstBreathVerificationReceipts(),
+        lastBlockedStepReason: String? = nil
     ) {
         var normalized: [FirstBreathOnboardingStep: FirstBreathStepOutcome] = [:]
         for step in FirstBreathOnboardingStep.allCases {
@@ -414,10 +611,17 @@ public struct FirstBreathOnboardingState: Equatable, Hashable, Codable, Sendable
         self.outcomes = normalized
         self.activeStep = activeStep
         self.history = history
+        self.isPreviewSandbox = isPreviewSandbox
+        self.receipts = receipts
+        self.lastBlockedStepReason = lastBlockedStepReason
     }
 
     public static var initial: FirstBreathOnboardingState {
-        FirstBreathOnboardingState()
+        FirstBreathOnboardingState(isPreviewSandbox: false)
+    }
+
+    public static var previewSandboxInitial: FirstBreathOnboardingState {
+        FirstBreathOnboardingState(isPreviewSandbox: true)
     }
 
     public static var allCompleted: FirstBreathOnboardingState {
@@ -427,7 +631,8 @@ public struct FirstBreathOnboardingState: Equatable, Hashable, Codable, Sendable
                 .speakYourFirstApp: .completed,
                 .stampYourFoxWaxSeal: .completed,
             ],
-            activeStep: .stampYourFoxWaxSeal
+            activeStep: .stampYourFoxWaxSeal,
+            isPreviewSandbox: true
         )
     }
 
@@ -449,12 +654,68 @@ public struct FirstBreathOnboardingState: Equatable, Hashable, Codable, Sendable
         outcomes[step] ?? .pending
     }
 
-    public func completingCurrentStep() -> FirstBreathOnboardingState {
-        transitioningCurrentStep(to: .completed)
+    public func withPreviewSandbox(_ enabled: Bool) -> FirstBreathOnboardingState {
+        if enabled {
+            return FirstBreathOnboardingState(
+                outcomes: outcomes,
+                activeStep: activeStep,
+                history: history,
+                isPreviewSandbox: true,
+                receipts: receipts,
+                lastBlockedStepReason: nil
+            )
+        }
+        var verifiedOutcomes: [FirstBreathOnboardingStep: FirstBreathStepOutcome] = [:]
+        for step in FirstBreathOnboardingStep.allCases {
+            let cur = outcomes[step] ?? .pending
+            if cur == .completed && !receipts.satisfiesRequirement(for: step) {
+                verifiedOutcomes[step] = .pending
+            } else {
+                verifiedOutcomes[step] = cur
+            }
+        }
+        let nextActive = FirstBreathOnboardingStep.allCases.first { (verifiedOutcomes[$0] ?? .pending) == .pending } ?? .sealYourBubble
+        return FirstBreathOnboardingState(
+            outcomes: verifiedOutcomes,
+            activeStep: nextActive,
+            history: [],
+            isPreviewSandbox: false,
+            receipts: receipts,
+            lastBlockedStepReason: nil
+        )
+    }
+
+    /// Attempts to complete `activeStep`. In production (`isPreviewSandbox == false`), refuses to advance unless
+    /// the required verifiable receipt for `activeStep` is present and valid!
+    public func completingCurrentStep(
+        with newReceipts: FirstBreathVerificationReceipts? = nil
+    ) -> FirstBreathOnboardingState {
+        guard !isFlowFinished else { return self }
+        let mergedReceipts = newReceipts.map { receipts.merging($0) } ?? receipts
+        if !isPreviewSandbox && !mergedReceipts.satisfiesRequirement(for: activeStep) {
+            let missingMsg: String
+            switch activeStep {
+            case .sealYourBubble:
+                missingMsg = "Requires verified PrivacyReceipt (Air-Gap Hard Lock, 0 B egress) and ModelReadinessReceipt."
+            case .speakYourFirstApp:
+                missingMsg = "Requires PersistedStarterAppReceipt from EncryptedVault."
+            case .stampYourFoxWaxSeal:
+                missingMsg = "Requires VerifiedUndoRollbackReceipt from a real working Undo rollback."
+            }
+            return FirstBreathOnboardingState(
+                outcomes: outcomes,
+                activeStep: activeStep,
+                history: history,
+                isPreviewSandbox: false,
+                receipts: mergedReceipts,
+                lastBlockedStepReason: missingMsg
+            )
+        }
+        return transitioningCurrentStep(to: .completed, updatedReceipts: mergedReceipts)
     }
 
     public func skippingCurrentStep() -> FirstBreathOnboardingState {
-        transitioningCurrentStep(to: .skipped)
+        transitioningCurrentStep(to: .skipped, updatedReceipts: receipts)
     }
 
     public func undoingLastAction() -> FirstBreathOnboardingState {
@@ -462,33 +723,49 @@ public struct FirstBreathOnboardingState: Equatable, Hashable, Codable, Sendable
         return FirstBreathOnboardingState(
             outcomes: previous.outcomes,
             activeStep: previous.activeStep,
-            history: Array(history.dropLast())
+            history: Array(history.dropLast()),
+            isPreviewSandbox: isPreviewSandbox,
+            receipts: previous.receipts,
+            lastBlockedStepReason: nil
         )
     }
 
-    private func transitioningCurrentStep(to newOutcome: FirstBreathStepOutcome) -> FirstBreathOnboardingState {
+    private func transitioningCurrentStep(
+        to newOutcome: FirstBreathStepOutcome,
+        updatedReceipts: FirstBreathVerificationReceipts
+    ) -> FirstBreathOnboardingState {
         guard !isFlowFinished else { return self }
-        let snapshot = FirstBreathHistorySnapshot(outcomes: outcomes, activeStep: activeStep)
+        let snapshot = FirstBreathHistorySnapshot(outcomes: outcomes, activeStep: activeStep, receipts: receipts)
         var updated = outcomes
         updated[activeStep] = newOutcome
         let nextStep = FirstBreathOnboardingStep.allCases.first { (updated[$0] ?? .pending) == .pending } ?? activeStep
         return FirstBreathOnboardingState(
             outcomes: updated,
             activeStep: nextStep,
-            history: history + [snapshot]
+            history: history + [snapshot],
+            isPreviewSandbox: isPreviewSandbox,
+            receipts: updatedReceipts,
+            lastBlockedStepReason: nil
         )
     }
 
-    /// Projects completed First-Breath cards onto `SovereigntyMilestones` (undone or skipped steps never inflate scores).
+    /// Projects completed First-Breath cards onto `SovereigntyMilestones`.
+    /// In production (`isPreviewSandbox == false`), completed steps only project when their verifiable receipt is valid!
     public func applying(to base: SovereigntyMilestones) -> SovereigntyMilestones {
-        SovereigntyMilestones(
-            zeroCloudBubbleSealed: base.zeroCloudBubbleSealed || outcomes[.sealYourBubble] == .completed,
-            pqIdentitySealed: base.pqIdentitySealed || outcomes[.stampYourFoxWaxSeal] == .completed,
+        let bubbleVerified = outcomes[.sealYourBubble] == .completed
+            && (isPreviewSandbox || receipts.satisfiesRequirement(for: .sealYourBubble))
+        let appVerified = outcomes[.speakYourFirstApp] == .completed
+            && (isPreviewSandbox || receipts.satisfiesRequirement(for: .speakYourFirstApp))
+        let sealVerified = outcomes[.stampYourFoxWaxSeal] == .completed
+            && (isPreviewSandbox || receipts.satisfiesRequirement(for: .stampYourFoxWaxSeal))
+        return SovereigntyMilestones(
+            zeroCloudBubbleSealed: base.zeroCloudBubbleSealed || bubbleVerified,
+            pqIdentitySealed: base.pqIdentitySealed || sealVerified,
             burnablePersonaActive: base.burnablePersonaActive,
             passkeyVaultBound: base.passkeyVaultBound,
             modelDoctorTenAxisVerified: base.modelDoctorTenAxisVerified,
             loraVaultEncrypted: base.loraVaultEncrypted,
-            firstMicroAppSpoken: base.firstMicroAppSpoken || outcomes[.speakYourFirstApp] == .completed,
+            firstMicroAppSpoken: base.firstMicroAppSpoken || appVerified,
             liveUiSculptedCount: base.liveUiSculptedCount,
             fullSiliconRuntimeVerified: base.fullSiliconRuntimeVerified,
             hardwarePeripheralsLinkedCount: base.hardwarePeripheralsLinkedCount,
@@ -599,8 +876,18 @@ public struct ComputeVelocityTelemetry: Equatable, Hashable, Codable, Sendable {
     public var activePlaneCount: Int { activePlanes.count }
     public var isFourPlaneAmplified: Bool { activePlaneCount == SiliconComputePlane.allCases.count }
 
+    public static let unmeasured = ComputeVelocityTelemetry(
+        decodeTokensPerSec: 0.0,
+        ttftMilliseconds: 0.0,
+        activePlanes: [],
+        amplificationFactor: 1.0
+    )
+
     public var velocitySummary: String {
-        String(
+        if decodeTokensPerSec <= 0.0001 && activePlanes.isEmpty {
+            return "Unmeasured"
+        }
+        return String(
             format: "%.1f tok/s · %.1f ms TTFT · %d/4 Planes (%.1fx)",
             decodeTokensPerSec,
             ttftMilliseconds,
@@ -647,7 +934,19 @@ public struct LatentMechanisticTelemetry: Equatable, Hashable, Codable, Sendable
         activeOrthogonalLoraSubspaces > 0 && maxPairwiseCosineOverlap <= Self.orthogonalityMaxCosineThreshold
     }
 
+    public static let unmeasured = LatentMechanisticTelemetry(
+        recurrentLoopDepth: 1,
+        maxRecurrentLoops: 1,
+        latentConvergenceResidual: 1.0,
+        activeOrthogonalLoraSubspaces: 0,
+        maxPairwiseCosineOverlap: 1.0,
+        latentRankSummary: "Unmeasured"
+    )
+
     public var mechanisticSummary: String {
+        if latentRankSummary == "Unmeasured" {
+            return "Unmeasured"
+        }
         let convTag = isLatentConverged ? "Converged" : "Iterating"
         return String(
             format: "L=%d/%d %@ (Δ=%.3f) · %d LoRA Subspaces (cos<=%.3f)",
@@ -1016,6 +1315,15 @@ public struct SovereignJourneyPreset: Equatable, Hashable, Codable, Identifiable
         self.latentTelemetry = latentTelemetry
     }
 
+    public static let productionUnmeasuredInitial = SovereignJourneyPreset(
+        presetId: "production_live_unmeasured",
+        label: "Live Vault",
+        milestones: SovereigntyMilestones(),
+        onboardingState: .initial,
+        computeTelemetry: .unmeasured,
+        latentTelemetry: .unmeasured
+    )
+
     public static let freshAwakenedGuest = SovereignJourneyPreset(
         presetId: "fresh_awakened_guest",
         label: "Lv.1 Guest",
@@ -1325,12 +1633,16 @@ public struct DualRingSovereigntyMeterView: View {
 /// Native SwiftUI "Self-Singularity & Privacy Onboarding Journey" sheet.
 public struct SovereignSingularityJourneySheet: View {
     public let availablePresets: [SovereignJourneyPreset]
+    public let allowSandboxToggleInProduction: Bool
+    public let onExecuteStepAction: ((FirstBreathOnboardingStep) async -> FirstBreathVerificationReceipts?)?
+    public let onVerifyQuest: ((UnlockQuestKind) async -> Bool)?
     public let onMilestonesChanged: ((SovereigntyMilestones) -> Void)?
     public let onClose: (() -> Void)?
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorScheme) private var colorScheme
 
+    @State private var isPreviewSandbox: Bool
     @State private var activePresetId: String
     @State private var baseMilestones: SovereigntyMilestones
     @State private var activeMilestones: SovereigntyMilestones
@@ -1338,23 +1650,37 @@ public struct SovereignSingularityJourneySheet: View {
     @State private var computeTelemetry: ComputeVelocityTelemetry
     @State private var latentTelemetry: LatentMechanisticTelemetry
     @State private var selectedProofDomain: SovereignCryptoProofDomain = .zeroByteLedger
+    @State private var isStepActionInFlight: Bool = false
+    @State private var isQuestVerificationInFlight: Bool = false
+    @State private var lastQuestVerificationNotice: String? = nil
 
     public init(
-        initialPreset: SovereignJourneyPreset = .freshAwakenedGuest,
+        initialPreset: SovereignJourneyPreset = .productionUnmeasuredInitial,
+        isPreviewSandbox: Bool = false,
+        allowSandboxToggleInProduction: Bool = false,
         availablePresets: [SovereignJourneyPreset] = SovereignJourneyPreset.builtInPresets,
+        onExecuteStepAction: ((FirstBreathOnboardingStep) async -> FirstBreathVerificationReceipts?)? = nil,
+        onVerifyQuest: ((UnlockQuestKind) async -> Bool)? = nil,
         onMilestonesChanged: ((SovereigntyMilestones) -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
         let presets = availablePresets.isEmpty ? SovereignJourneyPreset.builtInPresets : availablePresets
         self.availablePresets = presets
+        self.allowSandboxToggleInProduction = allowSandboxToggleInProduction
+        self.onExecuteStepAction = onExecuteStepAction
+        self.onVerifyQuest = onVerifyQuest
         self.onMilestonesChanged = onMilestonesChanged
         self.onClose = onClose
-        self._activePresetId = State(initialValue: initialPreset.presetId)
-        self._baseMilestones = State(initialValue: initialPreset.milestones)
-        self._onboardingState = State(initialValue: initialPreset.onboardingState)
-        self._activeMilestones = State(initialValue: initialPreset.onboardingState.applying(to: initialPreset.milestones))
-        self._computeTelemetry = State(initialValue: initialPreset.computeTelemetry)
-        self._latentTelemetry = State(initialValue: initialPreset.latentTelemetry)
+        // B-P2-11: Simulated presets NEVER bypass the production evidence gate when `isPreviewSandbox == false`.
+        let effectivePreset = isPreviewSandbox ? initialPreset : .productionUnmeasuredInitial
+        let initialOnboarding = effectivePreset.onboardingState.withPreviewSandbox(isPreviewSandbox)
+        self._isPreviewSandbox = State(initialValue: isPreviewSandbox)
+        self._activePresetId = State(initialValue: effectivePreset.presetId)
+        self._baseMilestones = State(initialValue: effectivePreset.milestones)
+        self._onboardingState = State(initialValue: initialOnboarding)
+        self._activeMilestones = State(initialValue: initialOnboarding.applying(to: effectivePreset.milestones))
+        self._computeTelemetry = State(initialValue: effectivePreset.computeTelemetry)
+        self._latentTelemetry = State(initialValue: effectivePreset.latentTelemetry)
     }
 
     public var body: some View {
@@ -1364,8 +1690,10 @@ public struct SovereignSingularityJourneySheet: View {
         VStack(spacing: 0) {
             headerBar(rank: rank)
             Divider().background(SelfwarePalette.hairline)
-            presetSelectorStrip
-            Divider().background(SelfwarePalette.hairline)
+            if isPreviewSandbox {
+                presetSelectorStrip
+                Divider().background(SelfwarePalette.hairline)
+            }
 
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 16) {
@@ -1398,13 +1726,46 @@ public struct SovereignSingularityJourneySheet: View {
                     .lineLimit(2)
             }
             Spacer(minLength: 8)
+            if isPreviewSandbox {
+                HonestStatusBadge("PREVIEW SANDBOX · SIMULATED", level: .partial)
+                    .accessibilityIdentifier("singularity_preview_sandbox_badge")
+            }
+            if allowSandboxToggleInProduction || isPreviewSandbox {
+                Button {
+                    let nextPreview = !isPreviewSandbox
+                    isPreviewSandbox = nextPreview
+                    if !nextPreview {
+                        activePresetId = SovereignJourneyPreset.productionUnmeasuredInitial.presetId
+                        baseMilestones = SovereigntyMilestones()
+                        onboardingState = .initial
+                        computeTelemetry = .unmeasured
+                        latentTelemetry = .unmeasured
+                    } else {
+                        onboardingState = onboardingState.withPreviewSandbox(true)
+                    }
+                    activeMilestones = onboardingState.applying(to: baseMilestones)
+                    lastQuestVerificationNotice = nil
+                } label: {
+                    Text(isPreviewSandbox ? "Exit Preview" : "Preview Sandbox")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                        .padding(.horizontal, 10)
+                        .frame(minWidth: 44, minHeight: 36)
+                        .background(SelfwarePalette.panelAlt)
+                        .overlay(Capsule().strokeBorder(SelfwarePalette.hairline, lineWidth: 1.0))
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("singularity_preview_sandbox_toggle")
+            }
+
             HonestStatusBadge(
                 activeMilestones.hasHonestBreach
                     ? "BREACH CAP <=LV.3"
-                    : (activeMilestones.isGreenPrivacyShieldEarned ? "100% SHIELD" : "LV.\(rank.level)"),
+                    : (activeMilestones.isGreenPrivacyShieldEarned && !isPreviewSandbox ? "100% SHIELD" : "LV.\(rank.level)"),
                 level: activeMilestones.hasHonestBreach
                     ? .blocked
-                    : (activeMilestones.isGreenPrivacyShieldEarned ? .verified : .info)
+                    : (activeMilestones.isGreenPrivacyShieldEarned && !isPreviewSandbox ? .verified : .info)
             )
             if let onClose {
                 Button {
@@ -1434,10 +1795,11 @@ public struct SovereignSingularityJourneySheet: View {
                     let selected = preset.presetId == activePresetId
                     let selectedFg = Color.contrastingForeground(forAccentHex: nil, colorScheme: colorScheme)
                     Button {
+                        guard isPreviewSandbox else { return }
                         activePresetId = preset.presetId
                         baseMilestones = preset.milestones
-                        onboardingState = preset.onboardingState
-                        activeMilestones = preset.onboardingState.applying(to: preset.milestones)
+                        onboardingState = preset.onboardingState.withPreviewSandbox(true)
+                        activeMilestones = onboardingState.applying(to: preset.milestones)
                         computeTelemetry = preset.computeTelemetry
                         latentTelemetry = preset.latentTelemetry
                     } label: {
@@ -1474,6 +1836,7 @@ public struct SovereignSingularityJourneySheet: View {
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .center, spacing: 14) {
                 FoxWaxSealView(milestones: activeMilestones, size: 60) {
+                    guard isPreviewSandbox else { return }
                     triggerHaptic()
                     let updated = activeMilestones.applyingQuest(.stampPqFoxSeal)
                     baseMilestones = updated
@@ -1550,15 +1913,38 @@ public struct SovereignSingularityJourneySheet: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            if let blockedReason = onboardingState.lastBlockedStepReason, !isPreviewSandbox {
+                Text(SelfwareBiDi.isolateTechnicalTokens(in: blockedReason))
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(SelfwarePalette.statusPartialInk)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("singularity_onboarding_blocked_reason")
+            }
+
             HStack(spacing: 10) {
                 if !onboardingState.isFlowFinished {
                     Button {
                         triggerHaptic()
-                        onboardingState = onboardingState.completingCurrentStep()
-                        activeMilestones = onboardingState.applying(to: baseMilestones)
-                        onMilestonesChanged?(activeMilestones)
+                        if isPreviewSandbox {
+                            onboardingState = onboardingState.completingCurrentStep()
+                            activeMilestones = onboardingState.applying(to: baseMilestones)
+                            onMilestonesChanged?(activeMilestones)
+                        } else if let onExecuteStepAction {
+                            let targetStep = onboardingState.activeStep
+                            isStepActionInFlight = true
+                            Task {
+                                let verifiedReceipts = await onExecuteStepAction(targetStep)
+                                onboardingState = onboardingState.completingCurrentStep(with: verifiedReceipts)
+                                activeMilestones = onboardingState.applying(to: baseMilestones)
+                                onMilestonesChanged?(activeMilestones)
+                                isStepActionInFlight = false
+                            }
+                        } else {
+                            onboardingState = onboardingState.completingCurrentStep(with: nil)
+                            activeMilestones = onboardingState.applying(to: baseMilestones)
+                        }
                     } label: {
-                        Text(step.primaryActionLabel)
+                        Text(isStepActionInFlight ? "Verifying Receipt…" : step.primaryActionLabel)
                             .font(.caption.weight(.bold))
                             .foregroundStyle(colorScheme == .dark ? SelfwarePalette.inkOnLightFill : Color.white)
                             .padding(.horizontal, 12)
@@ -1567,6 +1953,7 @@ public struct SovereignSingularityJourneySheet: View {
                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .disabled(isStepActionInFlight)
                     .accessibilityIdentifier("singularity_onboarding_complete_btn")
 
                     Button {
@@ -1784,6 +2171,13 @@ public struct SovereignSingularityJourneySheet: View {
                     .foregroundStyle(SelfwarePalette.textSecondary)
             }
 
+            if let notice = lastQuestVerificationNotice {
+                Text(notice)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+                    .accessibilityIdentifier("singularity_quest_verification_notice")
+            }
+
             ForEach(quests) { quest in
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
@@ -1803,22 +2197,53 @@ public struct SovereignSingularityJourneySheet: View {
                         .foregroundStyle(SelfwarePalette.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
 
+                    let canInvokeQuest = isPreviewSandbox || (onVerifyQuest != nil && !isQuestVerificationInFlight)
                     Button {
-                        triggerHaptic()
-                        baseMilestones = activeMilestones.applyingQuest(quest.kind)
-                        activeMilestones = onboardingState.applying(to: baseMilestones)
-                        onMilestonesChanged?(activeMilestones)
+                        if isPreviewSandbox {
+                            triggerHaptic()
+                            baseMilestones = activeMilestones.applyingQuest(quest.kind)
+                            activeMilestones = onboardingState.applying(to: baseMilestones)
+                            onMilestonesChanged?(activeMilestones)
+                            return
+                        }
+                        guard let onVerifyQuest, !isQuestVerificationInFlight else { return }
+                        isQuestVerificationInFlight = true
+                        lastQuestVerificationNotice = nil
+                        Task { @MainActor in
+                            let verified = await onVerifyQuest(quest.kind)
+                            isQuestVerificationInFlight = false
+                            if verified {
+                                triggerHaptic()
+                                baseMilestones = activeMilestones.applyingQuest(quest.kind)
+                                activeMilestones = onboardingState.applying(to: baseMilestones)
+                                lastQuestVerificationNotice = "Verified \(quest.title) from live receipts."
+                                onMilestonesChanged?(activeMilestones)
+                            } else {
+                                lastQuestVerificationNotice = "Live receipt not yet satisfied for \(quest.title)."
+                            }
+                        }
                     } label: {
-                        Text(quest.ctaTitle)
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(SelfwarePalette.textPrimary)
-                            .padding(.horizontal, 12)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(SelfwarePalette.panelAlt)
-                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(SelfwarePalette.chromeAccent.opacity(0.45), lineWidth: 1.1))
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        Text(
+                            isPreviewSandbox
+                                ? "\(quest.ctaTitle) (Preview)"
+                                : (onVerifyQuest != nil ? "Verify \(quest.ctaTitle)" : "Verified via Live Controls")
+                        )
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(canInvokeQuest ? SelfwarePalette.textPrimary : SelfwareVisualPolishTokens.disabledLabel)
+                        .padding(.horizontal, 12)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(SelfwarePalette.panelAlt)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(
+                                    canInvokeQuest ? SelfwarePalette.chromeAccent.opacity(0.45) : SelfwareVisualPolishTokens.disabledBorder,
+                                    lineWidth: 1.1
+                                )
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .disabled(!canInvokeQuest)
                     .accessibilityIdentifier("singularity_quest_action_\(quest.id)")
                 }
                 .padding(12)

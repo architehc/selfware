@@ -8,15 +8,17 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import hashlib
 import io
 import json
 import os
 import pathlib
+import re
 import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
-from typing import Dict
+from typing import Dict, List
 
 TESTS_DIR = pathlib.Path(__file__).resolve().parent
 SCRIPTS_DIR = TESTS_DIR.parent
@@ -133,6 +135,38 @@ def _make_synthetic_repo(root: pathlib.Path, *, pkg_ios_ver: int = 17) -> None:
         encoding="utf-8",
     )
 
+    deploy_sh = root / "mobile" / "ios" / "deploy_iphone_x.sh"
+    deploy_sh.parent.mkdir(parents=True, exist_ok=True)
+    deploy_sh.write_text(
+        "#!/usr/bin/env bash\n"
+        "# Physical iPhone (iOS 17.0+, iPhone XS/XR or newer)\n"
+        "IPHONEOS_DEPLOYMENT_TARGET=17.0\n",
+        encoding="utf-8",
+    )
+
+    privacy_xcprivacy_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+        '<plist version="1.0"><dict>\n'
+        "  <key>NSPrivacyTracking</key><false/>\n"
+        "  <key>NSPrivacyTrackingDomains</key><array/>\n"
+        "  <key>NSPrivacyCollectedDataTypes</key><array/>\n"
+        "  <key>NSPrivacyAccessedAPITypes</key><array>\n"
+        "    <dict><key>NSPrivacyAccessedAPIType</key><string>NSPrivacyAccessedAPICategoryUserDefaults</string>"
+        "<key>NSPrivacyAccessedAPITypeReasons</key><array><string>CA92.1</string></array></dict>\n"
+        "    <dict><key>NSPrivacyAccessedAPIType</key><string>NSPrivacyAccessedAPICategoryDiskSpace</string>"
+        "<key>NSPrivacyAccessedAPITypeReasons</key><array><string>E174.1</string><string>85F4.1</string></array></dict>\n"
+        "    <dict><key>NSPrivacyAccessedAPIType</key><string>NSPrivacyAccessedAPICategoryFileTimestamp</string>"
+        "<key>NSPrivacyAccessedAPITypeReasons</key><array><string>C617.1</string></array></dict>\n"
+        "    <dict><key>NSPrivacyAccessedAPIType</key><string>NSPrivacyAccessedAPICategorySystemBootTime</string>"
+        "<key>NSPrivacyAccessedAPITypeReasons</key><array><string>35F9.1</string></array></dict>\n"
+        "  </array>\n"
+        "</dict></plist>\n"
+    )
+    app_privacy = root / "mobile" / "ios" / "SelfwareSubstrateApp" / "Resources" / "PrivacyInfo.xcprivacy"
+    app_privacy.parent.mkdir(parents=True, exist_ok=True)
+    app_privacy.write_text(privacy_xcprivacy_xml, encoding="utf-8")
+
     readme = root / "mobile" / "README.md"
     readme.parent.mkdir(parents=True, exist_ok=True)
     readme.write_text(
@@ -163,9 +197,25 @@ def _make_synthetic_repo(root: pathlib.Path, *, pkg_ios_ver: int = 17) -> None:
     (store_dir / "ios" / "app_store_connect_metadata.md").write_text(
         '> **Release Version:** `0.9.22` (`MARKETING_VERSION = "0.9.22"`)\n'
         "> **Minimum iOS:** `17.0`\n"
-        "`146` C99 exports / `146` JNI exports.\n",
+        "`146` C99 exports / `146` JNI exports.\n"
+        "28 Pre-Compiled Native SwiftUI Widgets and 10 strictly local actions (InvokePeripheral).\n",
         encoding="utf-8",
     )
+    (store_dir / "SUBSTRATE_EXAMPLE_APPS.md").write_text(
+        "# Selfware Substrate — 10-App Showcase Catalog\n"
+        "> **Release Version:** `0.9.22` (`146` C99 exports / `146` JNI exports)\n"
+        "- **28 Pre-Compiled Native `UiNodeKind` Widgets:** `VStack`, `Grid`, `SuggestionChips`, `KanbanBoard`, `FlashcardDeck`.\n"
+        "- **10 Closed Local SWL Actions (`SwlAction`):** `AppendRecord`, `InvokePeripheral`.\n",
+        encoding="utf-8",
+    )
+    (store_dir / "compose_store_assets.py").write_text(
+        '"""Selfware Store Asset Composer v0.9.22 (28 native widgets, 10 local SWL actions)."""\n'
+        'RELEASE_VERSION = "0.9.22"\n'
+        "NATIVE_WIDGET_COUNT = 28\n"
+        "LOCAL_SWL_ACTION_COUNT = 10\n",
+        encoding="utf-8",
+    )
+    (store_dir / "ios" / "PrivacyInfo.xcprivacy").write_text(privacy_xcprivacy_xml, encoding="utf-8")
 
 
 def _make_four_artifacts(base_dir: pathlib.Path) -> Dict[str, pathlib.Path]:
@@ -244,18 +294,54 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
             "--derive-outcomes-from-json",
             "--derive-outcomes-from-junit",
             "--expected-artifact-sha256",
-            "reactivecircus/android-emulator-runner@v2",
+            "reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2",
             "--required-artifacts apk,android_test_apk,xcframework",
-            "cargo test --lib evolve::server::device_mesh",
-            "cargo test --lib cli::mobile_cmd",
-            "cargo test --lib agent::tool_dispatch::tests::e2e_normal_mode_agent_originates_mesh_approvals",
+            "--require-release-grade-evidence",
+            "--session-log",
+            "IOS_PREEXISTING_BACKUP_DIR",
+            "cargo clippy --locked -p selfware-mobile --all-targets -- -D warnings",
+            "cargo test --locked -p selfware-mobile --verbose",
+            "cargo test --locked --lib evolve::server::device_mesh",
+            "cargo test --locked --lib evolve::server::tests::",
+            "cargo test --locked --lib evolve::server::phi_panel::tests::phi_approvals_roundtrip_bridges_pending_approval_broker",
+            "cargo test --locked --lib cli::mobile_cmd",
+            "cargo test --locked --lib agent::tool_dispatch::tests::e2e_normal_mode_agent_originates_mesh_approvals",
+            "cargo test --locked --lib agent::tool_dispatch::tests::p0_2d_e2e_post_approval_toctou",
+            "cargo test --locked --lib agent::tool_dispatch::tests::r4_fail_closed_in_unattended",
+            "cargo test --locked --lib safety::jit_access::",
+            "cargo test --locked --lib tools::patch_apply::",
+            "cargo build --locked --release -p selfware-mobile",
+            "build --locked --release -p selfware-mobile",
+            "cargo build --locked --manifest-path crates/selfware-mobile/Cargo.toml --release",
+            '"src/agent/**"',
+            '"src/tools/**"',
+            '"src/safety/**"',
+            '"src/evolve/server.rs"',
+            '"src/evolve/server/**"',
             "if: always()",
             "rm -rf mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj",
         ):
             self.assertIn(required_snippet, ci_yml)
-        # Connected emulator job must NEVER rebuild/reinstall over staged APKs or hardcode --outcome ...=passed literals.
+        # Connected emulator job must NEVER rebuild/reinstall over staged APKs, hardcode --outcome ...=passed literals,
+        # or double-count aggregate/JUnit duplicate suites in the unified receipt.
         self.assertNotIn(":app:connectedDebugAndroidTest", ci_yml)
         self.assertNotIn("--outcome ", ci_yml)
+        self.assertNotIn("ios_swiftpm_and_simulator_tests", ci_yml)
+        self.assertNotIn("android_connected_emulator_junit", ci_yml)
+
+        # Every GitHub Action `uses:` in mobile-ci.yml MUST be pinned to an immutable 40-hex commit SHA.
+        uses_lines = [
+            raw_line.strip()
+            for raw_line in ci_yml.splitlines()
+            if re.match(r"^\s*(?:-\s*)?uses:\s*", raw_line)
+        ]
+        self.assertGreaterEqual(len(uses_lines), 20)
+        for u_line in uses_lines:
+            self.assertRegex(
+                u_line,
+                r"uses:\s+[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}\b",
+                msg=f"Unpinned GitHub Action reference in mobile-ci.yml: {u_line}",
+            )
 
         proj_yml_text = (
             REPO_ROOT / "mobile" / "ios" / "SelfwareSubstrateApp" / "project.yml"
@@ -423,50 +509,56 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
             arts = _make_four_artifacts(base)
             digests = {k: vma.compute_artifact_sha256(p) for k, p in arts.items()}
 
-            valid_receipt = {
-                "status": "passed",
-                "verified": True,
-                "executed_tests": 24,
-                "passed_tests": 24,
-                "failed_tests": 0,
-                "error_tests": 0,
-                "skipped_tests": 0,
-                "artifacts": {k: {"sha256": sha} for k, sha in digests.items()},
-                "expected_artifact_sha256s": dict(digests),
-                "browserstack_outcome": "passed",
-                "simulator_outcome": "passed",
-                "android_tests_passed": True,
-                "ios_tests_passed": True,
-                "ci_parity_suite_passed": True,
-                "outcomes": {
-                    "android_connected_junit": "passed",
-                    "ios_simulator_xctest": "passed",
-                },
-                "suite_evidence": {
-                    "android_connected_junit": {
-                        "status": "passed",
-                        "verified": True,
-                        "executed_tests": 10,
-                        "passed_tests": 10,
-                        "failed_tests": 0,
-                        "error_tests": 0,
-                        "skipped_tests": 0,
-                        "artifact_sha256s": dict(digests),
-                        "evidence_source": "junit_xml:TEST-installed-artifact-androidTest.xml",
+            valid_receipt = vma.seal_receipt_dict(
+                {
+                    "git_commit_sha": "1234567890abcdef1234567890abcdef12345678",
+                    "status": "passed",
+                    "verified": True,
+                    "executed_tests": 24,
+                    "passed_tests": 24,
+                    "failed_tests": 0,
+                    "error_tests": 0,
+                    "skipped_tests": 0,
+                    "log_sha256": "a" * 64,
+                    "artifacts": {k: {"sha256": sha} for k, sha in digests.items()},
+                    "expected_artifact_sha256s": dict(digests),
+                    "browserstack_outcome": "passed",
+                    "simulator_outcome": "passed",
+                    "android_tests_passed": True,
+                    "ios_tests_passed": True,
+                    "ci_parity_suite_passed": True,
+                    "outcomes": {
+                        "android_connected_junit": "passed",
+                        "ios_simulator_xctest": "passed",
                     },
-                    "ios_simulator_xctest": {
-                        "status": "passed",
-                        "verified": True,
-                        "executed_tests": 14,
-                        "passed_tests": 14,
-                        "failed_tests": 0,
-                        "error_tests": 0,
-                        "skipped_tests": 0,
-                        "artifact_sha256s": dict(digests),
-                        "evidence_source": "json_evidence:ios_validation_evidence.json",
+                    "suite_evidence": {
+                        "android_connected_junit": {
+                            "status": "passed",
+                            "verified": True,
+                            "executed_tests": 10,
+                            "passed_tests": 10,
+                            "failed_tests": 0,
+                            "error_tests": 0,
+                            "skipped_tests": 0,
+                            "log_sha256": "b" * 64,
+                            "artifact_sha256s": dict(digests),
+                            "evidence_source": "junit_xml:TEST-installed-artifact-androidTest.xml",
+                        },
+                        "ios_simulator_xctest": {
+                            "status": "passed",
+                            "verified": True,
+                            "executed_tests": 14,
+                            "passed_tests": 14,
+                            "failed_tests": 0,
+                            "error_tests": 0,
+                            "skipped_tests": 0,
+                            "log_sha256": "c" * 64,
+                            "artifact_sha256s": dict(digests),
+                            "evidence_source": "json_evidence:ios_validation_evidence.json",
+                        },
                     },
-                },
-            }
+                }
+            )
             res_ok = vma.verify_receipt_bound_to_artifacts(
                 valid_receipt,
                 arts,
@@ -764,8 +856,8 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
                         "missing_artifact_hashes": [],
                         "summary": {"total": 2, "passed": 2, "failed": 0, "skipped": 0},
                         "stages": [
-                            {"id": "ios.s1", "status": "PASS"},
-                            {"id": "ios.s2", "status": "PASS"},
+                            {"id": "ios.s1", "status": "PASS", "executed_tests": 2, "passed_tests": 2, "failed_tests": 0},
+                            {"id": "ios.s2", "status": "PASS", "executed_tests": 9, "passed_tests": 9, "failed_tests": 0},
                         ],
                     }
                 ),
@@ -831,6 +923,19 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
                 ("one_error", {"status": "passed", "verified": True, "executed_tests": 5, "failures": 0, "errors": 1}),
                 ("one_skipped", {"status": "passed", "verified": True, "executed_tests": 5, "failures": 0, "errors": 0, "skipped_tests": 1}),
                 ("no_counts", {"status": "passed", "verified": True}),
+                ("bool_passed_true", {"status": "passed", "verified": True, "executed_tests": 5, "passed": True, "failures": 0}),
+                (
+                    "unmeasured_pass_stages_report",
+                    {
+                        "overall_status": "PASS",
+                        "verified": True,
+                        "summary": {"total": 2, "passed": 2, "failed": 0, "skipped": 0},
+                        "stages": [
+                            {"id": "ios.s1", "status": "PASS"},
+                            {"id": "ios.s2", "status": "PASS"},
+                        ],
+                    },
+                ),
                 (
                     "skipped_stage_report",
                     {
@@ -1363,6 +1468,1082 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
             )
             self.assertEqual(rc_full_verify, 0)
 
+    def test_p1_p2_8_release_grade_session_logs_default_ios17_and_store_doc_contracts(self) -> None:
+        with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
+            root = pathlib.Path(td)
+            _make_synthetic_repo(root, pkg_ios_ver=16)
+
+            # 1. require_package_swift_ios17 defaults to True in Python API and CLI
+            default_ios_res = vma.verify_ios_deployment_targets(root)
+            self.assertFalse(default_ios_res["ok"])
+            self.assertTrue(default_ios_res["require_package_swift_ios17"])
+            self.assertFalse(vma.check_all_repo_contracts(root)["ok"])
+            self.assertEqual(vma.main(["--repo-root", str(root), "--check-repo-contracts"]), 1)
+
+            _make_synthetic_repo(root, pkg_ios_ver=17)
+            self.assertTrue(vma.verify_ios_deployment_targets(root)["ok"])
+
+            # 2. SUBSTRATE_EXAMPLE_APPS.md, compose_store_assets.py, and play_store_metadata.md contract gates
+            for rel_doc, bad_content, expected_err in (
+                (
+                    "mobile/store-submission/SUBSTRATE_EXAMPLE_APPS.md",
+                    "# Catalog v0.9.22\n- **24 Pre-Compiled Native Widgets:** `VStack`, `Grid`, `SuggestionChips`, `KanbanBoard`, `FlashcardDeck`\n"
+                    "- **10 Closed Local SWL Actions:** `InvokePeripheral`\n",
+                    "store_doc_widget_count_mismatch:mobile/store-submission/SUBSTRATE_EXAMPLE_APPS.md",
+                ),
+                (
+                    "mobile/store-submission/SUBSTRATE_EXAMPLE_APPS.md",
+                    "# Catalog v0.9.22\n- **28 Pre-Compiled Native Widgets:** `VStack`, `Grid`, `SuggestionChips`, `KanbanBoard`, `FlashcardDeck`\n"
+                    "- **9 Closed Local SWL Actions:** `InvokePeripheral`\n",
+                    "store_doc_swl_action_count_mismatch:mobile/store-submission/SUBSTRATE_EXAMPLE_APPS.md",
+                ),
+                (
+                    "mobile/store-submission/SUBSTRATE_EXAMPLE_APPS.md",
+                    "# Catalog v0.9.22\n- **28 Pre-Compiled Native Widgets:** `VStack`, `Grid`\n"
+                    "- **10 Closed Local SWL Actions:** `AppendRecord`\n",
+                    "store_doc_missing_widget_names:mobile/store-submission/SUBSTRATE_EXAMPLE_APPS.md",
+                ),
+                (
+                    "mobile/store-submission/SUBSTRATE_EXAMPLE_APPS.md",
+                    "# Catalog v0.9.22\n- **28 Pre-Compiled Native Widgets:** `VStack`, `Grid`, `SuggestionChips`, `KanbanBoard`, `FlashcardDeck`\n"
+                    "- **10 Closed Local SWL Actions:** `AppendRecord`\n",
+                    "store_doc_missing_swl_action_name:mobile/store-submission/SUBSTRATE_EXAMPLE_APPS.md:InvokePeripheral",
+                ),
+                (
+                    "mobile/store-submission/compose_store_assets.py",
+                    '"""Composer v0.9.22 (25 native widgets, 10 local SWL actions)."""\n',
+                    "store_doc_widget_count_mismatch:mobile/store-submission/compose_store_assets.py",
+                ),
+                (
+                    "mobile/store-submission/android/play_store_metadata.md",
+                    "> **Release Version:** `0.9.22` (`versionCode = 922`)\nPair over local RFC-1918 LAN mTLS.\n",
+                    "store_doc_stale_lan_mtls_claim:mobile/store-submission/android/play_store_metadata.md",
+                ),
+            ):
+                _make_synthetic_repo(root, pkg_ios_ver=17)
+                (root / rel_doc).write_text(bad_content, encoding="utf-8")
+                bad_ver = vma.verify_version_alignment(root)
+                self.assertFalse(bad_ver["ok"], msg=f"Expected fail-closed for {rel_doc}: {bad_content}")
+                self.assertTrue(
+                    any(expected_err in err for err in bad_ver["errors"]),
+                    msg=f"Expected {expected_err} in {bad_ver['errors']}",
+                )
+
+            # 3. Release-grade receipt verification requires session_id, target/build identity, and verified session_log_sha256
+            _make_synthetic_repo(root, pkg_ios_ver=17)
+            arts = _make_four_artifacts(root)
+            digests = {k: vma.compute_artifact_sha256(p) for k, p in arts.items()}
+            junit_xml = root / "TEST-android.xml"
+            junit_xml.write_text(
+                '<testsuite name="AndroidRel" tests="4" failures="0" errors="0" skipped="0">'
+                '<testcase classname="AndroidRel" name="t1" time="0.1"/>'
+                "</testsuite>\n",
+                encoding="utf-8",
+            )
+            android_log = root / "android_exec.log"
+            android_log.write_text("INSTRUMENTATION_CODE: -1\nOK (4 tests)\n", encoding="utf-8")
+            ios_log = root / "ios_exec.log"
+            ios_log.write_text("Test Suite 'SelfwareSubstrateTests.xctest' passed\nExecuted 8 tests, with 0 failures\n", encoding="utf-8")
+            ios_json = root / "ios_ev.json"
+            ios_json.write_text(
+                json.dumps(
+                    {
+                        "status": "passed",
+                        "verified": True,
+                        "session_id": "ios-sim-session-01",
+                        "simulator_udid": "00008130-00112233445566",
+                        "session_log_path": str(ios_log),
+                        "executed_tests": 8,
+                        "passed_tests": 8,
+                        "failed_tests": 0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            rel_receipt = root / "release_grade_receipt.json"
+            rc_rel_emit = vma.main(
+                [
+                    "--emit-receipt",
+                    str(rel_receipt),
+                    "--require-release-grade-evidence",
+                    "--session-id",
+                    "rel-v0922-session-001",
+                    "--build-id",
+                    "gha-run-998877",
+                    "--device-serial",
+                    "emulator-5554",
+                    "--session-log",
+                    f"android_suite={android_log}",
+                    "--session-log",
+                    f"ios_suite={ios_log}",
+                    "--artifact",
+                    f"apk={arts['apk']}",
+                    "--artifact",
+                    f"android_test_apk={arts['android_test_apk']}",
+                    "--artifact",
+                    f"ipa={arts['ipa']}",
+                    "--artifact",
+                    f"xcframework={arts['xcframework']}",
+                    "--derive-outcomes-from-junit",
+                    f"android_suite={junit_xml}",
+                    "--derive-outcomes-from-json",
+                    f"ios_suite={ios_json}",
+                ]
+            )
+            self.assertEqual(rc_rel_emit, 0)
+
+            rc_rel_verify = vma.main(
+                [
+                    "--verify-receipt",
+                    str(rel_receipt),
+                    "--require-release-grade-evidence",
+                    "--session-log",
+                    f"android_suite={android_log}",
+                    "--session-log",
+                    f"ios_suite={ios_log}",
+                    "--artifact",
+                    f"apk={arts['apk']}",
+                    "--artifact",
+                    f"android_test_apk={arts['android_test_apk']}",
+                    "--artifact",
+                    f"ipa={arts['ipa']}",
+                    "--artifact",
+                    f"xcframework={arts['xcframework']}",
+                    "--expected-artifact-sha256",
+                    f"apk={digests['apk']}",
+                    "--expected-artifact-sha256",
+                    f"android_test_apk={digests['android_test_apk']}",
+                    "--expected-artifact-sha256",
+                    f"ipa={digests['ipa']}",
+                    "--expected-artifact-sha256",
+                    f"xcframework={digests['xcframework']}",
+                ]
+            )
+            self.assertEqual(rc_rel_verify, 0)
+
+            # Tampering with execution log file after receipt emission fails closed!
+            orig_log_text = android_log.read_text(encoding="utf-8")
+            android_log.write_text(orig_log_text + "tampered line\n", encoding="utf-8")
+            rc_tampered_log = vma.main(
+                [
+                    "--verify-receipt",
+                    str(rel_receipt),
+                    "--require-release-grade-evidence",
+                    "--session-log",
+                    f"android_suite={android_log}",
+                    "--artifact",
+                    f"apk={arts['apk']}",
+                    "--artifact",
+                    f"android_test_apk={arts['android_test_apk']}",
+                    "--artifact",
+                    f"ipa={arts['ipa']}",
+                    "--artifact",
+                    f"xcframework={arts['xcframework']}",
+                ]
+            )
+            self.assertEqual(rc_tampered_log, 1)
+            android_log.write_text(orig_log_text, encoding="utf-8")
+
+            # Receipt missing session_id, target/build identity, or session_log_sha256 fails closed under --require-release-grade-evidence
+            loaded_rel = json.loads(rel_receipt.read_text(encoding="utf-8"))
+            no_sid = dict(loaded_rel)
+            no_sid.pop("session_id", None)
+            for sv in no_sid["suite_evidence"].values():
+                sv.pop("session_id", None)
+            res_no_sid = vma.verify_receipt_bound_to_artifacts(
+                no_sid,
+                arts,
+                require_release_grade_evidence=True,
+            )
+            self.assertFalse(res_no_sid["ok"])
+
+            no_target = dict(loaded_rel)
+            for tk in ("build_id", "simulator_udid", "device_udid", "device_serial"):
+                no_target.pop(tk, None)
+            for sv in no_target["suite_evidence"].values():
+                for tk in ("build_id", "simulator_udid", "device_udid", "device_serial"):
+                    sv.pop(tk, None)
+            res_no_target = vma.verify_receipt_bound_to_artifacts(
+                no_target,
+                arts,
+                require_release_grade_evidence=True,
+            )
+            self.assertFalse(res_no_target["ok"])
+
+            no_log_sha = json.loads(rel_receipt.read_text(encoding="utf-8"))
+            no_log_sha.pop("session_log_sha256", None)
+            no_log_sha["suite_evidence"]["android_suite"].pop("session_log_sha256", None)
+            res_no_log = vma.verify_receipt_bound_to_artifacts(
+                no_log_sha,
+                arts,
+                require_release_grade_evidence=True,
+            )
+            self.assertFalse(res_no_log["ok"])
+
+            # Boolean "passed": True in receipt fails closed unconditionally
+            bool_passed_rec = json.loads(rel_receipt.read_text(encoding="utf-8"))
+            bool_passed_rec["passed"] = True
+            vma.seal_receipt_dict(bool_passed_rec)
+            res_bool_passed = vma.verify_receipt_bound_to_artifacts(bool_passed_rec, arts)
+            self.assertFalse(res_bool_passed["ok"])
+
+    def test_concurrent8_mc1_mc2_mc6_mc8_bypass_closure_and_structural_yaml_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
+            base = pathlib.Path(td)
+            arts = _make_four_artifacts(base)
+            digests = {k: vma.compute_artifact_sha256(p) for k, p in arts.items()}
+            dummy_log = base / "dummy_exec.log"
+            dummy_log.write_text("Executed 4 tests, with 0 failures\n", encoding="utf-8")
+            dummy_log_sha = vma.measure_session_log_sha256(dummy_log)
+
+            # 1. Exact reviewer bypass probe (`P1` Concurrent #8 & `MC-1`):
+            # Calling emit_artifact_bound_receipt + verify_receipt_bound_to_artifacts on 4 dummy files
+            # with outcomes={"unrelated_suite": "passed"} MUST return ok=False and full_four_artifact_release_certified=False!
+            bypass_receipt_path = base / "bypass_probe_receipt.json"
+            emitted_bypass = vma.emit_artifact_bound_receipt(
+                bypass_receipt_path,
+                arts,
+                {"unrelated_suite": "passed"},
+                suite_evidence={
+                    "unrelated_suite": {
+                        "status": "passed",
+                        "verified": True,
+                        "executed_tests": 4,
+                        "passed_tests": 4,
+                        "failed_tests": 0,
+                        "error_tests": 0,
+                        "skipped_tests": 0,
+                        "evidence_source": f"json_evidence:{dummy_log}",
+                        "evidence_log_sha256": dummy_log_sha,
+                    }
+                },
+                session_logs={"unrelated_suite": dummy_log},
+            )
+            self.assertNotEqual(emitted_bypass["status"], "passed")
+            self.assertFalse(emitted_bypass["verified"])
+            self.assertIn("non_canonical_suite_name:unrelated_suite", emitted_bypass.get("canonical_suite_errors", []))
+
+            ver_bypass = vma.verify_receipt_bound_to_artifacts(emitted_bypass, arts)
+            self.assertFalse(ver_bypass["ok"], msg=str(ver_bypass))
+            self.assertFalse(ver_bypass["full_four_artifact_release_certified"], msg=str(ver_bypass))
+            self.assertEqual(ver_bypass["decision"], vma.DECISION_BLOCKED_FAILED_SUITE)
+            self.assertTrue(
+                any("non_canonical_suite_name:unrelated_suite" in err for err in ver_bypass["errors"]),
+                msg=str(ver_bypass["errors"]),
+            )
+
+            # Even a manually forged + validly HMAC-sealed receipt claiming status="passed" with outcomes={"unrelated_suite": "passed"} fails closed!
+            forged_unrelated = vma.seal_receipt_dict(
+                {
+                    "schema_version": vma.SCHEMA_VERSION,
+                    "git_commit_sha": "abcdef0123456789abcdef0123456789abcdef01",
+                    "status": "passed",
+                    "verified": True,
+                    "executed_tests": 4,
+                    "passed_tests": 4,
+                    "failed_tests": 0,
+                    "error_tests": 0,
+                    "skipped_tests": 0,
+                    "log_sha256": dummy_log_sha,
+                    "artifacts": {k: {"sha256": sha} for k, sha in digests.items()},
+                    "expected_artifact_sha256s": dict(digests),
+                    "outcomes": {"unrelated_suite": "passed"},
+                    "suite_evidence": {
+                        "unrelated_suite": {
+                            "status": "passed",
+                            "verified": True,
+                            "executed_tests": 4,
+                            "passed_tests": 4,
+                            "failed_tests": 0,
+                            "error_tests": 0,
+                            "skipped_tests": 0,
+                            "log_sha256": dummy_log_sha,
+                            "artifact_sha256s": dict(digests),
+                            "evidence_source": "json_evidence:probe.json",
+                        }
+                    },
+                }
+            )
+            ver_forged_unrelated = vma.verify_receipt_bound_to_artifacts(forged_unrelated, arts)
+            self.assertFalse(ver_forged_unrelated["ok"])
+            self.assertFalse(ver_forged_unrelated["full_four_artifact_release_certified"])
+
+            # Missing required iOS canonical suite or JVM-only Android suite on 4-artifact release also fails closed!
+            jvm_only_four_art = vma.seal_receipt_dict(
+                {
+                    "schema_version": vma.SCHEMA_VERSION,
+                    "git_commit_sha": "abcdef0123456789abcdef0123456789abcdef01",
+                    "status": "passed",
+                    "verified": True,
+                    "executed_tests": 12,
+                    "passed_tests": 12,
+                    "failed_tests": 0,
+                    "error_tests": 0,
+                    "skipped_tests": 0,
+                    "log_sha256": dummy_log_sha,
+                    "artifacts": {k: {"sha256": sha} for k, sha in digests.items()},
+                    "expected_artifact_sha256s": dict(digests),
+                    "outcomes": {
+                        "android_jvm_unit_tests": "passed",
+                        "ios_simulator_tests": "passed",
+                    },
+                    "suite_evidence": {
+                        "android_jvm_unit_tests": {
+                            "status": "passed",
+                            "verified": True,
+                            "executed_tests": 6,
+                            "passed_tests": 6,
+                            "failed_tests": 0,
+                            "error_tests": 0,
+                            "skipped_tests": 0,
+                            "log_sha256": dummy_log_sha,
+                            "artifact_sha256s": dict(digests),
+                            "evidence_source": "junit_xml:TEST-unit.xml",
+                        },
+                        "ios_simulator_tests": {
+                            "status": "passed",
+                            "verified": True,
+                            "executed_tests": 6,
+                            "passed_tests": 6,
+                            "failed_tests": 0,
+                            "error_tests": 0,
+                            "skipped_tests": 0,
+                            "log_sha256": dummy_log_sha,
+                            "artifact_sha256s": dict(digests),
+                            "evidence_source": "json_evidence:ios.json",
+                        },
+                    },
+                }
+            )
+            ver_jvm_only = vma.verify_receipt_bound_to_artifacts(jvm_only_four_art, arts)
+            self.assertFalse(ver_jvm_only["ok"])
+            self.assertFalse(ver_jvm_only["full_four_artifact_release_certified"])
+            self.assertTrue(
+                any("missing_required_connected_android_suite_for_full_release" in e for e in ver_jvm_only["errors"]),
+                msg=str(ver_jvm_only["errors"]),
+            )
+
+            # 2. Provenance & HMAC integrity seal gates: commit mismatch, missing skipped_tests, tampered seal, strict_provenance logs
+            good_rec_path = base / "good_full_receipt.json"
+            good_commit = "11223344556677889900aabbccddeeff00112233"
+            good_emitted = vma.emit_artifact_bound_receipt(
+                good_rec_path,
+                arts,
+                {
+                    "android_connected_emulator_tests": "passed",
+                    "ios_simulator_tests": "passed",
+                },
+                suite_evidence={
+                    "android_connected_emulator_tests": {
+                        "status": "passed",
+                        "verified": True,
+                        "executed_tests": 5,
+                        "passed_tests": 5,
+                        "failed_tests": 0,
+                        "error_tests": 0,
+                        "skipped_tests": 0,
+                        "evidence_source": f"json_evidence:{dummy_log}",
+                        "evidence_log_sha256": dummy_log_sha,
+                    },
+                    "ios_simulator_tests": {
+                        "status": "passed",
+                        "verified": True,
+                        "executed_tests": 7,
+                        "passed_tests": 7,
+                        "failed_tests": 0,
+                        "error_tests": 0,
+                        "skipped_tests": 0,
+                        "evidence_source": f"json_evidence:{dummy_log}",
+                        "evidence_log_sha256": dummy_log_sha,
+                    },
+                },
+                session_logs={
+                    "android_connected_emulator_tests": dummy_log,
+                    "ios_simulator_tests": dummy_log,
+                },
+                git_commit_sha=good_commit,
+                expected_commit_sha=good_commit,
+            )
+            self.assertEqual(good_emitted["status"], "passed")
+            ver_good = vma.verify_receipt_bound_to_artifacts(
+                good_emitted,
+                arts,
+                expected_commit_sha=good_commit,
+                strict_provenance=True,
+                session_log_paths={
+                    "android_connected_emulator_tests": dummy_log,
+                    "ios_simulator_tests": dummy_log,
+                },
+            )
+            self.assertTrue(ver_good["ok"], msg=str(ver_good))
+            self.assertTrue(ver_good["full_four_artifact_release_certified"])
+
+            ver_wrong_sha = vma.verify_receipt_bound_to_artifacts(
+                good_emitted,
+                arts,
+                expected_commit_sha="9999999999999999999999999999999999999999",
+            )
+            self.assertFalse(ver_wrong_sha["ok"])
+            self.assertFalse(ver_wrong_sha["full_four_artifact_release_certified"])
+            self.assertTrue(any("git_commit_sha_mismatch" in e for e in ver_wrong_sha["errors"]))
+
+            tampered_hmac_rec = json.loads(good_rec_path.read_text(encoding="utf-8"))
+            tampered_hmac_rec["executed_tests"] = 99
+            ver_tampered_seal = vma.verify_receipt_bound_to_artifacts(tampered_hmac_rec, arts)
+            self.assertFalse(ver_tampered_seal["ok"])
+            self.assertTrue(any("receipt_integrity_hmac_sha256_mismatch" in e for e in ver_tampered_seal["errors"]))
+
+            missing_skip_rec = json.loads(good_rec_path.read_text(encoding="utf-8"))
+            missing_skip_rec.pop("skipped_tests", None)
+            vma.seal_receipt_dict(missing_skip_rec)
+            ver_missing_skip = vma.verify_receipt_bound_to_artifacts(missing_skip_rec, arts)
+            self.assertFalse(ver_missing_skip["ok"])
+            self.assertTrue(any("missing_explicit_zero_skipped_tests" in e for e in ver_missing_skip["errors"]))
+
+            # 3. deploy_iphone_x.sh 16.0 regression & store PrivacyInfo.xcprivacy drift regression
+            synth_root = base / "synth_repo"
+            synth_root.mkdir(parents=True, exist_ok=True)
+            _make_synthetic_repo(synth_root, pkg_ios_ver=17)
+            (synth_root / "mobile" / "ios" / "deploy_iphone_x.sh").write_text(
+                "#!/usr/bin/env bash\nIPHONEOS_DEPLOYMENT_TARGET=16.0\n",
+                encoding="utf-8",
+            )
+            bad_deploy = vma.verify_ios_deployment_targets(synth_root)
+            self.assertFalse(bad_deploy["ok"])
+            self.assertTrue(any("deploy_iphone_x_sh_target_below_17:16.0" in e for e in bad_deploy["errors"]))
+
+            _make_synthetic_repo(synth_root, pkg_ios_ver=17)
+            (synth_root / "mobile" / "store-submission" / "ios" / "PrivacyInfo.xcprivacy").write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<plist version="1.0"><dict>'
+                "<key>NSPrivacyTracking</key><false/>"
+                "<key>NSPrivacyTrackingDomains</key><array/>"
+                "<key>NSPrivacyCollectedDataTypes</key><array/>"
+                "<key>NSPrivacyAccessedAPITypes</key><array>"
+                "<dict><key>NSPrivacyAccessedAPIType</key><string>NSPrivacyAccessedAPICategoryFileTimestamp</string>"
+                "<key>NSPrivacyAccessedAPITypeReasons</key><array><string>C617.1</string></array></dict>"
+                "</array></dict></plist>\n",
+                encoding="utf-8",
+            )
+            bad_priv = vma.verify_version_alignment(synth_root)
+            self.assertFalse(bad_priv["ok"])
+            self.assertTrue(
+                any("privacy_manifest" in e for e in bad_priv["errors"]),
+                msg=str(bad_priv["errors"]),
+            )
+
+        # 4. Pure-stdlib structural YAML active-step assertions (`MC-8`, `MC-2`, `MC-6`, Concurrent #19)
+        synth_yaml = (
+            "name: Synthetic\n"
+            "jobs:\n"
+            "  gate:\n"
+            "    runs-on: ubuntu-24.04\n"
+            "    steps:\n"
+            "      # - name: Commented Step\n"
+            "      #   run: echo fake_gate_token\n"
+            "      - name: Disabled If False\n"
+            "        if: false\n"
+            "        run: echo disabled_gate_token\n"
+            "      - name: Disabled Expr False\n"
+            "        if: ${{ false }}\n"
+            "        run: echo disabled_expr_token\n"
+            "      - name: Soft Fail Step\n"
+            "        continue-on-error: true\n"
+            "        run: echo soft_fail_token\n"
+            "      - name: Real Active Gate\n"
+            "        run: |\n"
+            "          # connectedDebugAndroidTest in comment must be stripped from run_active\n"
+            "          adb shell am instrument -w -r\n"
+        )
+        parsed_synth = vma.parse_github_workflow_active_steps(synth_yaml)
+        self.assertEqual(len(parsed_synth["active_steps"]), 1)
+        only_active = parsed_synth["active_steps"][0]
+        self.assertEqual(only_active["name"], "Real Active Gate")
+        self.assertIn("adb shell am instrument -w -r", only_active["run_active"])
+        self.assertNotIn("connectedDebugAndroidTest", only_active["run_active"])
+        active_blob_synth = "\n".join(st["run_active"] for st in parsed_synth["active_steps"])
+        for forbidden_tok in ("fake_gate_token", "disabled_gate_token", "disabled_expr_token", "soft_fail_token"):
+            self.assertNotIn(forbidden_tok, active_blob_synth)
+
+        mobile_ci_text = (REPO_ROOT / ".github" / "workflows" / "mobile-ci.yml").read_text(encoding="utf-8")
+        parsed_mci = vma.parse_github_workflow_active_steps(mobile_ci_text)
+        self.assertTrue(parsed_mci["jobs"])
+        for job_id, job_info in parsed_mci["jobs"].items():
+            self.assertFalse(job_info["is_disabled_if"], msg=f"Job {job_id} must not have if: false")
+            self.assertFalse(job_info["has_continue_on_error"], msg=f"Job {job_id} must not set continue-on-error")
+        for st in parsed_mci["all_steps"]:
+            self.assertFalse(st["is_disabled_if"], msg=f"Step {st['name']} in {st['job_id']} is disabled")
+            self.assertFalse(st["has_continue_on_error"], msg=f"Step {st['name']} in {st['job_id']} sets continue-on-error")
+
+        active_mci_runs = "\n".join(st["run_active"] for st in parsed_mci["active_steps"])
+        self.assertNotIn("connectedDebugAndroidTest", active_mci_runs)
+        self.assertIn('adb install -r "$STAGED_HOST_APK"', active_mci_runs)
+        self.assertIn('adb install -r "$STAGED_HOST_TEST_APK"', active_mci_runs)
+        self.assertIn("adb shell am instrument -w -r", active_mci_runs)
+        self.assertIn("INST_NUM_TOTAL", active_mci_runs)
+        self.assertIn("skipped_tests != 0", active_mci_runs)
+        self.assertGreaterEqual(active_mci_runs.count("--strict-provenance"), 7)
+        self.assertGreaterEqual(active_mci_runs.count('--expected-commit-sha "${GITHUB_SHA}"'), 7)
+
+        release_yml_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        parsed_rel = vma.parse_github_workflow_active_steps(release_yml_text)
+        for st in parsed_rel["all_steps"]:
+            self.assertFalse(st["is_disabled_if"], msg=f"Release step {st['name']} is disabled")
+            self.assertFalse(st["has_continue_on_error"], msg=f"Release step {st['name']} sets continue-on-error")
+        active_rel_runs = "\n".join(st["run_active"] for st in parsed_rel["active_steps"])
+        self.assertNotIn("-ge 126", active_rel_runs)
+        self.assertNotIn('get("zero_egress_verified", True)', active_rel_runs)
+        self.assertEqual(active_rel_runs.count('if [ "$bench_rc" -ne 0 ]; then'), 2)
+        self.assertIn("if ($benchRc -ne 0)", active_rel_runs)
+        self.assertEqual(active_rel_runs.count('r.get("zero_egress_verified", False) is True'), 2)
+        self.assertIn("$hasZeroEgressVerified", active_rel_runs)
+
+    def test_full_three_stage_mobile_ci_workflow_argument_matrix_deduplicated_receipt(self) -> None:
+        """Simulate the full 3-stage `mobile-ci.yml` pipeline using the exact unified-receipt CLI flags from `mobile-ci.yml`."""
+        n_swiftpm = 11
+        n_sim_unit = 7
+        n_sim_ui = 5
+        n_sim = n_sim_unit + n_sim_ui
+        n_jvm = 17
+        n_connected = 3
+
+        expected_git_sha = "4040404040404040404040404040404040404040"
+        ci_build_id = "20261219"
+        ios_sim_udid = "00008130-0011223344556677"
+        emu_serial = "emulator-5554"
+
+        def extract_workflow_verifier_invocations(workflow_text: str, marker_arg: str) -> List[List[str]]:
+            lines = workflow_text.splitlines()
+            invocations: List[List[str]] = []
+            idx = 0
+            while idx < len(lines):
+                stripped = lines[idx].strip()
+                if stripped.startswith("python3 scripts/verify_mobile_artifact_bound_evidence.py"):
+                    block_parts: List[str] = []
+                    while idx < len(lines):
+                        cur = lines[idx].strip()
+                        has_cont = cur.endswith("\\")
+                        clean_cur = cur[:-1].strip() if has_cont else cur
+                        block_parts.append(clean_cur)
+                        idx += 1
+                        if not has_cont:
+                            break
+                    joined = " ".join(block_parts)
+                    tokens = [
+                        (m.group(1) if m.group(1) is not None else m.group(2))
+                        for m in re.finditer(r'"([^"]*)"|(\S+)', joined)
+                    ]
+                    cli_args = tokens[2:]
+                    if marker_arg in joined:
+                        invocations.append(cli_args)
+                    continue
+                idx += 1
+            return invocations
+
+        workflow_src = (REPO_ROOT / ".github" / "workflows" / "mobile-ci.yml").read_text(encoding="utf-8")
+        unified_emit_cmds = extract_workflow_verifier_invocations(
+            workflow_src,
+            "--emit-receipt build/evidence/mobile_ci_artifact_bound_receipt.json",
+        )
+        unified_verify_cmds = extract_workflow_verifier_invocations(
+            workflow_src,
+            "--verify-receipt build/evidence/mobile_ci_artifact_bound_receipt.json",
+        )
+        self.assertEqual(len(unified_emit_cmds), 1)
+        self.assertEqual(len(unified_verify_cmds), 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = pathlib.Path(td)
+            raw_arts_dir = ws / "raw_arts"
+            raw_arts_dir.mkdir(parents=True, exist_ok=True)
+            arts = _make_four_artifacts(raw_arts_dir)
+
+            # Stage 1 (`ios-xcframework` job): TWO distinct logs -> combined top-level session_log_sha256 in ios_xcframework_receipt.json
+            ios_build = ws / "build"
+            ios_build.mkdir(parents=True, exist_ok=True)
+            xcfw_dir = ios_build / "SelfwareCore.xcframework"
+            (xcfw_dir / "ios-arm64" / "Headers").mkdir(parents=True, exist_ok=True)
+            (xcfw_dir / "Info.plist").write_text(
+                (arts["xcframework"] / "Info.plist").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            (xcfw_dir / "ios-arm64" / "libselfware_mobile.a").write_bytes(
+                (arts["xcframework"] / "ios-arm64" / "libselfware_mobile.a").read_bytes()
+            )
+            (xcfw_dir / "ios-arm64" / "Headers" / "selfware_mobile.h").write_text(
+                (arts["xcframework"] / "ios-arm64" / "Headers" / "selfware_mobile.h").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            xcfw_sha = vma.compute_artifact_sha256(xcfw_dir)
+
+            swiftpm_log = ios_build / "ios_swiftpm_test.log"
+            swiftpm_log.write_text(
+                "Test Suite 'All tests' passed\n"
+                + f"Executed {n_swiftpm} tests, with 0 failures (0 unexpected) in 0.31s"
+                + "\n",
+                encoding="utf-8",
+            )
+            xcodebuild_log = ios_build / "ios_xcodebuild_test.log"
+            xcodebuild_log.write_text(
+                "Test Suite 'SelfwareSubstrateTests.xctest' passed\n"
+                + f"    Executed {n_sim_unit} tests, with 0 failures (0 unexpected) in 0.52s"
+                + "\n"
+                + "Test Suite 'SelfwareSubstrateUITests.xctest' passed\n"
+                + f"    Executed {n_sim_ui} tests, with 0 failures (0 unexpected) in 1.14s"
+                + "\n",
+                encoding="utf-8",
+            )
+            swiftpm_log_sha = hashlib.sha256(swiftpm_log.read_bytes()).hexdigest()
+            xcodebuild_log_sha = hashlib.sha256(xcodebuild_log.read_bytes()).hexdigest()
+            self.assertNotEqual(swiftpm_log_sha, xcodebuild_log_sha)
+
+            (ios_build / "ios_swiftpm_test_evidence.json").write_text(
+                json.dumps(
+                    {
+                        "status": "passed",
+                        "verified": True,
+                        "git_commit_sha": expected_git_sha,
+                        "session_id": f"gha-{ci_build_id}-ios-swiftpm",
+                        "build_id": ci_build_id,
+                        "session_log_path": "build/ios_swiftpm_test.log",
+                        "session_log_sha256": swiftpm_log_sha,
+                        "log_sha256": swiftpm_log_sha,
+                        "executed_tests": n_swiftpm,
+                        "passed_tests": n_swiftpm,
+                        "failed_tests": 0,
+                        "failures": 0,
+                        "errors": 0,
+                        "skipped_tests": 0,
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (ios_build / "ios_validation_evidence.json").write_text(
+                json.dumps(
+                    {
+                        "status": "passed",
+                        "verified": True,
+                        "git_sha": expected_git_sha,
+                        "git_commit_sha": expected_git_sha,
+                        "session_id": f"gha-{ci_build_id}-ios-sim-{ios_sim_udid}",
+                        "build_id": ci_build_id,
+                        "simulator_udid": ios_sim_udid,
+                        "session_log_path": "build/ios_xcodebuild_test.log",
+                        "session_log_sha256": xcodebuild_log_sha,
+                        "log_sha256": xcodebuild_log_sha,
+                        "executed_tests": n_sim,
+                        "passed_tests": n_sim,
+                        "failed_tests": 0,
+                        "failures": 0,
+                        "errors": 0,
+                        "skipped_tests": 0,
+                        "xctest_counts": {
+                            "SelfwareSubstrateTests.xctest": n_sim_unit,
+                            "SelfwareSubstrateUITests.xctest": n_sim_ui,
+                        },
+                        "artifacts": {"xcframework": {"sha256": xcfw_sha}},
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            prev_cwd = os.getcwd()
+            prev_gha_sha = os.environ.get("GITHUB_SHA")
+            os.environ["GITHUB_SHA"] = expected_git_sha
+            os.chdir(ws)
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc_ios_emit = vma.main(
+                        [
+                            "--emit-receipt",
+                            "build/ios_xcframework_receipt.json",
+                            "--require-release-grade-evidence",
+                            "--strict-provenance",
+                            "--expected-commit-sha",
+                            expected_git_sha,
+                            "--session-id",
+                            f"gha-{ci_build_id}-ios-{ios_sim_udid}",
+                            "--build-id",
+                            ci_build_id,
+                            "--simulator-udid",
+                            ios_sim_udid,
+                            "--session-log",
+                            "ios_swiftpm_tests=build/ios_swiftpm_test.log",
+                            "--session-log",
+                            "ios_simulator_tests=build/ios_xcodebuild_test.log",
+                            "--artifact",
+                            "xcframework=build/SelfwareCore.xcframework",
+                            "--expected-artifact-sha256",
+                            f"xcframework={xcfw_sha}",
+                            "--derive-outcomes-from-json",
+                            "ios_swiftpm_tests=build/ios_swiftpm_test_evidence.json",
+                            "--derive-outcomes-from-json",
+                            "ios_simulator_tests=build/ios_validation_evidence.json",
+                        ]
+                    )
+                    rc_ios_verify = vma.main(
+                        [
+                            "--verify-receipt",
+                            "build/ios_xcframework_receipt.json",
+                            "--require-release-grade-evidence",
+                            "--strict-provenance",
+                            "--expected-commit-sha",
+                            expected_git_sha,
+                            "--session-log",
+                            "ios_swiftpm_tests=build/ios_swiftpm_test.log",
+                            "--session-log",
+                            "ios_simulator_tests=build/ios_xcodebuild_test.log",
+                            "--required-artifacts",
+                            "xcframework",
+                            "--artifact",
+                            "xcframework=build/SelfwareCore.xcframework",
+                            "--expected-artifact-sha256",
+                            f"xcframework={xcfw_sha}",
+                        ]
+                    )
+                self.assertEqual(rc_ios_emit, 0)
+                self.assertEqual(rc_ios_verify, 0)
+                ios_rec_obj = json.loads((ios_build / "ios_xcframework_receipt.json").read_text(encoding="utf-8"))
+                self.assertEqual(ios_rec_obj["executed_tests"], n_swiftpm + n_sim)
+                self.assertNotEqual(ios_rec_obj["session_log_sha256"], swiftpm_log_sha)
+                self.assertNotEqual(ios_rec_obj["session_log_sha256"], xcodebuild_log_sha)
+
+                # Stage iOS artifacts into `staged-ios/build/...` exactly like `actions/download-artifact`
+                staged_ios_build = ws / "staged-ios" / "build"
+                staged_ios_build.mkdir(parents=True, exist_ok=True)
+                for fname in (
+                    "ios_xcframework_receipt.json",
+                    "ios_swiftpm_test_evidence.json",
+                    "ios_validation_evidence.json",
+                    "ios_swiftpm_test.log",
+                    "ios_xcodebuild_test.log",
+                ):
+                    (staged_ios_build / fname).write_bytes((ios_build / fname).read_bytes())
+                staged_xcfw = staged_ios_build / "SelfwareCore.xcframework"
+                (staged_xcfw / "ios-arm64" / "Headers").mkdir(parents=True, exist_ok=True)
+                (staged_xcfw / "Info.plist").write_bytes((xcfw_dir / "Info.plist").read_bytes())
+                (staged_xcfw / "ios-arm64" / "libselfware_mobile.a").write_bytes(
+                    (xcfw_dir / "ios-arm64" / "libselfware_mobile.a").read_bytes()
+                )
+                (staged_xcfw / "ios-arm64" / "Headers" / "selfware_mobile.h").write_bytes(
+                    (xcfw_dir / "ios-arm64" / "Headers" / "selfware_mobile.h").read_bytes()
+                )
+
+                # Stage 2 (`android-arm64-aar` job + `--parse-am-instrument-log`)
+                (ws / "selfware-substrate-arm64-debug.apk").write_bytes(arts["apk"].read_bytes())
+                (ws / "selfware-substrate-arm64-debug-androidTest.apk").write_bytes(
+                    arts["android_test_apk"].read_bytes()
+                )
+                apk_sha = vma.compute_artifact_sha256(ws / "selfware-substrate-arm64-debug.apk")
+                test_apk_sha = vma.compute_artifact_sha256(ws / "selfware-substrate-arm64-debug-androidTest.apk")
+                (ws / "android_jvm_unit_test.log").write_text(
+                    "> Task :app:testDebugUnitTest\n"
+                    + f"BUILD SUCCESSFUL ({n_jvm} tests passed)"
+                    + "\n",
+                    encoding="utf-8",
+                )
+                jvm_junit_dir = (
+                    ws
+                    / "mobile"
+                    / "android"
+                    / "SelfwareSubstrate"
+                    / "app"
+                    / "build"
+                    / "test-results"
+                    / "testDebugUnitTest"
+                )
+                jvm_junit_dir.mkdir(parents=True, exist_ok=True)
+                jvm_cases = "".join(
+                    f'<testcase classname="design.selfware.substrate.JvmUnitTest" name="t{i}" time="0.01"/>'
+                    for i in range(n_jvm)
+                )
+                (jvm_junit_dir / "TEST-design.selfware.substrate.JvmUnitTest.xml").write_text(
+                    f'<testsuite name="design.selfware.substrate.JvmUnitTest" tests="{n_jvm}" failures="0" errors="0" skipped="0">'
+                    + jvm_cases
+                    + "</testsuite>\n",
+                    encoding="utf-8",
+                )
+                (ws / "android_apk_sha256_manifest.json").write_text(
+                    json.dumps(
+                        {
+                            "status": "passed",
+                            "verified": True,
+                            "artifacts": {
+                                "apk": {"sha256": apk_sha},
+                                "android_test_apk": {"sha256": test_apk_sha},
+                            },
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc_apk_emit = vma.main(
+                        [
+                            "--emit-receipt",
+                            "android_apk_build_receipt.json",
+                            "--require-release-grade-evidence",
+                            "--strict-provenance",
+                            "--expected-commit-sha",
+                            expected_git_sha,
+                            "--session-id",
+                            f"gha-{ci_build_id}-android-jvm-build",
+                            "--build-id",
+                            ci_build_id,
+                            "--session-log",
+                            "android_jvm_unit_tests=android_jvm_unit_test.log",
+                            "--artifact",
+                            "apk=selfware-substrate-arm64-debug.apk",
+                            "--artifact",
+                            "android_test_apk=selfware-substrate-arm64-debug-androidTest.apk",
+                            "--expected-artifact-sha256",
+                            f"apk={apk_sha}",
+                            "--expected-artifact-sha256",
+                            f"android_test_apk={test_apk_sha}",
+                            "--derive-outcomes-from-junit",
+                            "android_jvm_unit_tests=mobile/android/SelfwareSubstrate/app/build/test-results/testDebugUnitTest",
+                        ]
+                    )
+                    rc_apk_verify = vma.main(
+                        [
+                            "--verify-receipt",
+                            "android_apk_build_receipt.json",
+                            "--require-release-grade-evidence",
+                            "--strict-provenance",
+                            "--expected-commit-sha",
+                            expected_git_sha,
+                            "--session-log",
+                            "android_jvm_unit_tests=android_jvm_unit_test.log",
+                            "--required-artifacts",
+                            "apk,android_test_apk",
+                            "--artifact",
+                            "apk=selfware-substrate-arm64-debug.apk",
+                            "--artifact",
+                            "android_test_apk=selfware-substrate-arm64-debug-androidTest.apk",
+                            "--expected-artifact-sha256",
+                            f"apk={apk_sha}",
+                            "--expected-artifact-sha256",
+                            f"android_test_apk={test_apk_sha}",
+                        ]
+                    )
+                self.assertEqual(rc_apk_emit, 0)
+                self.assertEqual(rc_apk_verify, 0)
+
+                staged_android = ws / "staged-android-apk"
+                staged_android.mkdir(parents=True, exist_ok=True)
+                for fname in (
+                    "selfware-substrate-arm64-debug.apk",
+                    "selfware-substrate-arm64-debug-androidTest.apk",
+                    "android_apk_build_receipt.json",
+                    "android_apk_sha256_manifest.json",
+                    "android_jvm_unit_test.log",
+                ):
+                    (staged_android / fname).write_bytes((ws / fname).read_bytes())
+
+                ev_dir = ws / "build" / "evidence"
+                ev_dir.mkdir(parents=True, exist_ok=True)
+                repo_contracts_buf = io.StringIO()
+                with contextlib.redirect_stdout(repo_contracts_buf):
+                    rc_contracts = vma.main(
+                        [
+                            "--repo-root",
+                            str(REPO_ROOT),
+                            "--check-repo-contracts",
+                            "--require-package-swift-ios17",
+                        ]
+                    )
+                self.assertEqual(rc_contracts, 0)
+                (ev_dir / "repo_contracts_evidence.json").write_text(
+                    repo_contracts_buf.getvalue(),
+                    encoding="utf-8",
+                )
+
+                for snap_name in ("on_device_pre_test_sha256.json", "on_device_post_test_sha256.json"):
+                    (ev_dir / snap_name).write_text(
+                        json.dumps(
+                            {
+                                "device_serial": emu_serial,
+                                "installed_device_apk_sha256": apk_sha,
+                                "installed_device_test_apk_sha256": test_apk_sha,
+                            },
+                            indent=2,
+                        )
+                        + "\n",
+                        encoding="utf-8",
+                    )
+
+                inst_lines: List[str] = []
+                for idx_c in range(1, n_connected + 1):
+                    for code in (1, 0):
+                        inst_lines.extend(
+                            [
+                                "INSTRUMENTATION_STATUS: class=design.selfware.substrate.ConnectedSuite",
+                                f"INSTRUMENTATION_STATUS: current={idx_c}",
+                                f"INSTRUMENTATION_STATUS: numtests={n_connected}",
+                                f"INSTRUMENTATION_STATUS: test=connectedCase{idx_c}",
+                                f"INSTRUMENTATION_STATUS_CODE: {code}",
+                            ]
+                        )
+                inst_lines.extend(
+                    [
+                        "INSTRUMENTATION_RESULT: stream=",
+                        "Time: 1.25",
+                        "",
+                        f"OK ({n_connected} tests)",
+                        "",
+                        "INSTRUMENTATION_CODE: -1",
+                        "",
+                    ]
+                )
+                (ev_dir / "android_emulator_instrument.log").write_text("\n".join(inst_lines), encoding="utf-8")
+
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc_parse_inst = vma.main(
+                        [
+                            "--parse-am-instrument-log",
+                            "build/evidence/android_emulator_instrument.log",
+                            "--strict-provenance",
+                            "--expected-commit-sha",
+                            expected_git_sha,
+                            "--session-id",
+                            f"gha-{ci_build_id}-android-{emu_serial}",
+                            "--build-id",
+                            ci_build_id,
+                            "--device-serial",
+                            emu_serial,
+                            "--write-instrument-junit-xml",
+                            "build/evidence/connected-junit/TEST-installed-artifact-androidTest.xml",
+                            "--write-connected-evidence-json",
+                            "build/evidence/android_connected_test_evidence.json",
+                            "--upstream-apk-manifest",
+                            "staged-android-apk/android_apk_sha256_manifest.json",
+                            "--pre-test-device-sha256",
+                            "build/evidence/on_device_pre_test_sha256.json",
+                            "--post-test-device-sha256",
+                            "build/evidence/on_device_post_test_sha256.json",
+                            "--artifact",
+                            "apk=staged-android-apk/selfware-substrate-arm64-debug.apk",
+                            "--artifact",
+                            "android_test_apk=staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk",
+                            "--expected-artifact-sha256",
+                            f"apk={apk_sha}",
+                            "--expected-artifact-sha256",
+                            f"android_test_apk={test_apk_sha}",
+                        ]
+                    )
+                self.assertEqual(rc_parse_inst, 0)
+
+                # Stage 3 (`android-connected-emulator-evidence` unified receipt):
+                # Substitute exact env variables into the live flags parsed from `.github/workflows/mobile-ci.yml`.
+                substitutions = {
+                    "${GITHUB_SHA}": expected_git_sha,
+                    "${CI_BUILD_ID}": ci_build_id,
+                    "${EMU_SERIAL}": emu_serial,
+                    "${EXPECTED_APK_SHA256}": apk_sha,
+                    "${EXPECTED_TEST_APK_SHA256}": test_apk_sha,
+                    "${EXPECTED_XCFW_SHA256}": xcfw_sha,
+                }
+
+                def expand_vars(raw_args: List[str]) -> List[str]:
+                    expanded: List[str] = []
+                    for arg in raw_args:
+                        out_arg = arg
+                        for var_k, var_v in substitutions.items():
+                            out_arg = out_arg.replace(var_k, var_v)
+                        self.assertNotIn("${", out_arg, msg=f"Unexpanded workflow variable in {out_arg}")
+                        expanded.append(out_arg)
+                    return expanded
+
+                emit_argv = expand_vars(unified_emit_cmds[0])
+                verify_argv = expand_vars(unified_verify_cmds[0])
+
+                # Negative regression control: re-adding the old colliding aggregate iOS receipt + single xcodebuild log MUST fail closed!
+                buggy_out = io.StringIO()
+                with contextlib.redirect_stdout(buggy_out):
+                    rc_buggy = vma.main(
+                        emit_argv
+                        + [
+                            "--session-log",
+                            "ios_swiftpm_and_simulator_tests=staged-ios/build/ios_xcodebuild_test.log",
+                            "--derive-outcomes-from-json",
+                            "ios_swiftpm_and_simulator_tests=staged-ios/build/ios_xcframework_receipt.json",
+                        ]
+                    )
+                self.assertEqual(rc_buggy, 1)
+                self.assertIn(
+                    "suite_session_log_sha256_mismatch_ios_swiftpm_and_simulator_tests",
+                    json.loads(buggy_out.getvalue()).get("emit_error", ""),
+                )
+
+                emit_stdout = io.StringIO()
+                with contextlib.redirect_stdout(emit_stdout):
+                    rc_unified_emit = vma.main(emit_argv)
+                self.assertEqual(rc_unified_emit, 0, msg=emit_stdout.getvalue())
+                emit_report = json.loads(emit_stdout.getvalue())
+                self.assertTrue(emit_report["ok"])
+
+                verify_stdout = io.StringIO()
+                with contextlib.redirect_stdout(verify_stdout):
+                    rc_unified_verify = vma.main(verify_argv)
+                self.assertEqual(rc_unified_verify, 0, msg=verify_stdout.getvalue())
+                verify_report = json.loads(verify_stdout.getvalue())
+                self.assertTrue(verify_report["ok"])
+                self.assertTrue(verify_report["receipt_verification"]["ok"])
+
+                unified_receipt = json.loads(
+                    (ev_dir / "mobile_ci_artifact_bound_receipt.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(unified_receipt["status"], "passed")
+                self.assertTrue(unified_receipt["verified"])
+
+                suite_ev = unified_receipt["suite_evidence"]
+                self.assertEqual(
+                    set(suite_ev.keys()),
+                    {
+                        "repo_abi_and_version_contracts",
+                        "ios_swiftpm_tests",
+                        "ios_simulator_tests",
+                        "android_jvm_unit_tests",
+                        "android_connected_emulator_tests",
+                    },
+                )
+                self.assertEqual(suite_ev["ios_swiftpm_tests"]["executed_tests"], n_swiftpm)
+                self.assertEqual(suite_ev["ios_simulator_tests"]["executed_tests"], n_sim)
+                self.assertEqual(suite_ev["android_jvm_unit_tests"]["executed_tests"], n_jvm)
+                self.assertEqual(suite_ev["android_connected_emulator_tests"]["executed_tests"], n_connected)
+
+                total_executed_tests = sum(
+                    suite_ev[s]["executed_tests"]
+                    for s in (
+                        "ios_swiftpm_tests",
+                        "ios_simulator_tests",
+                        "android_jvm_unit_tests",
+                        "android_connected_emulator_tests",
+                    )
+                )
+                self.assertEqual(
+                    total_executed_tests,
+                    n_swiftpm + n_sim + n_jvm + n_connected,
+                )
+                n_repo_contracts = suite_ev["repo_abi_and_version_contracts"]["executed_tests"]
+                self.assertEqual(
+                    unified_receipt["executed_tests"],
+                    total_executed_tests + n_repo_contracts,
+                )
+            finally:
+                os.chdir(prev_cwd)
+                if prev_gha_sha is None:
+                    os.environ.pop("GITHUB_SHA", None)
+                else:
+                    os.environ["GITHUB_SHA"] = prev_gha_sha
+
     def test_zero_fstring_backslashes_and_stdlib_only_imports(self) -> None:
         stdlib_allowed = {
             "__future__",
@@ -1371,6 +2552,7 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
             "contextlib",
             "datetime",
             "hashlib",
+            "hmac",
             "io",
             "json",
             "os",

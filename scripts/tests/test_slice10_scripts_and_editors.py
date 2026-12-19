@@ -805,7 +805,11 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
             "#!/bin/bash\nif [ \"${1:-}\" = \"-s\" ]; then echo Darwin; else echo arm64; fi\n",
         )
         _write_exec(bin_dir / "sleep", "#!/bin/bash\nexit 0\n")
-        _write_exec(bin_dir / "git", "#!/bin/bash\necho deadbeefcafe\n")
+        _write_exec(
+            bin_dir / "git",
+            "#!/bin/bash\n"
+            "if [[ \"$*\" == *\"--short\"* ]]; then echo deadbeefcafe; else echo deadbeefcafedeadbeefcafedeadbeefcafe1234; fi\n",
+        )
         return scripts_dir / "mobile_simulator_validation.sh", bin_dir
 
     def test_mobile_validation_ios_s1_refuses_failed_or_stale_cargo_build_and_preserves_preexisting_xcframework(self):
@@ -1096,6 +1100,13 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
             _write_exec(
                 bin_dir / "gradle",
                 "#!/bin/bash\n"
+                "for arg in \"$@\"; do\n"
+                "  if [ \"$arg\" = \":app:assembleDebugAndroidTest\" ]; then\n"
+                "    mkdir -p app/build/outputs/apk/androidTest/debug\n"
+                f"    cp \"{valid_apk}\" app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk\n"
+                "    exit 0\n"
+                "  fi\n"
+                "done\n"
                 "mkdir -p app/build/test-results/testDebugUnitTest\n"
                 "cat > app/build/test-results/testDebugUnitTest/TEST-MockUnitTest.xml <<'XML'\n"
                 "<testsuite name=\"design.selfware.substrate.MockUnitTest\" tests=\"3\" failures=\"0\" errors=\"0\" skipped=\"0\"></testsuite>\n"
@@ -1110,7 +1121,7 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
                 "exit 0\n",
             )
             # Ensure cargo-ndk and emulator are absent so S2 skips cleanly and S1 tests local no-NDK vs --apk paths
-            for tool in ("bash", "sh", "env", "mktemp", "python3", "unzip", "awk", "grep", "sed", "tr", "find", "sort", "tail", "mkdir", "rm", "cp", "mv", "cat", "dirname", "basename", "rmdir", "touch", "chmod"):
+            for tool in ("bash", "sh", "env", "mktemp", "date", "python3", "unzip", "awk", "grep", "sed", "tr", "find", "sort", "tail", "mkdir", "rm", "cp", "mv", "cat", "dirname", "basename", "rmdir", "touch", "chmod"):
                 real_tool = shutil.which(tool)
                 if real_tool and not (bin_dir / tool).exists():
                     (bin_dir / tool).symlink_to(real_tool)
@@ -2463,6 +2474,13 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
             _write_exec(
                 bin_dir / "gradle",
                 "#!/bin/bash\n"
+                "for arg in \"$@\"; do\n"
+                "  if [ \"$arg\" = \":app:assembleDebugAndroidTest\" ]; then\n"
+                "    mkdir -p app/build/outputs/apk/androidTest/debug\n"
+                f"    cp \"{test_apk_file}\" app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk\n"
+                "    exit 0\n"
+                "  fi\n"
+                "done\n"
                 "mkdir -p app/build/test-results/testDebugUnitTest\n"
                 "printf '<testsuite name=\"Unit\" tests=\"4\" skipped=\"0\" failures=\"0\" errors=\"0\"/>\\n' > app/build/test-results/testDebugUnitTest/TEST-unit.xml\n"
                 "exit 0\n",
@@ -2519,7 +2537,7 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
                 "fi\n"
                 "exit 0\n",
             )
-            for tool in ("bash", "sh", "env", "mktemp", "python3", "unzip", "awk", "grep", "sed", "tr", "find", "sort", "tail", "mkdir", "rm", "cp", "mv", "cat", "dirname", "basename", "rmdir", "touch", "chmod", "shasum"):
+            for tool in ("bash", "sh", "env", "mktemp", "date", "python3", "unzip", "awk", "grep", "sed", "tr", "find", "sort", "tail", "mkdir", "rm", "cp", "mv", "cat", "dirname", "basename", "rmdir", "touch", "chmod", "shasum"):
                 real_tool = shutil.which(tool)
                 if real_tool and not (bin_dir / tool).exists():
                     (bin_dir / tool).symlink_to(real_tool)

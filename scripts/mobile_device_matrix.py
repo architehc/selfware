@@ -321,6 +321,10 @@ def compute_artifact_sha256(artifact_path: Union[str, Path]) -> Dict[str, Any]:
                 elif stat.S_ISREG(cst.st_mode):
                     rel_posix = child.relative_to(p).as_posix()
                     rel_entries.append((rel_posix, child))
+                else:
+                    raise ValueError(
+                        f"refusing non-regular/non-directory entry inside artifact bundle '{p}': {child}"
+                    )
         rel_entries.sort(key=lambda item: item[0])
         if not rel_entries:
             raise ValueError(f"artifact bundle directory contains 0 regular files: {p}")
@@ -2257,6 +2261,9 @@ def derive_live_session_receipt(
     expected_artifact_hashes: Optional[Dict[str, str]] = None,
     kind: str = "app_automate",
     build_id: Optional[str] = None,
+    simulator_udid: Optional[str] = None,
+    device_udid: Optional[str] = None,
+    device_serial: Optional[str] = None,
     peripheral_inventory: Optional[Dict[str, Any]] = None,
     web_probe: Optional[Dict[str, Any]] = None,
     fleet: Optional[Dict[str, MobileDeviceProfile]] = None,
@@ -2462,7 +2469,25 @@ def derive_live_session_receipt(
         receipt["peripheral_inventory"] = peripheral_inventory
     if web_probe is not None:
         receipt["web_probe"] = web_probe
+    if simulator_udid is not None:
+        receipt["simulator_udid"] = simulator_udid
+    if device_udid is not None:
+        receipt["device_udid"] = device_udid
+    if device_serial is not None:
+        receipt["device_serial"] = device_serial
     return receipt
+
+
+def _is_valid_identity_token(raw: Any) -> Optional[str]:
+    """Return stripped non-empty non-placeholder identity token without control chars, or None."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or any(ord(ch) < 0x20 for ch in cleaned):
+        return None
+    if cleaned.lower() in _PLACEHOLDER_SESSION_IDS:
+        return None
+    return cleaned
 
 
 def build_artifact_bound_browserstack_receipt(
@@ -2477,6 +2502,9 @@ def build_artifact_bound_browserstack_receipt(
     probed_at_ms: int,
     kind: str = "app_automate",
     build_id: Optional[str] = None,
+    simulator_udid: Optional[str] = None,
+    device_udid: Optional[str] = None,
+    device_serial: Optional[str] = None,
     peripheral_inventory: Optional[Dict[str, Any]] = None,
     web_probe: Optional[Dict[str, Any]] = None,
     fleet: Optional[Dict[str, MobileDeviceProfile]] = None,
@@ -2670,6 +2698,10 @@ def build_artifact_bound_browserstack_receipt(
         "verified": all_passed,
         "exit_code": exit_code,
         "build_status": build_status,
+        "executed_tests": (passed_tests + failed_tests) if all_passed else 0,
+        "passed_tests": passed_tests if all_passed else 0,
+        "failed_tests": failed_tests,
+        "skipped_tests": skipped_tests,
         "passed": passed_tests if all_passed else 0,
         "failed": failed_tests,
         "skipped": skipped_tests,
@@ -2678,13 +2710,37 @@ def build_artifact_bound_browserstack_receipt(
         "artifacts": measured_artifacts,
         "failure_reasons": failure_reasons,
     }
+    if simulator_udid is not None:
+        receipt["simulator_udid"] = simulator_udid
+    if device_udid is not None:
+        receipt["device_udid"] = device_udid
+    if device_serial is not None:
+        receipt["device_serial"] = device_serial
     if log_sha256 is not None:
         receipt["session_log_sha256"] = log_sha256
     if peripheral_inventory is not None:
         receipt["peripheral_inventory"] = peripheral_inventory
     if web_probe is not None:
         receipt["web_probe"] = web_probe
+    if simulator_udid is not None:
+        receipt["simulator_udid"] = simulator_udid
+    if device_udid is not None:
+        receipt["device_udid"] = device_udid
+    if device_serial is not None:
+        receipt["device_serial"] = device_serial
     return receipt
+
+
+def _is_valid_identity_token(raw: Any) -> Optional[str]:
+    """Return stripped non-empty non-placeholder identity token without control chars, or None."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or any(ord(ch) < 0x20 for ch in cleaned):
+        return None
+    if cleaned.lower() in _PLACEHOLDER_SESSION_IDS:
+        return None
+    return cleaned
 
 
 def _validate_receipt_execution_and_artifacts(
@@ -2694,8 +2750,10 @@ def _validate_receipt_execution_and_artifacts(
     dev_platform: Optional[str],
     require_artifact_hashes: bool,
     expected_artifact_hashes: Optional[Dict[str, str]],
+    require_release_grade_evidence: bool = False,
 ) -> Tuple[Optional[str], Dict[str, str]]:
-    """Validate optional/required execution outcome counters and SHA-256 artifact digests fail-closed."""
+    """Validate optional/required execution outcome counters, session identity, log SHA-256, and SHA-256 artifact digests fail-closed."""
+    strict_evidence = bool(require_artifact_hashes or require_release_grade_evidence)
     if "exit_code" in rec and rec["exit_code"] is not None:
         ec = rec["exit_code"]
         if isinstance(ec, bool) or not isinstance(ec, int) or ec != 0:
@@ -2722,6 +2780,16 @@ def _validate_receipt_execution_and_artifacts(
             mode_val = str(rec[mode_key]).strip().lower()
             if mode_val in _NON_EXECUTED_EXECUTION_MODES:
                 return (f"receipt `{mode_key}={rec[mode_key]!r}` cannot claim passed verification", {})
+
+    valid_identity_keys: List[str] = []
+    for id_key in ("build_id", "simulator_udid", "device_udid", "device_serial"):
+        if id_key in rec and rec[id_key] is not None:
+            norm_id = _is_valid_identity_token(rec[id_key])
+            if norm_id is None:
+                return (f"receipt has invalid or placeholder `{id_key}`: {rec[id_key]!r}", {})
+            valid_identity_keys.append(id_key)
+
+    effective_log_sha256: Optional[str] = None
     if "session_log" in rec and rec["session_log"] is not None:
         if not isinstance(rec["session_log"], str) or not rec["session_log"].strip():
             return ("receipt `session_log` is empty or invalid", {})
@@ -2730,9 +2798,48 @@ def _validate_receipt_execution_and_artifacts(
             return ("receipt `session_log` contains failure, dry-run, or simulated markers", {})
         if parsed_inline["skipped_count"] > 0:
             return (f"receipt `session_log` reports skipped_count={parsed_inline['skipped_count']}", {})
+        effective_log_sha256 = hashlib.sha256(rec["session_log"].encode("utf-8")).hexdigest()
+
+    if "session_log_path" in rec and rec["session_log_path"] is not None:
+        disk_log_text, disk_log_sha, disk_log_err = _read_session_log_fail_closed(None, rec["session_log_path"])
+        if disk_log_err is not None or disk_log_text is None or disk_log_sha is None:
+            return (f"receipt `session_log_path` failed verification: {disk_log_err or 'missing log'}", {})
+        parsed_disk = parse_live_session_execution_log(disk_log_text)
+        if parsed_disk["has_hard_failure"] or parsed_disk["is_dry_run"] or parsed_disk["is_simulated"]:
+            return ("receipt `session_log_path` contains failure, dry-run, or simulated markers", {})
+        if parsed_disk["skipped_count"] > 0:
+            return (f"receipt `session_log_path` reports skipped_count={parsed_disk['skipped_count']}", {})
+        effective_log_sha256 = disk_log_sha
+
     if "session_log_sha256" in rec and rec["session_log_sha256"] is not None:
-        if _is_valid_sha256_digest(rec["session_log_sha256"]) is None:
+        norm_log_sha = _is_valid_sha256_digest(rec["session_log_sha256"])
+        if norm_log_sha is None:
             return (f"invalid `session_log_sha256`: {rec['session_log_sha256']!r}", {})
+        if effective_log_sha256 is not None and effective_log_sha256 != norm_log_sha:
+            return (
+                f"`session_log_sha256` ({norm_log_sha}) mismatches measured execution log SHA-256 ({effective_log_sha256})",
+                {},
+            )
+        effective_log_sha256 = norm_log_sha
+    elif strict_evidence and "session_log_sha256" in rec and rec["session_log_sha256"] is None:
+        return ("missing `session_log_sha256` (null) under strict release receipt validation", {})
+
+    if effective_log_sha256 is None and isinstance(rec.get("suite_evidence"), dict) and rec["suite_evidence"]:
+        suite_log_shas: List[str] = []
+        for s_name, s_obj in sorted(rec["suite_evidence"].items()):
+            if not isinstance(s_obj, dict):
+                return (f"receipt `suite_evidence.{s_name}` must be a JSON object", {})
+            s_log_sha = _is_valid_sha256_digest(s_obj.get("session_log_sha256"))
+            if s_log_sha is None:
+                return (f"receipt `suite_evidence.{s_name}` missing valid 64-hex `session_log_sha256`", {})
+            suite_log_shas.append(f"{s_name}:{s_log_sha}")
+            for id_key in ("build_id", "simulator_udid", "device_udid", "device_serial"):
+                if id_key in s_obj and s_obj[id_key] is not None and _is_valid_identity_token(s_obj[id_key]) is not None:
+                    if id_key not in valid_identity_keys:
+                        valid_identity_keys.append(id_key)
+        if suite_log_shas:
+            effective_log_sha256 = hashlib.sha256("\n".join(suite_log_shas).encode("utf-8")).hexdigest()
+
     for assert_key in ("assertions", "assertion_outcomes"):
         if assert_key in rec and rec[assert_key] is not None:
             a_p, a_f, a_reasons = _evaluate_assertion_outcomes(rec[assert_key])
@@ -2744,6 +2851,7 @@ def _validate_receipt_execution_and_artifacts(
     summary_sources: List[Dict[str, Any]] = [rec]
     if isinstance(rec.get("build_summary"), dict):
         summary_sources.append(rec["build_summary"])
+    positive_test_counts_seen = 0
     for src in summary_sources:
         for fail_key in ("failed", "failed_tests", "failures", "errors", "skipped", "skipped_tests"):
             if fail_key in src and src[fail_key] is not None:
@@ -2752,13 +2860,30 @@ def _validate_receipt_execution_and_artifacts(
                     return (f"receipt reports `{fail_key}={src[fail_key]!r}` (require 0 failures/skips)", {})
         for pass_key in ("passed", "passed_tests", "executed_tests"):
             if pass_key in src and src[pass_key] is not None:
-                if isinstance(src[pass_key], bool):
-                    if src[pass_key] is not True:
-                        return (f"receipt reports `{pass_key}={src[pass_key]!r}`", {})
-                else:
-                    p_int = _as_nonneg_int(src[pass_key])
-                    if p_int is None or p_int <= 0:
-                        return (f"receipt reports `{pass_key}={src[pass_key]!r}` (require > 0 executed/passed tests)", {})
+                v = src[pass_key]
+                if not (not isinstance(v, bool) and isinstance(v, int) and v > 0):
+                    return (
+                        f"receipt reports `{pass_key}={v!r}` (require strict integer > 0 executed/passed tests; boolean rejected)",
+                        {},
+                    )
+                positive_test_counts_seen += 1
+
+    if strict_evidence and (kind in ("app_automate", "mobile_web") or require_release_grade_evidence):
+        if positive_test_counts_seen == 0:
+            return (
+                "strict release receipt requires measured positive integer test count (`passed` / `passed_tests` / `executed_tests` > 0)",
+                {},
+            )
+        if not valid_identity_keys:
+            return (
+                "strict release receipt requires non-empty target/build identity (`build_id`, `simulator_udid`, `device_udid`, or `device_serial`)",
+                {},
+            )
+        if effective_log_sha256 is None:
+            return (
+                "strict release receipt requires valid 64-hex `session_log_sha256` of a non-empty execution log",
+                {},
+            )
 
     normalized_hashes: Dict[str, str] = {}
     if "artifact_sha256" in rec and rec["artifact_sha256"] is not None:
@@ -2784,7 +2909,7 @@ def _validate_receipt_execution_and_artifacts(
                     return (f"artifact '{art_key}' must have `size_bytes > 0`", {})
             normalized_hashes[str(art_key)] = norm_sha
 
-    if require_artifact_hashes and kind == "app_automate":
+    if strict_evidence and kind == "app_automate":
         if not normalized_hashes:
             return ("app_automate receipt missing measured artifact SHA-256 digests (`artifacts` / `artifact_sha256`)", {})
         if dev_platform == "android":
@@ -2794,7 +2919,11 @@ def _validate_receipt_execution_and_artifacts(
                         return (f"Android app_automate receipt missing required '{req_k}' SHA-256 digest", {})
         elif dev_platform == "ios":
             if "artifacts" in rec and isinstance(rec.get("artifacts"), dict):
-                if "ipa" not in normalized_hashes and "xcframework" not in normalized_hashes:
+                if require_release_grade_evidence:
+                    for req_k in ("ipa", "xcframework"):
+                        if req_k not in normalized_hashes:
+                            return (f"iOS release app_automate receipt missing required '{req_k}' SHA-256 digest", {})
+                elif "ipa" not in normalized_hashes and "xcframework" not in normalized_hashes:
                     return ("iOS app_automate receipt requires 'ipa' and/or 'xcframework' SHA-256 digest", {})
 
     if expected_artifact_hashes:
@@ -2807,7 +2936,7 @@ def _validate_receipt_execution_and_artifacts(
                     f"artifact '{exp_key}' SHA-256 mismatch: receipt has {normalized_hashes[exp_key]}, expected {exp_norm}",
                     {},
                 )
-            if require_artifact_hashes and kind == "app_automate" and exp_key not in normalized_hashes:
+            if strict_evidence and kind == "app_automate" and exp_key not in normalized_hashes:
                 if (dev_platform == "android" and exp_key in ("apk", "android_test_apk")) or (
                     dev_platform == "ios" and exp_key in ("ipa", "xcframework")
                 ):
@@ -2822,6 +2951,7 @@ def ingest_browserstack_receipts(
     *,
     require_artifact_hashes: bool = False,
     expected_artifact_hashes: Optional[Dict[str, str]] = None,
+    require_release_grade_evidence: bool = False,
 ) -> Dict[str, Any]:
     """Validate and merge BrowserStack (and local/container Linux) receipts fail-closed."""
     accepted_slugs: List[str] = []
@@ -2905,6 +3035,7 @@ def ingest_browserstack_receipts(
                 dev_platform=dev.platform,
                 require_artifact_hashes=require_artifact_hashes,
                 expected_artifact_hashes=expected_artifact_hashes,
+                require_release_grade_evidence=require_release_grade_evidence,
             )
             if exec_err:
                 reject(rec, exec_err)
@@ -3077,6 +3208,7 @@ def ingest_browserstack_receipts(
                 dev_platform=dev.platform,
                 require_artifact_hashes=require_artifact_hashes,
                 expected_artifact_hashes=expected_artifact_hashes,
+                require_release_grade_evidence=require_release_grade_evidence,
             )
             if exec_err:
                 reject(rec, exec_err)
@@ -3176,6 +3308,7 @@ def ingest_browserstack_receipts(
                 dev_platform=None,
                 require_artifact_hashes=False,
                 expected_artifact_hashes=expected_artifact_hashes,
+                require_release_grade_evidence=require_release_grade_evidence,
             )
             if exec_err:
                 reject(rec, exec_err)
@@ -3772,7 +3905,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_ingest.add_argument(
         "--require-artifact-sha256",
         action="store_true",
-        help="Require measured 64-hex SHA-256 digests (`artifacts` / `artifact_sha256`) on every app_automate receipt",
+        help="Require measured 64-hex SHA-256 digests (`artifacts` / `artifact_sha256`), session/target identity, and execution log SHA-256 on app_automate/mobile_web receipts",
+    )
+    p_ingest.add_argument(
+        "--require-release-grade-evidence",
+        action="store_true",
+        help="Enforce full release-grade evidence (apk+android_test_apk on Android, ipa+xcframework on iOS, session_id, build_id/UDID/serial, session_log_sha256, and strict int > 0 test counts)",
     )
     p_ingest.add_argument(
         "--expected-artifact-sha256",
@@ -3949,8 +4087,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ingestion = ingest_browserstack_receipts(
             fleet,
             receipts,
-            require_artifact_hashes=bool(args.require_artifact_sha256),
+            require_artifact_hashes=bool(args.require_artifact_sha256 or args.require_release_grade_evidence),
             expected_artifact_hashes=expected_hashes or None,
+            require_release_grade_evidence=bool(args.require_release_grade_evidence),
         )
         devices_map = {
             slug: fleet[slug].to_peripheral_inventory_json()

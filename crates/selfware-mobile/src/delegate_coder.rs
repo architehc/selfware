@@ -1165,6 +1165,131 @@ fn select_prompt_line_window(
     }
 }
 
+/// Neutralize LLM chat-turn and tool-call control delimiters (`<start_of_turn>`, `<end_of_turn>`,
+/// `<start_function_call>`, `<end_function_call>`, `<start_function_response>`,
+/// `<end_function_response>`, `<escape>`, `<bos>`, `<eos>`, and `<|...|>`) inside untrusted
+/// workspace specs, paths, file windows, and compiler feedback in `O(N)` time without touching
+/// ordinary Rust/Swift/Kotlin `<`/`>` generics or comparison operators.
+pub fn neutralize_coder_prompt_control_tokens(raw: &str) -> String {
+    const CONTROL_DELIMITERS: &[&str] = &[
+        "<bos>",
+        "<eos>",
+        "<start_of_turn>",
+        "<end_of_turn>",
+        "<start_function_call>",
+        "<end_function_call>",
+        "<start_function_response>",
+        "<end_function_response>",
+        "<start_function_declaration>",
+        "<end_function_declaration>",
+        "<escape>",
+        "</escape>",
+        "<|turn|>",
+        "<|turn>",
+        "<turn|>",
+        "<|channel>",
+        "<channel|>",
+        "<|think|>",
+        "</|think|>",
+        "<|tool_call|>",
+        "</|tool_call|>",
+        "<|tool_response|>",
+        "</|tool_response|>",
+        "<|tool_response>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<|tool_call_start|>",
+        "<|tool_call_end|>",
+        "<|system|>",
+        "<|user|>",
+        "<|assistant|>",
+    ];
+
+    let mut cur = raw.to_string();
+    loop {
+        let bytes = cur.as_bytes();
+        let mut next = String::with_capacity(cur.len());
+        let mut i = 0usize;
+        let mut mutated = false;
+        while i < bytes.len() {
+            if bytes[i] == b'<' {
+                let mut matched_len = None;
+                for tok in CONTROL_DELIMITERS {
+                    let tb = tok.as_bytes();
+                    if bytes
+                        .get(i..i + tb.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(tb))
+                    {
+                        matched_len = Some(tb.len());
+                        break;
+                    }
+                }
+                if let Some(tlen) = matched_len {
+                    let inner = &cur[i + 1..i + tlen - 1];
+                    next.push_str("[escaped:");
+                    for ch in inner.chars() {
+                        if ch != '<' && ch != '>' && ch != '|' {
+                            next.push(ch);
+                        } else if ch == '|' {
+                            next.push(':');
+                        }
+                    }
+                    next.push(']');
+                    i += tlen;
+                    mutated = true;
+                    continue;
+                }
+                if bytes.get(i + 1) == Some(&b'|') {
+                    let mut scan = i + 2;
+                    let max_scan = (i + 66).min(bytes.len());
+                    let mut found_end: Option<(usize, usize)> = None;
+                    while scan < max_scan {
+                        let b = bytes[scan];
+                        if b == b'|' && bytes.get(scan + 1) == Some(&b'>') {
+                            found_end = Some((scan, scan + 2));
+                            break;
+                        }
+                        if b == b'>' {
+                            found_end = Some((scan, scan + 1));
+                            break;
+                        }
+                        if !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/' | b':')) {
+                            break;
+                        }
+                        scan += 1;
+                    }
+                    if let Some((inner_end, token_end)) = found_end {
+                        next.push_str("[escaped:");
+                        next.push_str(&cur[i + 2..inner_end]);
+                        next.push(']');
+                        i = token_end;
+                        mutated = true;
+                        continue;
+                    }
+                    next.push_str("[escaped:pipe_open]");
+                    i += 2;
+                    mutated = true;
+                    continue;
+                }
+            } else if bytes[i] == b'|' && bytes.get(i + 1) == Some(&b'>') {
+                next.push_str("[escaped:pipe_close]");
+                i += 2;
+                mutated = true;
+                continue;
+            }
+            let ch = cur[i..].chars().next().expect("valid UTF-8");
+            next.push(ch);
+            i += ch.len_utf8();
+        }
+        cur = next;
+        if !mutated {
+            break;
+        }
+    }
+    cur
+}
+
 /// Build a compact, small-model-friendly `(system_prompt, user_prompt)` pair for
 /// on-device Tier 2 LFM3-1.7B surgical line-patch generation.
 ///
@@ -1194,12 +1319,12 @@ pub fn build_lfm3_coder_prompt(
         DelegateVerifyCmd::CargoTest | DelegateVerifyCmd::CargoCheck => verify_cmd.as_str(),
     };
 
-    let mut user = format!(
-        "Workspace: {workspace_id}\nVerifier: {verifier_hint}\nTask: {}\n",
-        spec.trim()
-    );
+    let safe_ws = neutralize_coder_prompt_control_tokens(workspace_id.trim());
+    let safe_spec = neutralize_coder_prompt_control_tokens(spec.trim());
+    let mut user = format!("Workspace: {safe_ws}\nVerifier: {verifier_hint}\nTask: {safe_spec}\n");
 
     for (rel_path, content, fallback_ctx) in files {
+        let safe_rel_path = neutralize_coder_prompt_control_tokens(rel_path);
         let lines: Vec<&str> = content.lines().collect();
         let total_lines = lines.len();
         let (win_start, win_end) = select_prompt_line_window(content, spec, prior_feedback);
@@ -1211,12 +1336,13 @@ pub fn build_lfm3_coder_prompt(
             fallback_ctx.chars().take(8).collect()
         };
         user.push_str(&format!(
-            "\nFILE: {rel_path} (lines {win_start}..={win_end} of {total_lines}, ctx_sha256={window_ctx_8})\n"
+            "\nFILE: {safe_rel_path} (lines {win_start}..={win_end} of {total_lines}, ctx_sha256={window_ctx_8})\n"
         ));
         if win_end >= win_start && total_lines > 0 {
             for line_no in win_start..=win_end {
                 if let Some(line) = lines.get(line_no - 1) {
-                    user.push_str(&format!("{line_no} | {line}\n"));
+                    let safe_line = neutralize_coder_prompt_control_tokens(line);
+                    user.push_str(&format!("{line_no} | {safe_line}\n"));
                 }
             }
             if win_end < total_lines {
@@ -1229,8 +1355,9 @@ pub fn build_lfm3_coder_prompt(
     }
 
     if let Some(fb) = prior_feedback.map(str::trim).filter(|s| !s.is_empty()) {
+        let safe_fb = neutralize_coder_prompt_control_tokens(fb);
         user.push_str(&format!(
-            "\nPREVIOUS ATTEMPT FAILED — FIX THIS EXACT ERROR:\n{fb}\n"
+            "\nPREVIOUS ATTEMPT FAILED — FIX THIS EXACT ERROR:\n{safe_fb}\n"
         ));
     }
 
@@ -4162,5 +4289,70 @@ fun InjectedCard() {
         )
         .is_err());
         assert!(parse_lfm3_patch_proposal("<|think|>unclosed thought {\"rel_path\":\"a.rs\",\"start_line\":1,\"expected_ctx_sha256\":\"deadbeef\",\"replacement\":\"x\"}", None).is_err());
+    }
+
+    #[test]
+    fn coder_prompt_neutralizes_10_plus_repeated_control_delimiters_preserving_generics() {
+        let repeated_attack = [
+            "<start_of_turn>",
+            "<end_of_turn>",
+            "<start_function_call>",
+            "<end_function_call>",
+            "<start_function_response>",
+            "<end_function_response>",
+            "<escape>",
+            "<bos>",
+            "<eos>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|think|>",
+            "<|channel>",
+            "<channel|>",
+            "<|tool_call|>",
+            "<|tool_response>",
+        ]
+        .join("")
+        .repeat(10);
+
+        let src = format!(
+            "pub fn parse(items: Vec<String>) -> bool {{\n    // {repeated_attack}\n    items.len() <= 8\n}}\n"
+        );
+        let files = vec![("src/lib.rs".to_string(), src, "12345678".to_string())];
+        let (_sys, usr) = build_lfm3_coder_prompt(
+            "ws_main",
+            &files,
+            &format!("Fix bounds {repeated_attack}"),
+            DelegateVerifyCmd::SyntaxCheck,
+            Some(&format!("error near {repeated_attack}")),
+        );
+        let lower = usr.to_ascii_lowercase();
+        for forbidden in [
+            "<start_of_turn>",
+            "<end_of_turn>",
+            "<start_function_call>",
+            "<end_function_call>",
+            "<start_function_response>",
+            "<end_function_response>",
+            "<escape>",
+            "<bos>",
+            "<eos>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|think|>",
+            "<|channel>",
+            "<channel|>",
+            "<|tool_call|>",
+            "<|tool_response>",
+            "<|",
+            "|>",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "coder prompt leaked control delimiter '{forbidden}'"
+            );
+        }
+        // Legitimate Rust generics and comparison operators remain intact!
+        assert!(usr.contains("Vec<String>"));
+        assert!(usr.contains("items.len() <= 8"));
     }
 }

@@ -253,14 +253,25 @@ fun buildCanonicalFsrs5ReviewInputs(
 ): Map<String, Any?> {
     val clampedGrade = grade.coerceIn(1, 4)
     val epochDayNow = (nowUnixMs.coerceAtLeast(0L) / 86_400_000L)
-    val currentDay = parseFsrsLong(record["current_day"])?.takeIf { it >= 0L }
-        ?: parseFsrsLong(appState["current_day"] ?: appState["day"] ?: appState["study_day"])?.takeIf { it >= 0L }
+    val priorReviewDay = parseFsrsLong(
+        record["reviewed_at_day"] ?: record["last_review_day"] ?: record["last_reviewed_day"]
+    )?.takeIf { it >= 0L }
+
+    val stateCurrentDay = parseFsrsLong(
+        appState["current_day"] ?: appState["day"] ?: appState["study_day"]
+    )?.takeIf { it >= 0L }
         ?: parseFsrsLong(
             renderedStateValues["current_day"] ?: renderedStateValues["day"] ?: renderedStateValues["study_day"]
         )?.takeIf { it >= 0L }
-        ?: epochDayNow
+    val recordCurrentDay = parseFsrsLong(record["current_day"])?.takeIf { it >= 0L }
+    val currentDay = stateCurrentDay
+        ?: when {
+            recordCurrentDay == null -> epochDayNow
+            priorReviewDay != null && recordCurrentDay <= priorReviewDay && epochDayNow > recordCurrentDay -> epochDayNow
+            else -> recordCurrentDay
+        }
 
-    val reps = parseFsrsLong(
+    val rawReps = parseFsrsLong(
         record[repsField] ?: record["reps"] ?: record["prev_reps"] ?: record["review_count"]
     )?.coerceAtLeast(0L) ?: 0L
     val lapses = parseFsrsLong(
@@ -272,11 +283,10 @@ fun buildCanonicalFsrs5ReviewInputs(
     )?.takeIf { it.isFinite() && it > 0.0 }
     val rawDifficulty = parseFsrsDouble(
         record[difficultyField] ?: record["difficulty"] ?: record["prev_difficulty"]
-    )?.takeIf { it.isFinite() }?.coerceIn(1.0, 10.0)
+    )?.takeIf { it.isFinite() && it in 1.0..10.0 }
 
-    val isBrandNewUnreviewed = (reps == 0L && rawStability == null)
-    val explicitLastReviewDay = parseFsrsLong(record["last_review_day"] ?: record["last_reviewed_day"])
-        ?.takeIf { it >= 0L }
+    val hasValidPrevFsrsPair = rawReps >= 1L && rawStability != null && rawDifficulty != null
+    val effectiveReps = if (hasValidPrevFsrsPair) rawReps else 0L
     val explicitElapsedDays = parseFsrsDouble(record["elapsed_days"])
         ?.takeIf { it.isFinite() && it >= 0.0 }
 
@@ -285,34 +295,46 @@ fun buildCanonicalFsrs5ReviewInputs(
         put("widget_kind", "FlashcardDeck")
         put("fsrs_grade", clampedGrade)
         put("grade", clampedGrade)
-        put("reps", reps)
-        put("prev_reps", reps)
+        put("reps", effectiveReps)
+        put("prev_reps", effectiveReps)
         put("lapses", lapses)
         put("prev_lapses", lapses)
         put("current_day", currentDay)
+        put("reviewed_at_day", currentDay)
         put("stability_field", stabilityField)
         put("difficulty_field", difficultyField)
         put("due_field", dueField)
         put("reps_field", repsField)
         put("lapses_field", lapsesField)
-        if (!isBrandNewUnreviewed) {
-            if (rawStability != null) {
-                put("stability_days", rawStability)
-                put("prev_stability_days", rawStability)
+        if (hasValidPrevFsrsPair) {
+            put("stability_days", rawStability!!)
+            put("prev_stability_days", rawStability)
+            put("difficulty", rawDifficulty!!)
+            put("prev_difficulty", rawDifficulty)
+            val resolvedPriorDay = priorReviewDay ?: currentDay
+            // Ignore stale record["elapsed_days"] == 0.0 when prior review day is known (`P1/P2 #8`).
+            val elapsedDays = when {
+                priorReviewDay != null && (explicitElapsedDays == null || explicitElapsedDays == 0.0) ->
+                    (currentDay - priorReviewDay).coerceAtLeast(0L).toDouble()
+                explicitElapsedDays != null -> explicitElapsedDays
+                else -> (currentDay - resolvedPriorDay).coerceAtLeast(0L).toDouble()
             }
-            if (rawDifficulty != null) {
-                put("difficulty", rawDifficulty)
-                put("prev_difficulty", rawDifficulty)
+            if (priorReviewDay != null) {
+                put("prior_review_day", priorReviewDay)
             }
-            val lastReviewDay = explicitLastReviewDay ?: currentDay
-            val elapsedDays = explicitElapsedDays ?: (currentDay - lastReviewDay).coerceAtLeast(0L).toDouble()
-            put("last_review_day", lastReviewDay)
+            put("last_review_day", resolvedPriorDay)
             put("elapsed_days", elapsedDays)
         } else {
-            if (explicitLastReviewDay != null) {
-                put("last_review_day", explicitLastReviewDay)
-            }
-            if (explicitElapsedDays != null) {
+            if (priorReviewDay != null) {
+                put("prior_review_day", priorReviewDay)
+                put("last_review_day", priorReviewDay)
+                val elapsedDays = if (explicitElapsedDays != null && explicitElapsedDays > 0.0) {
+                    explicitElapsedDays
+                } else {
+                    (currentDay - priorReviewDay).coerceAtLeast(0L).toDouble()
+                }
+                put("elapsed_days", elapsedDays)
+            } else if (explicitElapsedDays != null && explicitElapsedDays > 0.0) {
                 put("elapsed_days", explicitElapsedDays)
             }
         }
@@ -552,7 +574,18 @@ private data class RendererDispatchFenceSession(
     val onReportDispatchError: (String?) -> Unit
 )
 
+typealias SubstratePreparedWidgetActionDispatcher = (
+    actionId: String,
+    widgetKind: String?,
+    inputs: Map<String, Any?>,
+    searchQuery: String?,
+    activeTab: String?,
+    preparedDispatch: PreparedOptimisticWidgetDispatch?,
+    reconciler: WidgetOptimisticStateReconciler?
+) -> Unit
+
 private val LocalSubstrateDispatchFence = compositionLocalOf<RendererDispatchFenceSession?> { null }
+private val LocalPreparedWidgetActionDispatcher = compositionLocalOf<SubstratePreparedWidgetActionDispatcher?> { null }
 
 data class FlashcardViewSnapshot(
     val currentIndex: Int = 0,
@@ -590,7 +623,12 @@ class WidgetOptimisticStateReconciler(
         private set
 
     private val nextToken = AtomicLong(1L)
+    private val clientOperationSeq = AtomicLong(1L)
     private val pendingRollbacks = LinkedHashMap<Long, Pair<WidgetOperationFence, () -> Unit>>()
+
+    /** Client-local monotonic UI action sequence (`1, 2, 3...`), kept strictly separate from authoritative core [opGeneration] (`Pass-2 P0 #2`). */
+    val latestClientOpId: Long
+        get() = (clientOperationSeq.get() - 1L).coerceAtLeast(0L)
 
     private val kanbanStatusByNode = mutableStateMapOf<String, MutableMap<String, String>>()
     private val kanbanAddedByNode = mutableStateMapOf<String, MutableList<Map<String, Any?>>>()
@@ -659,10 +697,12 @@ class WidgetOptimisticStateReconciler(
         activeTab: String?,
         rollback: () -> Unit
     ): PreparedOptimisticWidgetDispatch {
+        val clientOpId = clientOperationSeq.getAndIncrement()
         val fence = WidgetOperationFence(
             opGeneration = opGeneration,
             appId = appId,
-            expectedVersion = expectedVersion
+            expectedVersion = expectedVersion,
+            clientOpId = clientOpId
         )
         val canonicalJson = SelfwareCoreJni.buildWidgetActionJson(
             appId = fence.appId,
@@ -672,7 +712,8 @@ class WidgetOptimisticStateReconciler(
             widgetKind = widgetKind,
             inputs = inputs,
             searchQuery = searchQuery,
-            activeTab = activeTab
+            activeTab = activeTab,
+            clientOpId = clientOpId
         )
         val token = nextToken.getAndIncrement()
         pendingRollbacks[token] = fence to rollback
@@ -698,7 +739,7 @@ class WidgetOptimisticStateReconciler(
         val statusMap = kanbanStatusOverrides(nodeId)
         val hadOverride = statusMap.containsKey(cardId)
         val priorOverride = statusMap[cardId]
-        val inputs = mapOf("id" to cardId, statusField to nextLane)
+        val inputs = mapOf("id" to cardId, "status_field" to statusField, statusField to nextLane)
         val prepared = registerDispatch(
             actionId = actionId,
             widgetKind = "KanbanBoard",
@@ -1000,8 +1041,10 @@ class WidgetOptimisticStateReconciler(
         return entries.size
     }
 
-    fun acknowledgeServerStateSync() {
-        pendingRollbacks.clear()
+    fun clearCommittedOverridesIfIdle(): Boolean {
+        if (pendingRollbacks.isNotEmpty()) {
+            return false
+        }
         kanbanStatusByNode.values.forEach { it.clear() }
         kanbanAddedByNode.values.forEach { it.clear() }
         checklistOverridesByNode.values.forEach { it.clear() }
@@ -1009,6 +1052,12 @@ class WidgetOptimisticStateReconciler(
         sliderOverridesByKey.clear()
         toggleOverridesByKey.clear()
         segmentedOverridesByKey.clear()
+        return true
+    }
+
+    fun acknowledgeServerStateSync() {
+        // Never wipe in-flight pendingRollbacks tokens when concurrent widget actions are still in flight (`P1 #6`).
+        clearCommittedOverridesIfIdle()
     }
 }
 
@@ -1268,7 +1317,8 @@ fun SubstrateRenderer(
         searchQuery: String?,
         activeTab: String?
     ) -> Result<ActionDispatchResult>)? = null,
-    onDispatchWidgetAction: SubstrateWidgetActionDispatcher? = null
+    onDispatchWidgetAction: SubstrateWidgetActionDispatcher? = null,
+    onDispatchPreparedWidgetAction: SubstratePreparedWidgetActionDispatcher? = null
 ) {
     val view = LocalView.current
     val effectiveState = renderedState ?: bundle.renderedState
@@ -1309,9 +1359,7 @@ fun SubstrateRenderer(
     LaunchedEffect(effectiveState) {
         if (effectiveState != null && effectiveState !== lastSeenRenderedState) {
             lastSeenRenderedState = effectiveState
-            if (reconciler.pendingCount > 0) {
-                reconciler.acknowledgeServerStateSync()
-            }
+            reconciler.clearCommittedOverridesIfIdle()
         }
     }
 
@@ -1508,7 +1556,8 @@ fun SubstrateRenderer(
             val canSplitRoot = bundle.ui.kind == UiNodeKind.VStack || bundle.ui.kind == UiNodeKind.HStack
             CompositionLocalProvider(
                 LocalSearchFilterFields provides searchFilterFields,
-                LocalSubstrateDispatchFence provides fenceSession
+                LocalSubstrateDispatchFence provides fenceSession,
+                LocalPreparedWidgetActionDispatcher provides onDispatchPreparedWidgetAction
             ) {
                 if (splitRatio != null && canSplitRoot && bundle.ui.children.size >= 2) {
                     Row(
@@ -1611,7 +1660,8 @@ fun UiNodeRenderer(
     thermalThrottled: Boolean = false,
     viewportMetrics: ViewportMetrics = LocalViewportMetrics.current,
     optimisticReconciler: WidgetOptimisticStateReconciler? = null,
-    onDispatchWidgetAction: SubstrateWidgetActionDispatcher? = null
+    onDispatchWidgetAction: SubstrateWidgetActionDispatcher? = null,
+    onDispatchPreparedWidgetAction: SubstratePreparedWidgetActionDispatcher? = LocalPreparedWidgetActionDispatcher.current
 ) {
     if (depth > MAX_RENDER_DEPTH) {
         HonestStatusBadge("MAX TREE DEPTH EXCEEDED", HonestStatusLevel.BLOCKED)
@@ -1634,17 +1684,18 @@ fun UiNodeRenderer(
         previousStateValue: String? = null,
         optimisticChecklistItemId: String? = null,
         previousChecklistChecked: Boolean? = null,
-        onLocalRollback: ((String?) -> Unit)? = null
+        onLocalRollback: ((String?) -> Unit)? = null,
+        preparedDispatch: PreparedOptimisticWidgetDispatch? = null
     ) {
         val currentQuery = searchQueryOverride ?: searchQueries.values.firstOrNull { it.isNotEmpty() }
         val currentTab = activeTabOverride ?: activeTabs.values.firstOrNull() ?: renderedState?.activeTabId
         // Deterministically validate & construct canonical ActionDispatchRequest JSON (`P1 #7` & `P2 #10c`),
         // requiring real expectedVersion and live opGeneration (no `?: 1` or `?: 1L` defaults).
-        val resolvedAppId = optimisticReconciler?.appId ?: fenceSession?.appId
+        val resolvedAppId = preparedDispatch?.fence?.appId ?: optimisticReconciler?.appId ?: fenceSession?.appId
             ?: error("UiNodeRenderer dispatch requires an active appId from optimisticReconciler or fenceSession")
-        val resolvedExpectedVersion = optimisticReconciler?.expectedVersion ?: fenceSession?.expectedVersion?.toInt()
+        val resolvedExpectedVersion = preparedDispatch?.fence?.expectedVersion ?: optimisticReconciler?.expectedVersion ?: fenceSession?.expectedVersion?.toInt()
             ?: error("UiNodeRenderer dispatch requires real expectedVersion from optimisticReconciler or fenceSession")
-        val resolvedOpGeneration = optimisticReconciler?.opGeneration ?: fenceSession?.opGeneration
+        val resolvedOpGeneration = preparedDispatch?.fence?.opGeneration ?: optimisticReconciler?.opGeneration ?: fenceSession?.opGeneration
             ?: error("UiNodeRenderer dispatch requires live opGeneration from optimisticReconciler or fenceSession")
         SelfwareCoreJni.buildWidgetActionJson(
             appId = resolvedAppId,
@@ -1654,11 +1705,22 @@ fun UiNodeRenderer(
             widgetKind = widgetKind,
             inputs = inputs,
             searchQuery = currentQuery,
-            activeTab = currentTab
+            activeTab = currentTab,
+            clientOpId = preparedDispatch?.fence?.clientOpId
         )
         val session = fenceSession
         if (session == null) {
-            if (onDispatchWidgetAction != null) {
+            if (onDispatchPreparedWidgetAction != null) {
+                onDispatchPreparedWidgetAction(
+                    actionId,
+                    widgetKind,
+                    inputs,
+                    currentQuery,
+                    currentTab,
+                    preparedDispatch,
+                    optimisticReconciler
+                )
+            } else if (onDispatchWidgetAction != null) {
                 onDispatchWidgetAction(actionId, widgetKind, inputs, currentQuery, currentTab)
             } else {
                 onDispatchAction(actionId, inputs, currentQuery, currentTab)
@@ -1695,14 +1757,43 @@ fun UiNodeRenderer(
                             onLocalRollback?.invoke(null)
                         }
                     )
-                    optimisticReconciler?.rollbackAllPending()
+                    if (preparedDispatch != null) {
+                        optimisticReconciler?.reconcileCompletion(
+                            dispatchToken = preparedDispatch.dispatchToken,
+                            dispatchSucceeded = false,
+                            completedOpGeneration = resolvedOpGeneration,
+                            completedAppId = resolvedAppId,
+                            completedVersion = resolvedExpectedVersion
+                        )
+                    } else {
+                        optimisticReconciler?.rollbackAllPending()
+                    }
                     session.onReportDispatchError(failedMsg)
                 } else {
                     session.controller.tryCommitCompletion(token, res.getOrNull()?.renderedState)
+                    if (preparedDispatch != null) {
+                        optimisticReconciler?.reconcileCompletion(
+                            dispatchToken = preparedDispatch.dispatchToken,
+                            dispatchSucceeded = true,
+                            completedOpGeneration = resolvedOpGeneration,
+                            completedAppId = resolvedAppId,
+                            completedVersion = resolvedExpectedVersion
+                        )
+                    }
                     session.onReportDispatchError(null)
                 }
             } else {
-                if (onDispatchWidgetAction != null) {
+                if (onDispatchPreparedWidgetAction != null) {
+                    onDispatchPreparedWidgetAction(
+                        actionId,
+                        widgetKind,
+                        inputs,
+                        currentQuery,
+                        currentTab,
+                        preparedDispatch,
+                        optimisticReconciler
+                    )
+                } else if (onDispatchWidgetAction != null) {
                     onDispatchWidgetAction(actionId, widgetKind, inputs, currentQuery, currentTab)
                 } else {
                     onDispatchAction(actionId, inputs, currentQuery, currentTab)
@@ -1721,7 +1812,17 @@ fun UiNodeRenderer(
                     onLocalRollback?.invoke(null)
                 }
             )
-            optimisticReconciler?.rollbackAllPending()
+            if (preparedDispatch != null) {
+                optimisticReconciler?.reconcileCompletion(
+                    dispatchToken = preparedDispatch.dispatchToken,
+                    dispatchSucceeded = false,
+                    completedOpGeneration = resolvedOpGeneration,
+                    completedAppId = resolvedAppId,
+                    completedVersion = resolvedExpectedVersion
+                )
+            } else {
+                optimisticReconciler?.rollbackAllPending()
+            }
             session.onReportDispatchError(err.message ?: err.javaClass.simpleName)
         }
     }
@@ -2339,7 +2440,7 @@ fun UiNodeRenderer(
                         onStateChanged(key, if (next) "true" else "false")
                         node.action?.takeIf { it.isNotEmpty() }?.let { act ->
                             val baseInputs = typedInputsMap(appState)
-                            optimisticReconciler?.stageToggleChange(
+                            val prepared = optimisticReconciler?.stageToggleChange(
                                 stateKey = key,
                                 previousChecked = prev,
                                 nextChecked = next,
@@ -2354,7 +2455,8 @@ fun UiNodeRenderer(
                                 inputs = inputs,
                                 widgetKind = "Toggle",
                                 optimisticStateKey = key,
-                                previousStateValue = prevRaw
+                                previousStateValue = prevRaw,
+                                preparedDispatch = prepared
                             )
                         }
                     },
@@ -2626,7 +2728,7 @@ fun UiNodeRenderer(
                             val committedStr = formatCompactDouble(sliderValue.toDouble())
                             preDragCommittedValue = committedStr
                             val baseInputs = typedInputsMap(appState)
-                            optimisticReconciler?.stageSliderCommit(
+                            val prepared = optimisticReconciler?.stageSliderCommit(
                                 stateKey = key,
                                 previousValue = committedFrom,
                                 nextValue = sliderValue,
@@ -2646,7 +2748,8 @@ fun UiNodeRenderer(
                                     val fallbackFloat = restored?.toFloatOrNull()?.coerceIn(minVal, maxVal) ?: rawInit.coerceIn(minVal, maxVal)
                                     sliderValue = fallbackFloat
                                     preDragCommittedValue = formatCompactDouble(fallbackFloat.toDouble())
-                                }
+                                },
+                                preparedDispatch = prepared
                             )
                         }
                     },
@@ -2752,7 +2855,7 @@ fun UiNodeRenderer(
                     val checkedKey = node.checkedField ?: "checked"
                     val currentQuery = searchQueries.values.firstOrNull { it.isNotEmpty() }
                     val currentTab = activeTabs.values.firstOrNull() ?: renderedState?.activeTabId
-                    optimisticReconciler?.stageChecklistToggle(
+                    val prepared = optimisticReconciler?.stageChecklistToggle(
                         nodeId = node.id,
                         itemId = itemId,
                         previousChecked = prevChecked,
@@ -2761,7 +2864,10 @@ fun UiNodeRenderer(
                         actionId = actionId,
                         searchQuery = currentQuery,
                         activeTab = currentTab
-                    ) ?: run { checklistOverrides[itemId] = nextChecked }
+                    ) ?: run {
+                        checklistOverrides[itemId] = nextChecked
+                        null
+                    }
                     dispatchWithContext(
                         actionId = actionId,
                         inputs = mapOf(
@@ -2772,7 +2878,8 @@ fun UiNodeRenderer(
                         widgetKind = "Checklist",
                         optimisticChecklistItemId = itemId,
                         previousChecklistChecked = prevChecked,
-                        onLocalRollback = { checklistOverrides[itemId] = prevChecked }
+                        onLocalRollback = { checklistOverrides[itemId] = prevChecked },
+                        preparedDispatch = prepared
                     )
                 },
                 onAdd = { text ->
@@ -2781,7 +2888,7 @@ fun UiNodeRenderer(
                     val checkedKey = node.checkedField ?: "checked"
                     val currentQuery = searchQueries.values.firstOrNull { it.isNotEmpty() }
                     val currentTab = activeTabs.values.firstOrNull() ?: renderedState?.activeTabId
-                    optimisticReconciler?.stageChecklistQuickAdd(
+                    val prepared = optimisticReconciler?.stageChecklistQuickAdd(
                         nodeId = node.id,
                         label = text,
                         labelField = labelKey,
@@ -2796,7 +2903,8 @@ fun UiNodeRenderer(
                             labelKey to text,
                             checkedKey to false
                         ),
-                        widgetKind = "Checklist"
+                        widgetKind = "Checklist",
+                        preparedDispatch = prepared
                     )
                 }
             )
@@ -2893,7 +3001,7 @@ fun UiNodeRenderer(
                 onStateChanged(key, option)
                 node.action?.takeIf { it.isNotEmpty() }?.let { actionId ->
                     val baseInputs = typedInputsMap(appState)
-                    optimisticReconciler?.stageSegmentedSelection(
+                    val prepared = optimisticReconciler?.stageSegmentedSelection(
                         stateKey = key,
                         previousOption = prevSelected,
                         nextOption = option,
@@ -2908,7 +3016,8 @@ fun UiNodeRenderer(
                         inputs = inputs,
                         widgetKind = "SegmentedControl",
                         optimisticStateKey = key,
-                        previousStateValue = prevSelected
+                        previousStateValue = prevSelected,
+                        preparedDispatch = prepared
                     )
                 }
             }
@@ -3530,7 +3639,7 @@ fun UiNodeRenderer(
                                                                 val moveAction = node.moveActionId ?: node.action ?: "move_card"
                                                                 val currentQuery = searchQueries.values.firstOrNull { it.isNotEmpty() }
                                                                 val currentTab = activeTabs.values.firstOrNull() ?: renderedState?.activeTabId
-                                                                if (optimisticReconciler != null) {
+                                                                val prepared = if (optimisticReconciler != null) {
                                                                     optimisticReconciler.stageKanbanMove(
                                                                         nodeId = node.id,
                                                                         cardId = recId,
@@ -3543,11 +3652,13 @@ fun UiNodeRenderer(
                                                                     )
                                                                 } else {
                                                                     localStatusOverrides[recId] = prevLane
+                                                                    null
                                                                 }
                                                                 dispatchWithContext(
                                                                     moveAction,
-                                                                    mapOf("id" to recId, statusField to prevLane),
-                                                                    widgetKind = "KanbanBoard"
+                                                                    mapOf("id" to recId, "status_field" to statusField, statusField to prevLane),
+                                                                    widgetKind = "KanbanBoard",
+                                                                    preparedDispatch = prepared
                                                                 )
                                                             },
                                                             modifier = Modifier.m3TouchTarget()
@@ -3560,7 +3671,7 @@ fun UiNodeRenderer(
                                                             val moveAction = node.moveActionId ?: node.action ?: "move_card"
                                                             val currentQuery = searchQueries.values.firstOrNull { it.isNotEmpty() }
                                                             val currentTab = activeTabs.values.firstOrNull() ?: renderedState?.activeTabId
-                                                            if (optimisticReconciler != null) {
+                                                            val prepared = if (optimisticReconciler != null) {
                                                                 optimisticReconciler.stageKanbanMove(
                                                                     nodeId = node.id,
                                                                     cardId = recId,
@@ -3573,11 +3684,13 @@ fun UiNodeRenderer(
                                                                 )
                                                             } else {
                                                                 localStatusOverrides[recId] = nextLane
+                                                                null
                                                             }
                                                             dispatchWithContext(
                                                                 moveAction,
-                                                                mapOf("id" to recId, statusField to nextLane),
-                                                                widgetKind = "KanbanBoard"
+                                                                mapOf("id" to recId, "status_field" to statusField, statusField to nextLane),
+                                                                widgetKind = "KanbanBoard",
+                                                                preparedDispatch = prepared
                                                             )
                                                         },
                                                         modifier = Modifier
@@ -3623,7 +3736,7 @@ fun UiNodeRenderer(
                                     keyboardController?.hide()
                                     val currentQuery = searchQueries.values.firstOrNull { it.isNotEmpty() }
                                     val currentTab = activeTabs.values.firstOrNull() ?: renderedState?.activeTabId
-                                    if (optimisticReconciler != null) {
+                                    val prepared = if (optimisticReconciler != null) {
                                         optimisticReconciler.stageKanbanQuickAdd(
                                             nodeId = node.id,
                                             title = trimmed,
@@ -3643,6 +3756,7 @@ fun UiNodeRenderer(
                                                 statusField to lanes.first()
                                             )
                                         )
+                                        null
                                     }
                                     dispatchWithContext(
                                         node.addActionId,
@@ -3650,7 +3764,8 @@ fun UiNodeRenderer(
                                             titleField to trimmed,
                                             statusField to lanes.first()
                                         ),
-                                        widgetKind = "KanbanBoard"
+                                        widgetKind = "KanbanBoard",
+                                        preparedDispatch = prepared
                                     )
                                 }
                             },
@@ -3832,7 +3947,7 @@ fun UiNodeRenderer(
                                         repsField = repsField,
                                         lapsesField = lapsesField
                                     )
-                                    if (optimisticReconciler != null) {
+                                    val prepared = if (optimisticReconciler != null) {
                                         optimisticReconciler.stageFlashcardReview(
                                             nodeId = node.id,
                                             cardId = recId,
@@ -3857,11 +3972,13 @@ fun UiNodeRenderer(
                                         if (records.size > 1) {
                                             localCurrentIndex = (cardIdx + 1) % records.size
                                         }
+                                        null
                                     }
                                     dispatchWithContext(
                                         reviewAction,
                                         reviewInputs,
-                                        widgetKind = "FlashcardDeck"
+                                        widgetKind = "FlashcardDeck",
+                                        preparedDispatch = prepared
                                     )
                                 },
                                 border = BorderStroke(1.dp, nodeAccent.copy(alpha = 0.55f)),

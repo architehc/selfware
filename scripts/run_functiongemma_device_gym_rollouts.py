@@ -2531,7 +2531,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--max-tokens", type=int, default=96, help="Max generated tokens per turn.")
     p.add_argument("--temp", type=float, default=0.0, help="Sampling temperature (0.0 greedy).")
     p.add_argument("--timeout-s", type=float, default=90.0, help="Per-turn timeout in seconds.")
-    p.add_argument("--mock-clean", action="store_true", help="In --offline-mock mode, emit 100% oracle-clean outputs.")
+    p.add_argument("--mock-clean", action="store_true", help="In --offline-mock mode, emit 100%% oracle-clean outputs.")
     return p.parse_args(argv)
 
 
