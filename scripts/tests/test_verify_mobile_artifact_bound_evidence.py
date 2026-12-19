@@ -14,11 +14,13 @@ import json
 import os
 import pathlib
 import re
+import struct
 import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
-from typing import Dict, List
+import zipfile
+from typing import Dict, List, Optional
 
 TESTS_DIR = pathlib.Path(__file__).resolve().parent
 SCRIPTS_DIR = TESTS_DIR.parent
@@ -218,14 +220,83 @@ def _make_synthetic_repo(root: pathlib.Path, *, pkg_ios_ver: int = 17) -> None:
     (store_dir / "ios" / "PrivacyInfo.xcprivacy").write_text(privacy_xcprivacy_xml, encoding="utf-8")
 
 
+SYNTHETIC_APK_CERT_DER = b"\x30\x82\x01\x0aselfware-mobile-v2-v3-test-x509-der-certificate"
+
+
+def _u32_prefixed(payload: bytes) -> bytes:
+    return struct.pack("<I", len(payload)) + payload
+
+
+def _build_synthetic_signed_apk_bytes(
+    cert_der: bytes,
+    payload_tag: bytes,
+    *,
+    scheme_id: int = 0x7109871A,
+    include_signature: bool = True,
+    sig_algo_id: int = 0x0103,
+    sig_bytes: bytes = b"\x30\x45\x02\x21\x01" * 4,
+    extra_scheme_pair: Optional[ bytes ] = None,
+) -> bytes:
+    """Construct a valid ZIP archive embedding an APK Signature Scheme v2/v3 block for `cert_der`."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("AndroidManifest.xml", b"<manifest package='design.selfware.substrate'/>")
+        zf.writestr("lib/arm64-v8a/libselfware_mobile.so", b"\x7fELF-arm64-core-" + payload_tag)
+        zf.writestr("lib/arm64-v8a/libselfware_mobile_jni.so", b"\x7fELF-arm64-jni-" + payload_tag)
+    raw_zip = buf.getvalue()
+    eocd_pos = raw_zip.rfind(b"PK\x05\x06")
+    cd_offset = struct.unpack_from("<I", raw_zip, eocd_pos + 16)[0]
+
+    digests = _u32_prefixed(_u32_prefixed(struct.pack("<I", sig_algo_id) + _u32_prefixed(b"\xaa" * 32)))
+    certs = _u32_prefixed(_u32_prefixed(cert_der))
+    attrs = _u32_prefixed(b"")
+    signed_data = _u32_prefixed(digests + certs + attrs)
+    if include_signature:
+        one_sig_record = _u32_prefixed(struct.pack("<I", sig_algo_id) + _u32_prefixed(sig_bytes))
+        sigs = _u32_prefixed(one_sig_record)
+    else:
+        sigs = _u32_prefixed(b"")
+    pub_key = _u32_prefixed(b"\x30\x59\x30\x13selfware-test-spki-pubkey")
+
+    if scheme_id in (0xF05368C0, 0x1B93AD61):
+        # APK Signature Scheme v3 / v3.1 signer includes [uint32 minSdk][uint32 maxSdk] between signed_data and signatures
+        sdk_range = struct.pack("<II", 29, 35)
+        first_signer = _u32_prefixed(signed_data + sdk_range + sigs + pub_key)
+    else:
+        first_signer = _u32_prefixed(signed_data + sigs + pub_key)
+    scheme_value = _u32_prefixed(first_signer)
+
+    pair_body = struct.pack("<I", scheme_id) + scheme_value
+    pairs = struct.pack("<Q", len(pair_body)) + pair_body
+    if extra_scheme_pair is not None:
+        pairs = pairs + extra_scheme_pair
+    size_of_block = len(pairs) + 24
+    sig_block = (
+        struct.pack("<Q", size_of_block)
+        + pairs
+        + struct.pack("<Q", size_of_block)
+        + b"APK Sig Block 42"
+    )
+    new_cd_offset = cd_offset + len(sig_block)
+    updated_eocd = (
+        raw_zip[eocd_pos : eocd_pos + 16]
+        + struct.pack("<I", new_cd_offset)
+        + raw_zip[eocd_pos + 20 :]
+    )
+    return raw_zip[:cd_offset] + sig_block + raw_zip[cd_offset:eocd_pos] + updated_eocd
+
+
 def _make_four_artifacts(base_dir: pathlib.Path) -> Dict[str, pathlib.Path]:
+    base_dir.mkdir(parents=True, exist_ok=True)
     apk = base_dir / "selfware-substrate-arm64-debug.apk"
     test_apk = base_dir / "selfware-substrate-arm64-debug-androidTest.apk"
     ipa = base_dir / "SelfwareSubstrate.ipa"
     xcfw = base_dir / "SelfwareCore.xcframework"
 
-    apk.write_bytes(b"PK\x03\x04-valid-arm64-debug-apk-payload-v0.9.22")
-    test_apk.write_bytes(b"PK\x03\x04-valid-arm64-androidTest-apk-payload-v0.9.22")
+    apk.write_bytes(_build_synthetic_signed_apk_bytes(SYNTHETIC_APK_CERT_DER, b"arm64-debug-v0.9.22"))
+    test_apk.write_bytes(
+        _build_synthetic_signed_apk_bytes(SYNTHETIC_APK_CERT_DER, b"arm64-androidTest-v0.9.22")
+    )
     ipa.write_bytes(b"PK\x03\x04-valid-signed-ios-ipa-payload-v0.9.22")
 
     (xcfw / "ios-arm64" / "Headers").mkdir(parents=True, exist_ok=True)
@@ -1864,6 +1935,8 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
                 },
                 git_commit_sha=good_commit,
                 expected_commit_sha=good_commit,
+                tested_apk_sha256=digests["apk"],
+                tested_test_apk_sha256=digests["android_test_apk"],
             )
             self.assertEqual(good_emitted["status"], "passed")
             ver_good = vma.verify_receipt_bound_to_artifacts(
@@ -2449,6 +2522,8 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
                     "${EXPECTED_APK_SHA256}": apk_sha,
                     "${EXPECTED_TEST_APK_SHA256}": test_apk_sha,
                     "${EXPECTED_XCFW_SHA256}": xcfw_sha,
+                    "${INSTALLED_DEVICE_APK_SHA256}": apk_sha,
+                    "${INSTALLED_DEVICE_TEST_APK_SHA256}": test_apk_sha,
                 }
 
                 def expand_vars(raw_args: List[str]) -> List[str]:
@@ -2502,6 +2577,12 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
                 )
                 self.assertEqual(unified_receipt["status"], "passed")
                 self.assertTrue(unified_receipt["verified"])
+                self.assertEqual(unified_receipt["tested_apk_sha256"], apk_sha)
+                self.assertEqual(unified_receipt["tested_test_apk_sha256"], test_apk_sha)
+                self.assertEqual(
+                    unified_receipt["suite_evidence"]["android_connected_emulator_tests"]["tested_apk_sha256"],
+                    apk_sha,
+                )
 
                 suite_ev = unified_receipt["suite_evidence"]
                 self.assertEqual(
@@ -2544,6 +2625,425 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
                 else:
                     os.environ["GITHUB_SHA"] = prev_gha_sha
 
+    def test_apk_signing_block_v2_and_v3_reject_empty_signature_lists_fail_closed(self) -> None:
+        """B-P2-23 (`MC-5`): Reject APK v2/v3 signing blocks with empty `signatures` lists or 0-byte `sig_bytes`."""
+        expected_cert_sha = hashlib.sha256(SYNTHETIC_APK_CERT_DER).hexdigest()
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            valid_v2 = base / "valid_v2.apk"
+            valid_v2.write_bytes(
+                _build_synthetic_signed_apk_bytes(
+                    SYNTHETIC_APK_CERT_DER,
+                    b"valid-v2",
+                    scheme_id=0x7109871A,
+                    include_signature=True,
+                )
+            )
+            self.assertEqual(vma.extract_apk_signing_cert_sha256(valid_v2), expected_cert_sha)
+
+            valid_v3 = base / "valid_v3.apk"
+            valid_v3.write_bytes(
+                _build_synthetic_signed_apk_bytes(
+                    SYNTHETIC_APK_CERT_DER,
+                    b"valid-v3",
+                    scheme_id=0xF05368C0,
+                    include_signature=True,
+                )
+            )
+            self.assertEqual(vma.extract_apk_signing_cert_sha256(valid_v3), expected_cert_sha)
+
+            empty_sigs_v2 = base / "empty_sigs_v2.apk"
+            empty_sigs_v2.write_bytes(
+                _build_synthetic_signed_apk_bytes(
+                    SYNTHETIC_APK_CERT_DER,
+                    b"empty-v2",
+                    scheme_id=0x7109871A,
+                    include_signature=False,
+                )
+            )
+            with self.assertRaises(ValueError) as ctx_v2:
+                vma.extract_apk_signing_cert_sha256(empty_sigs_v2)
+            self.assertIn("apk_signing_block_empty_signatures", str(ctx_v2.exception))
+
+            empty_sigs_v3 = base / "empty_sigs_v3.apk"
+            empty_sigs_v3.write_bytes(
+                _build_synthetic_signed_apk_bytes(
+                    SYNTHETIC_APK_CERT_DER,
+                    b"empty-v3",
+                    scheme_id=0xF05368C0,
+                    include_signature=False,
+                )
+            )
+            with self.assertRaises(ValueError) as ctx_v3:
+                vma.extract_apk_signing_cert_sha256(empty_sigs_v3)
+            self.assertIn("apk_signing_block_empty_signatures", str(ctx_v3.exception))
+
+            zero_len_sig_bytes = base / "zero_sig_bytes_v2.apk"
+            zero_len_sig_bytes.write_bytes(
+                _build_synthetic_signed_apk_bytes(
+                    SYNTHETIC_APK_CERT_DER,
+                    b"zero-sig-bytes",
+                    scheme_id=0x7109871A,
+                    include_signature=True,
+                    sig_bytes=b"",
+                )
+            )
+            with self.assertRaises(ValueError) as ctx_zero_bytes:
+                vma.extract_apk_signing_cert_sha256(zero_len_sig_bytes)
+            self.assertIn("apk_signing_block_empty_signatures", str(ctx_zero_bytes.exception))
+
+            # Dual v3 (valid) + v2 (empty signatures) MUST also fail closed (`Rule 5` sweep)
+            forged_v2_signer = _u32_prefixed(
+                _u32_prefixed(
+                    _u32_prefixed(_u32_prefixed(struct.pack("<I", 0x0103) + _u32_prefixed(b"\xbb" * 32)))
+                    + _u32_prefixed(_u32_prefixed(SYNTHETIC_APK_CERT_DER))
+                    + _u32_prefixed(b"")
+                )
+                + _u32_prefixed(b"")
+                + _u32_prefixed(b"pubkey")
+            )
+            forged_v2_pair_body = struct.pack("<I", 0x7109871A) + _u32_prefixed(forged_v2_signer)
+            forged_v2_pair = struct.pack("<Q", len(forged_v2_pair_body)) + forged_v2_pair_body
+            hybrid_v3_valid_v2_empty = base / "hybrid_v3_valid_v2_empty.apk"
+            hybrid_v3_valid_v2_empty.write_bytes(
+                _build_synthetic_signed_apk_bytes(
+                    SYNTHETIC_APK_CERT_DER,
+                    b"hybrid",
+                    scheme_id=0xF05368C0,
+                    include_signature=True,
+                    extra_scheme_pair=forged_v2_pair,
+                )
+            )
+            with self.assertRaises(ValueError) as ctx_hybrid:
+                vma.extract_apk_signing_cert_sha256(hybrid_v3_valid_v2_empty)
+            self.assertIn("apk_signing_block_empty_signatures", str(ctx_hybrid.exception))
+
+            # End-to-end emit_artifact_bound_receipt & verify_receipt_bound_to_artifacts fail-closed gates
+            arts = _make_four_artifacts(base / "arts")
+            dummy_log = base / "connected.log"
+            dummy_log.write_text("OK (4 tests)\n", encoding="utf-8")
+            dummy_log_sha = vma.measure_session_log_sha256(dummy_log)
+            commit_sha = "abcdef0123456789abcdef0123456789abcdef01"
+            good_rec_path = base / "good_rec.json"
+            good_rec = vma.emit_artifact_bound_receipt(
+                good_rec_path,
+                arts,
+                {
+                    "android_connected_emulator_tests": "passed",
+                    "ios_simulator_tests": "passed",
+                },
+                suite_evidence={
+                    "android_connected_emulator_tests": {
+                        "status": "passed",
+                        "verified": True,
+                        "executed_tests": 4,
+                        "passed_tests": 4,
+                        "failed_tests": 0,
+                        "error_tests": 0,
+                        "skipped_tests": 0,
+                        "evidence_source": f"json_evidence:{dummy_log}",
+                        "evidence_log_sha256": dummy_log_sha,
+                    },
+                    "ios_simulator_tests": {
+                        "status": "passed",
+                        "verified": True,
+                        "executed_tests": 3,
+                        "passed_tests": 3,
+                        "failed_tests": 0,
+                        "error_tests": 0,
+                        "skipped_tests": 0,
+                        "evidence_source": f"json_evidence:{dummy_log}",
+                        "evidence_log_sha256": dummy_log_sha,
+                    },
+                },
+                session_logs={
+                    "android_connected_emulator_tests": dummy_log,
+                    "ios_simulator_tests": dummy_log,
+                },
+                git_commit_sha=commit_sha,
+                tested_apk_sha256=vma.compute_artifact_sha256(arts["apk"]),
+            )
+            self.assertEqual(
+                good_rec["artifacts"]["apk"]["signing_cert_sha256"],
+                expected_cert_sha,
+            )
+
+            bad_arts = dict(arts)
+            bad_arts["apk"] = empty_sigs_v2
+            with self.assertRaises(ValueError) as ctx_emit_empty:
+                vma.emit_artifact_bound_receipt(
+                    base / "bad_rec.json",
+                    bad_arts,
+                    {
+                        "android_connected_emulator_tests": "passed",
+                        "ios_simulator_tests": "passed",
+                    },
+                    suite_evidence={
+                        "android_connected_emulator_tests": {
+                            "status": "passed",
+                            "verified": True,
+                            "executed_tests": 4,
+                            "passed_tests": 4,
+                            "failed_tests": 0,
+                            "error_tests": 0,
+                            "skipped_tests": 0,
+                            "evidence_source": f"json_evidence:{dummy_log}",
+                            "evidence_log_sha256": dummy_log_sha,
+                        },
+                        "ios_simulator_tests": {
+                            "status": "passed",
+                            "verified": True,
+                            "executed_tests": 3,
+                            "passed_tests": 3,
+                            "failed_tests": 0,
+                            "error_tests": 0,
+                            "skipped_tests": 0,
+                            "evidence_source": f"json_evidence:{dummy_log}",
+                            "evidence_log_sha256": dummy_log_sha,
+                        },
+                    },
+                    git_commit_sha=commit_sha,
+                )
+            self.assertIn("apk_signing_block_empty_signatures", str(ctx_emit_empty.exception))
+
+            ver_bad_apk = vma.verify_receipt_bound_to_artifacts(good_rec, bad_arts)
+            self.assertFalse(ver_bad_apk["ok"])
+            self.assertTrue(
+                any("apk_signing_block_empty_signatures" in err for err in ver_bad_apk["errors"]),
+                msg=str(ver_bad_apk["errors"]),
+            )
+
+            # Release signing gate (`SELFWARE_REQUIRE_RELEASE_SIGNING=1` vs PR debug `"0"`)
+            unsigned_apk = base / "unsigned_debug.apk"
+            with zipfile.ZipFile(unsigned_apk, "w") as uzf:
+                uzf.writestr("AndroidManifest.xml", "<manifest/>")
+            self.assertIsNone(vma.extract_apk_signing_cert_sha256(unsigned_apk))
+            unsigned_arts = dict(arts)
+            unsigned_arts["apk"] = unsigned_apk
+            with self.assertRaises(ValueError) as ctx_rel_sig:
+                vma.emit_artifact_bound_receipt(
+                    base / "unsigned_rel.json",
+                    unsigned_arts,
+                    {"android_jvm_unit_tests": "passed"},
+                    suite_evidence={
+                        "android_jvm_unit_tests": {
+                            "status": "passed",
+                            "verified": True,
+                            "executed_tests": 2,
+                            "passed_tests": 2,
+                            "failed_tests": 0,
+                            "error_tests": 0,
+                            "skipped_tests": 0,
+                            "evidence_source": f"junit_xml:{dummy_log}",
+                            "evidence_log_sha256": dummy_log_sha,
+                        }
+                    },
+                    git_commit_sha=commit_sha,
+                    require_release_signing=True,
+                )
+            self.assertIn("missing_release_apk_signing_certificate:apk", str(ctx_rel_sig.exception))
+
+    def test_strict_provenance_requires_non_tautological_on_device_tested_apk_sha256(self) -> None:
+        """B-P2-21 (`MC-2`): `--strict-provenance` rejects missing or mismatched `tested_apk_sha256` without tautological fallback."""
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            arts = _make_four_artifacts(base)
+            apk_sha = vma.compute_artifact_sha256(arts["apk"])
+            test_apk_sha = vma.compute_artifact_sha256(arts["android_test_apk"])
+            log_file = base / "inst.log"
+            log_file.write_text("OK (12 tests)\n", encoding="utf-8")
+            log_sha = vma.measure_session_log_sha256(log_file)
+            commit_sha = "1234567890abcdef1234567890abcdef12345678"
+
+            suite_ev = {
+                "android_connected_emulator_tests": {
+                    "status": "passed",
+                    "verified": True,
+                    "executed_tests": 12,
+                    "passed_tests": 12,
+                    "failed_tests": 0,
+                    "error_tests": 0,
+                    "skipped_tests": 0,
+                    "evidence_source": f"json_evidence:{log_file}",
+                    "evidence_log_sha256": log_sha,
+                },
+                "ios_simulator_tests": {
+                    "status": "passed",
+                    "verified": True,
+                    "executed_tests": 6,
+                    "passed_tests": 6,
+                    "failed_tests": 0,
+                    "error_tests": 0,
+                    "skipped_tests": 0,
+                    "evidence_source": f"json_evidence:{log_file}",
+                    "evidence_log_sha256": log_sha,
+                },
+            }
+            sess_logs = {
+                "android_connected_emulator_tests": log_file,
+                "ios_simulator_tests": log_file,
+            }
+
+            # 1. Emitting in strict_provenance WITHOUT tested_apk_sha256 MUST fail closed
+            with self.assertRaises(ValueError) as ctx_missing_emit:
+                vma.emit_artifact_bound_receipt(
+                    base / "missing_tested_strict.json",
+                    arts,
+                    {
+                        "android_connected_emulator_tests": "passed",
+                        "ios_simulator_tests": "passed",
+                    },
+                    suite_evidence=suite_ev,
+                    session_logs=sess_logs,
+                    git_commit_sha=commit_sha,
+                    expected_commit_sha=commit_sha,
+                    strict_provenance=True,
+                )
+            self.assertIn("strict_provenance_missing_tested_apk_sha256", str(ctx_missing_emit.exception))
+
+            # 2. Emitting without strict_provenance does NOT tautologically populate `tested_apk_sha256`
+            non_strict_rec = vma.emit_artifact_bound_receipt(
+                base / "non_strict.json",
+                arts,
+                {
+                    "android_connected_emulator_tests": "passed",
+                    "ios_simulator_tests": "passed",
+                },
+                suite_evidence=suite_ev,
+                session_logs=sess_logs,
+                git_commit_sha=commit_sha,
+                strict_provenance=False,
+            )
+            self.assertNotIn("tested_apk_sha256", non_strict_rec)
+
+            # Verifying that receipt under strict_provenance=True MUST reject missing `tested_apk_sha256`
+            ver_missing_strict = vma.verify_receipt_bound_to_artifacts(
+                non_strict_rec,
+                arts,
+                expected_commit_sha=commit_sha,
+                strict_provenance=True,
+                session_log_paths=sess_logs,
+            )
+            self.assertFalse(ver_missing_strict["ok"])
+            self.assertEqual(ver_missing_strict["decision"], vma.DECISION_BLOCKED_MISSING_DIGEST)
+            self.assertIn("strict_provenance_missing_tested_apk_sha256", ver_missing_strict["errors"])
+
+            # 3. Mismatched on-device tested_apk_sha256 MUST fail closed
+            wrong_device_sha = "f" * 64
+            with self.assertRaises(ValueError) as ctx_mismatch_emit:
+                vma.emit_artifact_bound_receipt(
+                    base / "mismatch_tested.json",
+                    arts,
+                    {
+                        "android_connected_emulator_tests": "passed",
+                        "ios_simulator_tests": "passed",
+                    },
+                    suite_evidence=suite_ev,
+                    session_logs=sess_logs,
+                    git_commit_sha=commit_sha,
+                    expected_commit_sha=commit_sha,
+                    strict_provenance=True,
+                    tested_apk_sha256=wrong_device_sha,
+                )
+            self.assertIn("tested_apk_sha256_mismatch", str(ctx_mismatch_emit.exception))
+
+            # 4. Matching explicit on-device tested_apk_sha256 + tested_test_apk_sha256 succeeds
+            strict_ok_rec = vma.emit_artifact_bound_receipt(
+                base / "strict_ok.json",
+                arts,
+                {
+                    "android_connected_emulator_tests": "passed",
+                    "ios_simulator_tests": "passed",
+                },
+                suite_evidence=suite_ev,
+                session_logs=sess_logs,
+                git_commit_sha=commit_sha,
+                expected_commit_sha=commit_sha,
+                strict_provenance=True,
+                tested_apk_sha256=apk_sha,
+                tested_test_apk_sha256=test_apk_sha,
+            )
+            self.assertEqual(strict_ok_rec["tested_apk_sha256"], apk_sha)
+            self.assertEqual(strict_ok_rec["tested_test_apk_sha256"], test_apk_sha)
+            ver_strict_ok = vma.verify_receipt_bound_to_artifacts(
+                strict_ok_rec,
+                arts,
+                expected_commit_sha=commit_sha,
+                strict_provenance=True,
+                session_log_paths=sess_logs,
+                tested_apk_sha256=apk_sha,
+                tested_test_apk_sha256=test_apk_sha,
+            )
+            self.assertTrue(ver_strict_ok["ok"], msg=str(ver_strict_ok))
+
+    def test_cli_apk_and_test_apk_pair_contract_and_mobile_ci_full_package_gate(self) -> None:
+        """B-P2-21 & B-P2-23: Verify `--apk` + `--test-apk` pair contract and full headless package execution in `mobile-ci.yml`."""
+        help_text = vma.build_arg_parser().format_help()
+        collapsed_help = re.sub(r"-\s+", "-", " ".join(help_text.split()))
+        self.assertIn("--apk", collapsed_help)
+        self.assertIn("--test-apk", collapsed_help)
+        self.assertIn("requires --test-apk", collapsed_help)
+
+        out_only_apk = io.StringIO()
+        with contextlib.redirect_stdout(out_only_apk):
+            rc_only_apk = vma.main(["--verify-receipt", "nonexistent.json", "--apk", "only_app.apk"])
+        self.assertEqual(rc_only_apk, 1)
+        self.assertIn(
+            "apk_and_test_apk_must_be_supplied_as_a_pair",
+            json.loads(out_only_apk.getvalue()).get("error", ""),
+        )
+
+        out_only_tapk = io.StringIO()
+        with contextlib.redirect_stdout(out_only_tapk):
+            rc_only_tapk = vma.main(["--verify-receipt", "nonexistent.json", "--test-apk", "only_test.apk"])
+        self.assertEqual(rc_only_tapk, 1)
+        self.assertIn(
+            "apk_and_test_apk_must_be_supplied_as_a_pair",
+            json.loads(out_only_tapk.getvalue()).get("error", ""),
+        )
+
+        ci_yml = (REPO_ROOT / ".github" / "workflows" / "mobile-ci.yml").read_text(encoding="utf-8")
+        # Release signing must be gated strictly on `refs/tags/` (never unconditional `"1"` on PR debug runs)
+        self.assertIn(
+            "SELFWARE_REQUIRE_RELEASE_SIGNING: ${{ startsWith(github.ref, 'refs/tags/') && '1' || '0' }}",
+            ci_yml,
+        )
+        self.assertNotIn('SELFWARE_REQUIRE_RELEASE_SIGNING: "1"', ci_yml)
+
+        # Full headless instrumented package execution instead of legacy 3-class `-e class` restriction
+        self.assertIn("-e package design.selfware.substrate", ci_yml)
+        self.assertIn('-e notClass "${HEADLESS_EXCLUDED_TEST_CLASSES}"', ci_yml)
+        self.assertNotIn(
+            "-e class design.selfware.substrate.NativeSubstrateLaunchInstrumentedTest,design.selfware.substrate.PqIdentityInstrumentedTest,design.selfware.substrate.HardwareProbeInstrumentedTest",
+            ci_yml,
+        )
+        # Verify all 14 headless-compatible instrumented suites remain unexcluded
+        for required_headless_suite in (
+            "NativeSubstrateLaunchInstrumentedTest",
+            "PqIdentityInstrumentedTest",
+            "HardwareProbeInstrumentedTest",
+            "SelfwareNeuralBenchmarkTest",
+            "WorkspaceAndCompatibilityInstrumentedTest",
+            "ResponsiveViewportComposeTest",
+            "LiveUiSculptorComposeAuditTest",
+            "VisualGuidelineAuditComposeTest",
+            "ScreenSizeAndPermissionsInstrumentedTest",
+            "Top17ProductivitySensoryE2EComposeTest",
+            "InvisibleForcesAndCoachInstrumentedTest",
+            "Wave11FrontierLowRamAndPqQrInstrumentedTest",
+            "Wave12FrontierShieldOutageAndCareInstrumentedTest",
+            "Wave13EndpointEnablementAndPolishInstrumentedTest",
+        ):
+            self.assertNotIn(
+                f"design.selfware.substrate.{required_headless_suite}",
+                ci_yml,
+                msg=f"Headless-compatible suite {required_headless_suite} must NOT be excluded in mobile-ci.yml",
+            )
+
+        # Verify explicit non-tautological on-device tested APK SHA-256 flags are wired from on_device_post_test_sha256.json
+        self.assertGreaterEqual(ci_yml.count('--tested-apk-sha256 "${INSTALLED_DEVICE_APK_SHA256}"'), 3)
+        self.assertGreaterEqual(ci_yml.count('--tested-test-apk-sha256 "${INSTALLED_DEVICE_TEST_APK_SHA256}"'), 3)
+
     def test_zero_fstring_backslashes_and_stdlib_only_imports(self) -> None:
         stdlib_allowed = {
             "__future__",
@@ -2558,6 +3058,7 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
             "os",
             "pathlib",
             "re",
+            "struct",
             "subprocess",
             "sys",
             "tempfile",
@@ -2565,6 +3066,7 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
             "unittest",
             "verify_mobile_artifact_bound_evidence",
             "xml",
+            "zipfile",
         }
         for py_path in (
             SCRIPTS_DIR / "verify_mobile_artifact_bound_evidence.py",

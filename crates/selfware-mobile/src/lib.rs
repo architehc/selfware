@@ -1556,22 +1556,53 @@ mod tests {
         };
         assert!(!handle.is_null(), "sw_mobile_init must succeed");
 
-        // 2. Probe device capabilities & verify adaptive 4-bit/sub-4-bit KV plan (`AGENTS.md` Rule 4).
-        // On >=6 GiB free RAM hosts `plan_mobile_runtime` selects `RotatedQ4_0`; on tighter CI VMs
-        // (`macos-15` under parallel load) it selects `TurboQuantK3V2`.
+        // 2. Probe device capabilities & verify adaptive 4-bit/sub-4-bit KV plan (`AGENTS.md` Rules 2 & 4).
+        // Independent pinned threshold contract (not derived from `plan_mobile_runtime`):
+        // `total_ram_mb > 6_144 && available_ram_mb >= 3_584 && !low_power_mode && thermal <= Fair`
+        // selects `"RotatedQ4_0"`; constrained/throttled hosts select `"TurboQuantK3V2"`.
         let probe = take_c_json(unsafe { ffi::sw_mobile_probe_device_json(handle) });
         assert_eq!(probe["ok"], true);
         let probed_profile: MobileDeviceProfile =
             serde_json::from_value(probe["profile"].clone()).unwrap();
-        let expected_plan = plan_mobile_runtime(&probed_profile);
-        assert_eq!(probe["plan"]["kv_precision"], expected_plan.kv_precision);
-        assert!(
-            matches!(
-                probe["plan"]["kv_precision"].as_str(),
-                Some("RotatedQ4_0" | "TurboQuantK3V2")
-            ),
-            "expected adaptive mobile 4-bit/sub-4-bit KV precision, got: {}",
-            probe["plan"]["kv_precision"]
+        let pinned_expected_kv = if probed_profile.total_ram_mb > 6_144
+            && probed_profile.available_ram_mb >= 3_584
+            && !probed_profile.low_power_mode
+            && !matches!(
+                probed_profile.thermal_state,
+                ThermalState::Serious | ThermalState::Critical
+            ) {
+            "RotatedQ4_0"
+        } else {
+            "TurboQuantK3V2"
+        };
+        assert_eq!(
+            probe["plan"]["kv_precision"].as_str(),
+            Some(pinned_expected_kv),
+            "expected independent pinned KV precision threshold match for {probed_profile:?}"
+        );
+        assert_eq!(
+            plan_mobile_runtime(&MobileDeviceProfile {
+                available_ram_mb: 8_192,
+                total_ram_mb: 8_192,
+                ram_measured: true,
+                low_power_mode: false,
+                thermal_state: ThermalState::Nominal,
+                ..probed_profile.clone()
+            })
+            .kv_precision,
+            "RotatedQ4_0"
+        );
+        assert_eq!(
+            plan_mobile_runtime(&MobileDeviceProfile {
+                available_ram_mb: 3_583,
+                total_ram_mb: 8_192,
+                ram_measured: true,
+                low_power_mode: false,
+                thermal_state: ThermalState::Nominal,
+                ..probed_profile.clone()
+            })
+            .kv_precision,
+            "TurboQuantK3V2"
         );
         assert_eq!(probe["plan"]["router_model_id"], TIER1_ROUTER_MODEL_ID);
         assert_eq!(probe["lifecycle"]["last_event"], "foreground");

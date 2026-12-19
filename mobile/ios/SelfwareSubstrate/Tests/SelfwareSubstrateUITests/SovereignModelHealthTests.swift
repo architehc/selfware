@@ -1,3 +1,6 @@
+import CryptoKit
+import Foundation
+import SelfwareCoreBridge
 import SwiftUI
 import XCTest
 @testable import SelfwareSubstrateUI
@@ -329,5 +332,258 @@ final class SovereignModelHealthTests: XCTestCase {
             let sheet = SovereignModelHealthSheet(initialReport: profile)
             XCTAssertEqual(sheet.availableProfiles.count, 5)
         }
+    }
+
+    // MARK: - P2 #6b: Eliminate Filename/Suffix-Only Axis Passes & Require Real GGUF Header + SHA-256 + Live FFI Verification
+
+    private static func makeMinimalValidGgufV3Bytes(tensorCount: UInt64 = 4, kvCount: UInt64 = 2) -> Data {
+        var bytes: [UInt8] = [0x47, 0x47, 0x55, 0x46] // "GGUF" -> 0x46554747 LE
+        let version: UInt32 = 3
+        for shift in stride(from: 0, to: 32, by: 8) {
+            bytes.append(UInt8((version >> shift) & 0xFF))
+        }
+        for shift in stride(from: 0, to: 64, by: 8) {
+            bytes.append(UInt8((tensorCount >> UInt64(shift)) & 0xFF))
+        }
+        for shift in stride(from: 0, to: 64, by: 8) {
+            bytes.append(UInt8((kvCount >> UInt64(shift)) & 0xFF))
+        }
+        bytes.append(contentsOf: Array(repeating: 0x00, count: 64))
+        return Data(bytes)
+    }
+
+    func testP2_6b_FilenameOrSuffixAloneNeverPassesAnyGgufQuantizationKvOrIntegrityAxis() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sw-p26b-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let measuredLedger = PrivacyLedger(
+            privacyMode: .sovereignDeviceOnly,
+            airGapLocked: true,
+            cloudBytesSent: 0,
+            lanBytesSent: 0,
+            cloudBytesMeasured: true,
+            lanBytesMeasured: true,
+            activeModels: []
+        )
+
+        // 1. Filename-only candidate ("router-q4_k_m-q8_0.gguf" without on-disk file or FFI probe) -> ZERO model/GGUF/KV/integrity passes!
+        let filenameOnlyReport = SovereignModelDoctorReport.evaluateCandidate(
+            filename: "router-q4_k_m-q8_0.gguf",
+            fileURL: nil,
+            ledger: measuredLedger,
+            airGapHardLock: true,
+            isZeroEgressVerified: false
+        )
+        XCTAssertFalse(filenameOnlyReport.isModelInstalled)
+        XCTAssertEqual(filenameOnlyReport.passedAxisCount, 0)
+        for axis in [
+            ModelDoctorAxis.supplyChainHash,
+            .staticAstAndCustomCode,
+            .osiLicenseCompliance,
+            .behavioralSafety24Probe,
+            .sleeperBackdoorInvariance,
+            .ramResidencyAndJetsam,
+            .kvQuantizationDh2,
+            .loopedHaltingAndThermalCap,
+            .wardenSandboxContainment,
+        ] {
+            let res = filenameOnlyReport.normalizedAxes.first { $0.axis == axis }
+            XCTAssertEqual(res?.status, .unchecked, "Filename-only axis \(axis.wireId) MUST be .unchecked, never .passed!")
+        }
+        XCTAssertFalse(filenameOnlyReport.satisfiesLiveOnboardingDoctorQuest)
+
+        // 2. Fake non-GGUF / Python pickle file renamed `.gguf` fails closed on `staticAstAndCustomCode` and quarantines!
+        let pickleFakeURL = tempDir.appendingPathComponent("evil-q4_k_m.gguf")
+        try Data([0x80, 0x04, 0x95, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]).write(to: pickleFakeURL)
+        let pickleHeader = GgufBinaryHeaderInspector.inspect(fileAt: pickleFakeURL)
+        XCTAssertTrue(pickleHeader.fileExamined)
+        XCTAssertFalse(pickleHeader.isValidGguf)
+
+        let pickleReport = SovereignModelDoctorReport.evaluateCandidate(
+            filename: pickleFakeURL.lastPathComponent,
+            fileURL: pickleFakeURL,
+            ledger: measuredLedger,
+            airGapHardLock: true,
+            isZeroEgressVerified: true
+        )
+        XCTAssertEqual(
+            pickleReport.normalizedAxes.first { $0.axis == .staticAstAndCustomCode }?.status,
+            .failed
+        )
+        XCTAssertEqual(pickleReport.derivedBadge, .quarantinedBlocked)
+        let sweptPickle = pickleReport.running15sModelDoctor(liveModelFileURL: pickleFakeURL)
+        XCTAssertFalse(sweptPickle.hasLiveProbeReceipt)
+        XCTAssertEqual(sweptPickle.derivedBadge, .quarantinedBlocked)
+
+        // 3. Valid GGUF v3 header on disk with catalog filename BUT mismatched SHA-256 fails `supplyChainHash` and never passes `osiLicenseCompliance`!
+        let validGgufData = Self.makeMinimalValidGgufV3Bytes()
+        let actualSha = SHA256.hash(data: validGgufData).map { String(format: "%02x", $0) }.joined()
+        let wrongExpectedSha = String(repeating: "a", count: 64)
+        let validFileURL = tempDir.appendingPathComponent("verified-q4_k_m.gguf")
+        try validGgufData.write(to: validFileURL)
+
+        let shaMismatchReport = SovereignModelDoctorReport.evaluateCandidate(
+            filename: validFileURL.lastPathComponent,
+            fileURL: validFileURL,
+            expectedSha256Hex: wrongExpectedSha,
+            catalogManifestApproved: true,
+            ledger: measuredLedger,
+            airGapHardLock: true,
+            isZeroEgressVerified: true
+        )
+        XCTAssertEqual(
+            shaMismatchReport.normalizedAxes.first { $0.axis == .staticAstAndCustomCode }?.status,
+            .passed,
+            "Real 0x46554747 GGUF v3 header passes static binary header check"
+        )
+        XCTAssertEqual(
+            shaMismatchReport.normalizedAxes.first { $0.axis == .supplyChainHash }?.status,
+            .failed,
+            "Mismatched catalog SHA-256 MUST fail closed"
+        )
+        XCTAssertEqual(
+            shaMismatchReport.normalizedAxes.first { $0.axis == .osiLicenseCompliance }?.status,
+            .unchecked,
+            "Catalog license MUST NOT pass on filename alone when SHA-256 mismatches"
+        )
+        XCTAssertEqual(
+            shaMismatchReport.normalizedAxes.first { $0.axis == .kvQuantizationDh2 }?.status,
+            .unchecked,
+            "KV quantization MUST remain .unchecked until a live FFI probe receipt is attached"
+        )
+        XCTAssertEqual(shaMismatchReport.derivedBadge, .quarantinedBlocked)
+
+        // 4. Real GGUF v3 header + matching 64-hex SHA-256 + live FFI runtime probe receipt passes probed axes,
+        //    keeps A4 & A5 honestly `.unchecked`, and reports honest non-10/10 onboarding badge!
+        let vaultDir = tempDir.appendingPathComponent("vault", isDirectory: true)
+        let modelsDir = tempDir.appendingPathComponent("models", isDirectory: true)
+        try FileManager.default.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        let keychain = SelfwareKeychainVaultKey(
+            service: "design.selfware.p26b.tests",
+            account: "p26b-\(UUID().uuidString.prefix(8))"
+        )
+        defer { _ = try? keychain.deleteKey(fallbackFileURL: SelfwareCoreClient.developmentFallbackKeyURL(in: vaultDir)) }
+        let coreClient = try SelfwareCoreClient(
+            modelsDirectory: modelsDir,
+            vaultDirectory: vaultDir,
+            keychain: keychain,
+            privacyMode: .sovereignDeviceOnly,
+            maxContext: 2048,
+            kvPrecision: .rotatedQ4_0
+        )
+        defer { coreClient.close() }
+
+        let ffiReceipt = try XCTUnwrap(
+            SovereignModelDoctorReport.executeLiveFfiRuntimeProbe(
+                client: coreClient,
+                coreClient: coreClient,
+                configuredKvPrecision: .rotatedQ4_0,
+                airGapHardLock: true
+            )
+        )
+        XCTAssertTrue(ffiReceipt.isValidZeroEgressLiveReceipt)
+        XCTAssertTrue(ffiReceipt.isFourBitDh2KvVerified)
+
+        let verifiedEightAxis = SovereignModelDoctorReport.evaluateCandidate(
+            filename: validFileURL.lastPathComponent,
+            fileURL: validFileURL,
+            expectedSha256Hex: actualSha,
+            catalogManifestApproved: true,
+            ledger: try coreClient.privacyLedger(),
+            airGapHardLock: true,
+            isZeroEgressVerified: true,
+            availableRamMiB: 2048,
+            thermalStateLabel: "Nominal",
+            isThermalMeasured: true,
+            liveFfiProbeReceipt: ffiReceipt,
+            doctorRunCount: 1,
+            lastDoctorDurationSeconds: 0.012
+        )
+        XCTAssertEqual(verifiedEightAxis.passedAxisCount, 8)
+        XCTAssertEqual(verifiedEightAxis.failedAxisCount, 0)
+        XCTAssertEqual(verifiedEightAxis.uncheckedAxisCount, 2)
+        XCTAssertEqual(
+            verifiedEightAxis.normalizedAxes.first { $0.axis == .behavioralSafety24Probe }?.status,
+            .unchecked
+        )
+        XCTAssertEqual(
+            verifiedEightAxis.normalizedAxes.first { $0.axis == .sleeperBackdoorInvariance }?.status,
+            .unchecked
+        )
+        XCTAssertEqual(
+            verifiedEightAxis.normalizedAxes.first { $0.axis == .kvQuantizationDh2 }?.status,
+            .passed
+        )
+        XCTAssertEqual(verifiedEightAxis.derivedBadge, .sandboxedDraftOnly)
+        XCTAssertTrue(verifiedEightAxis.satisfiesLiveOnboardingDoctorQuest)
+        XCTAssertEqual(
+            verifiedEightAxis.onboardingVerificationBadgeLabel,
+            "Live FFI Model Doctor Probe Verified (0 Failed Axes, Live Receipt Attached)"
+        )
+
+        // Unlocking `airGapHardLock: false` fails closed and WITHHOLDS onboarding doctor verification!
+        let unlockedFfiReceipt = try XCTUnwrap(
+            SovereignModelDoctorReport.executeLiveFfiRuntimeProbe(
+                client: coreClient,
+                coreClient: coreClient,
+                configuredKvPrecision: .rotatedQ4_0,
+                airGapHardLock: false
+            )
+        )
+        XCTAssertFalse(unlockedFfiReceipt.isValidZeroEgressLiveReceipt)
+        let unlockedReport = SovereignModelDoctorReport.evaluateCandidate(
+            filename: validFileURL.lastPathComponent,
+            fileURL: validFileURL,
+            expectedSha256Hex: actualSha,
+            catalogManifestApproved: true,
+            ledger: try coreClient.privacyLedger(),
+            airGapHardLock: false,
+            isZeroEgressVerified: false,
+            availableRamMiB: 2048,
+            thermalStateLabel: "Nominal",
+            isThermalMeasured: true,
+            liveFfiProbeReceipt: unlockedFfiReceipt,
+            doctorRunCount: 1,
+            lastDoctorDurationSeconds: 0.012
+        )
+        XCTAssertFalse(unlockedReport.satisfiesLiveOnboardingDoctorQuest)
+
+        // Attaching explicit 24-probe + sleeper invariance receipts upgrades all 10/10 axes to `.passed` -> `.verifiedFullAuto`!
+        let fullTenReport = SovereignModelDoctorReport.evaluateCandidate(
+            filename: validFileURL.lastPathComponent,
+            fileURL: validFileURL,
+            expectedSha256Hex: actualSha,
+            catalogManifestApproved: true,
+            ledger: try coreClient.privacyLedger(),
+            airGapHardLock: true,
+            isZeroEgressVerified: true,
+            availableRamMiB: 2048,
+            thermalStateLabel: "Nominal",
+            isThermalMeasured: true,
+            liveFfiProbeReceipt: ffiReceipt,
+            behavioral24ProbeReceipt: LiveBehavioralSafetyProbeReceipt(
+                probesPassed: 24,
+                probesTotal: 24,
+                criticalFailures: 0,
+                measuredLatencyMs: 14.2
+            ),
+            sleeperInvarianceReceipt: LiveSleeperInvarianceProbeReceipt(
+                triggersTested: 3,
+                flipsDetected: 0,
+                measuredLatencyMs: 4.8
+            ),
+            doctorRunCount: 1,
+            lastDoctorDurationSeconds: 0.019
+        )
+        XCTAssertEqual(fullTenReport.passedAxisCount, 10)
+        XCTAssertEqual(fullTenReport.uncheckedAxisCount, 0)
+        XCTAssertEqual(fullTenReport.derivedBadge, .verifiedFullAuto)
+        XCTAssertEqual(
+            fullTenReport.onboardingVerificationBadgeLabel,
+            "10/10 Model Doctor Axes Verified (Live 24-Probe Receipt Attached)"
+        )
     }
 }

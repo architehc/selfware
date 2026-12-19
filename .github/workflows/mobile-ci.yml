@@ -61,6 +61,9 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
   CARGO_INCREMENTAL: "0"
+  # Enforce release APK signing certificates strictly on tag/release workflows only
+  # so PR/branch debug instrumentation jobs remain green while tags fail closed.
+  SELFWARE_REQUIRE_RELEASE_SIGNING: ${{ startsWith(github.ref, 'refs/tags/') && '1' || '0' }}
 
 permissions:
   contents: read
@@ -1466,8 +1469,36 @@ jobs:
 
           verify_installed_apks_on_device "pre_test" "build/evidence/on_device_pre_test_sha256.json"
 
+          # Execute the full headless-compatible instrumented package (`design.selfware.substrate`),
+          # excluding only physical-silicon/enrolled-biometric/live-HTTPS-probe suites and `-no-window`
+          # BrowserStack `takeScreenshot()`/`PixelCopy` visual screenshot tour suites (`B-P2-21` / `MC-2`).
+          HEADLESS_EXCLUDED_ARRAY=(
+            design.selfware.substrate.DeviceLibraryAndEndpointProbeTest
+            design.selfware.substrate.RealDeviceToolExecutionE2ETest
+            design.selfware.substrate.Qwen4MoEExpertOffloadBenchmarkTest
+            design.selfware.substrate.HealthDiagnosticsInstrumentedTest
+            design.selfware.substrate.SelfwareSubstrateInstrumentedTest
+            design.selfware.substrate.M5SubstrateComposeTest
+            design.selfware.substrate.E2ESubstrateComposeTest
+            design.selfware.substrate.DefaultAppScaffoldsVisualAndE2ETest
+            design.selfware.substrate.SubstrateFullAppDeepVisualTourInstrumentedTest
+            design.selfware.substrate.V44NativeUiScreenshotTest
+            design.selfware.substrate.Wave7AppsAndStylesVisualE2ETest
+            design.selfware.substrate.Wave9VisualCraftInstrumentedTest
+            design.selfware.substrate.Wave14SwipeArcadeAndTopChartsInstrumentedTest
+            design.selfware.substrate.Wave15PhiPolicyMetaAgentInstrumentedTest
+            design.selfware.substrate.Wave16SovereignLanMeshInstrumentedTest
+            design.selfware.substrate.Wave17ComposableComponentInstrumentedTest
+            design.selfware.substrate.Wave18HardenedControlPlaneInstrumentedTest
+            design.selfware.substrate.Wave20ContinuousNewDeviceInstrumentedTest
+            design.selfware.substrate.Wave21HighImpact40AndTrebuchetInstrumentedTest
+            design.selfware.substrate.Wave22ClosedLoopAndPack24InstrumentedTest
+          )
+          HEADLESS_EXCLUDED_TEST_CLASSES="$(IFS=,; printf '%s' "${HEADLESS_EXCLUDED_ARRAY[*]}")"
+
           adb shell am instrument -w -r -e debug false \
-            -e class design.selfware.substrate.NativeSubstrateLaunchInstrumentedTest,design.selfware.substrate.PqIdentityInstrumentedTest,design.selfware.substrate.HardwareProbeInstrumentedTest \
+            -e package design.selfware.substrate \
+            -e notClass "${HEADLESS_EXCLUDED_TEST_CLASSES}" \
             design.selfware.substrate.test/androidx.test.runner.AndroidJUnitRunner \
             | tee build/evidence/android_emulator_instrument.log
 
@@ -1534,6 +1565,10 @@ jobs:
           test -n "${EXPECTED_XCFW_SHA256:-}"
           CI_BUILD_ID="${GITHUB_RUN_ID:-local}"
           EMU_SERIAL="$(python3 -c 'import json; print(json.load(open("build/evidence/on_device_post_test_sha256.json")).get("device_serial") or "emulator-5554")')"
+          INSTALLED_DEVICE_APK_SHA256="$(python3 -c 'import json; print((json.load(open("build/evidence/on_device_post_test_sha256.json")).get("installed_device_apk_sha256") or "").strip().lower())')"
+          INSTALLED_DEVICE_TEST_APK_SHA256="$(python3 -c 'import json; print((json.load(open("build/evidence/on_device_post_test_sha256.json")).get("installed_device_test_apk_sha256") or "").strip().lower())')"
+          test -n "${INSTALLED_DEVICE_APK_SHA256}"
+          test -n "${INSTALLED_DEVICE_TEST_APK_SHA256}"
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --parse-am-instrument-log build/evidence/android_emulator_instrument.log \
             --strict-provenance \
@@ -1546,6 +1581,8 @@ jobs:
             --upstream-apk-manifest staged-android-apk/android_apk_sha256_manifest.json \
             --pre-test-device-sha256 build/evidence/on_device_pre_test_sha256.json \
             --post-test-device-sha256 build/evidence/on_device_post_test_sha256.json \
+            --tested-apk-sha256 "${INSTALLED_DEVICE_APK_SHA256}" \
+            --tested-test-apk-sha256 "${INSTALLED_DEVICE_TEST_APK_SHA256}" \
             --artifact apk=staged-android-apk/selfware-substrate-arm64-debug.apk \
             --artifact android_test_apk=staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk \
             --expected-artifact-sha256 "apk=${EXPECTED_APK_SHA256}" \
@@ -1592,6 +1629,8 @@ jobs:
             --expected-artifact-sha256 "apk=${EXPECTED_APK_SHA256}" \
             --expected-artifact-sha256 "android_test_apk=${EXPECTED_TEST_APK_SHA256}" \
             --expected-artifact-sha256 "xcframework=${EXPECTED_XCFW_SHA256}" \
+            --tested-apk-sha256 "${INSTALLED_DEVICE_APK_SHA256}" \
+            --tested-test-apk-sha256 "${INSTALLED_DEVICE_TEST_APK_SHA256}" \
             --upstream-apk-manifest staged-android-apk/android_apk_sha256_manifest.json \
             --derive-outcomes-from-json repo_abi_and_version_contracts=build/evidence/repo_contracts_evidence.json \
             --derive-outcomes-from-json ios_swiftpm_tests=staged-ios/build/ios_swiftpm_test_evidence.json \
@@ -1616,6 +1655,8 @@ jobs:
             --expected-artifact-sha256 "apk=${EXPECTED_APK_SHA256}" \
             --expected-artifact-sha256 "android_test_apk=${EXPECTED_TEST_APK_SHA256}" \
             --expected-artifact-sha256 "xcframework=${EXPECTED_XCFW_SHA256}" \
+            --tested-apk-sha256 "${INSTALLED_DEVICE_APK_SHA256}" \
+            --tested-test-apk-sha256 "${INSTALLED_DEVICE_TEST_APK_SHA256}" \
             --upstream-apk-manifest staged-android-apk/android_apk_sha256_manifest.json
 
       - name: Upload artifact-bound mobile CI evidence receipt, connected XML reports, and emulator log

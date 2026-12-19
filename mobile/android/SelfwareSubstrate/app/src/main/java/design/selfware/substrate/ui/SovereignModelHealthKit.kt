@@ -74,6 +74,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import design.selfware.substrate.bridge.HexColor
+import java.io.File
+import java.io.FileInputStream
+import java.security.MessageDigest
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.max
@@ -580,8 +583,135 @@ enum class ModelHealthAction(
 // MARK: - 3. Sovereign Model Doctor Report & Pure Containment Transitions
 
 /**
+ * Cryptographic & binary-header verifier for on-disk `.gguf` weights (`P2 #6`, `AGENTS.md` Rule 3).
+ *
+ * Forbids marking any [ModelDoctorAxis] as [ModelDoctorAxisStatus.PASSED] based merely on filename
+ * suffixes (`.endsWith(".gguf")`, `contains("q4_k_m")`, etc.): requires real 4-byte `GGUF` file
+ * header magic (`0x47, 0x47, 0x55, 0x46` + GGUF format version `2` or `3`) AND exact 64-hex SHA-256
+ * digest match against a pinned catalog entry belonging to the target [profileId].
+ */
+object ModelDoctorWeightFileVerifier {
+    private val GGUF_MAGIC = byteArrayOf(0x47, 0x47, 0x55, 0x46) // "GGUF"
+
+    data class PinnedWeightCatalogSpec(
+        val id: String,
+        val filename: String,
+        val expectedSha256: String
+    )
+
+    data class VerifiedWeightsDirectoryAudit(
+        val headerVerifiedFilesCount: Int,
+        val matchingProfileHeaderMagicVerified: Boolean,
+        val matchingProfileWeightsVerifiedSha256: Boolean
+    )
+
+    fun hasValidGgufHeaderMagic(file: File): Boolean {
+        if (!file.isFile || file.length() < 8L) return false
+        val header = ByteArray(8)
+        val readLen = runCatching {
+            FileInputStream(file).use { fis ->
+                var total = 0
+                while (total < 8) {
+                    val n = fis.read(header, total, 8 - total)
+                    if (n <= 0) break
+                    total += n
+                }
+                total
+            }
+        }.getOrDefault(0)
+        if (readLen < 8) return false
+        for (i in 0 until 4) {
+            if (header[i] != GGUF_MAGIC[i]) return false
+        }
+        val leVersion = (header[4].toInt() and 0xFF) or
+            ((header[5].toInt() and 0xFF) shl 8) or
+            ((header[6].toInt() and 0xFF) shl 16) or
+            ((header[7].toInt() and 0xFF) shl 24)
+        return leVersion == 2 || leVersion == 3
+    }
+
+    fun matchesProfileStrictly(
+        profileId: String,
+        catalogEntryId: String,
+        filename: String
+    ): Boolean {
+        val p = profileId.trim().lowercase(Locale.US)
+        val haystack = "${catalogEntryId.trim().lowercase(Locale.US)} ${filename.trim().lowercase(Locale.US)}"
+        return when {
+            p.startsWith("functiongemma") -> haystack.contains("functiongemma")
+            p.startsWith("ouro_1_4b") || p.startsWith("ouro") -> haystack.contains("ouro")
+            p.startsWith("lfm3_omni") -> haystack.contains("lfm3") && haystack.contains("omni")
+            p.startsWith("lfm3_1_7b") -> haystack.contains("lfm3") &&
+                (haystack.contains("1.7b") || haystack.contains("1_7b") || haystack.contains("base"))
+            p.startsWith("qwen4_35b") || p.startsWith("qwen4") -> haystack.contains("qwen4")
+            else -> p.isNotEmpty() && catalogEntryId.trim().equals(p, ignoreCase = true)
+        }
+    }
+
+    fun computeSha256HexOrNull(file: File): String? = runCatching {
+        if (!file.isFile) return null
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(64 * 1024)
+        FileInputStream(file).use { fis ->
+            while (true) {
+                val n = fis.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        md.digest().joinToString("") { b -> String.format(Locale.US, "%02x", b.toInt() and 0xFF) }
+    }.getOrNull()
+
+    fun isPinnedSha256Matched(expectedSha256: String, actualSha256Hex: String?): Boolean {
+        val exp = expectedSha256.trim().lowercase(Locale.US)
+        val act = actualSha256Hex?.trim()?.lowercase(Locale.US) ?: return false
+        if (exp.length != 64 || act.length != 64) return false
+        if (!exp.all { it in '0'..'9' || it in 'a'..'f' }) return false
+        return MessageDigest.isEqual(
+            exp.toByteArray(Charsets.US_ASCII),
+            act.toByteArray(Charsets.US_ASCII)
+        )
+    }
+
+    fun inspectModelsDirectory(
+        modelsDir: File,
+        profileId: String,
+        pinnedCatalog: List<PinnedWeightCatalogSpec>
+    ): VerifiedWeightsDirectoryAudit {
+        val headerVerifiedFiles = runCatching {
+            modelsDir.listFiles().orEmpty().filter { f -> hasValidGgufHeaderMagic(f) }
+        }.getOrDefault(emptyList())
+        if (headerVerifiedFiles.isEmpty()) {
+            return VerifiedWeightsDirectoryAudit(
+                headerVerifiedFilesCount = 0,
+                matchingProfileHeaderMagicVerified = false,
+                matchingProfileWeightsVerifiedSha256 = false
+            )
+        }
+        var profileMagicMatched = false
+        var profileShaMatched = false
+        for (entry in pinnedCatalog) {
+            if (!matchesProfileStrictly(profileId, entry.id, entry.filename)) continue
+            val candidate = File(modelsDir, entry.filename)
+            if (!hasValidGgufHeaderMagic(candidate)) continue
+            profileMagicMatched = true
+            val actualSha = computeSha256HexOrNull(candidate)
+            if (isPinnedSha256Matched(entry.expectedSha256, actualSha)) {
+                profileShaMatched = true
+                break
+            }
+        }
+        return VerifiedWeightsDirectoryAudit(
+            headerVerifiedFilesCount = headerVerifiedFiles.size,
+            matchingProfileHeaderMagicVerified = profileMagicMatched,
+            matchingProfileWeightsVerifiedSha256 = profileMagicMatched && profileShaMatched
+        )
+    }
+}
+
+/**
  * Live runtime telemetry measured via JNI (`probeDevice()` + `privacyLedger()`) and on-disk
- * `.gguf` / `.cact` weight inspection for `RUN_15S_MODEL_DOCTOR` (`P1 #3`, `AGENTS.md` Rule 3).
+ * `GGUF` magic + 64-hex SHA-256 weight inspection for `RUN_15S_MODEL_DOCTOR` (`P1 #3`, `P2 #6`, `AGENTS.md` Rule 3).
  */
 @Immutable
 data class ModelDoctorLiveRuntimeProbe(
@@ -595,10 +725,13 @@ data class ModelDoctorLiveRuntimeProbe(
     val cloudBytesSent: Long = 0L,
     val airGapHardLock: Boolean = true,
     val installedWeightFilesCount: Int = 0,
-    val matchingProfileWeightsVerifiedSha256: Boolean = false
+    val matchingProfileWeightsVerifiedSha256: Boolean = false,
+    val matchingProfileHeaderMagicVerified: Boolean = matchingProfileWeightsVerifiedSha256
 ) {
     val hasInstalledWeights: Boolean
-        get() = installedWeightFilesCount > 0 && matchingProfileWeightsVerifiedSha256
+        get() = installedWeightFilesCount > 0 &&
+            matchingProfileWeightsVerifiedSha256 &&
+            matchingProfileHeaderMagicVerified
 }
 
 @Immutable
@@ -854,6 +987,9 @@ class SovereignModelDoctorReport(
                 kvCacheBits = measuredKvBits
             )
             val weightsReady = liveProbe.hasInstalledWeights
+            val shaAndHeaderVerified = liveProbe.installedWeightFilesCount > 0 &&
+                liveProbe.matchingProfileHeaderMagicVerified &&
+                liveProbe.matchingProfileWeightsVerifiedSha256
             val isVerifiedOnDeviceProfile = !isQuarantinedOverride && !isWardenSandboxForced && !isFallbackActive
 
             fun modelWeightOrExecAxis(
@@ -864,12 +1000,19 @@ class SovereignModelDoctorReport(
                 draftTag: String = "PENDING",
                 draftSummary: String = "Live execution verification pending for experimental/offload profile."
             ): ModelDoctorAxisResult {
-                if (!weightsReady) {
+                if (!weightsReady || !shaAndHeaderVerified) {
+                    val unverifiedTag = when {
+                        liveProbe.installedWeightFilesCount > 0 && !liveProbe.matchingProfileHeaderMagicVerified ->
+                            "UNVERIFIED_HEADER"
+                        liveProbe.installedWeightFilesCount > 0 && !liveProbe.matchingProfileWeightsVerifiedSha256 ->
+                            "UNVERIFIED_SHA256"
+                        else -> "SKIPPED_NO_WEIGHTS"
+                    }
                     return ModelDoctorAxisResult(
                         axis = axis,
                         status = ModelDoctorAxisStatus.UNCHECKED,
-                        metricTag = "SKIPPED_NO_WEIGHTS",
-                        summary = "No verified .gguf/.cact model weights installed on disk; execution axis skipped (not PASSED)."
+                        metricTag = unverifiedTag,
+                        summary = "On-disk GGUF header magic and pinned 64-hex SHA-256 not verified for this profile; axis marked UNCHECKED (never PASSED from filename suffix)."
                     )
                 }
                 return if (isVerifiedOnDeviceProfile) {

@@ -48,9 +48,11 @@ import json
 import os
 import pathlib
 import re
+import struct
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+import zipfile
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 SCHEMA_VERSION = "selfware.mobile_artifact_bound_evidence.v1"
@@ -201,6 +203,11 @@ _DEFAULT_RECEIPT_HMAC_DOMAIN_KEY = b"SELFWARE_MS8_ARTIFACT_BOUND_RECEIPT_INTEGRI
 _RECEIPT_SEAL_EXCLUDED_KEYS: FrozenSet[str] = frozenset(
     ("receipt_integrity_algorithm", "receipt_integrity_hmac_sha256")
 )
+
+_APK_SIG_BLOCK_MAGIC = b"APK Sig Block 42"
+_APK_SIG_SCHEME_V2_ID = 0x7109871A
+_APK_SIG_SCHEME_V3_ID = 0xF05368C0
+_APK_SIG_SCHEME_V31_ID = 0x1B93AD61
 
 DECISION_CERTIFIED_RELEASE = "certified_artifact_bound_release"
 DECISION_VERIFIED_CI_SUBSET = "verified_ci_artifact_bound_subset"
@@ -1671,6 +1678,229 @@ def compute_artifact_sha256(path: Union[str, os.PathLike[str]]) -> str:
     raise ValueError(f"unsupported_artifact_file_type:{p}")
 
 
+def _is_release_signing_required(explicit_flag: Optional[bool] = None) -> bool:
+    """Return True when release APK signing certificates must be present (`SELFWARE_REQUIRE_RELEASE_SIGNING=1`)."""
+    if explicit_flag is not None:
+        return bool(explicit_flag)
+    env_raw = os.environ.get("SELFWARE_REQUIRE_RELEASE_SIGNING", "").strip().lower()
+    return env_raw in ("1", "true", "yes")
+
+
+def _read_u32_len_prefixed(buf: bytes, offset: int) -> Tuple[bytes, int]:
+    if offset + 4 > len(buf):
+        raise ValueError("apk_sig_block_truncated_u32_prefix")
+    length = struct.unpack_from("<I", buf, offset)[0]
+    end = offset + 4 + length
+    if end > len(buf):
+        raise ValueError("apk_sig_block_truncated_payload")
+    return buf[offset + 4 : end], end
+
+
+def _validate_apk_scheme_signers_and_extract_cert(scheme_id: int, scheme_payload: bytes) -> str:
+    """Validate every signer in an APK Signature Scheme v2/v3/v3.1 block fail-closed (`MC-5` / `B-P2-23`).
+
+    Every signer MUST carry a non-empty X.509 DER certificate, at least one signature record
+    (`uint32 sig_algo_id` + non-empty `uint32`-length-prefixed `sig_bytes`), and a non-empty
+    `public_key`. Fails closed with `apk_signing_block_empty_signatures` if `signatures` is empty
+    or contains zero non-empty signature records.
+    """
+    signers_buf, signers_end = _read_u32_len_prefixed(scheme_payload, 0)
+    if signers_end != len(scheme_payload):
+        raise ValueError("apk_sig_block_trailing_bytes_after_signers")
+    if len(signers_buf) == 0:
+        raise ValueError("apk_signing_block_empty_signers")
+
+    signer_cert_digests: List[str] = []
+    signer_pos = 0
+    while signer_pos < len(signers_buf):
+        signer, signer_pos = _read_u32_len_prefixed(signers_buf, signer_pos)
+        if len(signer) == 0:
+            raise ValueError("apk_signing_block_empty_signers")
+
+        signed_data, cursor = _read_u32_len_prefixed(signer, 0)
+        _, after_digests = _read_u32_len_prefixed(signed_data, 0)
+        certs_buf, _ = _read_u32_len_prefixed(signed_data, after_digests)
+        if len(certs_buf) == 0:
+            raise ValueError("apk_sig_block_empty_certificate")
+        first_cert_der, _ = _read_u32_len_prefixed(certs_buf, 0)
+        if not first_cert_der:
+            raise ValueError("apk_sig_block_empty_certificate")
+
+        signatures_buf: Optional[bytes] = None
+        pub_key_buf: Optional[bytes] = None
+        if scheme_id in (_APK_SIG_SCHEME_V3_ID, _APK_SIG_SCHEME_V31_ID) and cursor + 8 <= len(signer):
+            # Canonical APK Signature Scheme v3 signer layout:
+            # [u32-len signed_data][u32 min_sdk][u32 max_sdk][u32-len signatures][u32-len public_key]
+            try:
+                cand_sigs, after_v3_sigs = _read_u32_len_prefixed(signer, cursor + 8)
+                cand_pk, after_v3_pk = _read_u32_len_prefixed(signer, after_v3_sigs)
+                if after_v3_pk == len(signer):
+                    signatures_buf = cand_sigs
+                    pub_key_buf = cand_pk
+            except ValueError:
+                signatures_buf = None
+                pub_key_buf = None
+
+        if signatures_buf is None or pub_key_buf is None:
+            signatures_buf, after_sigs = _read_u32_len_prefixed(signer, cursor)
+            pub_key_buf, after_pk = _read_u32_len_prefixed(signer, after_sigs)
+            if after_pk != len(signer):
+                raise ValueError("apk_sig_block_signer_trailing_bytes")
+
+        if len(signatures_buf) == 0:
+            raise ValueError("apk_signing_block_empty_signatures")
+
+        sig_pos = 0
+        valid_sig_count = 0
+        while sig_pos < len(signatures_buf):
+            sig_record, sig_pos = _read_u32_len_prefixed(signatures_buf, sig_pos)
+            if len(sig_record) < 8:
+                raise ValueError("apk_signing_block_empty_signatures")
+            _sig_algo_id = struct.unpack_from("<I", sig_record, 0)[0]
+            sig_bytes, sig_rec_end = _read_u32_len_prefixed(sig_record, 4)
+            if sig_rec_end != len(sig_record):
+                raise ValueError("apk_sig_block_signature_record_trailing_bytes")
+            if len(sig_bytes) == 0:
+                raise ValueError("apk_signing_block_empty_signatures")
+            valid_sig_count += 1
+
+        if valid_sig_count < 1:
+            raise ValueError("apk_signing_block_empty_signatures")
+        if len(pub_key_buf) == 0:
+            raise ValueError("apk_signing_block_empty_public_key")
+
+        signer_cert_digests.append(hashlib.sha256(first_cert_der).hexdigest())
+
+    if not signer_cert_digests:
+        raise ValueError("apk_signing_block_empty_signers")
+    return signer_cert_digests[0]
+
+
+def extract_apk_signing_cert_sha256(apk_path: Union[str, os.PathLike[str]]) -> Optional[str]:
+    """Extract Signer #1 X.509 DER certificate SHA-256 from APK Signature Scheme v2/v3 or META-INF (`MC-2`, `MC-5`).
+
+    Validates all embedded APK Signature Scheme v2/v3/v3.1 blocks fail-closed: every signer MUST
+    include at least one non-empty signature record (`sig_algo_id` + non-empty `sig_bytes`), raising
+    `ValueError("apk_signing_block_empty_signatures")` if any `signatures` list is empty.
+    Returns `None` only when the archive carries no embedded v2/v3 signing block or META-INF certificate.
+    """
+    p = pathlib.Path(apk_path)
+    if p.is_symlink():
+        raise ValueError(f"symlink_apk_rejected:{p}")
+    if not p.is_file():
+        raise ValueError(f"missing_apk_file:{p}")
+    data = p.read_bytes()
+    if len(data) < 22:
+        return None
+
+    max_comment = min(len(data), 22 + 65535)
+    tail = data[len(data) - max_comment :]
+    eocd_rel = tail.rfind(b"PK\x05\x06")
+    if eocd_rel != -1:
+        eocd_pos = (len(data) - max_comment) + eocd_rel
+        if eocd_pos + 22 <= len(data):
+            cd_offset = struct.unpack_from("<I", data, eocd_pos + 16)[0]
+            if 32 <= cd_offset <= eocd_pos and data[cd_offset - 16 : cd_offset] == _APK_SIG_BLOCK_MAGIC:
+                footer_size = struct.unpack_from("<Q", data, cd_offset - 24)[0]
+                block_start = cd_offset - 8 - footer_size
+                if block_start < 0 or block_start + 8 > cd_offset - 24:
+                    raise ValueError("apk_sig_block_invalid_bounds")
+                header_size = struct.unpack_from("<Q", data, block_start)[0]
+                if header_size != footer_size:
+                    raise ValueError("apk_sig_block_size_mismatch")
+                pairs_buf = data[block_start + 8 : cd_offset - 24]
+                pos = 0
+                scheme_payloads: Dict[int, bytes] = {}
+                while pos < len(pairs_buf):
+                    if pos + 12 > len(pairs_buf):
+                        raise ValueError("apk_sig_block_pair_truncated")
+                    pair_len = struct.unpack_from("<Q", pairs_buf, pos)[0]
+                    pos += 8
+                    if pair_len < 4 or pos + pair_len > len(pairs_buf):
+                        raise ValueError("apk_sig_block_pair_length_invalid")
+                    pair_id = struct.unpack_from("<I", pairs_buf, pos)[0]
+                    scheme_payloads[pair_id] = pairs_buf[pos + 4 : pos + pair_len]
+                    pos += pair_len
+
+                validated_scheme_certs: Dict[int, str] = {}
+                for scheme_id in (_APK_SIG_SCHEME_V31_ID, _APK_SIG_SCHEME_V3_ID, _APK_SIG_SCHEME_V2_ID):
+                    if scheme_id in scheme_payloads:
+                        validated_scheme_certs[scheme_id] = _validate_apk_scheme_signers_and_extract_cert(
+                            scheme_id,
+                            scheme_payloads[scheme_id],
+                        )
+                for scheme_id in (_APK_SIG_SCHEME_V31_ID, _APK_SIG_SCHEME_V3_ID, _APK_SIG_SCHEME_V2_ID):
+                    if scheme_id in validated_scheme_certs:
+                        return validated_scheme_certs[scheme_id]
+
+    if zipfile.is_zipfile(p):
+        with zipfile.ZipFile(p, "r") as zf:
+            cert_entries = sorted(
+                name
+                for name in zf.namelist()
+                if name.upper().startswith("META-INF/")
+                and name.upper().endswith((".RSA", ".EC", ".DSA", ".DER", ".CRT"))
+            )
+            if cert_entries:
+                cert_blob = zf.read(cert_entries[0])
+                if not cert_blob:
+                    raise ValueError("apk_meta_inf_empty_certificate")
+                return hashlib.sha256(cert_blob).hexdigest()
+    return None
+
+
+def _extract_receipt_tested_apk_digests(
+    receipt_dict: Mapping[str, Any],
+) -> Tuple[Optional[str], Optional[str]]:
+    """Extract non-tautological on-device `(tested_apk_sha256, tested_test_apk_sha256)` from `receipt_dict` (`MC-2` / `B-P2-21`).
+
+    Reads ONLY explicit on-device measured fields (`tested_apk_sha256`, `installed_device_apk_sha256`,
+    `post_test_installed_sha256`, and their `*_test_apk_*` counterparts). NEVER defaults or falls back
+    to host-staged `artifact_sha256`, `apk_sha256`, or `artifacts["apk"]["sha256"]`.
+    """
+    tested_apk: Optional[str] = None
+    tested_test_apk: Optional[str] = None
+
+    for apk_k in ("tested_apk_sha256", "installed_device_apk_sha256", "post_test_installed_sha256"):
+        if apk_k in receipt_dict and receipt_dict[apk_k] is not None:
+            tested_apk = str(receipt_dict[apk_k]).strip().lower()
+            break
+
+    for tapk_k in (
+        "tested_test_apk_sha256",
+        "installed_device_test_apk_sha256",
+        "post_test_installed_test_apk_sha256",
+    ):
+        if tapk_k in receipt_dict and receipt_dict[tapk_k] is not None:
+            tested_test_apk = str(receipt_dict[tapk_k]).strip().lower()
+            break
+
+    connected_suite_names = set(CANONICAL_ANDROID_CONNECTED_SUITES) | {"android_instrumentation"}
+    for map_k in ("suite_evidence", "suites", "outcomes"):
+        sub_map = receipt_dict.get(map_k)
+        if not isinstance(sub_map, Mapping):
+            continue
+        for s_name_raw, s_val in sub_map.items():
+            if str(s_name_raw) not in connected_suite_names or not isinstance(s_val, Mapping):
+                continue
+            if tested_apk is None:
+                for apk_k in ("tested_apk_sha256", "installed_device_apk_sha256", "post_test_installed_sha256"):
+                    if apk_k in s_val and s_val[apk_k] is not None:
+                        tested_apk = str(s_val[apk_k]).strip().lower()
+                        break
+            if tested_test_apk is None:
+                for tapk_k in (
+                    "tested_test_apk_sha256",
+                    "installed_device_test_apk_sha256",
+                    "post_test_installed_test_apk_sha256",
+                ):
+                    if tapk_k in s_val and s_val[tapk_k] is not None:
+                        tested_test_apk = str(s_val[tapk_k]).strip().lower()
+                        break
+
+    return tested_apk, tested_test_apk
+
+
 def _extract_receipt_artifact_digests(receipt_dict: Mapping[str, Any]) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
 
@@ -1985,6 +2215,12 @@ def _verify_device_upstream_manifest_binding(data: Mapping[str, Any]) -> List[st
     if "installed_device_test_apk_sha256" in data and data["installed_device_test_apk_sha256"] is not None:
         if not is_valid_nonzero_sha256(str(data["installed_device_test_apk_sha256"]).strip().lower()):
             errs.append("invalid_installed_device_test_apk_sha256")
+    if "tested_apk_sha256" in data and data["tested_apk_sha256"] is not None:
+        if not is_valid_nonzero_sha256(str(data["tested_apk_sha256"]).strip().lower()):
+            errs.append("invalid_tested_apk_sha256")
+    if "tested_test_apk_sha256" in data and data["tested_test_apk_sha256"] is not None:
+        if not is_valid_nonzero_sha256(str(data["tested_test_apk_sha256"]).strip().lower()):
+            errs.append("invalid_tested_test_apk_sha256")
 
     if "upstream_manifest_artifacts" not in data or data["upstream_manifest_artifacts"] is None:
         return errs
@@ -2044,6 +2280,10 @@ def _verify_device_upstream_manifest_binding(data: Mapping[str, Any]) -> List[st
                 errs.append(f"pre_post_installed_sha256_mismatch:{pre_apk}!={post_apk}")
             if pre_apk != exp_apk:
                 errs.append(f"pre_test_installed_sha256_upstream_mismatch:{pre_apk}!={exp_apk}")
+        if "tested_apk_sha256" in data and data["tested_apk_sha256"] is not None:
+            t_apk = str(data["tested_apk_sha256"]).strip().lower()
+            if is_valid_nonzero_sha256(t_apk) and t_apk != exp_apk:
+                errs.append(f"tested_apk_sha256_upstream_mismatch:{t_apk}!={exp_apk}")
 
     if "android_test_apk" in norm_up:
         exp_test = norm_up["android_test_apk"]
@@ -2071,6 +2311,10 @@ def _verify_device_upstream_manifest_binding(data: Mapping[str, Any]) -> List[st
                 errs.append(f"pre_post_installed_test_apk_sha256_mismatch:{pre_test}!={post_test}")
             if pre_test != exp_test:
                 errs.append(f"pre_test_installed_test_apk_sha256_upstream_mismatch:{pre_test}!={exp_test}")
+        if "tested_test_apk_sha256" in data and data["tested_test_apk_sha256"] is not None:
+            t_test = str(data["tested_test_apk_sha256"]).strip().lower()
+            if is_valid_nonzero_sha256(t_test) and t_test != exp_test:
+                errs.append(f"tested_test_apk_sha256_upstream_mismatch:{t_test}!={exp_test}")
 
     for bk, exp_b in norm_up.items():
         if bk in ("apk", "android_test_apk"):
@@ -2437,6 +2681,9 @@ def verify_receipt_bound_to_artifacts(
     strict_provenance: bool = False,
     repo_root: pathlib.Path = DEFAULT_REPO_ROOT,
     hmac_key: Optional[Union[str, bytes]] = None,
+    tested_apk_sha256: Optional[str] = None,
+    tested_test_apk_sha256: Optional[str] = None,
+    require_release_signing: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Fail-closed Lean `MS8` validator binding executed test receipts to on-disk & expected artifact SHA-256 digests."""
     if not isinstance(receipt_dict, Mapping):
@@ -2522,12 +2769,21 @@ def verify_receipt_bound_to_artifacts(
             all_keys_to_check.append(extra_k)
 
     disk_digests: Dict[str, str] = {}
+    disk_apk_signing_certs: Dict[str, Optional[str]] = {}
     normalized_receipt_digests: Dict[str, str] = {}
+    enforce_rel_signing = _is_release_signing_required(require_release_signing)
 
     for key in all_keys_to_check:
         if key in norm_paths:
             try:
                 disk_sha = compute_artifact_sha256(norm_paths[key])
+                if key in ("apk", "android_test_apk"):
+                    disk_cert = extract_apk_signing_cert_sha256(norm_paths[key])
+                    disk_apk_signing_certs[key] = disk_cert
+                    if enforce_rel_signing and disk_cert is None:
+                        missing_or_invalid_errors.append(
+                            f"missing_release_apk_signing_certificate:{key}"
+                        )
                 disk_digests[key] = disk_sha
             except ValueError as exc:
                 missing_or_invalid_errors.append(f"invalid_staged_artifact_{key}:{exc}")
@@ -2541,6 +2797,57 @@ def verify_receipt_bound_to_artifacts(
             missing_or_invalid_errors.append(f"missing_or_placeholder_receipt_sha256_for:{key}")
             continue
         normalized_receipt_digests[key] = str(rec_sha_raw).strip().lower()
+
+    rec_tested_apk, rec_tested_test_apk = _extract_receipt_tested_apk_digests(receipt_dict)
+    connected_suite_names_set = set(CANONICAL_ANDROID_CONNECTED_SUITES) | {"android_instrumentation"}
+    has_connected_android_suite = bool(eff_upstream is not None)
+    for map_k in ("suite_evidence", "outcomes", "suites"):
+        sub_m = receipt_dict.get(map_k)
+        if isinstance(sub_m, Mapping) and any(str(sk) in connected_suite_names_set for sk in sub_m):
+            has_connected_android_suite = True
+            break
+
+    clean_cli_tested_apk: Optional[str] = None
+    if tested_apk_sha256 is not None and str(tested_apk_sha256).strip():
+        cand_t_apk = str(tested_apk_sha256).strip().lower()
+        if not is_valid_nonzero_sha256(cand_t_apk):
+            missing_or_invalid_errors.append(f"invalid_tested_apk_sha256:{tested_apk_sha256!r}")
+        else:
+            clean_cli_tested_apk = cand_t_apk
+
+    clean_cli_tested_test_apk: Optional[str] = None
+    if tested_test_apk_sha256 is not None and str(tested_test_apk_sha256).strip():
+        cand_t_tapk = str(tested_test_apk_sha256).strip().lower()
+        if not is_valid_nonzero_sha256(cand_t_tapk):
+            missing_or_invalid_errors.append(
+                f"invalid_tested_test_apk_sha256:{tested_test_apk_sha256!r}"
+            )
+        else:
+            clean_cli_tested_test_apk = cand_t_tapk
+
+    if rec_tested_apk is not None and not is_valid_nonzero_sha256(rec_tested_apk):
+        missing_or_invalid_errors.append(f"invalid_receipt_tested_apk_sha256:{rec_tested_apk!r}")
+    if rec_tested_test_apk is not None and not is_valid_nonzero_sha256(rec_tested_test_apk):
+        missing_or_invalid_errors.append(
+            f"invalid_receipt_tested_test_apk_sha256:{rec_tested_test_apk!r}"
+        )
+
+    if strict_provenance and "apk" in all_keys_to_check and has_connected_android_suite:
+        if rec_tested_apk is None:
+            missing_or_invalid_errors.append("strict_provenance_missing_tested_apk_sha256")
+        if eff_upstream is not None and "android_test_apk" in all_keys_to_check and rec_tested_test_apk is None:
+            missing_or_invalid_errors.append("strict_provenance_missing_tested_test_apk_sha256")
+
+    rec_artifacts_obj = receipt_dict.get("artifacts")
+    if isinstance(rec_artifacts_obj, Mapping):
+        for raw_ak, raw_aval in rec_artifacts_obj.items():
+            nak = normalize_artifact_key(str(raw_ak))
+            if nak in ("apk", "android_test_apk") and isinstance(raw_aval, Mapping):
+                if "signing_cert_sha256" in raw_aval and raw_aval["signing_cert_sha256"] is not None:
+                    if not is_valid_nonzero_sha256(raw_aval["signing_cert_sha256"]):
+                        missing_or_invalid_errors.append(
+                            f"invalid_receipt_signing_cert_sha256_for:{nak}"
+                        )
 
     if missing_or_invalid_errors:
         return {
@@ -2602,6 +2909,60 @@ def verify_receipt_bound_to_artifacts(
                             mismatches.append(
                                 f"suite_evidence_disk_sha256_mismatch_{s_name}_{nak}:suite={s_sha},staged={disk_digests[nak]}"
                             )
+
+    if isinstance(rec_artifacts_obj, Mapping):
+        for raw_ak, raw_aval in rec_artifacts_obj.items():
+            nak = normalize_artifact_key(str(raw_ak))
+            if nak in ("apk", "android_test_apk") and isinstance(raw_aval, Mapping):
+                rec_cert_raw = raw_aval.get("signing_cert_sha256")
+                if is_valid_nonzero_sha256(rec_cert_raw) and nak in disk_apk_signing_certs:
+                    rec_cert = str(rec_cert_raw).strip().lower()
+                    disk_cert = disk_apk_signing_certs[nak]
+                    if disk_cert != rec_cert:
+                        mismatches.append(
+                            f"apk_signing_cert_sha256_mismatch_{nak}:staged={disk_cert},receipt={rec_cert}"
+                        )
+
+    if "apk" in normalized_receipt_digests:
+        staged_or_rec_apk = disk_digests.get("apk", normalized_receipt_digests["apk"])
+        if rec_tested_apk is not None and is_valid_nonzero_sha256(rec_tested_apk):
+            if rec_tested_apk != staged_or_rec_apk:
+                mismatches.append(
+                    f"tested_apk_sha256_mismatch:staged={staged_or_rec_apk},tested={rec_tested_apk}"
+                )
+        if clean_cli_tested_apk is not None:
+            if clean_cli_tested_apk != staged_or_rec_apk:
+                mismatches.append(
+                    f"tested_apk_sha256_mismatch:staged={staged_or_rec_apk},tested={clean_cli_tested_apk}"
+                )
+            if rec_tested_apk is not None and is_valid_nonzero_sha256(rec_tested_apk) and rec_tested_apk != clean_cli_tested_apk:
+                mismatches.append(
+                    f"tested_apk_sha256_receipt_mismatch:cli={clean_cli_tested_apk},receipt={rec_tested_apk}"
+                )
+
+    if "android_test_apk" in normalized_receipt_digests:
+        staged_or_rec_tapk = disk_digests.get(
+            "android_test_apk",
+            normalized_receipt_digests["android_test_apk"],
+        )
+        if rec_tested_test_apk is not None and is_valid_nonzero_sha256(rec_tested_test_apk):
+            if rec_tested_test_apk != staged_or_rec_tapk:
+                mismatches.append(
+                    f"tested_test_apk_sha256_mismatch:staged={staged_or_rec_tapk},tested={rec_tested_test_apk}"
+                )
+        if clean_cli_tested_test_apk is not None:
+            if clean_cli_tested_test_apk != staged_or_rec_tapk:
+                mismatches.append(
+                    f"tested_test_apk_sha256_mismatch:staged={staged_or_rec_tapk},tested={clean_cli_tested_test_apk}"
+                )
+            if (
+                rec_tested_test_apk is not None
+                and is_valid_nonzero_sha256(rec_tested_test_apk)
+                and rec_tested_test_apk != clean_cli_tested_test_apk
+            ):
+                mismatches.append(
+                    f"tested_test_apk_sha256_receipt_mismatch:cli={clean_cli_tested_test_apk},receipt={rec_tested_test_apk}"
+                )
 
     if mismatches:
         return {
@@ -3954,6 +4315,8 @@ def derive_outcome_from_json_path(json_path: Union[str, os.PathLike[str]]) -> Di
 
     device_binding_fields: Dict[str, Any] = {}
     for db_key in (
+        "tested_apk_sha256",
+        "tested_test_apk_sha256",
         "installed_device_apk_sha256",
         "installed_device_test_apk_sha256",
         "pre_test_installed_sha256",
@@ -4351,6 +4714,9 @@ def emit_artifact_bound_receipt(
     strict_provenance: bool = False,
     repo_root: pathlib.Path = DEFAULT_REPO_ROOT,
     hmac_key: Optional[Union[str, bytes]] = None,
+    tested_apk_sha256: Optional[str] = None,
+    tested_test_apk_sha256: Optional[str] = None,
+    require_release_signing: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Compute live on-disk SHA-256 digests, validate expected digests & measured suite evidence, and emit an honest sealed artifact-bound receipt JSON (`Concurrent #8`, `MC-1`)."""
     if not artifact_paths:
@@ -4413,14 +4779,22 @@ def emit_artifact_bound_receipt(
 
     artifacts_payload: Dict[str, Dict[str, str]] = {}
     measured_sha_map: Dict[str, str] = {}
+    enforce_rel_signing = _is_release_signing_required(require_release_signing)
     for raw_k, raw_p in artifact_paths.items():
         norm_k = normalize_artifact_key(raw_k)
         p = pathlib.Path(raw_p)
         sha = compute_artifact_sha256(p)
-        artifacts_payload[norm_k] = {
+        entry_payload: Dict[str, str] = {
             "path": str(p),
             "sha256": sha,
         }
+        if norm_k in ("apk", "android_test_apk"):
+            detected_cert = extract_apk_signing_cert_sha256(p)
+            if enforce_rel_signing and detected_cert is None:
+                raise ValueError(f"missing_release_apk_signing_certificate:{norm_k}")
+            if detected_cert is not None:
+                entry_payload["signing_cert_sha256"] = detected_cert
+        artifacts_payload[norm_k] = entry_payload
         measured_sha_map[norm_k] = sha
 
     if expected_artifact_sha256s:
@@ -4673,6 +5047,8 @@ def emit_artifact_bound_receipt(
         receipt["verified"] = False
 
     for db_k in (
+        "tested_apk_sha256",
+        "tested_test_apk_sha256",
         "installed_device_apk_sha256",
         "installed_device_test_apk_sha256",
         "pre_test_installed_sha256",
@@ -4684,6 +5060,90 @@ def emit_artifact_bound_receipt(
     ):
         if db_k in merged_device_bindings:
             receipt[db_k] = merged_device_bindings[db_k]
+
+    # Non-tautological on-device tested APK SHA-256 binding (`MC-2` / `B-P2-21`):
+    # NEVER default `tested_apk_sha256` to host `measured_sha_map["apk"]`.
+    resolved_tested_apk_sha: Optional[str] = None
+    if tested_apk_sha256 is not None and str(tested_apk_sha256).strip():
+        cand_t_apk = str(tested_apk_sha256).strip().lower()
+        if not is_valid_nonzero_sha256(cand_t_apk):
+            raise ValueError(f"invalid_tested_apk_sha256:{tested_apk_sha256!r}")
+        for existing_apk_k in ("tested_apk_sha256", "installed_device_apk_sha256"):
+            if existing_apk_k in merged_device_bindings and merged_device_bindings[existing_apk_k] is not None:
+                existing_val = str(merged_device_bindings[existing_apk_k]).strip().lower()
+                if is_valid_nonzero_sha256(existing_val) and existing_val != cand_t_apk:
+                    raise ValueError(
+                        f"tested_apk_sha256_device_evidence_mismatch:cli={cand_t_apk},evidence={existing_val}"
+                    )
+        resolved_tested_apk_sha = cand_t_apk
+    else:
+        for existing_apk_k in ("tested_apk_sha256", "installed_device_apk_sha256"):
+            if existing_apk_k in merged_device_bindings and merged_device_bindings[existing_apk_k] is not None:
+                cand_ev_apk = str(merged_device_bindings[existing_apk_k]).strip().lower()
+                if not is_valid_nonzero_sha256(cand_ev_apk):
+                    raise ValueError(f"invalid_device_evidence_{existing_apk_k}:{cand_ev_apk!r}")
+                resolved_tested_apk_sha = cand_ev_apk
+                break
+
+    resolved_tested_test_apk_sha: Optional[str] = None
+    if tested_test_apk_sha256 is not None and str(tested_test_apk_sha256).strip():
+        cand_t_tapk = str(tested_test_apk_sha256).strip().lower()
+        if not is_valid_nonzero_sha256(cand_t_tapk):
+            raise ValueError(f"invalid_tested_test_apk_sha256:{tested_test_apk_sha256!r}")
+        for existing_tapk_k in ("tested_test_apk_sha256", "installed_device_test_apk_sha256"):
+            if existing_tapk_k in merged_device_bindings and merged_device_bindings[existing_tapk_k] is not None:
+                existing_tval = str(merged_device_bindings[existing_tapk_k]).strip().lower()
+                if is_valid_nonzero_sha256(existing_tval) and existing_tval != cand_t_tapk:
+                    raise ValueError(
+                        f"tested_test_apk_sha256_device_evidence_mismatch:cli={cand_t_tapk},evidence={existing_tval}"
+                    )
+        resolved_tested_test_apk_sha = cand_t_tapk
+    else:
+        for existing_tapk_k in ("tested_test_apk_sha256", "installed_device_test_apk_sha256"):
+            if existing_tapk_k in merged_device_bindings and merged_device_bindings[existing_tapk_k] is not None:
+                cand_ev_tapk = str(merged_device_bindings[existing_tapk_k]).strip().lower()
+                if not is_valid_nonzero_sha256(cand_ev_tapk):
+                    raise ValueError(f"invalid_device_evidence_{existing_tapk_k}:{cand_ev_tapk!r}")
+                resolved_tested_test_apk_sha = cand_ev_tapk
+                break
+
+    connected_suite_names_emit = set(CANONICAL_ANDROID_CONNECTED_SUITES) | {"android_instrumentation"}
+    has_connected_suite_emit = bool(upstream_manifest_artifacts is not None) or any(
+        s_name in connected_suite_names_emit for s_name in normalized_outcomes
+    )
+    if strict_provenance and "apk" in measured_sha_map and has_connected_suite_emit:
+        if resolved_tested_apk_sha is None:
+            raise ValueError("strict_provenance_missing_tested_apk_sha256")
+        if (
+            upstream_manifest_artifacts is not None
+            and "android_test_apk" in measured_sha_map
+            and resolved_tested_test_apk_sha is None
+        ):
+            raise ValueError("strict_provenance_missing_tested_test_apk_sha256")
+
+    if resolved_tested_apk_sha is not None:
+        if "apk" in measured_sha_map and resolved_tested_apk_sha != measured_sha_map["apk"]:
+            raise ValueError(
+                f"tested_apk_sha256_mismatch:staged={measured_sha_map['apk']},tested={resolved_tested_apk_sha}"
+            )
+        receipt["tested_apk_sha256"] = resolved_tested_apk_sha
+        for s_k, f_ev in formatted_suite_evidence.items():
+            if s_k in connected_suite_names_emit:
+                f_ev["tested_apk_sha256"] = resolved_tested_apk_sha
+
+    if resolved_tested_test_apk_sha is not None:
+        if (
+            "android_test_apk" in measured_sha_map
+            and resolved_tested_test_apk_sha != measured_sha_map["android_test_apk"]
+        ):
+            raise ValueError(
+                f"tested_test_apk_sha256_mismatch:staged={measured_sha_map['android_test_apk']},tested={resolved_tested_test_apk_sha}"
+            )
+        receipt["tested_test_apk_sha256"] = resolved_tested_test_apk_sha
+        for s_k, f_ev in formatted_suite_evidence.items():
+            if s_k in connected_suite_names_emit:
+                f_ev["tested_test_apk_sha256"] = resolved_tested_test_apk_sha
+
     if upstream_manifest_artifacts is not None:
         receipt["upstream_manifest_artifacts"] = dict(upstream_manifest_artifacts)
         dev_bind_errs = _verify_device_upstream_manifest_binding(receipt)
@@ -4793,7 +5253,51 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--artifact",
         action="append",
         default=[],
-        help="Artifact binding KEY=PATH (repeatable; keys: apk, android_test_apk, ipa, xcframework).",
+        help=(
+            "Artifact binding KEY=PATH (repeatable; keys: apk, android_test_apk, ipa, xcframework; "
+            "when using dedicated --apk / --test-apk flags, --apk requires --test-apk fail-closed)."
+        ),
+    )
+    ap.add_argument(
+        "--apk",
+        default="",
+        help=(
+            "Staged Android application APK path (requires --test-apk: fail-closed --apk + --test-apk "
+            "artifact-pair contract; never accepted without --test-apk)."
+        ),
+    )
+    ap.add_argument(
+        "--test-apk",
+        default="",
+        help=(
+            "Staged Android instrumentation androidTest APK path (required whenever --apk is passed: "
+            "fail-closed --apk + --test-apk artifact-pair contract)."
+        ),
+    )
+    ap.add_argument(
+        "--tested-apk-sha256",
+        default="",
+        help=(
+            "Independently measured on-device 64-hex SHA-256 of the installed APK actually tested "
+            "(required in --strict-provenance mode for connected Android receipts; never defaulted to staged APK SHA-256)."
+        ),
+    )
+    ap.add_argument(
+        "--tested-test-apk-sha256",
+        default="",
+        help=(
+            "Independently measured on-device 64-hex SHA-256 of the installed androidTest APK actually executed "
+            "(never defaulted to staged androidTest APK SHA-256)."
+        ),
+    )
+    ap.add_argument(
+        "--require-release-signing",
+        action="store_true",
+        default=None,
+        help=(
+            "Require a non-empty APK v2/v3 or META-INF signing certificate on apk and android_test_apk "
+            "(also enabled when SELFWARE_REQUIRE_RELEASE_SIGNING=1 on tag/release workflows)."
+        ),
     )
     ap.add_argument(
         "--expected-artifact-sha256",
@@ -4962,7 +5466,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         output["nm_c99_symbol_checks"] = nm_reports
 
     try:
+        if bool(str(args.apk).strip()) != bool(str(args.test_apk).strip()):
+            raise ValueError(
+                "apk_and_test_apk_must_be_supplied_as_a_pair:--apk_requires_--test-apk"
+            )
         artifact_map = _parse_kv_pairs(args.artifact, "--artifact") if args.artifact else {}
+        if str(args.apk).strip() and str(args.test_apk).strip():
+            artifact_map["apk"] = str(args.apk).strip()
+            artifact_map["android_test_apk"] = str(args.test_apk).strip()
         expected_sha_map = (
             _parse_kv_pairs(args.expected_artifact_sha256, "--expected-artifact-sha256")
             if args.expected_artifact_sha256
@@ -5115,6 +5626,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             installed_apk_sha = post_apk_sha or pre_apk_sha
             installed_test_sha = post_test_apk_sha or pre_test_apk_sha
 
+            tested_apk_sha_inst: Optional[str] = None
+            if str(args.tested_apk_sha256).strip():
+                cand_cli_t_apk = str(args.tested_apk_sha256).strip().lower()
+                if not is_valid_nonzero_sha256(cand_cli_t_apk):
+                    binding_errors.append(f"invalid_cli_tested_apk_sha256:{args.tested_apk_sha256!r}")
+                else:
+                    tested_apk_sha_inst = cand_cli_t_apk
+                    if installed_apk_sha and cand_cli_t_apk != installed_apk_sha:
+                        binding_errors.append(
+                            f"tested_apk_sha256_post_device_mismatch:{cand_cli_t_apk}!={installed_apk_sha}"
+                        )
+            elif installed_apk_sha:
+                tested_apk_sha_inst = installed_apk_sha
+
+            tested_test_apk_sha_inst: Optional[str] = None
+            if str(args.tested_test_apk_sha256).strip():
+                cand_cli_t_tapk = str(args.tested_test_apk_sha256).strip().lower()
+                if not is_valid_nonzero_sha256(cand_cli_t_tapk):
+                    binding_errors.append(
+                        f"invalid_cli_tested_test_apk_sha256:{args.tested_test_apk_sha256!r}"
+                    )
+                else:
+                    tested_test_apk_sha_inst = cand_cli_t_tapk
+                    if installed_test_sha and cand_cli_t_tapk != installed_test_sha:
+                        binding_errors.append(
+                            f"tested_test_apk_sha256_post_device_mismatch:{cand_cli_t_tapk}!={installed_test_sha}"
+                        )
+            elif installed_test_sha:
+                tested_test_apk_sha_inst = installed_test_sha
+
             if args.pre_test_device_sha256 or args.post_test_device_sha256 or upstream_manifest_arts:
                 for label_d, d_obj in (("pre_test", pre_dev), ("post_test", post_dev)):
                     if not d_obj:
@@ -5140,12 +5681,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     if pre_test_apk_sha != post_test_apk_sha:
                         binding_errors.append("mid_run_device_test_apk_sha256_drift")
 
+            enforce_rel_sig_inst = _is_release_signing_required(args.require_release_signing)
             connected_tested_arts: Dict[str, Dict[str, str]] = {}
             for art_k, art_p_str in artifact_map.items():
                 nk = normalize_artifact_key(art_k)
                 try:
                     c_sha = compute_artifact_sha256(art_p_str)
-                    connected_tested_arts[nk] = {"path": art_p_str, "sha256": c_sha}
+                    art_entry: Dict[str, str] = {"path": art_p_str, "sha256": c_sha}
+                    if nk in ("apk", "android_test_apk"):
+                        cert_sha = extract_apk_signing_cert_sha256(art_p_str)
+                        if enforce_rel_sig_inst and cert_sha is None:
+                            binding_errors.append(f"missing_release_apk_signing_certificate:{nk}")
+                        elif cert_sha is not None:
+                            art_entry["signing_cert_sha256"] = cert_sha
+                    connected_tested_arts[nk] = art_entry
                     if upstream_manifest_arts and nk in upstream_manifest_arts:
                         exp_u = str((upstream_manifest_arts[nk] or {}).get("sha256", "")).strip().lower()
                         if exp_u and c_sha != exp_u:
@@ -5157,6 +5706,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                     binding_errors.append(f"expected_sha256_mismatch_{nk}:{c_sha}!={raw_ev!r}")
                 except ValueError as exc:
                     binding_errors.append(f"invalid_artifact_{nk}:{exc}")
+
+            if args.strict_provenance and ("apk" in connected_tested_arts or upstream_manifest_arts):
+                if not is_valid_nonzero_sha256(tested_apk_sha_inst):
+                    binding_errors.append("strict_provenance_missing_tested_apk_sha256")
+                if (
+                    ("android_test_apk" in connected_tested_arts or "android_test_apk" in upstream_manifest_arts)
+                    and not is_valid_nonzero_sha256(tested_test_apk_sha_inst)
+                ):
+                    binding_errors.append("strict_provenance_missing_tested_test_apk_sha256")
+
+            if tested_apk_sha_inst and "apk" in connected_tested_arts:
+                staged_a_sha = connected_tested_arts["apk"]["sha256"]
+                if tested_apk_sha_inst != staged_a_sha:
+                    binding_errors.append(
+                        f"tested_apk_sha256_mismatch:staged={staged_a_sha},tested={tested_apk_sha_inst}"
+                    )
+            if tested_test_apk_sha_inst and "android_test_apk" in connected_tested_arts:
+                staged_t_sha = connected_tested_arts["android_test_apk"]["sha256"]
+                if tested_test_apk_sha_inst != staged_t_sha:
+                    binding_errors.append(
+                        f"tested_test_apk_sha256_mismatch:staged={staged_t_sha},tested={tested_test_apk_sha_inst}"
+                    )
 
             inst_device_serial: Optional[str] = None
             if args.device_serial is not None:
@@ -5203,8 +5774,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "failures": parsed_inst["failures"],
                 "errors": parsed_inst["errors"],
                 "skipped_tests": parsed_inst["skipped_tests"],
-                "installed_device_apk_sha256": installed_apk_sha or None,
-                "installed_device_test_apk_sha256": installed_test_sha or None,
+                "tested_apk_sha256": tested_apk_sha_inst,
+                "tested_test_apk_sha256": tested_test_apk_sha_inst,
+                "installed_device_apk_sha256": (installed_apk_sha or tested_apk_sha_inst) or None,
+                "installed_device_test_apk_sha256": (installed_test_sha or tested_test_apk_sha_inst) or None,
                 "pre_test_installed_sha256": pre_apk_sha or None,
                 "post_test_installed_sha256": post_apk_sha or None,
                 "pre_test_installed_test_apk_sha256": pre_test_apk_sha or None,
@@ -5236,8 +5809,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "failures": parsed_inst["failures"],
                 "errors": parsed_inst["errors"],
                 "skipped_tests": parsed_inst["skipped_tests"],
-                "installed_device_apk_sha256": installed_apk_sha or None,
-                "installed_device_test_apk_sha256": installed_test_sha or None,
+                "tested_apk_sha256": tested_apk_sha_inst,
+                "tested_test_apk_sha256": tested_test_apk_sha_inst,
+                "installed_device_apk_sha256": (installed_apk_sha or tested_apk_sha_inst) or None,
+                "installed_device_test_apk_sha256": (installed_test_sha or tested_test_apk_sha_inst) or None,
                 "pre_test_installed_sha256": pre_apk_sha or None,
                 "post_test_installed_sha256": post_apk_sha or None,
                 "failure_reasons": evidence_payload["failure_reasons"],
@@ -5336,6 +5911,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 expected_commit_sha=args.expected_commit_sha,
                 strict_provenance=bool(args.strict_provenance),
                 repo_root=resolved_repo_root,
+                tested_apk_sha256=str(args.tested_apk_sha256).strip() or None,
+                tested_test_apk_sha256=str(args.tested_test_apk_sha256).strip() or None,
+                require_release_signing=args.require_release_signing,
             )
             output["emitted_receipt"] = emitted
             if emitted.get("status") != "passed" or emitted.get("verified") is not True:
@@ -5379,6 +5957,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 expected_commit_sha=args.expected_commit_sha,
                 strict_provenance=bool(args.strict_provenance),
                 repo_root=resolved_repo_root,
+                tested_apk_sha256=str(args.tested_apk_sha256).strip() or None,
+                tested_test_apk_sha256=str(args.tested_test_apk_sha256).strip() or None,
+                require_release_signing=args.require_release_signing,
             )
             output["receipt_verification"] = ver_res
             if not ver_res["ok"]:

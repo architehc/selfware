@@ -85,9 +85,13 @@ import design.selfware.substrate.bridge.AirGapTransferPolicyController
 import design.selfware.substrate.bridge.DeviceConditionBridge
 import design.selfware.substrate.bridge.HardwareApprovalAssertion
 import design.selfware.substrate.bridge.LanTlsServerPin
+import design.selfware.substrate.bridge.MeshCoreBridge
+import design.selfware.substrate.bridge.MeshProtocolVerificationException
 import design.selfware.substrate.bridge.MeshRemoteApprovalCard
 import design.selfware.substrate.bridge.NetworkSocketOutcome
+import design.selfware.substrate.bridge.SelfwareCoreJni
 import design.selfware.substrate.bridge.SelfwareJsonParser
+import design.selfware.substrate.bridge.SelfwareSubstrateClient
 import design.selfware.substrate.bridge.SovereignLanChannelValidator
 import design.selfware.substrate.bridge.StrongBoxKeystoreManager
 import design.selfware.substrate.bridge.TransactionalDecisionOutcome
@@ -101,6 +105,7 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.URL
+import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
 import java.util.Locale
 
@@ -737,7 +742,14 @@ class SovereignLanControlClient(
         requestNonce: String,
         sessionKey: ByteArray,
         requestBodyUtf8: String? = null,
-        lanTlsPin: LanTlsServerPin? = this.lanTlsPin
+        lanTlsPin: LanTlsServerPin? = this.lanTlsPin,
+        purposeOverride: String? = null,
+        includeDecideResponseInOutcome: Boolean = false,
+        expectedApprovalId: String? = null,
+        expectedDecision: String? = null,
+        expectedPayloadSha256: String? = null,
+        expectedApprovalExpiresAtMs: Long? = null,
+        failClosedOnOutcomeRejection: Boolean = false
     ): VerifiedLanHttpResponse = SovereignLanChannelValidator.executeAuthenticatedLanRequest(
         endpointUrl = endpointUrl,
         method = method,
@@ -748,9 +760,18 @@ class SovereignLanControlClient(
         dnsResolver = dnsResolver,
         connectionFactory = connectionFactory,
         lanTlsPin = lanTlsPin,
+        purposeOverride = purposeOverride,
+        includeDecideResponseInOutcome = includeDecideResponseInOutcome,
+        expectedApprovalId = expectedApprovalId,
+        expectedDecision = expectedDecision,
+        expectedPayloadSha256 = expectedPayloadSha256,
+        expectedApprovalExpiresAtMs = expectedApprovalExpiresAtMs,
+        failClosedOnOutcomeRejection = failClosedOnOutcomeRejection,
         onRecordNetworkOutcome = { outcome ->
             if (onRecordNetworkOutcome != null) {
                 onRecordNetworkOutcome.invoke(outcome)
+            } else if (failClosedOnOutcomeRejection) {
+                networkController.emitOutcomeFailClosed(outcome)
             } else {
                 networkController.emitOutcome(outcome)
             }
@@ -789,12 +810,18 @@ class SovereignLanControlClient(
     ): VerifiedLanHttpResponse {
         val base = pairedEndpoint.trim().trimEnd('/')
         val nonce = approval.effectiveNonce.trim()
+        val canonicalDecision = when (decision.trim().lowercase(Locale.US)) {
+            "once", "approve_once", "approve", "allow" -> "once"
+            "deny", "reject" -> "deny"
+            else -> throw SecurityException("Remote approvals strictly support 'once' or 'deny' (got '$decision').")
+        }
+        val cleanSha256 = approval.payloadSha256.trim().lowercase(Locale.US)
         val bodyJson = JSONObject().apply {
             put("approval_id", approval.approvalId)
             put("tool_name", approval.toolName)
-            put("decision", decision.trim().lowercase(Locale.US))
+            put("decision", canonicalDecision)
             put("server_nonce", nonce)
-            put("payload_sha256", approval.payloadSha256.trim().lowercase(Locale.US))
+            put("payload_sha256", cleanSha256)
             put("signature_base64", assertion.signatureBase64)
             put("public_key_base64", assertion.publicKeyBase64)
             put("key_provenance", assertion.provenance.wireName)
@@ -810,7 +837,14 @@ class SovereignLanControlClient(
             requestNonce = nonce,
             sessionKey = sessionKey,
             requestBodyUtf8 = bodyJson,
-            lanTlsPin = lanTlsPin
+            lanTlsPin = lanTlsPin,
+            purposeOverride = "mesh_decide_approval",
+            includeDecideResponseInOutcome = true,
+            expectedApprovalId = approval.approvalId,
+            expectedDecision = canonicalDecision,
+            expectedPayloadSha256 = cleanSha256,
+            expectedApprovalExpiresAtMs = approval.expiresAtUnixMs,
+            failClosedOnOutcomeRejection = true
         )
     }
 
@@ -936,7 +970,9 @@ class RemoteApprovalTransactionCoordinator(
     initialLiveApprovals: List<MobilePendingApproval> = emptyList(),
     private val policyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global,
     private val pinnedDeviceId: String? = null,
-    private val pinnedDesktopPublicKeyHex: String? = null
+    private val pinnedDesktopPublicKeyHex: String? = null,
+    private val coreBridge: MeshCoreBridge? = null,
+    private val networkController: AirGapNetworkController? = null
 ) {
     val previewApprovals: MutableList<MobilePendingApproval> =
         initialPreviewApprovals.filter { it.isLocalPreview }.toMutableList()
@@ -995,7 +1031,9 @@ class RemoteApprovalTransactionCoordinator(
         onVerifiedHaptic: () -> Unit = {},
         nowUnixMs: Long = System.currentTimeMillis(),
         expectedDeviceId: String? = pinnedDeviceId,
-        expectedDesktopPublicKeyHex: String? = pinnedDesktopPublicKeyHex
+        expectedDesktopPublicKeyHex: String? = pinnedDesktopPublicKeyHex,
+        pairedEndpoint: String? = null,
+        decideOutcomeAlreadyVerifiedInTransport: Boolean = false
     ): ApprovalTransactionOutcome {
         val cleanDecision = decision.trim().lowercase(Locale.US)
 
@@ -1091,6 +1129,7 @@ class RemoteApprovalTransactionCoordinator(
             return failClosed("server returned non-2xx ($codeLabel)")
         }
 
+        val verifyNowMs = maxOf(nowUnixMs, System.currentTimeMillis())
         val verifiedAck = try {
             SelfwareJsonParser.parseAndVerifyMeshDecideAckEnvelope(
                 json = response.bodyUtf8,
@@ -1099,7 +1138,7 @@ class RemoteApprovalTransactionCoordinator(
                 requestedDecision = cleanDecision,
                 approvalExpiresAtUnixMs = approval.expiresAtUnixMs,
                 approvalCreatedAtUnixMs = approval.createdAtMs.takeIf { it > 0L },
-                nowUnixMs = maxOf(nowUnixMs, System.currentTimeMillis()),
+                nowUnixMs = verifyNowMs,
                 expectedDeviceId = expectedDeviceId,
                 expectedDesktopPublicKeyHex = expectedDesktopPublicKeyHex,
                 requireDesktopSignature = !expectedDesktopPublicKeyHex.isNullOrBlank()
@@ -1108,8 +1147,62 @@ class RemoteApprovalTransactionCoordinator(
             return failClosed("desktop MeshDecideAckEnvelope verification failed: ${err.message ?: err.javaClass.simpleName}")
         }
 
-        if (cleanDecision != "deny" && cleanDecision != "reject" && !verifiedAck.toctouVerified) {
+        val canonicalDecision = if (cleanDecision == "deny" || cleanDecision == "reject") "deny" else "once"
+        if (canonicalDecision != "deny" && !verifiedAck.toctouVerified) {
             return failClosed("desktop reported toctou_verified == false; keeping approval pending")
+        }
+
+        val activeBridge = coreBridge
+        if (activeBridge != null && !decideOutcomeAlreadyVerifiedInTransport) {
+            val decideUrl = "${(pairedEndpoint ?: "https://127.0.0.1").trimEnd('/')}/api/mesh/approvals/${approval.approvalId}/decide"
+            val decideLedger = try {
+                activeBridge.recordNetworkOutcome(
+                    NetworkSocketOutcome(
+                        purpose = "mesh_decide_approval",
+                        url = decideUrl,
+                        resolvedIp = response.pinnedIpLiteral,
+                        method = "POST",
+                        statusCode = response.statusCode,
+                        rxBytes = response.bodyUtf8.toByteArray(StandardCharsets.UTF_8).size.toLong(),
+                        blocked = false,
+                        hardLocked = false,
+                        deviceId = verifiedAck.decidedByDeviceId ?: expectedDeviceId,
+                        desktopPublicKeyHex = verifiedAck.desktopPublicKeyHex,
+                        desktopFingerprintHex = verifiedAck.desktopFingerprintHex,
+                        desktopSignatureHex = verifiedAck.desktopSignatureHex,
+                        txAccountingBasis = NetworkSocketOutcome.TX_ACCOUNTING_BASIS_ESTIMATED_HEADERS_MEASURED_BODY,
+                        decideResponseJson = response.bodyUtf8,
+                        expectedApprovalId = approval.approvalId,
+                        expectedDecision = canonicalDecision,
+                        expectedPayloadSha256 = approval.payloadSha256.trim().lowercase(Locale.US),
+                        expectedApprovalExpiresAtMs = approval.expiresAtUnixMs,
+                        clientNowUnixMs = verifyNowMs
+                    )
+                )
+            } catch (protocolErr: MeshProtocolVerificationException) {
+                return failClosed(
+                    "native decide_response_json verification rejected (${protocolErr.errorCode}): ${protocolErr.message ?: "unverified"}"
+                )
+            } catch (recordErr: Throwable) {
+                networkController?.markControllerLedgerDegraded(
+                    recordErr.message ?: recordErr.javaClass.simpleName,
+                    activeBridge
+                )
+                return failClosed(
+                    "native recordNetworkOutcome FFI failed closed: ${recordErr.message ?: recordErr.javaClass.simpleName}"
+                )
+            }
+            if (decideLedger != null && (decideLedger.ledgerDegraded || decideLedger.isFailClosedBlocked)) {
+                val reason = decideLedger.ledgerDegradedReason ?: "privacy ledger degraded during decide verification"
+                networkController?.markControllerLedgerDegraded(reason, activeBridge)
+                return failClosed("privacy ledger degraded during decide verification: $reason")
+            }
+            val requiresNativeDecideAck = activeBridge is SelfwareSubstrateClient ||
+                SelfwareCoreJni.isLoaded ||
+                decideLedger?.decideAckVerified != null
+            if (requiresNativeDecideAck && decideLedger?.decideAckVerified != true) {
+                return failClosed("native sw_mobile_record_network_outcome did not confirm decide_ack_verified == true")
+            }
         }
 
         val terminalState = if (cleanDecision == "deny" || cleanDecision == "reject") {
@@ -1905,10 +1998,14 @@ fun ControlPlaneScreen(
                 return committed
             }
 
+            val boundBridge = AirGapNetworkController.shared.currentBoundCoreBridge
+            val usesBuiltInLanSubmit = !effectivePairedEndpoint.isNullOrBlank() && lanSessionKey != null
             val txCoordinator = RemoteApprovalTransactionCoordinator(
                 initialPreviewApprovals = emptyList(),
                 initialLiveApprovals = displayedLiveApprovals,
-                policyController = policyController
+                policyController = policyController,
+                coreBridge = boundBridge,
+                networkController = AirGapNetworkController.shared
             )
             liveLifecycleStates[approval.approvalId] = LiveApprovalLifecycleState.SUBMITTING
             val outcome = withContext(ioDispatcher) {
@@ -1918,11 +2015,11 @@ fun ControlPlaneScreen(
                     airGapHardLock = airGapHardLock,
                     modifyNote = modifyNote,
                     onSignHardwareApproval = onSignHardwareApproval,
-                    onSubmitRemoteDecision = if (!effectivePairedEndpoint.isNullOrBlank() && lanSessionKey != null) {
+                    onSubmitRemoteDecision = if (usesBuiltInLanSubmit) {
                         { item, dec, assertion, note ->
                             lanControlClient.submitSignedApprovalDecision(
-                                pairedEndpoint = effectivePairedEndpoint,
-                                sessionKey = lanSessionKey,
+                                pairedEndpoint = effectivePairedEndpoint!!,
+                                sessionKey = lanSessionKey!!,
                                 approval = item,
                                 decision = dec,
                                 assertion = assertion,
@@ -1931,7 +2028,9 @@ fun ControlPlaneScreen(
                         }
                     } else {
                         null
-                    }
+                    },
+                    pairedEndpoint = effectivePairedEndpoint,
+                    decideOutcomeAlreadyVerifiedInTransport = usesBuiltInLanSubmit && boundBridge != null
                 )
             }
 

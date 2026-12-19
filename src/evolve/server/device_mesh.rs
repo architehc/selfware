@@ -91,6 +91,9 @@ pub const MAX_PENDING_APPROVALS: usize = 128;
 /// Maximum number of terminal (`Decided` / `Expired` / `Cancelled`) approval cards retained in memory (`P1 #7`).
 pub const MAX_RETAINED_TERMINAL_APPROVALS: usize = 256;
 
+/// Maximum number of decided approval replay records retained in `decided_cards` (`P3`).
+pub const MAX_DECIDED_APPROVAL_HISTORY: usize = 512;
+
 /// Default Time-To-Live in milliseconds (5 minutes) for agent-originated remote approval cards.
 pub const DEFAULT_APPROVAL_TTL_MS: u64 = 300_000;
 
@@ -377,6 +380,9 @@ fn process_mesh_op_lock(project_root: &Path) -> Result<Arc<Mutex<()>>, MeshError
     let mut map = registry
         .lock()
         .map_err(|_| MeshError::LockPoisoned("mesh process lock registry poisoned".to_string()))?;
+    if map.len() > 1024 {
+        map.retain(|_, arc| Arc::strong_count(arc) > 1);
+    }
     Ok(Arc::clone(
         map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))),
     ))
@@ -554,6 +560,36 @@ pub fn build_paired_ack_transcript(
 ) -> String {
     let pk_lower = device_public_key_hex.trim().to_ascii_lowercase();
     format!("selfware-mesh-paired-ack:v1:{device_id}:{pk_lower}:{timestamp_ms}")
+}
+
+/// Build the canonical `v2` acknowledgment transcript signed by the desktop hub in
+/// `POST /api/mesh/pair` responses when `request_challenge_nonce` is supplied (`B-P2-3` / `CM-6`).
+pub fn build_paired_ack_transcript_v2(
+    device_id: &str,
+    device_public_key_hex: &str,
+    timestamp_ms: u64,
+    request_challenge_nonce_hex: &str,
+) -> String {
+    let pk_lower = device_public_key_hex.trim().to_ascii_lowercase();
+    let nonce_lower = request_challenge_nonce_hex.trim().to_ascii_lowercase();
+    format!("selfware-mesh-paired-ack:v2:{device_id}:{pk_lower}:{timestamp_ms}:{nonce_lower}")
+}
+
+/// Validate an optional pairing request challenge nonce (`32..=128` ASCII hexadecimal characters).
+pub fn validate_request_challenge_nonce_hex(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if !(32..=128).contains(&trimmed.len()) {
+        return Err(format!(
+            "request_challenge_nonce must be 32..=128 hex characters, got {}",
+            trimmed.len()
+        ));
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(
+            "request_challenge_nonce must contain only ASCII hexadecimal characters".to_string(),
+        );
+    }
+    Ok(trimmed.to_ascii_lowercase())
 }
 
 /// Build the canonical transcript signed by a paired device for `POST /api/mesh/offload`.
@@ -1983,8 +2019,12 @@ const OID_ECDSA_WITH_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03,
 const OID_SHA256_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
 const OID_SHA384_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
 
+const OID_X509_SUBJECT_KEY_IDENTIFIER: &[u8] = &[0x55, 0x1d, 0x0e];
 const OID_X509_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
+const OID_X509_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
 const OID_X509_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
+const OID_X509_EXT_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25];
+const OID_KP_SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
 
 /// Compute the 48-byte `SHA-384` digest of `data`.
 pub fn sha384_bytes(data: &[u8]) -> [u8; 48] {
@@ -3055,6 +3095,618 @@ fn days_from_civil_utc(year: i32, month: u32, day: u32) -> i64 {
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + (doe as i64) - 719_468
+}
+
+fn civil_from_days_utc(days_since_epoch: i64) -> (i32, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + i64::from(m <= 2)) as i32;
+    (year, m as u32, d as u32)
+}
+
+fn der_encode_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+    let len = body.len();
+    let mut out = Vec::with_capacity(len + 6);
+    out.push(tag);
+    if len < 128 {
+        out.push(len as u8);
+    } else if len <= 0xff {
+        out.push(0x81);
+        out.push(len as u8);
+    } else if len <= 0xffff {
+        out.push(0x82);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else if len <= 0xff_ffff {
+        out.push(0x83);
+        let be = (len as u32).to_be_bytes();
+        out.extend_from_slice(&be[1..]);
+    } else {
+        out.push(0x84);
+        out.extend_from_slice(&(len as u32).to_be_bytes());
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+fn der_encode_uint(be: &[u8]) -> Vec<u8> {
+    if be.is_empty() {
+        return der_encode_tlv(0x02, &[0x00]);
+    }
+    let first_nz = be.iter().position(|&b| b != 0).unwrap_or(be.len() - 1);
+    let stripped = &be[first_nz..];
+    let mut body = Vec::with_capacity(stripped.len() + 1);
+    if (stripped[0] & 0x80) != 0 {
+        body.push(0x00);
+    }
+    body.extend_from_slice(stripped);
+    der_encode_tlv(0x02, &body)
+}
+
+fn der_encode_bit_string(bytes: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(bytes.len() + 1);
+    body.push(0x00);
+    body.extend_from_slice(bytes);
+    der_encode_tlv(0x03, &body)
+}
+
+fn der_encode_rdn_utf8(oid: &[u8], value: &str) -> Vec<u8> {
+    let mut attr = der_encode_tlv(0x06, oid);
+    attr.extend_from_slice(&der_encode_tlv(0x0c, value.as_bytes()));
+    let seq = der_encode_tlv(0x30, &attr);
+    der_encode_tlv(0x31, &seq)
+}
+
+fn der_encode_x509_time_utc(unix_secs: i64) -> Result<Vec<u8>, String> {
+    if unix_secs < 0 {
+        return Err("X.509 Validity timestamp must be >= Unix epoch".to_string());
+    }
+    let days = unix_secs.div_euclid(86_400);
+    let rem = unix_secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    let (year, month, day) = civil_from_days_utc(days);
+    if (1950..=2049).contains(&year) {
+        let s = format!(
+            "{:02}{month:02}{day:02}{hour:02}{minute:02}{second:02}Z",
+            year % 100
+        );
+        Ok(der_encode_tlv(0x17, s.as_bytes()))
+    } else if (2050..=9999).contains(&year) {
+        let s = format!("{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}Z");
+        Ok(der_encode_tlv(0x18, s.as_bytes()))
+    } else {
+        Err(format!(
+            "X.509 Validity year {year} out of supported 1950..=9999 range"
+        ))
+    }
+}
+
+/// Subject Alternative Name (`SAN`) host or IP target embedded in a [`PinnedLanTlsIdentity`] (`B-P2-17`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum PinnedLanSanTarget {
+    /// Sovereign LAN / loopback / Tailscale / ULA IP address (`iPAddress` `[7]`, 4 or 16 octets).
+    Ip(IpAddr),
+    /// Validated lowercase RFC 1123 DNS hostname (`dNSName` `[2]`, IA5String).
+    Dns(String),
+}
+
+/// Parsed `SubjectAltName` (`2.5.29.17`) `GeneralName` entry extracted from an X.509v3 DER certificate (`B-P2-17`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum X509GeneralNameEntry {
+    /// `dNSName` (`[2]` IA5String).
+    Dns(String),
+    /// `uniformResourceIdentifier` (`[6]` IA5String).
+    Uri(String),
+    /// `iPAddress` (`[7]` OCTET STRING, 4 bytes IPv4 or 16 bytes IPv6).
+    Ip(IpAddr),
+}
+
+/// Parse `SubjectAltName` (`2.5.29.17`) entries from a DER-encoded X.509v3 certificate (`B-P2-17`).
+pub fn extract_x509_san_entries(cert_der: &[u8]) -> Result<Vec<X509GeneralNameEntry>, String> {
+    let parsed = parse_x509_der_certificate(cert_der)?;
+    let mut entries = Vec::new();
+    for ext in &parsed.extensions {
+        if ext.oid.as_slice() != OID_X509_SUBJECT_ALT_NAME {
+            continue;
+        }
+        let (seq_tag, _raw, mut cur, tail) = der_read_tlv(&ext.value)?;
+        if seq_tag != 0x30 || !tail.is_empty() {
+            return Err("SubjectAltName extension value must be a single DER SEQUENCE".to_string());
+        }
+        if cur.is_empty() {
+            return Err("SubjectAltName GeneralNames SEQUENCE must not be empty".to_string());
+        }
+        while !cur.is_empty() {
+            let (gn_tag, _gn_raw, gn_val, next) = der_read_tlv(cur)?;
+            match gn_tag {
+                0x82 => {
+                    let s = std::str::from_utf8(gn_val)
+                        .map_err(|_| "SubjectAltName dNSName is not valid ASCII/UTF-8")?;
+                    if s.is_empty() || !s.is_ascii() {
+                        return Err(
+                            "SubjectAltName dNSName must be non-empty IA5String".to_string()
+                        );
+                    }
+                    entries.push(X509GeneralNameEntry::Dns(s.to_string()));
+                }
+                0x86 => {
+                    let s = std::str::from_utf8(gn_val)
+                        .map_err(|_| "SubjectAltName URI is not valid ASCII/UTF-8")?;
+                    if s.is_empty() || !s.is_ascii() {
+                        return Err("SubjectAltName URI must be non-empty IA5String".to_string());
+                    }
+                    entries.push(X509GeneralNameEntry::Uri(s.to_string()));
+                }
+                0x87 => match gn_val.len() {
+                    4 => {
+                        let v4 = Ipv4Addr::new(gn_val[0], gn_val[1], gn_val[2], gn_val[3]);
+                        entries.push(X509GeneralNameEntry::Ip(IpAddr::V4(v4)));
+                    }
+                    16 => {
+                        let mut oct = [0u8; 16];
+                        oct.copy_from_slice(gn_val);
+                        entries.push(X509GeneralNameEntry::Ip(IpAddr::from(oct)));
+                    }
+                    other => {
+                        return Err(format!(
+                            "SubjectAltName iPAddress must be 4 (IPv4) or 16 (IPv6) bytes, got {other}"
+                        ));
+                    }
+                },
+                _ => {}
+            }
+            cur = next;
+        }
+    }
+    Ok(entries)
+}
+
+fn parse_pinned_lan_san_target(lan_ip_or_host: &str) -> Result<PinnedLanSanTarget, String> {
+    let trimmed = lan_ip_or_host.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '@')
+        })
+    {
+        return Err(
+            "lan_ip_or_host must be a non-empty IP address or DNS hostname without URL scheme/path"
+                .to_string(),
+        );
+    }
+    if let Some(inner_v6) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let v6: Ipv6Addr = inner_v6
+            .parse()
+            .map_err(|e| format!("invalid bracketed IPv6 address '{trimmed}': {e}"))?;
+        let ip = IpAddr::V6(v6);
+        if !is_allowed_mesh_peer_ip(ip) {
+            return Err(format!(
+                "LAN TLS target IP '{ip}' is outside sovereign loopback/RFC1918/Tailscale-CGNAT/ULA boundary"
+            ));
+        }
+        return Ok(PinnedLanSanTarget::Ip(ip));
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        if !is_allowed_mesh_peer_ip(ip) {
+            return Err(format!(
+                "LAN TLS target IP '{ip}' is outside sovereign loopback/RFC1918/Tailscale-CGNAT/ULA boundary"
+            ));
+        }
+        return Ok(PinnedLanSanTarget::Ip(ip));
+    }
+    if trimmed.contains(':') || trimmed.contains('[') || trimmed.contains(']') {
+        return Err(format!(
+            "lan_ip_or_host '{trimmed}' must not include a port or malformed IPv6 literal"
+        ));
+    }
+    if trimmed.len() > 253 {
+        return Err("DNS hostname in lan_ip_or_host exceeds 253 characters".to_string());
+    }
+    let host_lower = trimmed.to_ascii_lowercase();
+    let labels: Vec<&str> = host_lower.split('.').collect();
+    if labels.is_empty() {
+        return Err("DNS hostname in lan_ip_or_host must not be empty".to_string());
+    }
+    for lbl in &labels {
+        if lbl.is_empty()
+            || lbl.len() > 63
+            || lbl.starts_with('-')
+            || lbl.ends_with('-')
+            || !lbl
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(format!(
+                "invalid DNS label '{lbl}' in lan_ip_or_host '{trimmed}'"
+            ));
+        }
+    }
+    if labels
+        .last()
+        .is_some_and(|last| last.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(format!(
+            "invalid IPv4 or all-numeric TLD in lan_ip_or_host '{trimmed}'"
+        ));
+    }
+    Ok(PinnedLanSanTarget::Dns(host_lower))
+}
+
+fn wrap_pem_block(label: &str, der: &[u8]) -> String {
+    let b64 = base64_encode_standard(der);
+    let mut out = String::with_capacity(b64.len() + label.len() * 2 + 64);
+    out.push_str("-----BEGIN ");
+    out.push_str(label);
+    out.push_str("-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        if let Ok(line) = std::str::from_utf8(chunk) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str("-----END ");
+    out.push_str(label);
+    out.push_str("-----\n");
+    out
+}
+
+/// Ephemeral self-signed X.509v3 DER server certificate and zeroized PKCS#8 NIST P-256 private key
+/// binding the desktop hub's Ed25519 fingerprint and LAN `IP`/`DNS` SAN for CA-free pinned HTTPS pairing (`B-P2-17`).
+#[derive(Clone)]
+pub struct PinnedLanTlsIdentity {
+    /// Validated `SubjectAltName` target (`Ip(IpAddr)` or `Dns(String)`).
+    pub san_target: PinnedLanSanTarget,
+    /// ASN.1 DER-encoded self-signed X.509v3 TLS server certificate (`ECDSA P-256` with `SHA-256`).
+    pub cert_der: Vec<u8>,
+    /// Zeroized ASN.1 DER-encoded PKCS#8 v1 `PrivateKeyInfo` (`secp256r1`) matching `cert_der`.
+    pkcs8_private_key_der: Zeroizing<Vec<u8>>,
+    /// Raw DER `SubjectPublicKeyInfo` (`91` bytes) embedded in `cert_der`.
+    pub spki_der: Vec<u8>,
+    /// Lowercase 64-character `SHA-256(cert_der)` hex pin for QR URI `tls_cert_sha256`.
+    pub tls_cert_sha256_hex: String,
+    /// Lowercase 64-character `SHA-256(spki_der)` hex pin for QR URI `spki_sha256`.
+    pub tls_spki_sha256_hex: String,
+    /// Lowercase 64-character `SHA-256(desktop_ed25519_pk)` fingerprint bound into the certificate (`fp`).
+    pub desktop_fingerprint_hex: String,
+    /// Normalized lowercase hexadecimal X.509 serial number.
+    pub serial_hex: String,
+    /// Certificate `notBefore` Validity bound in Unix seconds (UTC).
+    pub not_before_unix_s: i64,
+    /// Certificate `notAfter` Validity bound in Unix seconds (UTC).
+    pub not_after_unix_s: i64,
+}
+
+impl fmt::Debug for PinnedLanTlsIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PinnedLanTlsIdentity")
+            .field("san_target", &self.san_target)
+            .field("cert_der_len", &self.cert_der.len())
+            .field("pkcs8_private_key_der", &"<redacted-zeroizing-pkcs8-der>")
+            .field("tls_cert_sha256_hex", &self.tls_cert_sha256_hex)
+            .field("tls_spki_sha256_hex", &self.tls_spki_sha256_hex)
+            .field("desktop_fingerprint_hex", &self.desktop_fingerprint_hex)
+            .field("serial_hex", &self.serial_hex)
+            .field("not_before_unix_s", &self.not_before_unix_s)
+            .field("not_after_unix_s", &self.not_after_unix_s)
+            .finish()
+    }
+}
+
+impl PinnedLanTlsIdentity {
+    /// Borrow the zeroized ASN.1 DER PKCS#8 `PrivateKeyInfo` bytes.
+    pub fn pkcs8_private_key_der(&self) -> &[u8] {
+        self.pkcs8_private_key_der.as_slice()
+    }
+
+    /// Render `cert_der` as a standard RFC 7468 `CERTIFICATE` PEM block.
+    pub fn cert_pem(&self) -> String {
+        wrap_pem_block("CERTIFICATE", &self.cert_der)
+    }
+
+    /// Render `pkcs8_private_key_der` as a zeroized RFC 7468 `PRIVATE KEY` PEM block.
+    pub fn pkcs8_private_key_pem(&self) -> Zeroizing<String> {
+        Zeroizing::new(wrap_pem_block("PRIVATE KEY", &self.pkcs8_private_key_der))
+    }
+
+    /// Verify in constant time that `candidate_cert_der` hashes to [`Self::tls_cert_sha256_hex`].
+    pub fn verify_cert_pin_sha256(&self, candidate_cert_der: &[u8]) -> bool {
+        let actual = sha256_hex(candidate_cert_der);
+        ct_eq(actual.as_bytes(), self.tls_cert_sha256_hex.as_bytes())
+    }
+
+    /// Verify in constant time that `candidate_spki_der` hashes to [`Self::tls_spki_sha256_hex`].
+    pub fn verify_spki_pin_sha256(&self, candidate_spki_der: &[u8]) -> bool {
+        let actual = sha256_hex(candidate_spki_der);
+        ct_eq(actual.as_bytes(), self.tls_spki_sha256_hex.as_bytes())
+    }
+}
+
+/// Generate an ephemeral self-signed X.509v3 DER TLS server certificate and zeroized PKCS#8
+/// NIST P-256 private key for pinned desktop LAN `https://<lan-ip>:<port>` pairing (`B-P2-17`).
+///
+/// - Embeds RFC 5280 `SubjectAltName` (`iPAddress` for IPv4/IPv6 inside [`is_allowed_mesh_peer_ip`]
+///   or `dNSName` for validated LAN hostnames) plus `urn:selfware:mesh:ed25519-fp:<desktop_fingerprint_hex>`.
+/// - Sets `BasicConstraints(critical, cA=FALSE)`, `KeyUsage(critical, digitalSignature)`,
+///   `ExtendedKeyUsage(id-kp-serverAuth)`, `SubjectKeyIdentifier`, and a `<= 397`-day validity window
+///   accepted by Android `PinnedTlsSocketFactory` / `X509TrustManager` and iOS `URLSession` / `SecTrust`.
+/// - Returns `tls_cert_sha256_hex` (`SHA-256(cert_der)`), `tls_spki_sha256_hex` (`SHA-256(spki_der)`),
+///   and `desktop_fingerprint_hex` (`SHA-256(desktop_ed25519_pk)`) for QR URI certificate pinning.
+pub fn generate_pinned_lan_tls_identity(
+    lan_ip_or_host: &str,
+    desktop_ed25519_pk: &[u8; 32],
+) -> Result<PinnedLanTlsIdentity, String> {
+    if !is_valid_ed25519_public_key(desktop_ed25519_pk) {
+        return Err(
+            "desktop_ed25519_pk is non-canonical or small-order; refusing to mint LAN TLS identity"
+                .to_string(),
+        );
+    }
+    let san_target = parse_pinned_lan_san_target(lan_ip_or_host)?;
+    let desktop_fingerprint_hex = ed25519_fingerprint_hex(desktop_ed25519_pk);
+
+    let mut p256_sk = Zeroizing::new([0u8; 32]);
+    let mut p256_pk_opt = None;
+    for _ in 0..32 {
+        rand::rng().fill_bytes(&mut *p256_sk);
+        if let Some(pk) = p256_public_key_uncompressed(&p256_sk) {
+            p256_pk_opt = Some(pk);
+            break;
+        }
+    }
+    let p256_pk = p256_pk_opt
+        .ok_or_else(|| "failed generating valid NIST P-256 TLS private key".to_string())?;
+    let spki_arr = p256_spki_der_from_uncompressed(&p256_pk);
+
+    // Build RFC 5958 PKCS#8 `PrivateKeyInfo` wrapping RFC 5915 `ECPrivateKey` (zeroized on drop).
+    let pkcs8_private_key_der = {
+        let mut ec_priv_body = Zeroizing::new(Vec::with_capacity(112));
+        ec_priv_body.extend_from_slice(&der_encode_uint(&[0x01]));
+        ec_priv_body.extend_from_slice(&der_encode_tlv(0x04, &*p256_sk));
+        let pub_bs = der_encode_bit_string(&p256_pk);
+        ec_priv_body.extend_from_slice(&der_encode_tlv(0xa1, &pub_bs));
+        let ec_priv_seq = Zeroizing::new(der_encode_tlv(0x30, &ec_priv_body));
+
+        let mut alg_body = der_encode_tlv(0x06, OID_EC_PUBLIC_KEY);
+        alg_body.extend_from_slice(&der_encode_tlv(0x06, OID_SECP256R1));
+        let alg_seq = der_encode_tlv(0x30, &alg_body);
+
+        let mut pkcs8_body = Zeroizing::new(Vec::with_capacity(144));
+        pkcs8_body.extend_from_slice(&der_encode_uint(&[0x00]));
+        pkcs8_body.extend_from_slice(&alg_seq);
+        pkcs8_body.extend_from_slice(&der_encode_tlv(0x04, &ec_priv_seq));
+        Zeroizing::new(der_encode_tlv(0x30, &pkcs8_body))
+    };
+
+    let mut serial_bytes = [0u8; 16];
+    rand::rng().fill_bytes(&mut serial_bytes);
+    serial_bytes[0] = (serial_bytes[0] & 0x7f) | 0x40;
+
+    let now_secs = (now_unix_ms() / 1_000) as i64;
+    let not_before_unix_s = (now_secs - 86_400).max(0);
+    // 365 days from `now` (366 days total validity <= 397-day Apple/browser TLS server cert policy).
+    let not_after_unix_s = now_secs + 365 * 86_400;
+
+    let cn_str: String = match &san_target {
+        PinnedLanSanTarget::Ip(ip) => ip.to_string(),
+        PinnedLanSanTarget::Dns(host) => host.chars().take(64).collect(),
+    };
+    let ou_fp = format!("ed25519-fp:{}", &desktop_fingerprint_hex[..32]);
+    let mut dn_body = Vec::with_capacity(160);
+    dn_body.extend_from_slice(&der_encode_rdn_utf8(
+        &[0x55, 0x04, 0x0a],
+        "Selfware Sovereign Mesh",
+    ));
+    dn_body.extend_from_slice(&der_encode_rdn_utf8(&[0x55, 0x04, 0x0b], &ou_fp));
+    dn_body.extend_from_slice(&der_encode_rdn_utf8(&[0x55, 0x04, 0x03], &cn_str));
+    let dn_der = der_encode_tlv(0x30, &dn_body);
+
+    // X.509v3 Extensions:
+    // 1. BasicConstraints (2.5.29.19, critical = TRUE): SEQUENCE {} (cA = FALSE)
+    let ext_basic_constraints = {
+        let bc_val = der_encode_tlv(0x30, &[]);
+        let mut ext = der_encode_tlv(0x06, OID_X509_BASIC_CONSTRAINTS);
+        ext.extend_from_slice(&[0x01, 0x01, 0xff]);
+        ext.extend_from_slice(&der_encode_tlv(0x04, &bc_val));
+        der_encode_tlv(0x30, &ext)
+    };
+    // 2. KeyUsage (2.5.29.15, critical = TRUE): digitalSignature (bit 0)
+    let ext_key_usage = {
+        let ku_val = [0x03u8, 0x02, 0x07, 0x80];
+        let mut ext = der_encode_tlv(0x06, OID_X509_KEY_USAGE);
+        ext.extend_from_slice(&[0x01, 0x01, 0xff]);
+        ext.extend_from_slice(&der_encode_tlv(0x04, &ku_val));
+        der_encode_tlv(0x30, &ext)
+    };
+    // 3. ExtendedKeyUsage (2.5.29.37, critical = FALSE): id-kp-serverAuth (1.3.6.1.5.5.7.3.1)
+    let ext_eku = {
+        let eku_seq = der_encode_tlv(0x30, &der_encode_tlv(0x06, OID_KP_SERVER_AUTH));
+        let mut ext = der_encode_tlv(0x06, OID_X509_EXT_KEY_USAGE);
+        ext.extend_from_slice(&der_encode_tlv(0x04, &eku_seq));
+        der_encode_tlv(0x30, &ext)
+    };
+    // 4. SubjectKeyIdentifier (2.5.29.14, critical = FALSE): 20-byte truncated SHA-256(subjectPublicKey)
+    let ext_ski = {
+        let ski_hash = sha256_bytes(&p256_pk);
+        let ski_oct = der_encode_tlv(0x04, &ski_hash[..20]);
+        let mut ext = der_encode_tlv(0x06, OID_X509_SUBJECT_KEY_IDENTIFIER);
+        ext.extend_from_slice(&der_encode_tlv(0x04, &ski_oct));
+        der_encode_tlv(0x30, &ext)
+    };
+    // 5. SubjectAltName (2.5.29.17, critical = FALSE): iPAddress [7] or dNSName [2], plus desktop Ed25519 URI [6]
+    let ext_san = {
+        let mut gn_items = match &san_target {
+            PinnedLanSanTarget::Ip(IpAddr::V4(v4)) => der_encode_tlv(0x87, &v4.octets()),
+            PinnedLanSanTarget::Ip(IpAddr::V6(v6)) => der_encode_tlv(0x87, &v6.octets()),
+            PinnedLanSanTarget::Dns(host) => der_encode_tlv(0x82, host.as_bytes()),
+        };
+        let fp_uri = format!("urn:selfware:mesh:ed25519-fp:{desktop_fingerprint_hex}");
+        gn_items.extend_from_slice(&der_encode_tlv(0x86, fp_uri.as_bytes()));
+        let san_seq = der_encode_tlv(0x30, &gn_items);
+        let mut ext = der_encode_tlv(0x06, OID_X509_SUBJECT_ALT_NAME);
+        ext.extend_from_slice(&der_encode_tlv(0x04, &san_seq));
+        der_encode_tlv(0x30, &ext)
+    };
+
+    let sig_alg_seq = der_encode_tlv(0x30, &der_encode_tlv(0x06, OID_ECDSA_WITH_SHA256));
+    let mut validity_body = der_encode_x509_time_utc(not_before_unix_s)?;
+    validity_body.extend_from_slice(&der_encode_x509_time_utc(not_after_unix_s)?);
+    let validity_seq = der_encode_tlv(0x30, &validity_body);
+
+    let mut all_exts = Vec::with_capacity(256);
+    all_exts.extend_from_slice(&ext_basic_constraints);
+    all_exts.extend_from_slice(&ext_key_usage);
+    all_exts.extend_from_slice(&ext_eku);
+    all_exts.extend_from_slice(&ext_ski);
+    all_exts.extend_from_slice(&ext_san);
+    let exts_wrapper = der_encode_tlv(0xa3, &der_encode_tlv(0x30, &all_exts));
+
+    let mut tbs_body = Vec::with_capacity(512);
+    tbs_body.extend_from_slice(&der_encode_tlv(0xa0, &der_encode_uint(&[0x02])));
+    tbs_body.extend_from_slice(&der_encode_uint(&serial_bytes));
+    tbs_body.extend_from_slice(&sig_alg_seq);
+    tbs_body.extend_from_slice(&dn_der);
+    tbs_body.extend_from_slice(&validity_seq);
+    tbs_body.extend_from_slice(&dn_der);
+    tbs_body.extend_from_slice(&spki_arr);
+    tbs_body.extend_from_slice(&exts_wrapper);
+    let tbs_der = der_encode_tlv(0x30, &tbs_body);
+
+    let raw_sig = p256_sign_sha256_rfc6979(&p256_sk, &tbs_der)
+        .ok_or_else(|| "P-256 RFC 6979 signature over TBSCertificate failed".to_string())?;
+    let der_sig = p256_encode_der_signature(&raw_sig);
+
+    let mut cert_body = tbs_der;
+    cert_body.extend_from_slice(&sig_alg_seq);
+    cert_body.extend_from_slice(&der_encode_bit_string(&der_sig));
+    let cert_der = der_encode_tlv(0x30, &cert_body);
+
+    // Self-verify DER grammar and ECDSA-SHA256 self-signature before returning!
+    let verified = parse_x509_der_certificate(&cert_der)
+        .map_err(|e| format!("generated LAN TLS X.509v3 certificate failed DER check: {e}"))?;
+    if !verify_x509_cert_signature(&verified, &verified.public_key) {
+        return Err(
+            "generated LAN TLS X.509v3 certificate failed ECDSA-SHA256 self-signature check"
+                .to_string(),
+        );
+    }
+
+    let spki_der = verified.spki_raw;
+    let tls_cert_sha256_hex = sha256_hex(&cert_der);
+    let tls_spki_sha256_hex = sha256_hex(&spki_der);
+
+    Ok(PinnedLanTlsIdentity {
+        san_target,
+        cert_der,
+        pkcs8_private_key_der,
+        spki_der,
+        tls_cert_sha256_hex,
+        tls_spki_sha256_hex,
+        desktop_fingerprint_hex,
+        serial_hex: verified.serial_hex_normalized,
+        not_before_unix_s: verified.not_before_unix_s,
+        not_after_unix_s: verified.not_after_unix_s,
+    })
+}
+
+/// Build a [`tokio_rustls::TlsAcceptor`] from a [`PinnedLanTlsIdentity`], self-verifying the
+/// SHA-256 DER certificate and SPKI pins before constructing the TLS server configuration.
+pub fn build_pinned_lan_tls_acceptor(
+    identity: &PinnedLanTlsIdentity,
+) -> Result<tokio_rustls::TlsAcceptor, String> {
+    if !identity.verify_cert_pin_sha256(&identity.cert_der) {
+        return Err(
+            "PinnedLanTlsIdentity cert_der failed SHA-256 self-pin check before TLS acceptor init"
+                .to_string(),
+        );
+    }
+    if !identity.verify_spki_pin_sha256(&identity.spki_der) {
+        return Err(
+            "PinnedLanTlsIdentity spki_der failed SHA-256 self-pin check before TLS acceptor init"
+                .to_string(),
+        );
+    }
+    let cert_der = tokio_rustls::rustls::pki_types::CertificateDer::from(identity.cert_der.clone());
+    let key_der = tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
+        tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer::from(
+            identity.pkcs8_private_key_der().to_vec(),
+        ),
+    );
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+    let mut server_cfg = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("failed configuring rustls TLS protocol versions: {e}"))?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .map_err(|e| {
+            format!("failed loading PinnedLanTlsIdentity into rustls ServerConfig: {e}")
+        })?;
+    server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg)))
+}
+
+/// Serve an [`axum::Router`] over TLS on `listener` using `acceptor` until `shutdown` resolves,
+/// rejecting disallowed non-LAN/non-loopback peers pre-handshake and injecting real TCP
+/// [`ConnectInfo<SocketAddr>`] into every HTTP/1.1 or HTTP/2 request.
+pub async fn serve_pinned_https_on_listener<F>(
+    listener: tokio::net::TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+    app: Router,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::pin!(shutdown);
+    loop {
+        let (tcp_stream, peer_addr) = tokio::select! {
+            _ = &mut shutdown => break,
+            accept_res = listener.accept() => accept_res?,
+        };
+        if !is_allowed_mesh_peer_ip(peer_addr.ip()) {
+            continue;
+        }
+        let tls_acceptor = acceptor.clone();
+        let conn_router = app.clone();
+        tokio::spawn(async move {
+            let Ok(Ok(tls_stream)) =
+                tokio::time::timeout(Duration::from_secs(10), tls_acceptor.accept(tcp_stream))
+                    .await
+            else {
+                return;
+            };
+            let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+            let io = hyper_util::rt::TokioIo::new(tls_stream);
+            let svc = hyper::service::service_fn(
+                move |mut req: hyper::Request<hyper::body::Incoming>| {
+                    let mut router = conn_router.clone();
+                    async move {
+                        req.extensions_mut().insert(ConnectInfo(peer_addr));
+                        tower_service::Service::call(&mut router, req.map(axum::body::Body::new))
+                            .await
+                    }
+                },
+            );
+            if is_h2 {
+                let _ =
+                    hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                        .serve_connection(io, svc)
+                        .await;
+            } else {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            }
+        });
+    }
+    Ok(())
 }
 
 fn is_leap_year_utc(year: i32) -> bool {
@@ -5932,6 +6584,25 @@ impl MeshBootstrap {
         ))
     }
 
+    /// Format an `https://` QR pairing URI embedding `tls_cert_sha256` and `spki_sha256` pins
+    /// from [`PinnedLanTlsIdentity`] for CA-free mobile `PinnedTlsSocketFactory` / `URLSession` verification (`B-P2-17`).
+    pub fn pinned_https_pairing_uri(
+        &self,
+        tls_identity: &PinnedLanTlsIdentity,
+    ) -> Zeroizing<String> {
+        let ep_enc = percent_encode_query_component(self.endpoint.trim_end_matches('/'));
+        let sec_hex = Zeroizing::new(hex::encode(*self.shared_secret));
+        Zeroizing::new(format!(
+            "{MESH_PAIRING_URI_PREFIX}v={}&ep={ep_enc}&pk={}&sec={}&fp={}&tls_cert_sha256={}&spki_sha256={}",
+            self.version,
+            self.desktop_public_key_hex,
+            *sec_hex,
+            self.fingerprint_hex,
+            tls_identity.tls_cert_sha256_hex,
+            tls_identity.tls_spki_sha256_hex
+        ))
+    }
+
     /// Compute the current 6-digit `TOTP-SHA256` pairing code at `unix_ms`.
     pub fn totp_code_at(&self, unix_ms: u64) -> String {
         totp_6digit(&*self.shared_secret, unix_ms, self.totp_step_secs)
@@ -6204,6 +6875,9 @@ pub struct PendingApprovalCard {
     pub toctou_mode: ApprovalToctouMode,
     /// Server-issued 32-char lowercase hex challenge nonce required in the hardware-biometric assertion.
     pub biometric_challenge_nonce: String,
+    /// Optional paired `device_id` to which this approval card is exclusively audience-bound (`P3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_device_id: Option<String>,
     /// Unix millisecond creation timestamp.
     pub created_at_ms: u64,
     /// Unix millisecond expiration deadline.
@@ -6284,6 +6958,41 @@ pub struct PairDeviceRequest {
         alias = "hardware_attestation"
     )]
     pub biometric_hardware_attestation: Option<HardwareBiometricAttestationEnvelope>,
+}
+
+/// Wire request body for `POST /api/mesh/pair` accepting optional `v2` `request_challenge_nonce` (`B-P2-3` / `CM-6`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairDeviceWireRequest {
+    /// Mobile device identifier (`[a-zA-Z0-9][a-zA-Z0-9._-]{1,63}`).
+    pub device_id: String,
+    /// Human-readable device label.
+    pub device_name: String,
+    /// Mobile OS / hardware platform (`"ios"`, `"android"`, `"seeker"`).
+    pub platform: String,
+    /// 64-char hex 32-byte Ed25519 public key generated inside mobile Secure Enclave/StrongBox.
+    pub device_public_key_hex: String,
+    /// 6-digit RFC 6238 `TOTP-SHA256` code.
+    pub totp_code: String,
+    /// Client Unix millisecond timestamp.
+    pub timestamp_ms: u64,
+    /// 64-char hex `HMAC-SHA256(shared_secret, pair_transcript)`.
+    pub hmac_hex: String,
+    /// 128-char hex 64-byte Ed25519 signature over `pair_transcript`.
+    pub device_signature_hex: String,
+    /// Required 128-char hex Ed25519 signature by `device_public_key_hex` over `build_biometric_key_bind_transcript(...)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biometric_key_bind_sig_hex: Option<String>,
+    /// Required cryptographic platform hardware-keystore / Secure-Enclave P-256 attestation envelope (`P0 #1`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "hardware_attestation"
+    )]
+    pub biometric_hardware_attestation: Option<HardwareBiometricAttestationEnvelope>,
+    /// Optional `32..=128` hex-char client challenge nonce bound into `selfware-mesh-paired-ack:v2` (`B-P2-3` / `CM-6`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_challenge_nonce: Option<String>,
 }
 
 /// Wire request body for `POST /api/mesh/offload`.
@@ -6407,6 +7116,9 @@ pub fn workspace_approval_dispatch_mutex(workspace_root: &Path) -> Arc<tokio::sy
     let mut guard = workspace_approval_dispatch_locks_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 1024 {
+        guard.retain(|_, arc| Arc::strong_count(arc) > 1);
+    }
     Arc::clone(
         guard
             .entry(key)
@@ -9983,7 +10695,55 @@ fn sweep_expired_approvals_locked(guard: &mut HubState, now_ms: u64) -> usize {
         }
     }
 
+    prune_decided_cards_locked(guard, now_ms);
+
     newly_expired
+}
+
+#[derive(Debug, Clone)]
+struct DecidedApprovalReplayRecord {
+    approval_id: String,
+    payload_sha256: String,
+    biometric_challenge_nonce: String,
+    target_device_id: Option<String>,
+    created_at_ms: u64,
+    expires_at_ms: u64,
+    resolution: VerifiedApprovalResolution,
+}
+
+fn prune_decided_cards_locked(guard: &mut HubState, now_ms: u64) {
+    guard
+        .decided_cards
+        .retain(|_, rec| now_ms < rec.expires_at_ms);
+    guard
+        .decided_card_order
+        .retain(|id| guard.decided_cards.contains_key(id));
+    while guard.decided_cards.len() > MAX_DECIDED_APPROVAL_HISTORY {
+        if let Some(oldest_id) = guard.decided_card_order.pop_front() {
+            guard.decided_cards.remove(&oldest_id);
+        } else if let Some(first_key) = guard.decided_cards.keys().next().cloned() {
+            guard.decided_cards.remove(&first_key);
+        } else {
+            break;
+        }
+    }
+}
+
+fn record_decided_card_locked(
+    guard: &mut HubState,
+    record: DecidedApprovalReplayRecord,
+    now_ms: u64,
+) {
+    prune_decided_cards_locked(guard, now_ms);
+    if now_ms < record.expires_at_ms {
+        let id = record.approval_id.clone();
+        if guard.decided_cards.contains_key(&id) {
+            guard.decided_card_order.retain(|existing| existing != &id);
+        }
+        guard.decided_card_order.push_back(id.clone());
+        guard.decided_cards.insert(id, record);
+    }
+    prune_decided_cards_locked(guard, now_ms);
 }
 
 /// Read regular single-link workspace target bytes via `O_NOFOLLOW` combined with
@@ -10807,6 +11567,8 @@ struct HubState {
     seen_request_nonces: HashSet<String>,
     seen_nonce_order: VecDeque<String>,
     approvals: BTreeMap<String, PendingApprovalCard>,
+    decided_cards: BTreeMap<String, DecidedApprovalReplayRecord>,
+    decided_card_order: VecDeque<String>,
     approval_waiters: HashMap<String, oneshot::Sender<PermissionAnswer>>,
     toctou_revalidators: HashMap<String, ToctouRevalidatorFn>,
     workspace_file_revalidators: HashMap<String, WorkspaceFileRevalidator>,
@@ -11560,6 +12322,8 @@ impl DeviceMeshHub {
             seen_request_nonces: HashSet::new(),
             seen_nonce_order: VecDeque::new(),
             approvals: BTreeMap::new(),
+            decided_cards: BTreeMap::new(),
+            decided_card_order: VecDeque::new(),
             approval_waiters: HashMap::new(),
             toctou_revalidators: HashMap::new(),
             workspace_file_revalidators: HashMap::new(),
@@ -11846,6 +12610,58 @@ impl DeviceMeshHub {
             totp_step_secs: DEFAULT_TOTP_STEP_SECS,
             shared_secret: id.pairing_secret.clone(),
         }
+    }
+
+    /// Generate an ephemeral self-signed X.509v3 DER TLS server certificate and zeroized PKCS#8
+    /// NIST P-256 private key bound to this hub's Ed25519 public key fingerprint (`B-P2-17`).
+    pub fn generate_pinned_lan_tls_identity(
+        &self,
+        lan_ip_or_host: &str,
+    ) -> Result<PinnedLanTlsIdentity, String> {
+        generate_pinned_lan_tls_identity(lan_ip_or_host, &self.desktop_public_key())
+    }
+
+    /// Build a [`tokio_rustls::TlsAcceptor`] for a [`PinnedLanTlsIdentity`].
+    pub fn build_pinned_lan_tls_acceptor(
+        identity: &PinnedLanTlsIdentity,
+    ) -> Result<tokio_rustls::TlsAcceptor, String> {
+        build_pinned_lan_tls_acceptor(identity)
+    }
+
+    /// Serve this hub's isolated `/api/mesh/*` router over pinned HTTPS on `listener` until
+    /// `shutdown` completes, verifying that `identity.desktop_fingerprint_hex` matches this hub.
+    pub async fn serve_pinned_https_on_listener<F>(
+        self: Arc<Self>,
+        listener: tokio::net::TcpListener,
+        identity: &PinnedLanTlsIdentity,
+        shutdown: F,
+    ) -> Result<(), String>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let hub_fp = self.desktop_fingerprint_hex();
+        if !ct_eq(
+            hub_fp.as_bytes(),
+            identity.desktop_fingerprint_hex.as_bytes(),
+        ) {
+            return Err(
+                "PinnedLanTlsIdentity desktop_fingerprint_hex mismatches DeviceMeshHub identity"
+                    .to_string(),
+            );
+        }
+        let acceptor = Self::build_pinned_lan_tls_acceptor(identity)?;
+        let router = standalone_router(self);
+        serve_pinned_https_on_listener(listener, acceptor, router, shutdown)
+            .await
+            .map_err(|e| format!("pinned LAN HTTPS listener error: {e}"))
+    }
+
+    /// Return the current number of bounded decided-card replay records in `decided_cards` (`P3`).
+    pub fn decided_approval_history_len(&self) -> usize {
+        self.state
+            .lock()
+            .map(|guard| guard.decided_cards.len())
+            .unwrap_or(0)
     }
 
     /// List all paired mobile devices in deterministic sorted `device_id` order.
@@ -12820,6 +13636,7 @@ impl DeviceMeshHub {
             workspace_path,
             toctou_mode: initial_toctou_mode,
             biometric_challenge_nonce,
+            target_device_id: None,
             created_at_ms,
             expires_at_ms: created_at_ms.saturating_add(ttl_ms),
             status: ApprovalCardStatus::Pending,
@@ -12882,6 +13699,65 @@ impl DeviceMeshHub {
         F: Fn() -> Result<String, String> + Send + Sync + 'static,
     {
         self.stage_approval_internal(draft, None, None, None, Some(Arc::new(revalidator)), None)
+    }
+
+    /// Bind (or clear) an exclusive target paired `device_id` audience on a pending approval card (`P3`).
+    pub fn bind_approval_target_device(
+        &self,
+        approval_id: &str,
+        target_device_id: Option<&str>,
+    ) -> Result<(), String> {
+        let validated_target = match target_device_id {
+            Some(raw) => {
+                let t = raw.trim();
+                if !validate_slug_id(t, 2, 64) || t.contains(':') {
+                    return Err(
+                        "target_device_id must be 2..=64 ASCII slug characters without colons"
+                            .to_string(),
+                    );
+                }
+                Some(t.to_string())
+            }
+            None => None,
+        };
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "mesh state lock poisoned".to_string())?;
+        let card = guard
+            .approvals
+            .get_mut(approval_id.trim())
+            .ok_or_else(|| format!("unknown approval_id '{}'", approval_id.trim()))?;
+        if card.status != ApprovalCardStatus::Pending {
+            return Err(format!(
+                "cannot modify target_device_id on non-Pending approval card '{}'",
+                approval_id.trim()
+            ));
+        }
+        card.target_device_id = validated_target;
+        Ok(())
+    }
+
+    /// Stage an audience-bound [`PendingApprovalCard`] restricted exclusively to `target_device_id` (`P3`).
+    pub fn stage_audience_bound_approval_with_revalidator<F>(
+        &self,
+        draft: ApprovalCardDraft,
+        target_device_id: &str,
+        revalidator: F,
+    ) -> Result<(PendingApprovalCard, oneshot::Receiver<PermissionAnswer>), String>
+    where
+        F: Fn() -> Result<String, String> + Send + Sync + 'static,
+    {
+        let clean_target = target_device_id.trim();
+        if !validate_slug_id(clean_target, 2, 64) || clean_target.contains(':') {
+            return Err(
+                "target_device_id must be 2..=64 ASCII slug characters without colons".to_string(),
+            );
+        }
+        let (mut card, rx) = self.stage_approval_with_revalidator(draft, revalidator)?;
+        self.bind_approval_target_device(&card.approval_id, Some(clean_target))?;
+        card.target_device_id = Some(clean_target.to_string());
+        Ok((card, rx))
     }
 
     /// Register a fallible live TOCTOU revalidator callback returning the current workspace `SHA-256` hex at decision time.
@@ -15226,6 +16102,7 @@ fn record_request_nonce_once(guard: &mut HubState, key: String) -> bool {
 /// Build the stateful Axum sub-router (`Router<Arc<DeviceMeshHub>>`) for `/api/mesh/*`.
 pub fn mesh_router() -> Router<Arc<DeviceMeshHub>> {
     Router::new()
+        .route("/api/mesh/health", get(health_handler))
         .route("/api/mesh/pair", post(pair_handler))
         .route("/api/mesh/offload", post(offload_handler))
         .route("/api/mesh/vault/sync", post(vault_sync_handler))
@@ -15264,10 +16141,33 @@ fn privacy_tier_slug(tier: PrivacyTier) -> &'static str {
     }
 }
 
+async fn health_handler(
+    State(hub): State<Arc<DeviceMeshHub>>,
+    MaybePeerIp(peer_ip): MaybePeerIp,
+) -> MeshApiResult<Json<Value>> {
+    verify_peer_ip_allowed(peer_ip)?;
+    hub.check_identity_health()
+        .map_err(MeshError::into_api_error)?;
+    let upstream_tier = hub
+        .state
+        .lock()
+        .map(|g| classify_endpoint_privacy_tier(&g.upstream_endpoint))
+        .unwrap_or(PrivacyTier::SovereignLoopback);
+    Ok(Json(json!({
+        "status": "ok",
+        "hub_id": hub.hub_id(),
+        "desktop_public_key_hex": hub.public_key_hex(),
+        "desktop_fingerprint_hex": hub.fingerprint_hex(),
+        "lan_mesh_enabled": hub.is_lan_mesh_enabled(),
+        "upstream_privacy_tier": privacy_tier_slug(upstream_tier),
+        "cloud_bytes_sent": 0,
+    })))
+}
+
 async fn pair_handler(
     State(hub): State<Arc<DeviceMeshHub>>,
     MaybePeerIp(peer_ip): MaybePeerIp,
-    Json(body): Json<PairDeviceRequest>,
+    Json(body): Json<PairDeviceWireRequest>,
 ) -> MeshApiResult<Json<Value>> {
     verify_peer_ip_allowed(peer_ip)?;
     hub.check_identity_health()
@@ -15281,6 +16181,18 @@ async fn pair_handler(
     }
     let now_ms = now_unix_ms();
     verify_timestamp_fresh(body.timestamp_ms, now_ms)?;
+    let validated_challenge_nonce = match body.request_challenge_nonce.as_deref() {
+        Some(raw_nonce) => Some(
+            validate_request_challenge_nonce_hex(raw_nonce).map_err(|e| {
+                mesh_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_challenge_nonce",
+                    e,
+                )
+            })?,
+        ),
+        None => None,
+    };
 
     let device_id = body.device_id.trim();
     if !validate_slug_id(device_id, 2, 64) || device_id.contains(':') {
@@ -15769,22 +16681,48 @@ async fn pair_handler(
         })?
         .map_err(MeshError::into_api_error)?;
 
-    let ack_msg = build_paired_ack_transcript(&paired.device_id, &pk_hex, body.timestamp_ms);
-    let desktop_sig = ed25519_sign(hub.desktop_seed_bytes(), ack_msg.as_bytes());
-    let payload = json!({
-        "status": "paired",
-        "hub_id": hub.hub_id(),
-        "device_id": paired.device_id,
-        "pairing_generation": paired.pairing_generation,
-        "device_fingerprint_hex": paired.fingerprint_hex,
-        "desktop_public_key_hex": hub.desktop_public_key_hex(),
-        "desktop_fingerprint_hex": hub.desktop_fingerprint_hex(),
-        "desktop_signature_hex": hex::encode(desktop_sig),
-        "upstream_privacy_tier": privacy_tier_slug(upstream_tier),
-        "biometric_hardware_attested": paired.biometric_hardware_attested,
-        "state_version": committed_state_version,
-        "cloud_bytes_sent": 0,
-    });
+    let payload = if let Some(nonce_lower) = validated_challenge_nonce {
+        let ack_msg = build_paired_ack_transcript_v2(
+            &paired.device_id,
+            &pk_hex,
+            body.timestamp_ms,
+            &nonce_lower,
+        );
+        let desktop_sig = ed25519_sign(hub.desktop_seed_bytes(), ack_msg.as_bytes());
+        json!({
+            "status": "paired",
+            "hub_id": hub.hub_id(),
+            "device_id": paired.device_id,
+            "pairing_generation": paired.pairing_generation,
+            "device_fingerprint_hex": paired.fingerprint_hex,
+            "desktop_public_key_hex": hub.desktop_public_key_hex(),
+            "desktop_fingerprint_hex": hub.desktop_fingerprint_hex(),
+            "desktop_signature_hex": hex::encode(desktop_sig),
+            "ack_transcript_version": 2,
+            "request_challenge_nonce": nonce_lower,
+            "upstream_privacy_tier": privacy_tier_slug(upstream_tier),
+            "biometric_hardware_attested": paired.biometric_hardware_attested,
+            "state_version": committed_state_version,
+            "cloud_bytes_sent": 0,
+        })
+    } else {
+        let ack_msg = build_paired_ack_transcript(&paired.device_id, &pk_hex, body.timestamp_ms);
+        let desktop_sig = ed25519_sign(hub.desktop_seed_bytes(), ack_msg.as_bytes());
+        json!({
+            "status": "paired",
+            "hub_id": hub.hub_id(),
+            "device_id": paired.device_id,
+            "pairing_generation": paired.pairing_generation,
+            "device_fingerprint_hex": paired.fingerprint_hex,
+            "desktop_public_key_hex": hub.desktop_public_key_hex(),
+            "desktop_fingerprint_hex": hub.desktop_fingerprint_hex(),
+            "desktop_signature_hex": hex::encode(desktop_sig),
+            "upstream_privacy_tier": privacy_tier_slug(upstream_tier),
+            "biometric_hardware_attested": paired.biometric_hardware_attested,
+            "state_version": committed_state_version,
+            "cloud_bytes_sent": 0,
+        })
+    };
     let resp_bytes = serde_json::to_vec(&payload)
         .map(|v| v.len() as u64)
         .unwrap_or(0);
@@ -16436,7 +17374,12 @@ async fn list_approvals_handler(
         guard
             .approvals
             .values()
-            .filter(|c| c.status == ApprovalCardStatus::Pending)
+            .filter(|c| {
+                c.status == ApprovalCardStatus::Pending
+                    && c.target_device_id
+                        .as_deref()
+                        .is_none_or(|target| target.trim() == device_id)
+            })
             .cloned()
             .collect()
     };
@@ -16578,6 +17521,62 @@ fn verify_apple_app_attest_decision_assertion(
     Ok((sign_count, sha256_hex(&cbor_bytes)))
 }
 
+fn build_decided_approval_response_json(
+    hub: &DeviceMeshHub,
+    approval_id: &str,
+    res: &VerifiedApprovalResolution,
+    idempotent_replay: bool,
+) -> Value {
+    let answer_str = match res.decision.to_permission_answer() {
+        PermissionAnswer::Deny => "deny",
+        PermissionAnswer::Once => "once",
+        _ => unreachable!("ApprovalDecision maps strictly to Deny | Once"),
+    };
+    let decide_ack_tx = build_decide_ack_transcript(
+        approval_id,
+        &res.decided_by_device_id,
+        res.decision.as_canonical_str(),
+        answer_str,
+        &res.payload_sha256,
+        res.toctou_mode.as_str(),
+        res.toctou_verified,
+        res.workspace_toctou_verified,
+        res.closure_toctou_verified,
+        idempotent_replay,
+        res.biometric_verified,
+        res.server_commit_timestamp_ms,
+        0,
+    );
+    let desktop_sig = ed25519_sign(hub.desktop_seed_bytes(), decide_ack_tx.as_bytes());
+    json!({
+        "status": "decided",
+        "idempotent_replay": idempotent_replay,
+        "approval_id": approval_id,
+        "decision": res.decision.as_canonical_str(),
+        "permission_answer": answer_str,
+        "payload_sha256": res.payload_sha256,
+        "toctou_mode": res.toctou_mode.as_str(),
+        "toctou_verified": res.toctou_verified,
+        "workspace_toctou_verified": res.workspace_toctou_verified,
+        "closure_toctou_verified": res.closure_toctou_verified,
+        "biometric_key_signature_valid": res.biometric_key_signature_valid,
+        "hardware_attestation_verified": res.biometric_verified,
+        "biometric_verified": res.biometric_verified,
+        "biometric_pubkey_hex": res.biometric_public_key_hex,
+        "biometric_challenge_nonce": res.biometric_challenge_nonce,
+        "decided_by_device_id": res.decided_by_device_id,
+        "biometric_modality": res.biometric_modality,
+        "client_timestamp_ms": res.client_timestamp_ms,
+        "server_commit_timestamp_ms": res.server_commit_timestamp_ms,
+        "decided_at_unix_ms": res.server_commit_timestamp_ms,
+        "decided_at_ms": res.decided_at_ms,
+        "desktop_public_key_hex": hub.public_key_hex(),
+        "desktop_fingerprint_hex": hub.fingerprint_hex(),
+        "desktop_signature_hex": hex::encode(desktop_sig),
+        "cloud_bytes_sent": 0,
+    })
+}
+
 async fn decide_approval_handler(
     State(hub): State<Arc<DeviceMeshHub>>,
     MaybePeerIp(peer_ip): MaybePeerIp,
@@ -16673,62 +17672,6 @@ async fn decide_approval_handler(
             },
             _ => false,
         }
-    }
-
-    fn build_decided_approval_response_json(
-        hub: &DeviceMeshHub,
-        approval_id: &str,
-        res: &VerifiedApprovalResolution,
-        idempotent_replay: bool,
-    ) -> Value {
-        let answer_str = match res.decision.to_permission_answer() {
-            PermissionAnswer::Deny => "deny",
-            PermissionAnswer::Once => "once",
-            _ => unreachable!("ApprovalDecision maps strictly to Deny | Once"),
-        };
-        let decide_ack_tx = build_decide_ack_transcript(
-            approval_id,
-            &res.decided_by_device_id,
-            res.decision.as_canonical_str(),
-            answer_str,
-            &res.payload_sha256,
-            res.toctou_mode.as_str(),
-            res.toctou_verified,
-            res.workspace_toctou_verified,
-            res.closure_toctou_verified,
-            idempotent_replay,
-            res.biometric_verified,
-            res.server_commit_timestamp_ms,
-            0,
-        );
-        let desktop_sig = ed25519_sign(hub.desktop_seed_bytes(), decide_ack_tx.as_bytes());
-        json!({
-            "status": "decided",
-            "idempotent_replay": idempotent_replay,
-            "approval_id": approval_id,
-            "decision": res.decision.as_canonical_str(),
-            "permission_answer": answer_str,
-            "payload_sha256": res.payload_sha256,
-            "toctou_mode": res.toctou_mode.as_str(),
-            "toctou_verified": res.toctou_verified,
-            "workspace_toctou_verified": res.workspace_toctou_verified,
-            "closure_toctou_verified": res.closure_toctou_verified,
-            "biometric_key_signature_valid": res.biometric_key_signature_valid,
-            "hardware_attestation_verified": res.biometric_verified,
-            "biometric_verified": res.biometric_verified,
-            "biometric_pubkey_hex": res.biometric_public_key_hex,
-            "biometric_challenge_nonce": res.biometric_challenge_nonce,
-            "decided_by_device_id": res.decided_by_device_id,
-            "biometric_modality": res.biometric_modality,
-            "client_timestamp_ms": res.client_timestamp_ms,
-            "server_commit_timestamp_ms": res.server_commit_timestamp_ms,
-            "decided_at_unix_ms": res.server_commit_timestamp_ms,
-            "decided_at_ms": res.decided_at_ms,
-            "desktop_public_key_hex": hub.public_key_hex(),
-            "desktop_fingerprint_hex": hub.fingerprint_hex(),
-            "desktop_signature_hex": hex::encode(desktop_sig),
-            "cloud_bytes_sent": 0,
-        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -16914,14 +17857,16 @@ async fn decide_approval_handler(
             card_tool_name,
             card_risk_label,
             card_workspace_path,
-        ) = {
-            let Some(card) = guard.approvals.get_mut(approval_id) else {
-                return Err(mesh_error(
-                    StatusCode::NOT_FOUND,
-                    "approval_not_found",
-                    "unknown approval_id",
-                ));
-            };
+        ) = if let Some(card) = guard.approvals.get_mut(approval_id) {
+            if let Some(ref target) = card.target_device_id {
+                if target.trim() != device_id {
+                    return Err(mesh_error(
+                        StatusCode::FORBIDDEN,
+                        "approval_audience_mismatch",
+                        "approval card is audience-bound to a different paired device",
+                    ));
+                }
+            }
             if card.status == ApprovalCardStatus::Cancelled {
                 return Err(mesh_error(
                     StatusCode::GONE,
@@ -16958,6 +17903,41 @@ async fn decide_approval_handler(
                 card.risk_label.clone(),
                 card.workspace_path.clone(),
             )
+        } else if let Some(decided_rec) = guard.decided_cards.get(approval_id).cloned() {
+            if let Some(ref target) = decided_rec.target_device_id {
+                if target.trim() != device_id {
+                    return Err(mesh_error(
+                        StatusCode::FORBIDDEN,
+                        "approval_audience_mismatch",
+                        "approval card is audience-bound to a different paired device",
+                    ));
+                }
+            }
+            if decided_rec.created_at_ms < captured_paired_at_ms
+                || body.timestamp_ms < captured_paired_at_ms
+            {
+                guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
+                return Err(mesh_toctou_error(
+                    StatusCode::CONFLICT,
+                    "approval_stale_pairing_generation",
+                    "approval card or signed decision predates current device pairing generation",
+                ));
+            }
+            (
+                ApprovalCardStatus::Decided,
+                Some(decided_rec.resolution),
+                decided_rec.payload_sha256,
+                decided_rec.biometric_challenge_nonce,
+                String::new(),
+                String::new(),
+                None,
+            )
+        } else {
+            return Err(mesh_error(
+                StatusCode::NOT_FOUND,
+                "approval_not_found",
+                "unknown approval_id",
+            ));
         };
 
         if !ct_eq(supplied_sha.as_bytes(), staged_sha.as_bytes()) {
@@ -17439,21 +18419,78 @@ async fn decide_approval_handler(
         let finish_ms = now_unix_ms();
 
         {
-            let Some(card) = guard.approvals.get_mut(&inp.approval_id) else {
-                return Err(mesh_error(
-                    StatusCode::NOT_FOUND,
-                    "approval_not_found",
-                    "unknown approval_id",
-                ));
-            };
-            if card.status == ApprovalCardStatus::Decided {
+            if let Some(card) = guard.approvals.get_mut(&inp.approval_id) {
+                if let Some(ref target) = card.target_device_id {
+                    if target.trim() != inp.device_id {
+                        return Err(mesh_error(
+                            StatusCode::FORBIDDEN,
+                            "approval_audience_mismatch",
+                            "approval card is audience-bound to a different paired device",
+                        ));
+                    }
+                }
+                if card.status == ApprovalCardStatus::Decided {
+                    let incoming_ref = inp
+                        .verified_app_attest_new_sign_count
+                        .zip(inp.verified_app_attest_assertion_sha256.as_deref());
+                    let replay_payload = reconcile_decided_card_idempotently(
+                        hub,
+                        &inp.approval_id,
+                        card.resolution.as_ref(),
+                        &inp.device_id,
+                        inp.captured_device.pairing_generation,
+                        &live_ed25519_pk_hex,
+                        &inp.pinned_bio_pk_hex,
+                        &inp.supplied_sha,
+                        inp.parsed_decision,
+                        live_requires_apple,
+                        incoming_ref,
+                    )?;
+                    return Ok(PreparedCommitOutcome::ReconciledReplay(replay_payload));
+                }
+                if card.status == ApprovalCardStatus::Cancelled {
+                    return Err(mesh_error(
+                        StatusCode::GONE,
+                        "approval_cancelled",
+                        "approval card was cancelled before decision completed",
+                    ));
+                }
+                if card.status == ApprovalCardStatus::Expired || finish_ms >= card.expires_at_ms {
+                    card.status = ApprovalCardStatus::Expired;
+                    sweep_expired_approvals_locked(guard, finish_ms);
+                    return Err(mesh_error(
+                        StatusCode::GONE,
+                        "approval_expired",
+                        "approval card expired before decision completed",
+                    ));
+                }
+                if card.created_at_ms < live_dev_paired_at_ms
+                    || inp.client_timestamp_ms < live_dev_paired_at_ms
+                {
+                    guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
+                    return Err(mesh_toctou_error(
+                        StatusCode::CONFLICT,
+                        "approval_stale_pairing_generation",
+                        "approval card or signed decision predates current device pairing generation",
+                    ));
+                }
+            } else if let Some(decided_rec) = guard.decided_cards.get(&inp.approval_id).cloned() {
+                if let Some(ref target) = decided_rec.target_device_id {
+                    if target.trim() != inp.device_id {
+                        return Err(mesh_error(
+                            StatusCode::FORBIDDEN,
+                            "approval_audience_mismatch",
+                            "approval card is audience-bound to a different paired device",
+                        ));
+                    }
+                }
                 let incoming_ref = inp
                     .verified_app_attest_new_sign_count
                     .zip(inp.verified_app_attest_assertion_sha256.as_deref());
                 let replay_payload = reconcile_decided_card_idempotently(
                     hub,
                     &inp.approval_id,
-                    card.resolution.as_ref(),
+                    Some(&decided_rec.resolution),
                     &inp.device_id,
                     inp.captured_device.pairing_generation,
                     &live_ed25519_pk_hex,
@@ -17464,31 +18501,11 @@ async fn decide_approval_handler(
                     incoming_ref,
                 )?;
                 return Ok(PreparedCommitOutcome::ReconciledReplay(replay_payload));
-            }
-            if card.status == ApprovalCardStatus::Cancelled {
+            } else {
                 return Err(mesh_error(
-                    StatusCode::GONE,
-                    "approval_cancelled",
-                    "approval card was cancelled before decision completed",
-                ));
-            }
-            if card.status == ApprovalCardStatus::Expired || finish_ms >= card.expires_at_ms {
-                card.status = ApprovalCardStatus::Expired;
-                sweep_expired_approvals_locked(guard, finish_ms);
-                return Err(mesh_error(
-                    StatusCode::GONE,
-                    "approval_expired",
-                    "approval card expired before decision completed",
-                ));
-            }
-            if card.created_at_ms < live_dev_paired_at_ms
-                || inp.client_timestamp_ms < live_dev_paired_at_ms
-            {
-                guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
-                return Err(mesh_toctou_error(
-                    StatusCode::CONFLICT,
-                    "approval_stale_pairing_generation",
-                    "approval card or signed decision predates current device pairing generation",
+                    StatusCode::NOT_FOUND,
+                    "approval_not_found",
+                    "unknown approval_id",
                 ));
             }
         }
@@ -17694,6 +18711,7 @@ async fn decide_approval_handler(
             committed_app_attest_sign_count: inp.verified_app_attest_new_sign_count,
             committed_app_attest_assertion_sha256: inp.verified_app_attest_assertion_sha256.clone(),
         };
+        let mut decided_replay_record = None;
         if let Some(card) = guard.approvals.get_mut(&inp.approval_id) {
             lease_info = Some((
                 card.tool_name.clone(),
@@ -17704,6 +18722,18 @@ async fn decide_approval_handler(
             card.toctou_mode = toctou_mode;
             card.status = ApprovalCardStatus::Decided;
             card.resolution = Some(resolution.clone());
+            decided_replay_record = Some(DecidedApprovalReplayRecord {
+                approval_id: card.approval_id.clone(),
+                payload_sha256: card.payload_sha256.clone(),
+                biometric_challenge_nonce: card.biometric_challenge_nonce.clone(),
+                target_device_id: card.target_device_id.clone(),
+                created_at_ms: card.created_at_ms,
+                expires_at_ms: card.expires_at_ms,
+                resolution: resolution.clone(),
+            });
+        }
+        if let Some(rec) = decided_replay_record {
+            record_decided_card_locked(guard, rec, commit_ms);
         }
         if inp.parsed_decision == ApprovalDecision::Once {
             if let (
@@ -27593,5 +28623,1234 @@ new file mode 100644
                 "target snapshot mismatch for '{safe_cmd}'"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn bp2_3_pair_v2_request_challenge_nonce_signs_v2_ack_and_rejects_malformed_or_replayed_ack(
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let desktop_seed = [0x4au8; 32];
+        let pairing_secret = [0x4bu8; 32];
+        let hub = Arc::new(DeviceMeshHub::with_keys(
+            dir.path(),
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+            desktop_seed,
+            pairing_secret,
+        ));
+        let root_sk = [0x4cu8; 32];
+        let root_pk = p256_public_key_uncompressed(&root_sk).expect("root pk");
+        hub.register_trusted_attestation_root_p256("ag44_bp2_3_root", &root_pk)
+            .expect("register root");
+
+        let app = standalone_router(hub.clone());
+        let peer: SocketAddr = "192.168.1.44:54400".parse().expect("peer");
+
+        if now_unix_ms() % 30_000 > 28_000 {
+            tokio::time::sleep(Duration::from_millis(2_200)).await;
+        }
+        let ts_1 = (now_unix_ms() / 30_000) * 30_000 - 1_000;
+        let dev_seed = [0x4du8; 32];
+        let bio_sk = [0x4eu8; 32];
+        let base_pair = pair_test_device_with_p256_hardware_attestation(
+            &pairing_secret,
+            &dev_seed,
+            &root_sk,
+            &bio_sk,
+            "seeker-v2-ack",
+            "seeker",
+            "strongbox",
+            ts_1,
+        );
+
+        // 1. Malformed / non-hex / out-of-range `request_challenge_nonce` MUST fail 400 BEFORE consuming TOTP!
+        for bad_nonce in [
+            "",
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdeg",
+            &"f".repeat(129),
+        ] {
+            let mut bad_val = serde_json::to_value(&base_pair).expect("to_value");
+            bad_val
+                .as_object_mut()
+                .unwrap()
+                .insert("request_challenge_nonce".to_string(), json!(bad_nonce));
+            let (st, err_body) = send_json(
+                app.clone(),
+                "POST",
+                "/api/mesh/pair",
+                Some(peer),
+                Some(bad_val),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{err_body}");
+            assert_eq!(err_body["error"], "invalid_request_challenge_nonce");
+        }
+
+        // 2. Valid `request_challenge_nonce` succeeds (proving malformed attempts above did not burn the TOTP step!),
+        //    echoes `"ack_transcript_version": 2` + lowercase `"request_challenge_nonce"`, and signs v2 pair-ack.
+        let nonce_1_upper = "A1B2C3D4E5F60718293A4B5C6D7E8F90";
+        let nonce_1_lower = nonce_1_upper.to_ascii_lowercase();
+        let mut v2_val_1 = serde_json::to_value(&base_pair).expect("to_value");
+        v2_val_1
+            .as_object_mut()
+            .unwrap()
+            .insert("request_challenge_nonce".to_string(), json!(nonce_1_upper));
+        let (st_ok, ok_body) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(v2_val_1),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK, "{ok_body}");
+        assert_eq!(ok_body["ack_transcript_version"], 2);
+        assert_eq!(ok_body["request_challenge_nonce"], nonce_1_lower);
+
+        let desktop_pk = hub.desktop_public_key();
+        let dev_pk_hex = hex::encode(ed25519_public_key(&dev_seed));
+        let sig_1 = hex_decode_exact::<64>(ok_body["desktop_signature_hex"].as_str().unwrap())
+            .expect("64B desktop sig");
+
+        // Verify exact byte-for-byte parity with `selfware_mobile::ed25519_mesh::verify_paired_ack_signature`.
+        let expected_v2_tx =
+            build_paired_ack_transcript_v2("seeker-v2-ack", &dev_pk_hex, ts_1, &nonce_1_lower);
+        assert_eq!(
+            expected_v2_tx,
+            format!(
+                "selfware-mesh-paired-ack:v2:seeker-v2-ack:{dev_pk_hex}:{ts_1}:{nonce_1_lower}"
+            )
+        );
+        assert!(
+            ed25519_verify(&desktop_pk, expected_v2_tx.as_bytes(), &sig_1),
+            "desktop v2 pair-ack signature must verify over v2 transcript"
+        );
+        let v1_tx = build_paired_ack_transcript("seeker-v2-ack", &dev_pk_hex, ts_1);
+        assert!(
+            !ed25519_verify(&desktop_pk, v1_tx.as_bytes(), &sig_1),
+            "v2 pair-ack signature must never collide with legacy v1 transcript"
+        );
+
+        // 3. Revoke device and simulate re-pairing with a fresh `nonce_2`: replaying pre-revocation `sig_1`
+        //    (or a legacy v1 signature) against `nonce_2` fails closed, while fresh `sig_2` verifies!
+        assert!(hub.revoke_device("seeker-v2-ack"));
+        let ts_2 = now_unix_ms();
+        let nonce_2 = "99887766554433221100ffeeddccbbaa99887766554433221100ffeeddccbbaa";
+        let replayed_against_new_nonce_tx =
+            build_paired_ack_transcript_v2("seeker-v2-ack", &dev_pk_hex, ts_2, nonce_2);
+        assert!(
+            !ed25519_verify(
+                &desktop_pk,
+                replayed_against_new_nonce_tx.as_bytes(),
+                &sig_1
+            ),
+            "pre-revocation pair-ack replayed against new pairing nonce must fail closed"
+        );
+
+        let repair_base = pair_test_device_with_p256_hardware_attestation(
+            &pairing_secret,
+            &dev_seed,
+            &root_sk,
+            &bio_sk,
+            "seeker-v2-ack",
+            "seeker",
+            "strongbox",
+            ts_2,
+        );
+        let mut v2_val_2 = serde_json::to_value(&repair_base).expect("to_value");
+        v2_val_2
+            .as_object_mut()
+            .unwrap()
+            .insert("request_challenge_nonce".to_string(), json!(nonce_2));
+        let (st_ok_2, ok_body_2) =
+            send_json(app, "POST", "/api/mesh/pair", Some(peer), Some(v2_val_2)).await;
+        assert_eq!(st_ok_2, StatusCode::OK, "{ok_body_2}");
+        assert_eq!(ok_body_2["ack_transcript_version"], 2);
+        assert_eq!(ok_body_2["request_challenge_nonce"], nonce_2);
+        let sig_2 = hex_decode_exact::<64>(ok_body_2["desktop_signature_hex"].as_str().unwrap())
+            .expect("64B desktop sig 2");
+        assert!(ed25519_verify(
+            &desktop_pk,
+            replayed_against_new_nonce_tx.as_bytes(),
+            &sig_2
+        ));
+    }
+
+    #[tokio::test]
+    async fn p3_decided_cards_history_prunes_expired_and_oldest_fifo_at_max_512_and_preserves_replay(
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let desktop_seed = [0x51u8; 32];
+        let pairing_secret = [0x52u8; 32];
+        let hub = Arc::new(DeviceMeshHub::with_keys(
+            dir.path(),
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+            desktop_seed,
+            pairing_secret,
+        ));
+        let root_sk = [0x53u8; 32];
+        let root_pk = p256_public_key_uncompressed(&root_sk).expect("root pk");
+        hub.register_trusted_attestation_root_p256("ag44_p3_prune_root", &root_pk)
+            .expect("register root");
+
+        let app = standalone_router(hub.clone());
+        let peer: SocketAddr = "192.168.1.45:54401".parse().expect("peer");
+        let dev_seed = [0x54u8; 32];
+        let bio_sk = [0x55u8; 32];
+        let bio_pk_hex = hex::encode(p256_public_key_uncompressed(&bio_sk).unwrap());
+
+        let pair_req = pair_test_device_with_p256_hardware_attestation(
+            &pairing_secret,
+            &dev_seed,
+            &root_sk,
+            &bio_sk,
+            "seeker-prune-01",
+            "seeker",
+            "strongbox",
+            now_unix_ms(),
+        );
+        let (p_st, p_body) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(serde_json::to_value(&pair_req).unwrap()),
+        )
+        .await;
+        assert_eq!(p_st, StatusCode::OK, "{p_body}");
+
+        let total_cards = MAX_DECIDED_APPROVAL_HISTORY + 48; // 560 > 512 > 256
+        let mut max_expires_ms = 0u64;
+        let mut req_card_0: Option<(String, Value)> = None;
+        let mut req_card_100: Option<(String, Value)> = None;
+        let mut template_res: Option<VerifiedApprovalResolution> = None;
+
+        for &live_idx in &[0usize, 100usize] {
+            let payload_bytes = format!("echo prune-{live_idx:04}").into_bytes();
+            let expected_sha = sha256_hex(&payload_bytes);
+            let (card, rx) = hub
+                .stage_approval_with_revalidator(
+                    ApprovalCardDraft {
+                        approval_id: format!("appr_hist_{live_idx:04}"),
+                        tool_name: "shell_exec".to_string(),
+                        risk_label: "[runs command]".to_string(),
+                        summary: format!("prune {live_idx}"),
+                        diff_or_preview: format!("echo prune-{live_idx:04}"),
+                        canonical_payload: payload_bytes,
+                        ttl_ms: 600_000,
+                    },
+                    move || Ok(expected_sha.clone()),
+                )
+                .expect("stage card");
+            max_expires_ms = max_expires_ms.max(card.expires_at_ms);
+            let ts = now_unix_ms().max(card.created_at_ms);
+            let ed_sig = ed25519_sign(
+                &dev_seed,
+                build_approval_decision_transcript(
+                    &card.approval_id,
+                    &card.payload_sha256,
+                    "once",
+                    ts,
+                    "fingerprint_strongbox",
+                )
+                .as_bytes(),
+            );
+            let bio_sig = sign_p256_biometric_assertion_der_hex(
+                &bio_sk,
+                "seeker-prune-01",
+                &card.approval_id,
+                &card.biometric_challenge_nonce,
+                &card.payload_sha256,
+                "once",
+                ts,
+                "fingerprint_strongbox",
+            );
+            let req_json = json!({
+                "device_id": "seeker-prune-01",
+                "payload_sha256": card.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": ts,
+                "biometric_modality": "fingerprint_strongbox",
+                "signature_hex": hex::encode(ed_sig),
+                "biometric_pubkey_hex": bio_pk_hex,
+                "biometric_challenge_nonce": card.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": bio_sig,
+            });
+            let (d_st, d_body) = send_json(
+                app.clone(),
+                "POST",
+                &format!("/api/mesh/approvals/{}/decide", card.approval_id),
+                Some(peer),
+                Some(req_json.clone()),
+            )
+            .await;
+            assert_eq!(d_st, StatusCode::OK, "card {live_idx}: {d_body}");
+            assert_eq!(rx.await.unwrap(), PermissionAnswer::Once);
+            if template_res.is_none() {
+                template_res = hub
+                    .get_approval_card(&card.approval_id)
+                    .and_then(|c| c.resolution);
+            }
+            if live_idx == 0 {
+                req_card_0 = Some((card.approval_id, req_json));
+            } else {
+                req_card_100 = Some((card.approval_id, req_json));
+            }
+        }
+
+        // Populate ordered FIFO decided history `0..total_cards` (`560` entries > `512` > `256`)
+        // plus an already-expired entry to verify both on-insert expiry pruning and FIFO capacity eviction,
+        // and stage+cancel `MAX_RETAINED_TERMINAL_APPROVALS + 20` terminal cards so `appr_hist_0000` and
+        // `appr_hist_0100` are evicted from the 256-slot `approvals` map.
+        let base_res = template_res.expect("captured template resolution");
+        let base_now = now_unix_ms();
+        {
+            let mut guard = hub.state.lock().expect("lock");
+            guard.decided_cards.clear();
+            guard.decided_card_order.clear();
+            // Expired record inserted before active batch MUST be pruned on subsequent insert!
+            guard
+                .decided_card_order
+                .push_back("appr_already_expired".to_string());
+            guard.decided_cards.insert(
+                "appr_already_expired".to_string(),
+                DecidedApprovalReplayRecord {
+                    approval_id: "appr_already_expired".to_string(),
+                    payload_sha256: base_res.payload_sha256.clone(),
+                    biometric_challenge_nonce: base_res.biometric_challenge_nonce.clone(),
+                    target_device_id: None,
+                    created_at_ms: base_now.saturating_sub(20_000),
+                    expires_at_ms: base_now.saturating_sub(1),
+                    resolution: base_res.clone(),
+                },
+            );
+            for idx in 0..total_cards {
+                let id = format!("appr_hist_{idx:04}");
+                let (sha, nonce, created_ms, exp_ms, res) =
+                    if let Some(existing) = guard.approvals.get(&id) {
+                        (
+                            existing.payload_sha256.clone(),
+                            existing.biometric_challenge_nonce.clone(),
+                            existing.created_at_ms,
+                            existing.expires_at_ms,
+                            existing.resolution.clone().unwrap(),
+                        )
+                    } else {
+                        let exp = base_now + 600_000;
+                        max_expires_ms = max_expires_ms.max(exp);
+                        (
+                            sha256_hex(format!("echo prune-{idx:04}").as_bytes()),
+                            format!("chal_hist_{idx:04}_abcdef"),
+                            base_now,
+                            exp,
+                            base_res.clone(),
+                        )
+                    };
+                record_decided_card_locked(
+                    &mut guard,
+                    DecidedApprovalReplayRecord {
+                        approval_id: id,
+                        payload_sha256: sha,
+                        biometric_challenge_nonce: nonce,
+                        target_device_id: None,
+                        created_at_ms: created_ms,
+                        expires_at_ms: exp_ms,
+                        resolution: res,
+                    },
+                    base_now,
+                );
+            }
+            assert!(
+                !guard.decided_cards.contains_key("appr_already_expired"),
+                "expired replay record must be pruned on insert"
+            );
+        }
+        for i in 0..(MAX_RETAINED_TERMINAL_APPROVALS + 20) {
+            let cid = format!("appr_evict_term_{i:04}");
+            let (_c, _r) = hub
+                .stage_approval_with_waiter(ApprovalCardDraft {
+                    approval_id: cid.clone(),
+                    tool_name: "shell_exec".to_string(),
+                    risk_label: "[runs command]".to_string(),
+                    summary: "evict".to_string(),
+                    diff_or_preview: "evict".to_string(),
+                    canonical_payload: b"ev".to_vec(),
+                    ttl_ms: 60_000,
+                })
+                .expect("stage evict");
+            assert!(hub.cancel_staged_approval(&cid));
+        }
+
+        // 1. `decided_cards` MUST stay strictly bounded at `MAX_DECIDED_APPROVAL_HISTORY` (`512`).
+        assert_eq!(
+            hub.decided_approval_history_len(),
+            MAX_DECIDED_APPROVAL_HISTORY
+        );
+
+        // 2. Oldest 48 entries (`0..48`) were pruned FIFO from both `approvals` and `decided_cards` -> 404.
+        let (evicted_id, evicted_req) = req_card_0.expect("card 0");
+        let (ev_st, ev_body) = send_json(
+            app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{evicted_id}/decide"),
+            Some(peer),
+            Some(evicted_req),
+        )
+        .await;
+        assert_eq!(ev_st, StatusCode::NOT_FOUND, "{ev_body}");
+
+        // 3. Entry #100 (evicted from 256-slot `approvals`, retained inside 512-slot `decided_cards`)
+        //    STILL reconciles idempotent `/decide` replay with `idempotent_replay == true`!
+        let (retained_id, retained_req) = req_card_100.expect("card 100");
+        assert!(
+            hub.get_approval_card(&retained_id).is_none(),
+            "card #100 was evicted from 256-slot terminal approvals map"
+        );
+        let (rep_st, rep_body) = send_json(
+            app,
+            "POST",
+            &format!("/api/mesh/approvals/{retained_id}/decide"),
+            Some(peer),
+            Some(retained_req),
+        )
+        .await;
+        assert_eq!(rep_st, StatusCode::OK, "{rep_body}");
+        assert_eq!(rep_body["idempotent_replay"], true);
+
+        // 4. Expired entries are pruned cleanly when `now_ms >= expires_at_ms`.
+        hub.sweep_expired_approvals(max_expires_ms + 1);
+        assert_eq!(hub.decided_approval_history_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn p3_audience_bound_approval_card_filters_poll_and_rejects_foreign_device_decide_403() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let desktop_seed = [0x61u8; 32];
+        let pairing_secret = [0x62u8; 32];
+        let hub = Arc::new(DeviceMeshHub::with_keys(
+            dir.path(),
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+            desktop_seed,
+            pairing_secret,
+        ));
+        let root_sk = [0x63u8; 32];
+        let root_pk = p256_public_key_uncompressed(&root_sk).expect("root pk");
+        hub.register_trusted_attestation_root_p256("ag44_p3_aud_root", &root_pk)
+            .expect("register root");
+
+        let app = standalone_router(hub.clone());
+        let peer: SocketAddr = "192.168.1.46:54402".parse().expect("peer");
+
+        if now_unix_ms() % 30_000 > 28_000 {
+            tokio::time::sleep(Duration::from_millis(2_200)).await;
+        }
+        let ts_alpha = (now_unix_ms() / 30_000) * 30_000 - 1_000;
+        let ts_beta = now_unix_ms();
+
+        let alpha_seed = [0x64u8; 32];
+        let alpha_bio_sk = [0x65u8; 32];
+        let alpha_bio_hex = hex::encode(p256_public_key_uncompressed(&alpha_bio_sk).unwrap());
+        let pair_alpha = pair_test_device_with_p256_hardware_attestation(
+            &pairing_secret,
+            &alpha_seed,
+            &root_sk,
+            &alpha_bio_sk,
+            "phone-alpha",
+            "android",
+            "strongbox",
+            ts_alpha,
+        );
+        let (st_a, body_a) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(serde_json::to_value(&pair_alpha).unwrap()),
+        )
+        .await;
+        assert_eq!(st_a, StatusCode::OK, "{body_a}");
+
+        let beta_seed = [0x66u8; 32];
+        let beta_bio_sk = [0x67u8; 32];
+        let beta_bio_hex = hex::encode(p256_public_key_uncompressed(&beta_bio_sk).unwrap());
+        let pair_beta = pair_test_device_with_p256_hardware_attestation(
+            &pairing_secret,
+            &beta_seed,
+            &root_sk,
+            &beta_bio_sk,
+            "phone-beta",
+            "android",
+            "strongbox",
+            ts_beta,
+        );
+        let (st_b, body_b) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(serde_json::to_value(&pair_beta).unwrap()),
+        )
+        .await;
+        assert_eq!(st_b, StatusCode::OK, "{body_b}");
+
+        // Stage an approval card bound exclusively to `"phone-alpha"`.
+        let payload = b"git push origin release".to_vec();
+        let expected_sha = sha256_hex(&payload);
+        let (card, rx) = hub
+            .stage_audience_bound_approval_with_revalidator(
+                ApprovalCardDraft {
+                    approval_id: "appr_alpha_only".to_string(),
+                    tool_name: "shell_exec".to_string(),
+                    risk_label: "[runs command]".to_string(),
+                    summary: "git push".to_string(),
+                    diff_or_preview: "git push origin release".to_string(),
+                    canonical_payload: payload,
+                    ttl_ms: 60_000,
+                },
+                "phone-alpha",
+                move || Ok(expected_sha.clone()),
+            )
+            .expect("stage audience-bound card");
+        assert_eq!(card.target_device_id.as_deref(), Some("phone-alpha"));
+
+        // 1. Polling from `phone-beta` hides `phone-alpha`'s audience-bound card; polling from `phone-alpha` returns it.
+        let poll_ts = now_unix_ms();
+        for (dev_id, seed, expected_count) in [
+            ("phone-beta", &beta_seed, 0usize),
+            ("phone-alpha", &alpha_seed, 1usize),
+        ] {
+            let poll_sig = ed25519_sign(
+                seed,
+                build_poll_approvals_transcript(dev_id, poll_ts).as_bytes(),
+            );
+            let mut req = axum::http::Request::builder()
+                .method("GET")
+                .uri("/api/mesh/approvals")
+                .header(HEADER_MESH_DEVICE, dev_id)
+                .header(HEADER_MESH_TIMESTAMP, poll_ts.to_string())
+                .header(HEADER_MESH_SIGNATURE, hex::encode(poll_sig))
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json_val: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), MAX_MESH_BODY_BYTES)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                json_val["count"], expected_count,
+                "poll for {dev_id}: {json_val}"
+            );
+            if expected_count == 1 {
+                assert_eq!(json_val["approvals"][0]["target_device_id"], "phone-alpha");
+            }
+        }
+
+        // 2. `phone-beta` attempting `/decide` on `appr_alpha_only` MUST fail HTTP 403!
+        let decide_ts = now_unix_ms().max(card.created_at_ms);
+        let beta_ed = ed25519_sign(
+            &beta_seed,
+            build_approval_decision_transcript(
+                &card.approval_id,
+                &card.payload_sha256,
+                "once",
+                decide_ts,
+                "fingerprint_strongbox",
+            )
+            .as_bytes(),
+        );
+        let beta_bio = sign_p256_biometric_assertion_der_hex(
+            &beta_bio_sk,
+            "phone-beta",
+            &card.approval_id,
+            &card.biometric_challenge_nonce,
+            &card.payload_sha256,
+            "once",
+            decide_ts,
+            "fingerprint_strongbox",
+        );
+        let beta_decide_body = json!({
+            "device_id": "phone-beta",
+            "payload_sha256": card.payload_sha256,
+            "decision": "once",
+            "timestamp_ms": decide_ts,
+            "biometric_modality": "fingerprint_strongbox",
+            "signature_hex": hex::encode(beta_ed),
+            "biometric_pubkey_hex": beta_bio_hex,
+            "biometric_challenge_nonce": card.biometric_challenge_nonce,
+            "biometric_assertion_sig_hex": beta_bio,
+        });
+        let (st_forbid, body_forbid) = send_json(
+            app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", card.approval_id),
+            Some(peer),
+            Some(beta_decide_body.clone()),
+        )
+        .await;
+        assert_eq!(st_forbid, StatusCode::FORBIDDEN, "{body_forbid}");
+        assert_eq!(
+            body_forbid["detail"],
+            "approval card is audience-bound to a different paired device"
+        );
+
+        // 3. Intended audience `phone-alpha` decides `200 OK`, and post-decision probe by `phone-beta` STILL gets 403!
+        let alpha_ed = ed25519_sign(
+            &alpha_seed,
+            build_approval_decision_transcript(
+                &card.approval_id,
+                &card.payload_sha256,
+                "once",
+                decide_ts,
+                "fingerprint_strongbox",
+            )
+            .as_bytes(),
+        );
+        let alpha_bio = sign_p256_biometric_assertion_der_hex(
+            &alpha_bio_sk,
+            "phone-alpha",
+            &card.approval_id,
+            &card.biometric_challenge_nonce,
+            &card.payload_sha256,
+            "once",
+            decide_ts,
+            "fingerprint_strongbox",
+        );
+        let (st_alpha_ok, body_alpha_ok) = send_json(
+            app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", card.approval_id),
+            Some(peer),
+            Some(json!({
+                "device_id": "phone-alpha",
+                "payload_sha256": card.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": decide_ts,
+                "biometric_modality": "fingerprint_strongbox",
+                "signature_hex": hex::encode(alpha_ed),
+                "biometric_pubkey_hex": alpha_bio_hex,
+                "biometric_challenge_nonce": card.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": alpha_bio,
+            })),
+        )
+        .await;
+        assert_eq!(st_alpha_ok, StatusCode::OK, "{body_alpha_ok}");
+        assert_eq!(rx.await.unwrap(), PermissionAnswer::Once);
+
+        let (st_forbid_after, body_forbid_after) = send_json(
+            app,
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", card.approval_id),
+            Some(peer),
+            Some(beta_decide_body),
+        )
+        .await;
+        assert_eq!(
+            st_forbid_after,
+            StatusCode::FORBIDDEN,
+            "{body_forbid_after}"
+        );
+        assert_eq!(
+            body_forbid_after["detail"],
+            "approval card is audience-bound to a different paired device"
+        );
+    }
+
+    #[test]
+    fn bp2_17_generate_pinned_lan_tls_identity_validates_x509v3_der_pkcs8_san_and_sha256_pins() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let desktop_seed = [0x71u8; 32];
+        let pairing_secret = [0x72u8; 32];
+        let hub = DeviceMeshHub::with_keys(
+            dir.path(),
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+            desktop_seed,
+            pairing_secret,
+        );
+        let desktop_pk = hub.desktop_public_key();
+        let expected_fp = ed25519_fingerprint_hex(&desktop_pk);
+        let expected_fp_uri = format!("urn:selfware:mesh:ed25519-fp:{expected_fp}");
+
+        // 1. IPv4 private LAN certificate (`192.168.1.42`).
+        let ipv4_tls = hub
+            .generate_pinned_lan_tls_identity("192.168.1.42")
+            .expect("generate IPv4 LAN TLS identity");
+        assert_eq!(
+            ipv4_tls.san_target,
+            PinnedLanSanTarget::Ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42)))
+        );
+        assert_eq!(ipv4_tls.desktop_fingerprint_hex, expected_fp);
+        assert_eq!(ipv4_tls.tls_cert_sha256_hex, sha256_hex(&ipv4_tls.cert_der));
+        assert_eq!(ipv4_tls.tls_spki_sha256_hex, sha256_hex(&ipv4_tls.spki_der));
+        assert!(ipv4_tls.verify_cert_pin_sha256(&ipv4_tls.cert_der));
+        assert!(!ipv4_tls.verify_cert_pin_sha256(b"tampered"));
+        assert!(ipv4_tls.verify_spki_pin_sha256(&ipv4_tls.spki_der));
+
+        let parsed_v4 =
+            parse_x509_der_certificate(&ipv4_tls.cert_der).expect("parse X.509v3 DER cert");
+        assert!(verify_x509_cert_signature(
+            &parsed_v4,
+            &parsed_v4.public_key
+        ));
+        assert_eq!(parsed_v4.issuer_raw, parsed_v4.subject_raw);
+        assert_eq!(parsed_v4.basic_constraints_ca, Some((false, None)));
+        assert_eq!(parsed_v4.key_usage_cert_sign, Some(false));
+        let lifetime_days = (parsed_v4.not_after_unix_s - parsed_v4.not_before_unix_s) / 86_400;
+        assert!(
+            (360..=397).contains(&lifetime_days),
+            "Apple/Android TLS server cert lifetime must be <= 397 days, got {lifetime_days}"
+        );
+        assert!(
+            parsed_v4
+                .extensions
+                .iter()
+                .any(|e| e.oid.as_slice() == OID_X509_EXT_KEY_USAGE),
+            "must embed ExtendedKeyUsage (serverAuth)"
+        );
+
+        let v4_sans = extract_x509_san_entries(&ipv4_tls.cert_der).expect("extract IPv4 SAN");
+        assert_eq!(
+            v4_sans,
+            vec![
+                X509GeneralNameEntry::Ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42))),
+                X509GeneralNameEntry::Uri(expected_fp_uri.clone()),
+            ]
+        );
+
+        // Verify PKCS#8 `PrivateKeyInfo` DER corresponds mathematically to the certificate's P-256 SPKI!
+        let pkcs8 = ipv4_tls.pkcs8_private_key_der();
+        let (p8_tag, _, p8_body, p8_tail) = der_read_tlv(pkcs8).expect("PKCS#8 outer SEQUENCE");
+        assert_eq!(p8_tag, 0x30);
+        assert!(p8_tail.is_empty());
+        let (p8_ver, after_ver) = der_read_small_u32(p8_body).expect("PKCS#8 version");
+        assert_eq!(p8_ver, 0);
+        let (alg_tag, _, alg_body, after_alg) =
+            der_read_tlv(after_ver).expect("PKCS#8 AlgorithmIdentifier");
+        assert_eq!(alg_tag, 0x30);
+        let (oid1_t, _, oid1_v, alg_rem) = der_read_tlv(alg_body).unwrap();
+        let (oid2_t, _, oid2_v, alg_end) = der_read_tlv(alg_rem).unwrap();
+        assert_eq!((oid1_t, oid1_v), (0x06, OID_EC_PUBLIC_KEY));
+        assert_eq!((oid2_t, oid2_v), (0x06, OID_SECP256R1));
+        assert!(alg_end.is_empty());
+        let (priv_oct_t, _, ec_priv_der, p8_end) = der_read_tlv(after_alg).expect("PKCS#8 key");
+        assert_eq!(priv_oct_t, 0x04);
+        assert!(p8_end.is_empty());
+        let (ec_seq_t, _, ec_seq_body, ec_tail) = der_read_tlv(ec_priv_der).expect("ECPrivateKey");
+        assert_eq!(ec_seq_t, 0x30);
+        assert!(ec_tail.is_empty());
+        let (ec_ver, after_ec_ver) = der_read_small_u32(ec_seq_body).unwrap();
+        assert_eq!(ec_ver, 1);
+        let (sk_oct_t, _, sk_bytes, _after_sk) = der_read_tlv(after_ec_ver).unwrap();
+        assert_eq!(sk_oct_t, 0x04);
+        assert_eq!(sk_bytes.len(), 32);
+        let mut scalar_32 = [0u8; 32];
+        scalar_32.copy_from_slice(sk_bytes);
+        let derived_uncomp = p256_public_key_uncompressed(&scalar_32).expect("valid P-256 scalar");
+        assert_eq!(
+            parsed_v4.public_key,
+            X509SubjectPublicKey::EcP256(derived_uncomp)
+        );
+        let test_handshake_sig =
+            p256_sign_sha256_rfc6979(&scalar_32, b"tls13-server-certificate-verify").unwrap();
+        assert!(p256_verify_sha256(
+            &derived_uncomp,
+            b"tls13-server-certificate-verify",
+            &test_handshake_sig
+        ));
+
+        // Verify PEM formatting, Debug key redaction, and QR HTTPS URI pin formatting.
+        assert!(ipv4_tls
+            .cert_pem()
+            .starts_with("-----BEGIN CERTIFICATE-----\n"));
+        assert!(ipv4_tls
+            .pkcs8_private_key_pem()
+            .starts_with("-----BEGIN PRIVATE KEY-----\n"));
+        let debug_repr = format!("{ipv4_tls:?}");
+        assert!(debug_repr.contains("<redacted-zeroizing-pkcs8-der>"));
+        let bootstrap = hub.bootstrap_for_endpoint("https://192.168.1.42:8443");
+        let https_qr = bootstrap.pinned_https_pairing_uri(&ipv4_tls);
+        assert!(https_qr.contains(&format!("tls_cert_sha256={}", ipv4_tls.tls_cert_sha256_hex)));
+        assert!(https_qr.contains(&format!("spki_sha256={}", ipv4_tls.tls_spki_sha256_hex)));
+
+        // 2. Bracketed IPv6 ULA (`[fd12:3456:789a::42]`) & LAN DNS (`Selfware-Desktop.Local`).
+        let ipv6_tls = generate_pinned_lan_tls_identity("[fd12:3456:789a::42]", &desktop_pk)
+            .expect("generate IPv6 ULA LAN TLS identity");
+        let expected_v6: IpAddr = "fd12:3456:789a::42".parse().unwrap();
+        assert_eq!(
+            extract_x509_san_entries(&ipv6_tls.cert_der).unwrap(),
+            vec![
+                X509GeneralNameEntry::Ip(expected_v6),
+                X509GeneralNameEntry::Uri(expected_fp_uri.clone()),
+            ]
+        );
+
+        let dns_tls = generate_pinned_lan_tls_identity("Selfware-Desktop.Local", &desktop_pk)
+            .expect("generate DNS LAN TLS identity");
+        assert_eq!(
+            dns_tls.san_target,
+            PinnedLanSanTarget::Dns("selfware-desktop.local".to_string())
+        );
+        assert_eq!(
+            extract_x509_san_entries(&dns_tls.cert_der).unwrap(),
+            vec![
+                X509GeneralNameEntry::Dns("selfware-desktop.local".to_string()),
+                X509GeneralNameEntry::Uri(expected_fp_uri),
+            ]
+        );
+
+        // 3. Public cloud IPs, link-local/IMDS, malformed hosts, and small-order Ed25519 keys MUST fail closed!
+        for bad_target in [
+            "",
+            "8.8.8.8",
+            "169.254.169.254",
+            "0.0.0.0",
+            "[fe80::1]",
+            "192.168.1.42:8443",
+            "https://192.168.1.42",
+            "999.168.1.1",
+            "-bad.local",
+        ] {
+            assert!(
+                generate_pinned_lan_tls_identity(bad_target, &desktop_pk).is_err(),
+                "disallowed or malformed target '{bad_target}' must fail closed"
+            );
+        }
+        assert!(
+            generate_pinned_lan_tls_identity("192.168.1.42", &[0u8; 32]).is_err(),
+            "small-order Ed25519 identity point must fail closed"
+        );
+    }
+
+    #[test]
+    fn p1_5_desktop_device_mesh_matches_canonical_golden_vectors_v2_byte_for_byte() {
+        let raw_fixture =
+            include_str!("../../../tests/fixtures/mesh_protocol_golden_vectors_v2.json");
+        let doc: Value =
+            serde_json::from_str(raw_fixture).expect("parse mesh_protocol_golden_vectors_v2.json");
+        assert_eq!(doc["schema_version"], "selfware_mesh_golden_vectors_v2");
+
+        let desktop_seed =
+            hex_decode_exact::<32>(doc["desktop_ed25519_seed_hex"].as_str().unwrap()).unwrap();
+        let desktop_pk = ed25519_public_key(&desktop_seed);
+        let desktop_pk_hex = hex::encode(desktop_pk);
+        let desktop_fp_hex = ed25519_fingerprint_hex(&desktop_pk);
+        assert_eq!(
+            desktop_pk_hex,
+            doc["desktop_public_key_hex"].as_str().unwrap()
+        );
+        assert_eq!(
+            desktop_fp_hex,
+            doc["desktop_fingerprint_hex"].as_str().unwrap()
+        );
+
+        let device_id = doc["device_id"].as_str().unwrap();
+        assert_eq!(device_id, "golden-seeker-01");
+        let device_seed =
+            hex_decode_exact::<32>(doc["device_ed25519_seed_hex"].as_str().unwrap()).unwrap();
+        let device_pk = ed25519_public_key(&device_seed);
+        let device_pk_hex = hex::encode(device_pk);
+        assert_eq!(
+            device_pk_hex,
+            doc["device_public_key_hex"].as_str().unwrap()
+        );
+        assert_eq!(
+            ed25519_fingerprint_hex(&device_pk),
+            doc["device_fingerprint_hex"].as_str().unwrap()
+        );
+
+        let bio_pk_hex = doc["biometric_p256_pubkey_uncompressed_hex"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            hex::encode(p256_public_key_uncompressed(&[0x51u8; 32]).unwrap()),
+            bio_pk_hex
+        );
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hub = DeviceMeshHub::with_keys(
+            tmp.path(),
+            "http://127.0.0.1:8080/v1",
+            "qwen3",
+            desktop_seed,
+            [0x42u8; 32],
+        );
+        assert_eq!(hub.public_key_hex(), desktop_pk_hex);
+        assert_eq!(hub.fingerprint_hex(), desktop_fp_hex);
+
+        // 1. `pair_ack_v1` & `pair_ack_v2`
+        let pair_v1 = &doc["pair_ack_v1"];
+        let ts_v1 = pair_v1["timestamp_ms"].as_u64().unwrap();
+        let tx_v1 = build_paired_ack_transcript(device_id, &device_pk_hex, ts_v1);
+        assert_eq!(tx_v1, pair_v1["transcript"].as_str().unwrap());
+        let sig_v1 = ed25519_sign(&desktop_seed, tx_v1.as_bytes());
+        assert_eq!(
+            hex::encode(sig_v1),
+            pair_v1["desktop_signature_hex"].as_str().unwrap()
+        );
+        assert!(ed25519_verify(&desktop_pk, tx_v1.as_bytes(), &sig_v1));
+
+        let pair_v2 = &doc["pair_ack_v2"];
+        let ts_v2 = pair_v2["timestamp_ms"].as_u64().unwrap();
+        let nonce_v2 = validate_request_challenge_nonce_hex(
+            pair_v2["request_challenge_nonce"].as_str().unwrap(),
+        )
+        .unwrap();
+        let tx_v2 = build_paired_ack_transcript_v2(device_id, &device_pk_hex, ts_v2, &nonce_v2);
+        assert_eq!(tx_v2, pair_v2["transcript"].as_str().unwrap());
+        let sig_v2 = ed25519_sign(&desktop_seed, tx_v2.as_bytes());
+        assert_eq!(
+            hex::encode(sig_v2),
+            pair_v2["desktop_signature_hex"].as_str().unwrap()
+        );
+        assert!(ed25519_verify(&desktop_pk, tx_v2.as_bytes(), &sig_v2));
+
+        // 2. `poll_ack_v1` (2 cards: one `"workspace_files"`, one `"closure"`)
+        let poll_v1 = &doc["poll_ack_v1"];
+        let cards: Vec<PendingApprovalCard> = serde_json::from_value(poll_v1["cards"].clone())
+            .expect("deserialize PendingApprovalCards");
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].toctou_mode, ApprovalToctouMode::WorkspaceFiles);
+        assert_eq!(cards[1].toctou_mode, ApprovalToctouMode::Closure);
+        let recomputed_digest = compute_poll_approvals_digest_sha256(&cards);
+        assert_eq!(
+            recomputed_digest,
+            poll_v1["approvals_digest_sha256"].as_str().unwrap()
+        );
+        let poll_tx = build_poll_approvals_ack_transcript(
+            device_id,
+            poll_v1["request_ts_ms"].as_u64().unwrap(),
+            poll_v1["polled_at_unix_ms"].as_u64().unwrap(),
+            cards.len(),
+            &recomputed_digest,
+        );
+        assert_eq!(poll_tx, poll_v1["transcript"].as_str().unwrap());
+        let poll_sig = ed25519_sign(&desktop_seed, poll_tx.as_bytes());
+        assert_eq!(
+            hex::encode(poll_sig),
+            poll_v1["desktop_signature_hex"].as_str().unwrap()
+        );
+
+        // 3. `decide_ack_v2_once_workspace`, `decide_ack_v2_once_closure`, `decide_ack_v2_deny`
+        assert_eq!(
+            ApprovalToctouMode::evaluate(true, false),
+            (ApprovalToctouMode::WorkspaceFiles, true, true, false)
+        );
+        assert_eq!(
+            ApprovalToctouMode::evaluate(false, true),
+            (ApprovalToctouMode::Closure, true, false, true)
+        );
+        for (key, dec_enum, mode_enum, toctou_ok, ws_ok, cl_ok) in [
+            (
+                "decide_ack_v2_once_workspace",
+                ApprovalDecision::Once,
+                ApprovalToctouMode::WorkspaceFiles,
+                true,
+                true,
+                false,
+            ),
+            (
+                "decide_ack_v2_once_closure",
+                ApprovalDecision::Once,
+                ApprovalToctouMode::Closure,
+                true,
+                false,
+                true,
+            ),
+            (
+                "decide_ack_v2_deny",
+                ApprovalDecision::Deny,
+                ApprovalToctouMode::WorkspaceFiles,
+                false,
+                false,
+                false,
+            ),
+        ] {
+            let entry = &doc[key];
+            let appr_id = entry["approval_id"].as_str().unwrap();
+            let payload_sha = entry["payload_sha256"].as_str().unwrap();
+            let commit_ts = entry["server_commit_timestamp_ms"].as_u64().unwrap();
+            let nonce = entry["response_json"]["biometric_challenge_nonce"]
+                .as_str()
+                .unwrap();
+            let res = VerifiedApprovalResolution {
+                decision: dec_enum,
+                decided_by_device_id: device_id.to_string(),
+                decided_by_pairing_generation: 1,
+                decided_by_ed25519_public_key_hex: device_pk_hex.clone(),
+                biometric_modality: "fingerprint_strongbox".to_string(),
+                biometric_public_key_hex: bio_pk_hex.to_string(),
+                biometric_challenge_nonce: nonce.to_string(),
+                biometric_assertion_sig_hex: "30".repeat(35),
+                client_timestamp_ms: commit_ts - 50,
+                server_commit_timestamp_ms: commit_ts,
+                decided_at_ms: commit_ts,
+                payload_sha256: payload_sha.to_string(),
+                toctou_mode: mode_enum,
+                toctou_verified: toctou_ok,
+                workspace_toctou_verified: ws_ok,
+                closure_toctou_verified: cl_ok,
+                biometric_key_signature_valid: true,
+                biometric_verified: true,
+                signature_hex: "aa".repeat(64),
+                committed_app_attest_sign_count: None,
+                committed_app_attest_assertion_sha256: None,
+            };
+            let built_resp = build_decided_approval_response_json(&hub, appr_id, &res, false);
+            assert_eq!(
+                built_resp, entry["response_json"],
+                "desktop build_decided_approval_response_json mismatch on '{key}'"
+            );
+            let built_tx = build_decide_ack_transcript(
+                appr_id,
+                device_id,
+                entry["decision"].as_str().unwrap(),
+                entry["permission_answer"].as_str().unwrap(),
+                payload_sha,
+                mode_enum.as_str(),
+                toctou_ok,
+                ws_ok,
+                cl_ok,
+                false,
+                true,
+                commit_ts,
+                0,
+            );
+            assert_eq!(built_tx, entry["transcript"].as_str().unwrap());
+            assert_eq!(
+                built_resp["desktop_signature_hex"],
+                entry["desktop_signature_hex"]
+            );
+        }
+
+        // 4. Negative vectors carry genuine desktop Ed25519 signatures over their malformed claims.
+        for neg_key in [
+            "invalid_toctou_mode_git_tree_sha256",
+            "deny_with_false_hardware_attestation",
+        ] {
+            let neg = &doc["negative_vectors"][neg_key];
+            let tx = neg["transcript"].as_str().unwrap();
+            let sig = ed25519_sign(&desktop_seed, tx.as_bytes());
+            assert_eq!(
+                hex::encode(sig),
+                neg["desktop_signature_hex"].as_str().unwrap()
+            );
+            assert!(ed25519_verify(&desktop_pk, tx.as_bytes(), &sig));
+        }
+    }
+
+    #[tokio::test]
+    async fn item_4_pinned_lan_tls_acceptor_serves_https_loopback_with_sha256_cert_pinning() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::rustls::{
+            client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+            crypto::aws_lc_rs,
+            pki_types::{CertificateDer, ServerName, UnixTime},
+            ClientConfig, DigitallySignedStruct, Error as RustlsError, SignatureScheme,
+        };
+
+        #[derive(Debug)]
+        struct Sha256CertPinVerifier {
+            expected_cert_sha256_hex: String,
+            expected_spki_sha256_hex: String,
+        }
+
+        impl ServerCertVerifier for Sha256CertPinVerifier {
+            fn verify_server_cert(
+                &self,
+                end_entity: &CertificateDer<'_>,
+                _intermediates: &[CertificateDer<'_>],
+                _server_name: &ServerName<'_>,
+                _ocsp_response: &[u8],
+                _now: UnixTime,
+            ) -> Result<ServerCertVerified, RustlsError> {
+                let actual_cert_sha = sha256_hex(end_entity.as_ref());
+                if !ct_eq(
+                    actual_cert_sha.as_bytes(),
+                    self.expected_cert_sha256_hex.as_bytes(),
+                ) {
+                    return Err(RustlsError::General(
+                        "TLS server certificate SHA-256 pin mismatch".to_string(),
+                    ));
+                }
+                let parsed = parse_x509_der_certificate(end_entity.as_ref()).map_err(|e| {
+                    RustlsError::General(format!("X.509 DER parse failed during pin check: {e}"))
+                })?;
+                let actual_spki_sha = sha256_hex(&parsed.spki_raw);
+                if !ct_eq(
+                    actual_spki_sha.as_bytes(),
+                    self.expected_spki_sha256_hex.as_bytes(),
+                ) {
+                    return Err(RustlsError::General(
+                        "TLS server SPKI SHA-256 pin mismatch".to_string(),
+                    ));
+                }
+                Ok(ServerCertVerified::assertion())
+            }
+
+            fn verify_tls12_signature(
+                &self,
+                message: &[u8],
+                cert: &CertificateDer<'_>,
+                dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, RustlsError> {
+                tokio_rustls::rustls::crypto::verify_tls12_signature(
+                    message,
+                    cert,
+                    dss,
+                    &aws_lc_rs::default_provider().signature_verification_algorithms,
+                )
+            }
+
+            fn verify_tls13_signature(
+                &self,
+                message: &[u8],
+                cert: &CertificateDer<'_>,
+                dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, RustlsError> {
+                tokio_rustls::rustls::crypto::verify_tls13_signature(
+                    message,
+                    cert,
+                    dss,
+                    &aws_lc_rs::default_provider().signature_verification_algorithms,
+                )
+            }
+
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                aws_lc_rs::default_provider()
+                    .signature_verification_algorithms
+                    .supported_schemes()
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let desktop_seed = [0x66u8; 32];
+        let pairing_secret = [0x77u8; 32];
+        let hub = Arc::new(DeviceMeshHub::with_keys(
+            tmp.path(),
+            "http://127.0.0.1:8080/v1",
+            "qwen3",
+            desktop_seed,
+            pairing_secret,
+        ));
+        hub.set_lan_mesh_enabled(true);
+
+        let tls_identity = hub
+            .generate_pinned_lan_tls_identity("127.0.0.1")
+            .expect("generate loopback PinnedLanTlsIdentity");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral loopback port");
+        let bound_addr = listener.local_addr().expect("local_addr");
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let srv_hub = Arc::clone(&hub);
+        let srv_tls = tls_identity.clone();
+        let server_task = tokio::spawn(async move {
+            srv_hub
+                .serve_pinned_https_on_listener(listener, &srv_tls, async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+        });
+
+        let make_connector = |cert_pin: String, spki_pin: String| {
+            let provider = Arc::new(aws_lc_rs::default_provider());
+            let cfg = ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(Sha256CertPinVerifier {
+                    expected_cert_sha256_hex: cert_pin,
+                    expected_spki_sha256_hex: spki_pin,
+                }))
+                .with_no_client_auth();
+            tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        };
+
+        // 1. Mismatched SHA-256 certificate pin MUST abort the TLS handshake fail-closed!
+        let bad_connector =
+            make_connector("00".repeat(32), tls_identity.tls_spki_sha256_hex.clone());
+        let bad_tcp = tokio::net::TcpStream::connect(bound_addr).await.unwrap();
+        let server_name = ServerName::IpAddress(tokio_rustls::rustls::pki_types::IpAddr::from(
+            bound_addr.ip(),
+        ));
+        assert!(
+            bad_connector
+                .connect(server_name.clone(), bad_tcp)
+                .await
+                .is_err(),
+            "wrong SHA-256 cert fingerprint must fail TLS handshake closed"
+        );
+
+        // 2. Exact SHA-256 cert + SPKI pin completes real TLS handshake and serves `/api/mesh/health`!
+        let good_connector = make_connector(
+            tls_identity.tls_cert_sha256_hex.clone(),
+            tls_identity.tls_spki_sha256_hex.clone(),
+        );
+        let tcp = tokio::net::TcpStream::connect(bound_addr).await.unwrap();
+        let mut tls_stream = good_connector
+            .connect(server_name, tcp)
+            .await
+            .expect("pinned TLS handshake must succeed");
+        let raw_req = format!(
+            "GET /api/mesh/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            bound_addr.port()
+        );
+        tls_stream.write_all(raw_req.as_bytes()).await.unwrap();
+        tls_stream.flush().await.unwrap();
+        let mut raw_resp = Vec::new();
+        tls_stream.read_to_end(&mut raw_resp).await.unwrap();
+        let resp_str = String::from_utf8(raw_resp).expect("utf8 HTTP response");
+        assert!(resp_str.starts_with("HTTP/1.1 200 OK\r\n"), "{resp_str}");
+        let body_str = resp_str.split("\r\n\r\n").nth(1).expect("HTTP body");
+        let health_json: Value = serde_json::from_str(body_str).expect("parse health JSON");
+        assert_eq!(health_json["status"], "ok");
+        assert_eq!(health_json["hub_id"], hub.hub_id());
+        assert_eq!(health_json["desktop_public_key_hex"], hub.public_key_hex());
+        assert_eq!(
+            health_json["desktop_fingerprint_hex"],
+            hub.fingerprint_hex()
+        );
+        assert_eq!(health_json["cloud_bytes_sent"], 0);
+
+        // 3. Also verify end-to-end HTTPS `reqwest::Client` pinned to `tls_identity.cert_der`!
+        let pinned_cert =
+            reqwest::Certificate::from_der(&tls_identity.cert_der).expect("DER reqwest cert");
+        let https_client = reqwest::Client::builder()
+            .no_proxy()
+            .add_root_certificate(pinned_cert)
+            .build()
+            .expect("build pinned reqwest HTTPS client");
+        let https_url = format!("https://127.0.0.1:{}/api/mesh/health", bound_addr.port());
+        let https_resp = https_client
+            .get(&https_url)
+            .send()
+            .await
+            .expect("HTTPS GET /api/mesh/health");
+        assert_eq!(https_resp.status(), StatusCode::OK);
+        let https_body: Value = https_resp.json().await.expect("HTTPS health JSON");
+        assert_eq!(https_body["desktop_fingerprint_hex"], hub.fingerprint_hex());
+        assert_eq!(https_body["cloud_bytes_sent"], 0);
+
+        // Non-/api/mesh/* route over the same HTTPS listener is isolated!
+        let non_mesh_resp = https_client
+            .get(format!("https://127.0.0.1:{}/admin", bound_addr.port()))
+            .send()
+            .await
+            .expect("HTTPS GET /admin");
+        assert_eq!(non_mesh_resp.status(), StatusCode::NOT_FOUND);
+
+        let _ = shutdown_tx.send(());
+        server_task
+            .await
+            .expect("join HTTPS listener task")
+            .expect("clean HTTPS listener shutdown");
     }
 }

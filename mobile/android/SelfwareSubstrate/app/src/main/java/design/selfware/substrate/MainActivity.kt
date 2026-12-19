@@ -294,6 +294,7 @@ import design.selfware.substrate.ui.SovereignLoadingRouter
 import design.selfware.substrate.ui.SovereignModelHealthLauncherCard
 import design.selfware.substrate.ui.SovereignModelHealthSheet
 import design.selfware.substrate.ui.ModelDoctorLiveRuntimeProbe
+import design.selfware.substrate.ui.ModelDoctorWeightFileVerifier
 import design.selfware.substrate.ui.EndpointEnablementEvaluator
 import design.selfware.substrate.ui.EndpointEnablementStudioState
 import design.selfware.substrate.ui.SovereignRuntimeWaitingPhase
@@ -1038,14 +1039,6 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                     withContext(Dispatchers.IO) {
                                         val devRes = runCatching { activeHealthClient.probeDevice() }.getOrNull()
                                         val ledRes = runCatching { activeHealthClient.privacyLedger() }.getOrNull()
-                                        val weightFiles = runCatching {
-                                            modelsDir.listFiles().orEmpty().filter { f ->
-                                                f.isFile &&
-                                                    f.length() > 4L &&
-                                                    (f.name.endsWith(".gguf", ignoreCase = true) ||
-                                                        f.name.endsWith(".cact", ignoreCase = true))
-                                            }
-                                        }.getOrDefault(emptyList())
                                         val kvBits = when (devRes?.recommendedKvPrecision ?: ledRes?.kvPrecision) {
                                             KvPrecision.ROTATED_Q2_0 -> 2
                                             KvPrecision.TURBOQUANT_K3V2,
@@ -1058,31 +1051,33 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                             KvPrecision.F32 -> 32
                                             KvPrecision.AUTO, null -> null
                                         }
-                                        val matchingCatalogVerified = weightFiles.isNotEmpty() && runCatching {
-                                            design.selfware.substrate.ui.AllPinnedModelCatalog.any { entry ->
-                                                val f = File(modelsDir, entry.filename)
-                                                f.isFile &&
-                                                    f.length() > 4L &&
-                                                    (entry.id.contains(targetReport.profileId.take(8), ignoreCase = true) ||
-                                                        entry.filename.contains("gemma", ignoreCase = true)) &&
-                                                    design.selfware.substrate.ui.isExpectedSha256Matched(
-                                                        entry.expectedSha256,
-                                                        design.selfware.substrate.ui.computeFileSha256Hex(f.toPath())
-                                                    )
+                                        val weightsAudit = ModelDoctorWeightFileVerifier.inspectModelsDirectory(
+                                            modelsDir = modelsDir,
+                                            profileId = targetReport.profileId,
+                                            pinnedCatalog = design.selfware.substrate.ui.AllPinnedModelCatalog.map { entry ->
+                                                ModelDoctorWeightFileVerifier.PinnedWeightCatalogSpec(
+                                                    id = entry.id,
+                                                    filename = entry.filename,
+                                                    expectedSha256 = entry.expectedSha256
+                                                )
                                             }
-                                        }.getOrDefault(false)
+                                        )
                                         ModelDoctorLiveRuntimeProbe(
                                             deviceProbeSucceeded = devRes != null,
                                             totalRamMiB = ((devRes?.totalRamBytes ?: 0L) / (1024L * 1024L)).toInt(),
                                             availableRamMiB = ((devRes?.availableRamBytes ?: 0L) / (1024L * 1024L)).toInt(),
                                             recommendedKvBits = kvBits,
                                             thermalCelsius = null,
-                                            ledgerMeasured = ledRes != null && !ledRes.ledgerDegraded,
+                                            ledgerMeasured = ledRes != null &&
+                                                !ledRes.ledgerDegraded &&
+                                                !ledRes.isFailClosedBlocked &&
+                                                ledRes.cloudBytesMeasured,
                                             ledgerDegraded = ledRes?.ledgerDegraded ?: true,
                                             cloudBytesSent = ledRes?.cloudBytesSent ?: 0L,
                                             airGapHardLock = hardLockSnap,
-                                            installedWeightFilesCount = weightFiles.size,
-                                            matchingProfileWeightsVerifiedSha256 = matchingCatalogVerified
+                                            installedWeightFilesCount = weightsAudit.headerVerifiedFilesCount,
+                                            matchingProfileWeightsVerifiedSha256 = weightsAudit.matchingProfileWeightsVerifiedSha256,
+                                            matchingProfileHeaderMagicVerified = weightsAudit.matchingProfileHeaderMagicVerified
                                         )
                                     }
                                 }
@@ -5485,6 +5480,18 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             }
         }
 
+    private suspend fun signCriticalIntentBiometricTranscript(
+        approvalSummary: String,
+        transcriptUtf8: String
+    ): String {
+        val (sigDerHex, _) = keystoreManager.authenticateAndSignBiometricAssertion(
+            activity = this@MainActivity,
+            approvalSummary = approvalSummary,
+            assertionTranscript = transcriptUtf8
+        )
+        return sigDerHex
+    }
+
     private fun requestMicAndStartVoice(seedPrompt: String?) {
         val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
@@ -5656,6 +5663,12 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             kvPrecision = KvPrecision.ROTATED_Q4_0
         ).apply {
             requireHardwareBiometricForPanicWipe = true
+            criticalIntentSuspendBiometricTranscriptSigner = { transcript ->
+                signCriticalIntentBiometricTranscript(
+                    approvalSummary = "Authorize Post-Quantum Sovereign Identity Critical Action",
+                    transcriptUtf8 = transcript
+                )
+            }
         }
         AirGapNetworkController.shared.bindCoreBridge(nextClient)
         val nextMeshClient = DeviceMeshHubClient(
@@ -5843,6 +5856,12 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 kvPrecision = KvPrecision.ROTATED_Q4_0
             ).apply {
                 requireHardwareBiometricForPanicWipe = true
+                criticalIntentSuspendBiometricTranscriptSigner = { transcript ->
+                    signCriticalIntentBiometricTranscript(
+                        approvalSummary = "Authorize Post-Quantum Sovereign Identity Critical Action",
+                        transcriptUtf8 = transcript
+                    )
+                }
             }
             AirGapNetworkController.shared.bindCoreBridge(nextClient)
             val nextMesh = DeviceMeshHubClient(
@@ -6594,7 +6613,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     clientInitError = clientInitError
                 )
             )
-        fun <T> runWithPqSealing(detail: String, block: () -> T): T {
+        suspend fun <T> runWithPqSealing(detail: String, block: suspend () -> T): T {
             runOnUiThread {
                 isPqSigningOrExporting = true
                 activeWaitingDetail = detail
@@ -6620,12 +6639,22 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             },
             onExportRecoveryKey = { _ ->
                 runWithPqSealing("Sealing ML-DSA-65 recovery kit export inside local enclave...") {
-                    requireClient().exportPqRecoveryKeyTyped()
+                    requireClient().exportPqRecoveryKeyTypedSuspend { transcript ->
+                        signCriticalIntentBiometricTranscript(
+                            approvalSummary = "Export offline swpq1 Post-Quantum recovery key",
+                            transcriptUtf8 = transcript
+                        )
+                    }
                 }
             },
             onSplitShamirShares = { m, n, _ ->
                 runWithPqSealing("Sealing $m-of-$n Shamir PQ recovery shares locally...") {
-                    requireClient().splitPqShamirShares(m, n)
+                    requireClient().splitPqShamirSharesSuspend(m, n) { transcript ->
+                        signCriticalIntentBiometricTranscript(
+                            approvalSummary = "Split $m-of-$n Shamir swpqs1 recovery shares",
+                            transcriptUtf8 = transcript
+                        )
+                    }
                 }
             },
             onDecodeShamirShare = { share -> requireClient().decodePqShamirShare(share) },
@@ -6730,9 +6759,15 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 }
                 runWithPqSealing("Cryptographically shredding PQ identity & hardware keys...") {
                     val activeClient = requireClient()
-                    val receipt = activeClient.shredPqIdentityAuthenticated(
+                    val receipt = activeClient.shredPqIdentityAuthenticatedSuspend(
                         biometricAuth = verifiedAuth,
-                        alsoDeleteHardwareKeys = true
+                        alsoDeleteHardwareKeys = true,
+                        biometricTranscriptSigner = { transcript ->
+                            signCriticalIntentBiometricTranscript(
+                                approvalSummary = "Cryptographic panic-shred of PQ device identity & StrongBox/TEE hardware keys",
+                                transcriptUtf8 = transcript
+                            )
+                        }
                     )
                     runOnUiThread {
                         pqIdentitySealedFromCore = false
@@ -7361,10 +7396,16 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         activeWaitingDetail = null
                     }
                     val latestCoreGen = syncCoreOpGeneration(activeClient.currentRuntimeOpGeneration)
+                    val selfCommittedBump =
+                        result.ok &&
+                            result.opGeneration == uiFence.opGeneration + 1L &&
+                            latestCoreGen == result.opGeneration
+                    val fenceNormalizedCoreGen =
+                        if (selfCommittedBump) uiFence.opGeneration else latestCoreGen
                     val currentLiveVersion = activeRenderedState?.takeIf { it.appId == appId }?.version
                         ?: activeApp?.takeIf { it.appId == appId }?.version
                     val accepted = uiFence.acceptsCompletion(
-                        currentGeneration = latestCoreGen,
+                        currentGeneration = fenceNormalizedCoreGen,
                         activeAppId = activeApp?.appId,
                         currentVersion = currentLiveVersion
                     )
@@ -7389,7 +7430,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         reconciler.reconcileCompletion(
                             dispatchToken = preparedDispatch.dispatchToken,
                             dispatchSucceeded = true,
-                            completedOpGeneration = latestCoreGen,
+                            completedOpGeneration = fenceNormalizedCoreGen,
                             completedAppId = activeApp?.appId,
                             completedVersion = uiFence.expectedVersion
                         )

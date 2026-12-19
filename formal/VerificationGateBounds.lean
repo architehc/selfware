@@ -317,6 +317,222 @@ def exportTable : String :=
       s!"[\"{sc.name}\",\"{i.name}\",\"{outcome sc i}\"]" :: acc2) acc) []
   "[" ++ ",".intercalate rows ++ "]"
 
+/-! ## V7 — MS8 v2 Mobile Provenance, On-Device Tested-APK & APK v2/v3 Signature Gates (`B-P2-21`, `B-P2-23`, `P3`)
+
+Formal model of the fail-closed MS8 v2 provenance gate (`scripts/verify_mobile_artifact_bound_evidence.py`):
+* `git_commit_sha_40hex_match`: receipt and expected commit SHAs are both exact 40-hex, non-zero, and equal.
+* `suite_log_sha256_bound` & `zero_skipped_and_failed_tests`: recorded suite log SHA-256 is non-zero and
+  matches the live on-disk log SHA-256, with `executedTests > 0`, `passedTests = executedTests`,
+  `failedTests = 0`, `errorTests = 0`, and `skippedTests = 0`.
+* `on_device_tested_apk_sha256_matches_staged`: `tested_apk_sha256` was independently measured from the
+  installed device package (`testedApkMeasuredOnDevice = true`, forbidding tautological defaulting to
+  `staged_apk_sha256`), is non-zero, and equals `stagedApkSha256`.
+* `apk_signing_block_nonempty_signatures`: whenever an APK Signing Block v2/v3 is present, `signerCount > 0`,
+  every signer carries at least one signature record (`minSignaturesPerSigner > 0`), every signature record
+  carries non-empty `sig_bytes` (`minSignatureBytes > 0`), and the embedded X.509 DER certificate is
+  non-empty (`certBytesNonEmpty = true`); when absent, acceptance holds only if release signing is not required.
+-/
+
+def GIT_COMMIT_HEX_LEN : Nat := 40
+
+structure Ms8V2ProvenanceState where
+  receiptCommitHexLen : Nat
+  expectedCommitHexLen : Nat
+  receiptCommitNonZero : Bool
+  receiptCommitId : Nat
+  expectedCommitId : Nat
+  recordedLogSha256NonZero : Bool
+  recordedLogSha256 : Nat
+  onDiskLogSha256 : Nat
+  executedTests : Nat
+  passedTests : Nat
+  failedTests : Nat
+  errorTests : Nat
+  skippedTests : Nat
+  testedApkMeasuredOnDevice : Bool
+  testedApkSha256NonZero : Bool
+  testedApkSha256 : Nat
+  stagedApkSha256 : Nat
+  apkSigningBlockPresent : Bool
+  requireReleaseSigning : Bool
+  signerCount : Nat
+  minSignaturesPerSigner : Nat
+  minSignatureBytes : Nat
+  certBytesNonEmpty : Bool
+  deriving DecidableEq, Repr
+
+inductive Ms8V2Verdict where
+  | accept
+  | rejectCommitSha
+  | rejectSuiteLog
+  | rejectTestCounts
+  | rejectTestedApkBinding
+  | rejectApkSigningBlock
+  deriving DecidableEq, Repr
+
+def git_commit_sha_40hex_match (p : Ms8V2ProvenanceState) : Bool :=
+  (p.receiptCommitHexLen == GIT_COMMIT_HEX_LEN)
+    && (p.expectedCommitHexLen == GIT_COMMIT_HEX_LEN)
+    && p.receiptCommitNonZero
+    && (p.receiptCommitId == p.expectedCommitId)
+
+def suite_log_sha256_bound (p : Ms8V2ProvenanceState) : Bool :=
+  p.recordedLogSha256NonZero && (p.recordedLogSha256 == p.onDiskLogSha256)
+
+def zero_skipped_and_failed_tests (p : Ms8V2ProvenanceState) : Bool :=
+  (p.executedTests > 0)
+    && (p.passedTests == p.executedTests)
+    && (p.failedTests == 0)
+    && (p.errorTests == 0)
+    && (p.skippedTests == 0)
+
+def on_device_tested_apk_sha256_matches_staged (p : Ms8V2ProvenanceState) : Bool :=
+  p.testedApkMeasuredOnDevice
+    && p.testedApkSha256NonZero
+    && (p.testedApkSha256 == p.stagedApkSha256)
+
+def apk_signing_block_nonempty_signatures (p : Ms8V2ProvenanceState) : Bool :=
+  if p.apkSigningBlockPresent then
+    (p.signerCount > 0)
+      && (p.minSignaturesPerSigner > 0)
+      && (p.minSignatureBytes > 0)
+      && p.certBytesNonEmpty
+  else
+    !p.requireReleaseSigning
+
+def evaluateMs8V2ProvenanceGate (p : Ms8V2ProvenanceState) : Ms8V2Verdict :=
+  if !git_commit_sha_40hex_match p then .rejectCommitSha
+  else if !suite_log_sha256_bound p then .rejectSuiteLog
+  else if !zero_skipped_and_failed_tests p then .rejectTestCounts
+  else if !on_device_tested_apk_sha256_matches_staged p then .rejectTestedApkBinding
+  else if !apk_signing_block_nonempty_signatures p then .rejectApkSigningBlock
+  else .accept
+
+def ms8V2ProvenanceGateAccepts (p : Ms8V2ProvenanceState) : Bool :=
+  evaluateMs8V2ProvenanceGate p == .accept
+
+theorem ms8_v2_provenance_gate_accepts_iff_all_bound (p : Ms8V2ProvenanceState) :
+    ms8V2ProvenanceGateAccepts p = true ↔
+      (git_commit_sha_40hex_match p = true ∧
+       suite_log_sha256_bound p = true ∧
+       zero_skipped_and_failed_tests p = true ∧
+       on_device_tested_apk_sha256_matches_staged p = true ∧
+       apk_signing_block_nonempty_signatures p = true) := by
+  unfold ms8V2ProvenanceGateAccepts evaluateMs8V2ProvenanceGate
+  cases h1 : git_commit_sha_40hex_match p <;>
+  cases h2 : suite_log_sha256_bound p <;>
+  cases h3 : zero_skipped_and_failed_tests p <;>
+  cases h4 : on_device_tested_apk_sha256_matches_staged p <;>
+  cases h5 : apk_signing_block_nonempty_signatures p <;>
+  simp
+
+theorem ms8_v2_rejects_when_commit_sha_not_40hex_match (p : Ms8V2ProvenanceState)
+    (h : git_commit_sha_40hex_match p = false) :
+    ms8V2ProvenanceGateAccepts p = false ∧
+    evaluateMs8V2ProvenanceGate p = .rejectCommitSha := by
+  simp [ms8V2ProvenanceGateAccepts, evaluateMs8V2ProvenanceGate, h]
+
+theorem ms8_v2_rejects_when_suite_log_unbound (p : Ms8V2ProvenanceState)
+    (h : suite_log_sha256_bound p = false) :
+    ms8V2ProvenanceGateAccepts p = false := by
+  unfold ms8V2ProvenanceGateAccepts evaluateMs8V2ProvenanceGate
+  cases h1 : git_commit_sha_40hex_match p <;> simp [h]
+
+theorem ms8_v2_rejects_when_skipped_or_failed_or_zero_tests (p : Ms8V2ProvenanceState)
+    (h : zero_skipped_and_failed_tests p = false) :
+    ms8V2ProvenanceGateAccepts p = false := by
+  unfold ms8V2ProvenanceGateAccepts evaluateMs8V2ProvenanceGate
+  cases h1 : git_commit_sha_40hex_match p <;>
+  cases h2 : suite_log_sha256_bound p <;>
+  simp [h]
+
+theorem ms8_v2_rejects_nonzero_skipped_tests (p : Ms8V2ProvenanceState)
+    (h : p.skippedTests > 0) :
+    zero_skipped_and_failed_tests p = false ∧ ms8V2ProvenanceGateAccepts p = false := by
+  have hz : zero_skipped_and_failed_tests p = false := by
+    unfold zero_skipped_and_failed_tests
+    have hne : (p.skippedTests == 0) = false := by
+      cases hs : p.skippedTests with
+      | zero => omega
+      | succ _ => rfl
+    simp [hne]
+  exact ⟨hz, ms8_v2_rejects_when_skipped_or_failed_or_zero_tests p hz⟩
+
+theorem ms8_v2_rejects_nonzero_failed_tests (p : Ms8V2ProvenanceState)
+    (h : p.failedTests > 0) :
+    zero_skipped_and_failed_tests p = false ∧ ms8V2ProvenanceGateAccepts p = false := by
+  have hz : zero_skipped_and_failed_tests p = false := by
+    unfold zero_skipped_and_failed_tests
+    have hne : (p.failedTests == 0) = false := by
+      cases hf : p.failedTests with
+      | zero => omega
+      | succ _ => rfl
+    simp [hne]
+  exact ⟨hz, ms8_v2_rejects_when_skipped_or_failed_or_zero_tests p hz⟩
+
+theorem ms8_v2_rejects_when_tested_apk_unbound (p : Ms8V2ProvenanceState)
+    (h : on_device_tested_apk_sha256_matches_staged p = false) :
+    ms8V2ProvenanceGateAccepts p = false := by
+  unfold ms8V2ProvenanceGateAccepts evaluateMs8V2ProvenanceGate
+  cases h1 : git_commit_sha_40hex_match p <;>
+  cases h2 : suite_log_sha256_bound p <;>
+  cases h3 : zero_skipped_and_failed_tests p <;>
+  simp [h]
+
+theorem ms8_v2_rejects_tautological_unmeasured_tested_apk (p : Ms8V2ProvenanceState)
+    (h : p.testedApkMeasuredOnDevice = false) :
+    on_device_tested_apk_sha256_matches_staged p = false ∧
+    ms8V2ProvenanceGateAccepts p = false := by
+  have ht : on_device_tested_apk_sha256_matches_staged p = false := by
+    simp [on_device_tested_apk_sha256_matches_staged, h]
+  exact ⟨ht, ms8_v2_rejects_when_tested_apk_unbound p ht⟩
+
+theorem ms8_v2_rejects_mismatched_on_device_tested_apk (p : Ms8V2ProvenanceState)
+    (h : p.testedApkSha256 ≠ p.stagedApkSha256) :
+    on_device_tested_apk_sha256_matches_staged p = false ∧
+    ms8V2ProvenanceGateAccepts p = false := by
+  have ht : on_device_tested_apk_sha256_matches_staged p = false := by
+    have hbeq : (p.testedApkSha256 == p.stagedApkSha256) = false := beq_false_of_ne h
+    simp [on_device_tested_apk_sha256_matches_staged, hbeq]
+  exact ⟨ht, ms8_v2_rejects_when_tested_apk_unbound p ht⟩
+
+theorem ms8_v2_rejects_when_apk_signing_block_invalid (p : Ms8V2ProvenanceState)
+    (h : apk_signing_block_nonempty_signatures p = false) :
+    ms8V2ProvenanceGateAccepts p = false := by
+  unfold ms8V2ProvenanceGateAccepts evaluateMs8V2ProvenanceGate
+  cases h1 : git_commit_sha_40hex_match p <;>
+  cases h2 : suite_log_sha256_bound p <;>
+  cases h3 : zero_skipped_and_failed_tests p <;>
+  cases h4 : on_device_tested_apk_sha256_matches_staged p <;>
+  simp [h]
+
+theorem ms8_v2_rejects_empty_apk_v2_v3_signature_list (p : Ms8V2ProvenanceState)
+    (hp : p.apkSigningBlockPresent = true)
+    (hs : p.minSignaturesPerSigner = 0) :
+    apk_signing_block_nonempty_signatures p = false ∧
+    ms8V2ProvenanceGateAccepts p = false := by
+  have ha : apk_signing_block_nonempty_signatures p = false := by
+    simp [apk_signing_block_nonempty_signatures, hp, hs]
+  exact ⟨ha, ms8_v2_rejects_when_apk_signing_block_invalid p ha⟩
+
+theorem ms8_v2_rejects_zero_length_apk_signature_bytes (p : Ms8V2ProvenanceState)
+    (hp : p.apkSigningBlockPresent = true)
+    (hb : p.minSignatureBytes = 0) :
+    apk_signing_block_nonempty_signatures p = false ∧
+    ms8V2ProvenanceGateAccepts p = false := by
+  have ha : apk_signing_block_nonempty_signatures p = false := by
+    simp [apk_signing_block_nonempty_signatures, hp, hb]
+  exact ⟨ha, ms8_v2_rejects_when_apk_signing_block_invalid p ha⟩
+
+theorem ms8_v2_rejects_unsigned_apk_when_release_signing_required (p : Ms8V2ProvenanceState)
+    (hp : p.apkSigningBlockPresent = false)
+    (hr : p.requireReleaseSigning = true) :
+    apk_signing_block_nonempty_signatures p = false ∧
+    ms8V2ProvenanceGateAccepts p = false := by
+  have ha : apk_signing_block_nonempty_signatures p = false := by
+    simp [apk_signing_block_nonempty_signatures, hp, hr]
+  exact ⟨ha, ms8_v2_rejects_when_apk_signing_block_invalid p ha⟩
+
 end VerificationGate
 
 #eval VerificationGate.exportTable

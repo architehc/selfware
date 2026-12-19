@@ -401,7 +401,7 @@ public struct PrivacyLedgerView: View {
         return socketTelemetry?.blockedRequests ?? ledger.egressBlocks
     }
 
-    public static let osKernelSocketTrafficLabel = "Unmeasured (iOS sandbox)"
+    public static let osKernelSocketTrafficLabel = "UNMEASURED (No iOS UID API)"
 
     /// Executes an atomic 4-way privacy transition (`UI`, `PrivacyMode`, `AirGapNetworkController`, `AirGapTransferPolicyController`)
     /// with full 4-way rollback on core transition failure (`P0 #4`).

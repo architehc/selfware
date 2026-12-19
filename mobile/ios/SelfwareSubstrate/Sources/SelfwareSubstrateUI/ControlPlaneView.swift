@@ -1671,6 +1671,9 @@ public final class ControlPlaneStore: ObservableObject {
     @Published public var lastDecisionError: String? = nil
     @Published public private(set) var isSubmittingDecision: Bool = false
     @Published public private(set) var isPairingInFlight: Bool = false
+    /// Fail-closed indicator flipped to `true` whenever `recordNetworkOutcome` throws, returns `ok: false`,
+    /// or fails to persist an outcome (`P0 #1`, `P0 #2`, `AGENTS.md` Rule 3).
+    @Published public private(set) var ledgerDegraded: Bool = false
     @Published public var pdvrCards: [PdvrTraceCardModel] = []
     @Published public var checkpoints: [FrostCheckpointEntry] = []
 
@@ -1762,6 +1765,7 @@ public final class ControlPlaneStore: ObservableObject {
             from: userDefaults,
             key: recentNodesDefaultsKey
         )
+        self.ledgerDegraded = self.networkController.isLedgerDegraded || (client?.isPrivacyLedgerDegraded ?? false)
         rehydrateSessionFromNativeClient()
     }
 
@@ -1833,7 +1837,177 @@ public final class ControlPlaneStore: ObservableObject {
         if let onLedgerUpdated {
             self.onLedgerUpdated = onLedgerUpdated
         }
+        self.ledgerDegraded = self.ledgerDegraded
+            || self.networkController.isLedgerDegraded
+            || (client?.isPrivacyLedgerDegraded ?? false)
         rehydrateSessionFromNativeClient()
+    }
+
+    public var isPrivacyLedgerDegraded: Bool {
+        ledgerDegraded || networkController.isLedgerDegraded || (client?.isPrivacyLedgerDegraded ?? false)
+    }
+
+    public func markLedgerDegraded(_ degraded: Bool = true) {
+        ledgerDegraded = degraded
+        if degraded {
+            client?.markPrivacyLedgerDegraded(true)
+        }
+    }
+
+    /// Centralized fail-closed `recordNetworkOutcome` dispatcher (`P0 #1`, `P1 #4`, `AGENTS.md` Rule 3):
+    /// - Routes through `networkController.emitOutcomeChecked` when `viaNetworkController` is `true`,
+    ///   and guarantees fallback delivery to `self.client?.recordNetworkOutcome` whenever `persisted == nil`.
+    /// - Never uses `try?`: any thrown error, `ok: false` response, `ledgerDegraded == true`, or missing
+    ///   persistence when `client != nil` / `requirePersistedLedger == true` marks `ledgerDegraded = true`
+    ///   on both `ControlPlaneStore` and `client`, and propagates the error.
+    @discardableResult
+    private func recordCheckedNetworkOutcome(
+        _ outcome: NetworkSocketOutcome,
+        viaNetworkController: Bool,
+        generation: UInt64,
+        requirePersistedLedger: Bool,
+        unpersistedError: Error? = nil
+    ) async throws -> PrivacyLedger? {
+        let net = networkController
+        let exec = backgroundExecutor
+        let attachedClient = client
+        do {
+            var persisted: PrivacyLedger? = nil
+            if viaNetworkController {
+                persisted = try await exec.run {
+                    try net.emitOutcomeChecked(outcome)
+                }
+            }
+            if persisted == nil, let attachedClient {
+                persisted = try await exec.run {
+                    try attachedClient.recordNetworkOutcome(outcome)
+                }
+            }
+            if let persisted {
+                if persisted.ledgerDegraded || persisted.isFailClosedBlocked {
+                    markLedgerDegraded(true)
+                }
+                if modeTransitionGeneration == generation {
+                    onLedgerUpdated?(persisted)
+                }
+                return persisted
+            }
+            if attachedClient != nil || requirePersistedLedger {
+                markLedgerDegraded(true)
+                throw unpersistedError ?? MeshProtocolError.desktopSignatureInvalid(
+                    "Native recordNetworkOutcome returned nil; refusing unpersisted network outcome."
+                )
+            }
+            return nil
+        } catch {
+            markLedgerDegraded(true)
+            throw error
+        }
+    }
+
+    private func recordFailureNetworkOutcome(
+        _ outcome: NetworkSocketOutcome,
+        viaNetworkController: Bool,
+        generation: UInt64
+    ) async {
+        do {
+            _ = try await recordCheckedNetworkOutcome(
+                outcome,
+                viaNetworkController: viaNetworkController,
+                generation: generation,
+                requirePersistedLedger: client != nil
+            )
+        } catch {
+            markLedgerDegraded(true)
+        }
+    }
+
+    private nonisolated static func transportFailureSocketOutcome(
+        purpose: String,
+        url: URL,
+        method: String,
+        error: SovereignLanTransportError
+    ) -> NetworkSocketOutcome {
+        switch error {
+        case .non2xxStatus(let code):
+            return NetworkSocketOutcome(
+                purpose: purpose,
+                url: url.absoluteString,
+                method: method,
+                statusCode: code,
+                txBytes: 0,
+                estimatedHeaderTxBytes: 0,
+                measuredBodyTxBytes: 0,
+                rxBytes: 0,
+                txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                blocked: true,
+                blockReason: "http_status_\(code)",
+                hardLocked: false
+            )
+        case .redirectBlocked(let code):
+            return NetworkSocketOutcome(
+                purpose: purpose,
+                url: url.absoluteString,
+                method: method,
+                statusCode: code,
+                txBytes: 0,
+                estimatedHeaderTxBytes: 0,
+                measuredBodyTxBytes: 0,
+                rxBytes: 0,
+                txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                blocked: true,
+                blockReason: "redirect_blocked_\(code)",
+                hardLocked: false
+            )
+        case .airGapHardLocked:
+            return NetworkSocketOutcome(
+                purpose: purpose,
+                url: url.absoluteString,
+                method: method,
+                txBytes: 0,
+                estimatedHeaderTxBytes: 0,
+                measuredBodyTxBytes: 0,
+                rxBytes: 0,
+                txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                blocked: true,
+                blockReason: "air_gap_hard_lock",
+                hardLocked: true
+            )
+        case .validationFailed(let valErr):
+            let reason: String
+            if case .nonPrivateResolvedIp = valErr {
+                reason = "dns_rebind_blocked"
+            } else {
+                reason = "lan_validation_blocked"
+            }
+            return NetworkSocketOutcome(
+                purpose: purpose,
+                url: url.absoluteString,
+                method: method,
+                txBytes: 0,
+                estimatedHeaderTxBytes: 0,
+                measuredBodyTxBytes: 0,
+                rxBytes: 0,
+                txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                blocked: true,
+                blockReason: reason,
+                hardLocked: false
+            )
+        default:
+            return NetworkSocketOutcome(
+                purpose: purpose,
+                url: url.absoluteString,
+                method: method,
+                txBytes: 0,
+                estimatedHeaderTxBytes: 0,
+                measuredBodyTxBytes: 0,
+                rxBytes: 0,
+                txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                blocked: true,
+                blockReason: "transport_blocked",
+                hardLocked: false
+            )
+        }
     }
 
     /// Rehydrates `qrPinnedMeshSession` from native `"paired_mesh_session"` in `sw_mobile_privacy_ledger_json` (`P1 #9d`),
@@ -2870,6 +3044,16 @@ public final class ControlPlaneStore: ObservableObject {
 
         switch transportResult {
         case .failure(let err):
+            await recordFailureNetworkOutcome(
+                Self.transportFailureSocketOutcome(
+                    purpose: "mesh_decide",
+                    url: decideUrl,
+                    method: "POST",
+                    error: err
+                ),
+                viaNetworkController: false,
+                generation: gen
+            )
             if case .non2xxStatus(let code) = err, (code == 409 || code == 410 || code == 404) {
                 if let reconciledReceipt = await reconcileTerminalApprovalViaSignedPoll(
                     approval: approval,
@@ -2889,17 +3073,23 @@ public final class ControlPlaneStore: ObservableObject {
             let commitNowMs = UInt64(Date().timeIntervalSince1970 * 1000)
             let verifiedAck: MeshDecideAckEnvelope
             do {
-                verifiedAck = try JSONDecoder().decode(MeshDecideAckEnvelope.self, from: responseData)
-                guard let rawDesktopSig = verifiedAck.desktopSignatureHex?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !rawDesktopSig.isEmpty
+                guard let rawResponseBody = String(data: responseData, encoding: .utf8),
+                      !rawResponseBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 else {
-                    throw MeshProtocolError.desktopSignatureInvalid(
-                        "Decide ack missing required Ed25519 desktop_signature_hex."
+                    throw MeshProtocolError.decideAckInvalid(
+                        "Decide response body must be non-empty valid UTF-8 JSON."
                     )
                 }
-                try verifiedAck.verifyDesktopSignature(
+                verifiedAck = try MeshProtocolVerifier.parseAndVerifyMeshDecisionAck(
+                    jsonData: responseData,
                     expectedDesktopPubkeyHex: pinnedSession.desktopPubkeyHex,
-                    deviceId: deviceId
+                    expectedApprovalId: approval.approvalId,
+                    expectedDeviceId: deviceId,
+                    expectedDecision: canonicalDecision,
+                    expectedPayloadSha256: approval.payloadSha256,
+                    expectedApprovalExpiresAtMs: approval.expiresAtUnixMs,
+                    clientNowUnixMs: commitNowMs,
+                    expectedCreatedAtUnixMs: approval.createdAtUnixMs
                 )
                 try verifiedAck.verifyForCommit(
                     expectedApproval: approval,
@@ -2928,17 +3118,24 @@ public final class ControlPlaneStore: ObservableObject {
                     desktopFingerprintHex: verifiedAck.desktopFingerprintHex,
                     desktopSignatureHex: verifiedAck.desktopSignatureHex,
                     tlsPeerCertificateSummary: plan.tlsPeerCertificateSummary,
-                    decideResponseJson: String(data: responseData, encoding: .utf8),
+                    decideResponseJson: rawResponseBody,
                     expectedApprovalId: approval.approvalId,
                     expectedDecision: canonicalDecision,
                     expectedPayloadSha256: approval.payloadSha256,
                     expectedApprovalExpiresAtMs: approval.expiresAtUnixMs,
                     clientNowUnixMs: commitNowMs
                 )
-                if let persisted = try await exec.run({ try client.recordNetworkOutcome(decideOutcome) }) {
-                    if modeTransitionGeneration == gen {
-                        onLedgerUpdated?(persisted)
-                    }
+                _ = try await recordCheckedNetworkOutcome(
+                    decideOutcome,
+                    viaNetworkController: false,
+                    generation: gen,
+                    requirePersistedLedger: true,
+                    unpersistedError: MeshProtocolError.decideAckInvalid(
+                        "Native recordNetworkOutcome unavailable; refusing unverified /decide ack."
+                    )
+                )
+                guard modeTransitionGeneration == gen else {
+                    throw MeshProtocolError.modeTransitionFenced
                 }
             } catch {
                 approvalSubmissionStates[approval.approvalId] = .serverRejected
@@ -3170,6 +3367,16 @@ public final class ControlPlaneStore: ObservableObject {
 
         switch response {
         case .failure(let err):
+            await recordFailureNetworkOutcome(
+                Self.transportFailureSocketOutcome(
+                    purpose: "lan_pairing",
+                    url: pairUrl,
+                    method: "POST",
+                    error: err
+                ),
+                viaNetworkController: false,
+                generation: gen
+            )
             restoreOrClearPairedSessionAfterFailedRepair(
                 previousSession: previousSession,
                 previousEndpoint: previousEndpoint,
@@ -3182,18 +3389,43 @@ public final class ControlPlaneStore: ObservableObject {
             return .failure(err)
 
         case .success((let ackData, let httpResp, let plan)):
+            let headerEstimate = UInt64(max(64, pairUrl.path.utf8.count + 160))
+            let bodyMeasured = UInt64(bodyData.count)
             do {
-                let ack = try JSONDecoder().decode(MeshPairAckEnvelope.self, from: ackData)
-                guard ack.desktopPublicKeyHex.caseInsensitiveCompare(rawDesktopPk) == .orderedSame else {
-                    throw MeshProtocolError.desktopPublicKeyMismatch(
-                        expected: rawDesktopPk,
-                        actual: ack.desktopPublicKeyHex
+                let ack: MeshPairAckEnvelope
+                do {
+                    ack = try JSONDecoder().decode(MeshPairAckEnvelope.self, from: ackData)
+                    guard ack.desktopPublicKeyHex.caseInsensitiveCompare(rawDesktopPk) == .orderedSame else {
+                        throw MeshProtocolError.desktopPublicKeyMismatch(
+                            expected: rawDesktopPk,
+                            actual: ack.desktopPublicKeyHex
+                        )
+                    }
+                    try ack.verifyDesktopAck(expectedHandshake: handshake)
+                } catch {
+                    await recordFailureNetworkOutcome(
+                        NetworkSocketOutcome(
+                            purpose: "lan_pairing",
+                            url: pairUrl.absoluteString,
+                            resolvedIp: plan.measuredRemoteIp ?? plan.verifiedPrimaryIp,
+                            method: "POST",
+                            statusCode: httpResp.statusCode,
+                            txBytes: headerEstimate + bodyMeasured,
+                            estimatedHeaderTxBytes: headerEstimate,
+                            measuredBodyTxBytes: bodyMeasured,
+                            rxBytes: UInt64(ackData.count),
+                            txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                            blocked: true,
+                            blockReason: "invalid_desktop_ack",
+                            hardLocked: false,
+                            tlsPeerCertificateSummary: plan.tlsPeerCertificateSummary
+                        ),
+                        viaNetworkController: false,
+                        generation: gen
                     )
+                    throw error
                 }
-                try ack.verifyDesktopAck(expectedHandshake: handshake)
 
-                let headerEstimate = UInt64(max(64, pairUrl.path.utf8.count + 160))
-                let bodyMeasured = UInt64(bodyData.count)
                 let verifiedOutcome = NetworkSocketOutcome(
                     purpose: "lan_pairing_verified",
                     url: pairUrl.absoluteString,
@@ -3215,16 +3447,17 @@ public final class ControlPlaneStore: ObservableObject {
                     desktopSignatureHex: ack.desktopSignatureHex,
                     tlsPeerCertificateSummary: plan.tlsPeerCertificateSummary
                 )
-                let persistedLedger = try await exec.run {
-                    try client.recordNetworkOutcome(verifiedOutcome)
-                }
-                guard modeTransitionGeneration == gen else {
-                    throw MeshProtocolError.modeTransitionFenced
-                }
-                guard persistedLedger != nil else {
-                    throw MeshProtocolError.desktopSignatureInvalid(
+                _ = try await recordCheckedNetworkOutcome(
+                    verifiedOutcome,
+                    viaNetworkController: false,
+                    generation: gen,
+                    requirePersistedLedger: true,
+                    unpersistedError: MeshProtocolError.desktopSignatureInvalid(
                         "Native recordNetworkOutcome unavailable; refusing unpersisted desktop pairing ack."
                     )
+                )
+                guard modeTransitionGeneration == gen else {
+                    throw MeshProtocolError.modeTransitionFenced
                 }
                 guard let durableSession = client.reloadNativePairedMeshSession(),
                       durableSession.isValidPinnedIdentity,
@@ -3233,9 +3466,6 @@ public final class ControlPlaneStore: ObservableObject {
                     throw MeshProtocolError.desktopSignatureInvalid(
                         "Native vault did not confirm durable paired_mesh_session.desktop_ack_verified == true."
                     )
-                }
-                if let persistedLedger {
-                    onLedgerUpdated?(persistedLedger)
                 }
 
                 let verifiedFp = ack.desktopFingerprintHex.isEmpty
@@ -3325,15 +3555,26 @@ public final class ControlPlaneStore: ObservableObject {
             MeshSignedPollHeaders.headerDevice: pollDeviceId,
             MeshSignedPollHeaders.headerTimestamp: String(requestTimestampMs),
         ]
-        if let client,
-           let signedPoll = try? client.signMeshPollHeaders(
-               endpoint: endpoint,
-               deviceId: pollDeviceId,
-               timestampMs: requestTimestampMs
-           )
-        {
-            for (k, v) in signedPoll.httpHeaders {
-                pollHeaders[k] = v
+        if let client {
+            do {
+                let exec = backgroundExecutor
+                let signedPoll = try await exec.run {
+                    try client.signMeshPollHeaders(
+                        endpoint: endpoint,
+                        deviceId: pollDeviceId,
+                        timestampMs: requestTimestampMs
+                    )
+                }
+                guard modeTransitionGeneration == gen else {
+                    return .failure(.transferBlockedByAirGapPolicy)
+                }
+                for (k, v) in signedPoll.httpHeaders {
+                    pollHeaders[k] = v
+                }
+            } catch {
+                SelfwareHaptics.milestoneGuardrail()
+                meshStatusNote = "Blocked: failed to sign poll headers (\(error.localizedDescription))."
+                return .failure(.networkFailure(error.localizedDescription))
             }
         }
 
@@ -3353,6 +3594,18 @@ public final class ControlPlaneStore: ObservableObject {
 
         switch outcome {
         case .failure(let err):
+            if client != nil {
+                await recordFailureNetworkOutcome(
+                    Self.transportFailureSocketOutcome(
+                        purpose: "mesh_poll",
+                        url: url,
+                        method: "GET",
+                        error: err
+                    ),
+                    viaNetworkController: false,
+                    generation: gen
+                )
+            }
             SelfwareHaptics.milestoneGuardrail()
             meshStatusNote = err.localizedDescription
             return .failure(err)
@@ -3379,17 +3632,26 @@ public final class ControlPlaneStore: ObservableObject {
                 }
             }
 
-            // 2. P0 #3 & P1 #9c: Require canonical `MeshApprovalsPollEnvelope` (`cloud_bytes_sent == 0`) AND verified
-            // Ed25519 `desktopSignatureHex` over `selfware-mesh-poll-ack:v1:...`, delegating to native `recordNetworkOutcome`!
+            // 2. P0 #3, P1 #9c & Senior Review Item #3: Unconditionally require canonical `MeshApprovalsPollEnvelope`
+            // (`cloud_bytes_sent == 0`) AND verified Ed25519 `desktop_signature_hex` over `selfware-mesh-poll-ack:v1:...`
+            // (`requireEnvelopeSignature: true`), delegating to native `recordNetworkOutcome`!
             let envelope: MeshApprovalsPollEnvelope
             do {
-                envelope = try JSONDecoder().decode(MeshApprovalsPollEnvelope.self, from: data)
-                try envelope.verifyDesktopSignature(
+                guard let rawPollBody = String(data: data, encoding: .utf8),
+                      !rawPollBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                else {
+                    throw MeshProtocolError.desktopSignatureInvalid(
+                        "Approvals poll response body must be non-empty valid UTF-8 JSON."
+                    )
+                }
+                envelope = try MeshProtocolVerifier.parseAndVerifyMeshPollResponse(
+                    jsonData: data,
                     expectedDesktopPubkeyHex: pinnedSession.desktopPubkeyHex,
-                    deviceId: pollDeviceId,
-                    requestTimestampMs: requestTimestampMs
+                    expectedDeviceId: pollDeviceId,
+                    expectedRequestTimestampMs: requestTimestampMs,
+                    requireEnvelopeSignature: true
                 )
-                if let client {
+                if client != nil {
                     let headerEst = UInt64(max(64, url.path.utf8.count + 160))
                     let pollOutcome = NetworkSocketOutcome(
                         purpose: "mesh_poll",
@@ -3409,14 +3671,20 @@ public final class ControlPlaneStore: ObservableObject {
                         desktopFingerprintHex: envelope.desktopFingerprintHex,
                         desktopSignatureHex: envelope.desktopSignatureHex,
                         tlsPeerCertificateSummary: plan.tlsPeerCertificateSummary,
-                        pollResponseJson: String(data: data, encoding: .utf8),
+                        pollResponseJson: rawPollBody,
                         expectedPollRequestTimestampMs: requestTimestampMs
                     )
-                    let exec = backgroundExecutor
-                    if let persisted = try await exec.run({ try client.recordNetworkOutcome(pollOutcome) }) {
-                        if modeTransitionGeneration == gen {
-                            onLedgerUpdated?(persisted)
-                        }
+                    _ = try await recordCheckedNetworkOutcome(
+                        pollOutcome,
+                        viaNetworkController: false,
+                        generation: gen,
+                        requirePersistedLedger: true,
+                        unpersistedError: MeshProtocolError.desktopSignatureInvalid(
+                            "Native recordNetworkOutcome unavailable; refusing unpersisted desktop approvals poll."
+                        )
+                    )
+                    guard modeTransitionGeneration == gen else {
+                        throw MeshProtocolError.modeTransitionFenced
                     }
                 }
             } catch {
@@ -3576,7 +3844,7 @@ public final class ControlPlaneStore: ObservableObject {
 
             guard (200..<300).contains(response.statusCode) else {
                 let detail = Self.extractWireErrorDetail(from: response.body)
-                net.emitOutcome(
+                await recordFailureNetworkOutcome(
                     NetworkSocketOutcome(
                         purpose: "lan_pairing",
                         url: pairUrl.absoluteString,
@@ -3592,7 +3860,9 @@ public final class ControlPlaneStore: ObservableObject {
                         blockReason: "http_status_\(response.statusCode)",
                         hardLocked: false,
                         tlsPeerCertificateSummary: response.tlsPeerCertificateSummary
-                    )
+                    ),
+                    viaNetworkController: true,
+                    generation: gen
                 )
                 throw MeshProtocolError.httpStatusRejected(response.statusCode, detail: detail)
             }
@@ -3608,7 +3878,7 @@ public final class ControlPlaneStore: ObservableObject {
                 }
                 try ack.verifyDesktopAck(expectedHandshake: handshake)
             } catch {
-                net.emitOutcome(
+                await recordFailureNetworkOutcome(
                     NetworkSocketOutcome(
                         purpose: "lan_pairing",
                         url: pairUrl.absoluteString,
@@ -3624,7 +3894,9 @@ public final class ControlPlaneStore: ObservableObject {
                         blockReason: "invalid_desktop_ack",
                         hardLocked: false,
                         tlsPeerCertificateSummary: response.tlsPeerCertificateSummary
-                    )
+                    ),
+                    viaNetworkController: true,
+                    generation: gen
                 )
                 throw error
             }
@@ -3636,6 +3908,8 @@ public final class ControlPlaneStore: ObservableObject {
                 method: "POST",
                 statusCode: response.statusCode,
                 txBytes: response.txBytes,
+                estimatedHeaderTxBytes: response.estimatedHeaderTxBytes,
+                measuredBodyTxBytes: response.measuredBodyTxBytes,
                 rxBytes: response.rxBytes,
                 txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
                 blocked: false,
@@ -3648,23 +3922,19 @@ public final class ControlPlaneStore: ObservableObject {
                 desktopSignatureHex: ack.desktopSignatureHex,
                 tlsPeerCertificateSummary: response.tlsPeerCertificateSummary
             )
-            // P1 #7 & #8: Require native `sw_mobile_record_network_outcome` to succeed AND `reloadNativePairedMeshSession()`
+            // P0 #1, P1 #7 & #8: Require native `sw_mobile_record_network_outcome` to succeed AND `reloadNativePairedMeshSession()`
             // to confirm durable `paired_mesh_session.desktop_ack_verified == true` BEFORE promoting `qrPinnedMeshSession`!
-            var persistedLedger = try await exec.run {
-                try net.emitOutcomeChecked(verifiedOutcome)
-            }
-            guard modeTransitionGeneration == gen else {
-                throw MeshProtocolError.modeTransitionFenced
-            }
-            if persistedLedger == nil {
-                persistedLedger = try await exec.run {
-                    try client.recordNetworkOutcome(verifiedOutcome)
-                }
-            }
-            guard persistedLedger != nil else {
-                throw MeshProtocolError.desktopSignatureInvalid(
+            _ = try await recordCheckedNetworkOutcome(
+                verifiedOutcome,
+                viaNetworkController: true,
+                generation: gen,
+                requirePersistedLedger: true,
+                unpersistedError: MeshProtocolError.desktopSignatureInvalid(
                     "Native recordNetworkOutcome unavailable; refusing unpersisted desktop pairing ack."
                 )
+            )
+            guard modeTransitionGeneration == gen else {
+                throw MeshProtocolError.modeTransitionFenced
             }
             guard let durableSession = client.reloadNativePairedMeshSession(),
                   durableSession.isValidPinnedIdentity,
@@ -3673,15 +3943,6 @@ public final class ControlPlaneStore: ObservableObject {
                 throw MeshProtocolError.desktopSignatureInvalid(
                     "Native vault did not confirm durable paired_mesh_session.desktop_ack_verified == true."
                 )
-            }
-            let refreshedLedger: PrivacyLedger?
-            if let persistedLedger {
-                refreshedLedger = persistedLedger
-            } else {
-                refreshedLedger = try? await exec.run { try client.privacyLedger() }
-            }
-            if let refreshedLedger {
-                onLedgerUpdated?(refreshedLedger)
             }
 
             let cleanAckPk = ack.desktopPublicKeyHex.lowercased()
@@ -3838,7 +4099,7 @@ public final class ControlPlaneStore: ObservableObject {
             }
             guard (200..<300).contains(response.statusCode) else {
                 let detail = Self.extractWireErrorDetail(from: response.body)
-                net.emitOutcome(
+                await recordFailureNetworkOutcome(
                     NetworkSocketOutcome(
                         purpose: "mesh_poll",
                         url: url.absoluteString,
@@ -3854,19 +4115,42 @@ public final class ControlPlaneStore: ObservableObject {
                         blockReason: "http_status_\(response.statusCode)",
                         hardLocked: false,
                         tlsPeerCertificateSummary: response.tlsPeerCertificateSummary
-                    )
+                    ),
+                    viaNetworkController: true,
+                    generation: gen
                 )
                 throw MeshProtocolError.httpStatusRejected(response.statusCode, detail: detail)
             }
 
-            let envelope = try JSONDecoder().decode(MeshApprovalsPollEnvelope.self, from: response.body)
-            // P0 #3 & P1 #8 bullet 2: Require valid Ed25519 `desktopSignatureHex` over `selfware-mesh-poll-ack:v1:...`
-            // bound to `requestTimestampMs` and `approvalsDigestSha256`, AND delegate to native `sw_mobile_record_network_outcome`!
-            try envelope.verifyDesktopSignature(
+            guard let rawPollBody = String(data: response.body, encoding: .utf8),
+                  !rawPollBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else {
+                throw MeshProtocolError.desktopSignatureInvalid(
+                    "Approvals poll response body must be non-empty valid UTF-8 JSON."
+                )
+            }
+            // P0 #3, P1 #8 & Senior Review Item #3: Unconditionally require valid Ed25519 `desktop_signature_hex`
+            // over `selfware-mesh-poll-ack:v1:...` bound to `requestTimestampMs` and `approvalsDigestSha256`
+            // (`requireEnvelopeSignature: true`), AND delegate to native `sw_mobile_record_network_outcome`!
+            let envelope = try MeshProtocolVerifier.parseAndVerifyMeshPollResponse(
+                jsonData: response.body,
                 expectedDesktopPubkeyHex: pinnedSession.desktopPubkeyHex,
-                deviceId: signedHeaders.deviceId,
-                requestTimestampMs: signedHeaders.timestampMs
+                expectedDeviceId: signedHeaders.deviceId,
+                expectedRequestTimestampMs: signedHeaders.timestampMs,
+                requireEnvelopeSignature: true
             )
+            let decodedApprovals = envelope.approvals
+            for item in decodedApprovals {
+                if item.isLocalPreview
+                    || item.approvalId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || !MeshHexCodec.isValidLowerOrUpperHex(item.payloadSha256, byteCount: 32)
+                    || !MeshHexCodec.isValidMeshSlug(item.biometricChallengeNonce.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), minLen: 8, maxLen: 128)
+                {
+                    throw MeshProtocolError.invalidApprovalCard(
+                        "Polled approval '\(item.approvalId)' failed integrity or nonce validation."
+                    )
+                }
+            }
             let verifiedPollOutcome = NetworkSocketOutcome(
                 purpose: "mesh_poll",
                 url: url.absoluteString,
@@ -3885,28 +4169,20 @@ public final class ControlPlaneStore: ObservableObject {
                 desktopFingerprintHex: envelope.desktopFingerprintHex,
                 desktopSignatureHex: envelope.desktopSignatureHex,
                 tlsPeerCertificateSummary: response.tlsPeerCertificateSummary,
-                pollResponseJson: String(data: response.body, encoding: .utf8),
+                pollResponseJson: rawPollBody,
                 expectedPollRequestTimestampMs: signedHeaders.timestampMs
             )
-            var persistedPollLedger = try await exec.run {
-                try net.emitOutcomeChecked(verifiedPollOutcome)
-            }
-            if persistedPollLedger == nil {
-                persistedPollLedger = try await exec.run {
-                    try client.recordNetworkOutcome(verifiedPollOutcome)
-                }
-            }
-            let decodedApprovals = envelope.approvals
-            for item in decodedApprovals {
-                if item.isLocalPreview
-                    || item.approvalId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    || !MeshHexCodec.isValidLowerOrUpperHex(item.payloadSha256, byteCount: 32)
-                    || !MeshHexCodec.isValidMeshSlug(item.biometricChallengeNonce.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), minLen: 8, maxLen: 128)
-                {
-                    throw MeshProtocolError.invalidApprovalCard(
-                        "Polled approval '\(item.approvalId)' failed integrity or nonce validation."
-                    )
-                }
+            _ = try await recordCheckedNetworkOutcome(
+                verifiedPollOutcome,
+                viaNetworkController: true,
+                generation: gen,
+                requirePersistedLedger: true,
+                unpersistedError: MeshProtocolError.desktopSignatureInvalid(
+                    "Native recordNetworkOutcome unavailable; refusing unpersisted desktop approvals poll."
+                )
+            )
+            guard modeTransitionGeneration == gen else {
+                throw MeshProtocolError.modeTransitionFenced
             }
             let decodedCount = envelope.count
             self.pendingApprovals = decodedApprovals
@@ -3915,11 +4191,6 @@ public final class ControlPlaneStore: ObservableObject {
             }
             self.lastDecisionError = nil
             self.meshStatusNote = "Synced \(decodedCount) live approval(s) from \(url.host ?? "LAN")."
-            if let refreshedLedger = try? await exec.run({ try client.privacyLedger() }) {
-                if modeTransitionGeneration == gen {
-                    onLedgerUpdated?(refreshedLedger)
-                }
-            }
             if !decodedApprovals.isEmpty {
                 SelfwareHaptics.milestoneApproval()
             }
@@ -4118,7 +4389,7 @@ public final class ControlPlaneStore: ObservableObject {
             }
             guard (200..<300).contains(response.statusCode) else {
                 let detail = Self.extractWireErrorDetail(from: response.body)
-                net.emitOutcome(
+                await recordFailureNetworkOutcome(
                     NetworkSocketOutcome(
                         purpose: "mesh_decide",
                         url: decideUrl.absoluteString,
@@ -4134,7 +4405,9 @@ public final class ControlPlaneStore: ObservableObject {
                         blockReason: "http_status_\(response.statusCode)",
                         hardLocked: false,
                         tlsPeerCertificateSummary: response.tlsPeerCertificateSummary
-                    )
+                    ),
+                    viaNetworkController: true,
+                    generation: gen
                 )
                 if response.statusCode == 409 || response.statusCode == 410 || response.statusCode == 404 {
                     if let _ = await reconcileTerminalApprovalViaSignedPoll(
@@ -4154,12 +4427,27 @@ public final class ControlPlaneStore: ObservableObject {
             }
 
             let commitNowMs = UInt64(Date().timeIntervalSince1970 * 1000)
-            let ack = try JSONDecoder().decode(MeshDecideAckEnvelope.self, from: response.body)
-            // P0 #3: Require valid Ed25519 `desktopSignatureHex` over locked `selfware-mesh-decide-ack:v2:...`,
-            // `verifyForCommit`, AND native `sw_mobile_record_network_outcome` (`decide_ack_verified == true`)!
-            try ack.verifyDesktopSignature(
+            guard let rawResponseBody = String(data: response.body, encoding: .utf8),
+                  !rawResponseBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else {
+                throw MeshProtocolError.decideAckInvalid(
+                    "Decide response body must be non-empty valid UTF-8 JSON."
+                )
+            }
+            // P0 #1, P0 #3, P1 #4 & P1 #5: Require valid Ed25519 `desktopSignatureHex` over locked 13-field
+            // `selfware-mesh-decide-ack:v2:...` (strict `toctouMode` + hardware attestation on both `once` and `deny`),
+            // `verifyForCommit`, AND hardened native FFI `sw_mobile_record_network_outcome` (`decide_response_json` ->
+            // `decide_ack_verified == true`) BEFORE mutating UI approval state!
+            let ack = try MeshProtocolVerifier.parseAndVerifyMeshDecisionAck(
+                jsonData: response.body,
                 expectedDesktopPubkeyHex: pinnedSession.desktopPubkeyHex,
-                deviceId: deviceId
+                expectedApprovalId: approval.approvalId,
+                expectedDeviceId: deviceId,
+                expectedDecision: canonicalDecision,
+                expectedPayloadSha256: approval.payloadSha256,
+                expectedApprovalExpiresAtMs: approval.expiresAtUnixMs,
+                clientNowUnixMs: commitNowMs,
+                expectedCreatedAtUnixMs: approval.createdAtUnixMs
             )
             try ack.verifyForCommit(
                 expectedApproval: approval,
@@ -4186,20 +4474,24 @@ public final class ControlPlaneStore: ObservableObject {
                 desktopFingerprintHex: ack.desktopFingerprintHex,
                 desktopSignatureHex: ack.desktopSignatureHex,
                 tlsPeerCertificateSummary: response.tlsPeerCertificateSummary,
-                decideResponseJson: String(data: response.body, encoding: .utf8),
+                decideResponseJson: rawResponseBody,
                 expectedApprovalId: approval.approvalId,
                 expectedDecision: canonicalDecision,
                 expectedPayloadSha256: approval.payloadSha256,
                 expectedApprovalExpiresAtMs: approval.expiresAtUnixMs,
                 clientNowUnixMs: commitNowMs
             )
-            var persistedDecideLedger = try await exec.run {
-                try net.emitOutcomeChecked(verifiedDecideOutcome)
-            }
-            if persistedDecideLedger == nil {
-                persistedDecideLedger = try await exec.run {
-                    try client.recordNetworkOutcome(verifiedDecideOutcome)
-                }
+            _ = try await recordCheckedNetworkOutcome(
+                verifiedDecideOutcome,
+                viaNetworkController: true,
+                generation: gen,
+                requirePersistedLedger: true,
+                unpersistedError: MeshProtocolError.decideAckInvalid(
+                    "Native recordNetworkOutcome unavailable; refusing unverified /decide ack."
+                )
+            )
+            guard modeTransitionGeneration == gen else {
+                throw MeshProtocolError.modeTransitionFenced
             }
 
             if ack.idempotentReplay {
@@ -4211,17 +4503,6 @@ public final class ControlPlaneStore: ObservableObject {
                     throw MeshProtocolError.decideAckInvalid(
                         "Idempotent replay ack could not be confirmed evicted by desktop-signed /api/mesh/approvals poll."
                     )
-                }
-                let refreshedLedger: PrivacyLedger?
-                if let persistedDecideLedger {
-                    refreshedLedger = persistedDecideLedger
-                } else {
-                    refreshedLedger = try? await exec.run { try client.privacyLedger() }
-                }
-                if let refreshedLedger {
-                    if modeTransitionGeneration == gen {
-                        onLedgerUpdated?(refreshedLedger)
-                    }
                 }
                 return .success(ack)
             }
@@ -4243,18 +4524,6 @@ public final class ControlPlaneStore: ObservableObject {
                 SelfwareHaptics.milestoneGuardrail()
                 lastDecisionReceipt =
                     "Rejected on desktop hub: \(approval.toolName) (\(approval.approvalId.prefix(8)))"
-            }
-
-            let refreshedLedger: PrivacyLedger?
-            if let persistedDecideLedger {
-                refreshedLedger = persistedDecideLedger
-            } else {
-                refreshedLedger = try? await exec.run { try client.privacyLedger() }
-            }
-            if let refreshedLedger {
-                if modeTransitionGeneration == gen {
-                    onLedgerUpdated?(refreshedLedger)
-                }
             }
             return .success(ack)
         } catch {

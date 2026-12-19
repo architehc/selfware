@@ -923,10 +923,60 @@ object EndpointEnablementEvaluator {
         )
     }
 
-    /** Real loopback-only `/health` HTTP status probe (`127.0.0.1` strictly, zero WAN egress). */
+    /**
+     * Hookable predicate detecting Android main UI thread execution (`android.os.Looper.getMainLooper()`
+     * via reflection on Android runtime + hookable override / `"android-ui-main"` thread-name sentinel
+     * so hermetic JVM unit tests can enforce main-thread network rejection).
+     */
+    @Volatile
+    private var mainThreadPredicateOverrideForTests: (() -> Boolean)? = null
+
+    fun isAndroidUiMainThread(): Boolean {
+        mainThreadPredicateOverrideForTests?.let { return it() }
+        val current = Thread.currentThread()
+        val isAndroidLooperMain = runCatching {
+            val looperClass = Class.forName("android.os.Looper")
+            val mainLooper = looperClass.getMethod("getMainLooper").invoke(null)
+            val mainThread = mainLooper?.let {
+                looperClass.getMethod("getThread").invoke(it) as? Thread
+            }
+            mainThread != null && mainThread === current
+        }.getOrDefault(false)
+        return isAndroidLooperMain || current.name == "android-ui-main"
+    }
+
+    /**
+     * Executes [block] with a custom [predicate] defining which thread is the Android UI main thread
+     * (mirrors `Looper.getMainLooper().thread === Thread.currentThread()` in hermetic JVM tests).
+     */
+    fun <T> withAndroidMainThreadPredicate(predicate: () -> Boolean, block: () -> T): T {
+        val previous = mainThreadPredicateOverrideForTests
+        mainThreadPredicateOverrideForTests = predicate
+        return try {
+            block()
+        } finally {
+            mainThreadPredicateOverrideForTests = previous
+        }
+    }
+
+    /**
+     * Executes [block] with [isAndroidUiMainThread] forced to [simulatedMain] for deterministic JVM testing.
+     */
+    fun <T> withSimulatedAndroidMainThread(simulatedMain: Boolean = true, block: () -> T): T =
+        withAndroidMainThreadPredicate({ simulatedMain }, block)
+
+    /**
+     * Real loopback-only `/health` HTTP status probe (`127.0.0.1` strictly, zero WAN egress).
+     *
+     * Fails closed with [IllegalStateException] if invoked on the Android UI main thread so
+     * `NetworkOnMainThreadException` can never be silently swallowed into `-1`.
+     */
     fun probeLoopbackHealthStatusCode(host: String, port: Int, timeoutMs: Int = 600): Int {
+        check(!isAndroidUiMainThread()) {
+            "NetworkOnMainThreadForbidden: probeLoopbackHealthStatusCode must execute on Dispatchers.IO"
+        }
         if (!validateSpawnerLoopbackBind(host) || port !in 1..65535) return -1
-        return runCatching {
+        return try {
             val conn = (URL("http://127.0.0.1:$port/health").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 instanceFollowRedirects = false
@@ -939,19 +989,101 @@ object EndpointEnablementEvaluator {
             } finally {
                 conn.disconnect()
             }
-        }.getOrDefault(-1)
+        } catch (ise: IllegalStateException) {
+            throw ise
+        } catch (_: Throwable) {
+            -1
+        }
+    }
+
+    /** Off-main-thread (`Dispatchers.IO`) loopback `/health` HTTP status probe (`127.0.0.1` strictly, zero WAN egress). */
+    suspend fun probeLoopbackHealthStatusCodeOnIo(
+        host: String,
+        port: Int,
+        timeoutMs: Int = 600,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    ): Int = withContext(ioDispatcher) {
+        probeLoopbackHealthStatusCode(host, port, timeoutMs)
     }
 
     /** Real loopback-only `/health` exact HTTP `200` probe (`127.0.0.1` strictly, zero WAN egress). */
     fun probeLoopbackHealthHttp200(host: String, port: Int, timeoutMs: Int = 600): Boolean =
         probeLoopbackHealthStatusCode(host, port, timeoutMs) == 200
 
+    /** Off-main-thread (`Dispatchers.IO`) loopback `/health` exact HTTP `200` probe. */
+    suspend fun probeLoopbackHealthHttp200OnIo(
+        host: String,
+        port: Int,
+        timeoutMs: Int = 600,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    ): Boolean = probeLoopbackHealthStatusCodeOnIo(host, port, timeoutMs, ioDispatcher) == 200
+
+    /**
+     * Off-main-thread (`Dispatchers.IO`) local inference stack spawner + `/health` HTTP 200 probe.
+     */
+    suspend fun spawnLocalStackOnIo(
+        current: EndpointEnablementStudioState,
+        requestedBindHost: String = current.stackBindHost,
+        loopbackHealthProbe: ((String, Int) -> Boolean)? = null,
+        persistedConfigReceiptPath: String? = current.persistedTomlConfigPath,
+        loopbackHealthStatusProbe: ((String, Int) -> Int)? = null,
+        requestedPort: Int = current.selectedRuntime.defaultPort,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    ): EndpointEnablementStudioState = withContext(ioDispatcher) {
+        spawnLocalStack(
+            current = current,
+            requestedBindHost = requestedBindHost,
+            loopbackHealthProbe = loopbackHealthProbe,
+            persistedConfigReceiptPath = persistedConfigReceiptPath,
+            loopbackHealthStatusProbe = loopbackHealthStatusProbe,
+            requestedPort = requestedPort
+        )
+    }
+
+    /**
+     * Off-main-thread (`Dispatchers.IO`) endpoint radar scan probing the active loopback runtime port
+     * when `!current.isPreviewSandbox`.
+     */
+    suspend fun scanEndpointsOnIo(
+        current: EndpointEnablementStudioState,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    ): EndpointEnablementStudioState = withContext(ioDispatcher) {
+        if (current.isPreviewSandbox) {
+            return@withContext scanEndpoints(current)
+        }
+        val probePort = current.selectedRuntime.defaultPort
+        val statusCode = if (current.selectedRuntime.isAndroidLocalSpawner) {
+            probeLoopbackHealthStatusCode(EndpointEnablementConstants.STRICT_LOOPBACK_HOST, probePort)
+        } else {
+            -1
+        }
+        val verifiedLoopbackPort = probePort.takeIf { statusCode == 200 }
+        val activeRuntime = current.selectedRuntime.takeIf { verifiedLoopbackPort != null }
+        val activeCheckpoint = current.selectedCheckpoint.takeIf { verifiedLoopbackPort != null }
+        val refreshed = buildEndpointCatalog(
+            airGapHardLock = current.airGapHardLock,
+            openRouterUnlocked = current.openRouterUnlocked,
+            spawnedRuntime = activeRuntime,
+            spawnedCheckpoint = activeCheckpoint,
+            isPreviewSandbox = false,
+            liveLoopbackVerifiedPort = verifiedLoopbackPort,
+            openRouterLiveReachable = current.openRouterKeyProvisioned && current.openRouterLiveProbed
+        )
+        current.copy(
+            scanCount = current.scanCount + 1,
+            lastHealthHttpStatusCode = statusCode.takeIf { it > 0 } ?: current.lastHealthHttpStatusCode,
+            endpoints = refreshed,
+            cloudEgressBytes = 0L
+        )
+    }
+
     fun spawnLocalStack(
         current: EndpointEnablementStudioState,
         requestedBindHost: String = current.stackBindHost,
         loopbackHealthProbe: ((String, Int) -> Boolean)? = null,
         persistedConfigReceiptPath: String? = current.persistedTomlConfigPath,
-        loopbackHealthStatusProbe: ((String, Int) -> Int)? = null
+        loopbackHealthStatusProbe: ((String, Int) -> Int)? = null,
+        requestedPort: Int = current.selectedRuntime.defaultPort
     ): EndpointEnablementStudioState {
         if (!current.selectedRuntime.isAndroidLocalSpawner) {
             return current.copy(
@@ -960,10 +1092,10 @@ object EndpointEnablementEvaluator {
                 cloudEgressBytes = 0L
             )
         }
-        if (!validateSpawnerLoopbackBind(requestedBindHost)) {
+        if (!validateSpawnerLoopbackBind(requestedBindHost) || requestedPort !in 1..65535) {
             return current.copy(
                 stackHealthStatus = LocalStackHealthStatus.REFUSED_GUARD,
-                stackSummary = "${EndpointEnablementConstants.SPAWNER_NON_LOOPBACK_REFUSAL} · Host '$requestedBindHost' rejected; EE3 requires 127.0.0.1 loopback",
+                stackSummary = "${EndpointEnablementConstants.SPAWNER_NON_LOOPBACK_REFUSAL} · Host '$requestedBindHost:$requestedPort' rejected; EE3 requires 127.0.0.1 loopback on a valid TCP port",
                 cloudEgressBytes = 0L
             )
         }
@@ -974,7 +1106,7 @@ object EndpointEnablementEvaluator {
                 cloudEgressBytes = 0L
             )
         }
-        val port = current.selectedRuntime.defaultPort
+        val port = requestedPort
         val pleNote = if (current.selectedCheckpoint.usesPleStreaming) " · PLE Expert Stream" else ""
 
         // Pass-2 P0 #3: Production (`!isPreviewSandbox`) NEVER fabricates instant `/health READY`
@@ -1808,6 +1940,23 @@ fun EndpointEnablementStudioScreen(
         onStateChanged?.invoke(next)
     }
 
+    fun launchScanEndpointsIo() {
+        val snap = state
+        if (snap.isPreviewSandbox) {
+            commit(EndpointEnablementEvaluator.scanEndpoints(snap))
+            return
+        }
+        scope.launch {
+            val next = withContext(Dispatchers.IO) {
+                EndpointEnablementEvaluator.scanEndpointsOnIo(
+                    current = snap,
+                    ioDispatcher = Dispatchers.IO
+                )
+            }
+            commit(next)
+        }
+    }
+
     fun launchSpawnLocalStackIo() {
         val snap = state
         if (snap.isPreviewSandbox) {
@@ -1816,7 +1965,10 @@ fun EndpointEnablementStudioScreen(
         }
         scope.launch {
             val next = withContext(Dispatchers.IO) {
-                EndpointEnablementEvaluator.spawnLocalStack(snap)
+                EndpointEnablementEvaluator.spawnLocalStackOnIo(
+                    current = snap,
+                    ioDispatcher = Dispatchers.IO
+                )
             }
             commit(next)
         }
@@ -1853,33 +2005,43 @@ fun EndpointEnablementStudioScreen(
     }
 
     fun exportAndCopyZeroSecretToml() {
-        val exported = EndpointEnablementEvaluator.exportZeroSecretTomlToFilesDir(state, context.filesDir)
-        runCatching {
-            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            clipboard?.setPrimaryClip(
-                ClipData.newPlainText("selfware.toml (0 secrets)", exported.tomlPreview)
+        val snap = state
+        scope.launch {
+            val exported = withContext(Dispatchers.IO) {
+                EndpointEnablementEvaluator.exportZeroSecretTomlToFilesDir(snap, context.filesDir)
+            }
+            runCatching {
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                clipboard?.setPrimaryClip(
+                    ClipData.newPlainText("selfware.toml (0 secrets)", exported.tomlPreview)
+                )
+            }
+            commit(
+                exported.copy(
+                    routingSummary = "${exported.routingSummary} · Copied to clipboard"
+                )
             )
         }
-        commit(
-            exported.copy(
-                routingSummary = "${exported.routingSummary} · Copied to clipboard"
-            )
-        )
     }
 
     fun shareZeroSecretToml() {
-        val exported = EndpointEnablementEvaluator.exportZeroSecretTomlToFilesDir(state, context.filesDir)
-        commit(exported)
-        runCatching {
-            val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_SUBJECT, "selfware.toml (Zero-Secret Profile)")
-                putExtra(Intent.EXTRA_TEXT, exported.tomlPreview)
+        val snap = state
+        scope.launch {
+            val exported = withContext(Dispatchers.IO) {
+                EndpointEnablementEvaluator.exportZeroSecretTomlToFilesDir(snap, context.filesDir)
             }
-            val chooser = Intent.createChooser(sendIntent, "Share Zero-Secret selfware.toml").apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            commit(exported)
+            runCatching {
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "selfware.toml (Zero-Secret Profile)")
+                    putExtra(Intent.EXTRA_TEXT, exported.tomlPreview)
+                }
+                val chooser = Intent.createChooser(sendIntent, "Share Zero-Secret selfware.toml").apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(chooser)
             }
-            context.startActivity(chooser)
         }
     }
 
@@ -1930,7 +2092,7 @@ fun EndpointEnablementStudioScreen(
                                 state = state,
                                 onScanEndpoints = {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    commit(EndpointEnablementEvaluator.scanEndpoints(state))
+                                    launchScanEndpointsIo()
                                 },
                                 modifier = Modifier.weight(1f)
                             )
@@ -2027,7 +2189,7 @@ fun EndpointEnablementStudioScreen(
                             state = state,
                             onScanEndpoints = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                commit(EndpointEnablementEvaluator.scanEndpoints(state))
+                                launchScanEndpointsIo()
                             }
                         )
                         LocalInferenceSpawnerCard(

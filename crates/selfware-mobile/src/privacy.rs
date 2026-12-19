@@ -879,6 +879,7 @@ pub struct NetworkSocketOutcome {
     /// Estimated outbound HTTP request header bytes (when headers could not be directly socket-measured).
     #[serde(
         default,
+        alias = "estimated_tx_bytes",
         alias = "estimated_header_bytes",
         alias = "verified_download_estimated_header_tx_bytes",
         alias = "total_estimated_header_tx_bytes"
@@ -887,6 +888,7 @@ pub struct NetworkSocketOutcome {
     /// Directly measured outbound HTTP request body bytes observed on the OS socket.
     #[serde(
         default,
+        alias = "measured_tx_bytes",
         alias = "measured_body_bytes",
         alias = "verified_download_measured_body_tx_bytes",
         alias = "total_measured_body_tx_bytes"
@@ -1540,6 +1542,7 @@ pub struct StrictPrivacySnapshot {
     /// Cumulative estimated outbound HTTP header bytes reported across OS socket outcomes.
     #[serde(
         default,
+        alias = "estimated_tx_bytes",
         alias = "total_estimated_header_tx_bytes",
         alias = "estimated_header_bytes"
     )]
@@ -1547,6 +1550,7 @@ pub struct StrictPrivacySnapshot {
     /// Cumulative directly measured outbound HTTP body bytes reported across OS socket outcomes.
     #[serde(
         default,
+        alias = "measured_tx_bytes",
         alias = "total_measured_body_tx_bytes",
         alias = "measured_body_bytes"
     )]
@@ -1805,6 +1809,7 @@ impl StrictPrivacySnapshot {
         let estimated_header_tx_bytes = read_opt_u64(
             &[
                 "estimated_header_tx_bytes",
+                "estimated_tx_bytes",
                 "total_estimated_header_tx_bytes",
                 "estimated_header_bytes",
             ],
@@ -1815,6 +1820,7 @@ impl StrictPrivacySnapshot {
         let measured_body_tx_bytes = read_opt_u64(
             &[
                 "measured_body_tx_bytes",
+                "measured_tx_bytes",
                 "total_measured_body_tx_bytes",
                 "measured_body_bytes",
             ],
@@ -2096,6 +2102,7 @@ pub struct PrivacyLedger {
     #[serde(
         default,
         alias = "estimated_header_tx_bytes",
+        alias = "estimated_tx_bytes",
         alias = "estimated_header_bytes"
     )]
     pub total_estimated_header_tx_bytes: u64,
@@ -2103,6 +2110,7 @@ pub struct PrivacyLedger {
     #[serde(
         default,
         alias = "measured_body_tx_bytes",
+        alias = "measured_tx_bytes",
         alias = "measured_body_bytes"
     )]
     pub total_measured_body_tx_bytes: u64,
@@ -2184,6 +2192,17 @@ impl PrivacyLedger {
         effective_est_hdr: u64,
     ) -> TxAccountingBasis {
         if outcome.os_socket_measured == Some(false) {
+            if effective_tx == 0
+                && outcome.rx_bytes == 0
+                && outcome.tx_accounting_basis == Some(TxAccountingBasis::ZeroEgressBlocked)
+            {
+                return TxAccountingBasis::ZeroEgressBlocked;
+            }
+            if outcome.tx_accounting_basis == Some(TxAccountingBasis::EstimatedHeadersMeasuredBody)
+                && (effective_est_hdr > 0 || outcome.measured_body_tx_bytes > 0)
+            {
+                return TxAccountingBasis::EstimatedHeadersMeasuredBody;
+            }
             return TxAccountingBasis::Estimated;
         }
         if effective_est_hdr > 0 {
@@ -17622,5 +17641,73 @@ mod airlock_tests {
         assert_eq!(snap.estimated_header_tx_bytes, 120);
         assert_eq!(snap.measured_body_tx_bytes, 280);
         assert!(snap.ledger_degraded);
+    }
+
+    #[test]
+    fn p0_2_fresh_privacy_ledger_and_strict_snapshot_never_claim_measured_when_unmeasured() {
+        for mode in [
+            PrivacyMode::SovereignDeviceOnly,
+            PrivacyMode::AllowPrivateLanPairing,
+        ] {
+            let ledger = PrivacyLedger::new(mode);
+            assert_eq!(
+                ledger.os_socket_posture,
+                OsSocketMeasurementState::Unmeasured
+            );
+            assert_eq!(
+                ledger.os_socket_measurement_state,
+                OsSocketEgressState::UnmeasuredPlatform
+            );
+            assert!(!ledger.whole_app_zero_egress_verified);
+            assert!(!ledger.is_whole_app_zero_egress_verified());
+            assert_eq!(
+                ledger.tx_accounting_basis,
+                TxAccountingBasis::ZeroEgressBlocked
+            );
+            assert_ne!(ledger.tx_accounting_basis, TxAccountingBasis::Measured);
+
+            let snap = StrictPrivacySnapshot::from_ledger(&ledger);
+            assert_eq!(
+                snap.os_socket_measurement_state,
+                OsSocketEgressState::UnmeasuredPlatform
+            );
+            assert!(!snap.whole_app_zero_egress_verified);
+            assert!(!snap.is_whole_app_zero_egress_verified());
+            assert_eq!(
+                snap.tx_accounting_basis,
+                TxAccountingBasis::ZeroEgressBlocked
+            );
+            assert_ne!(snap.tx_accounting_basis, TxAccountingBasis::Measured);
+
+            let serialized = serde_json::to_string(&snap).expect("serialize StrictPrivacySnapshot");
+            let roundtrip = StrictPrivacySnapshot::from_json_fail_closed(&serialized)
+                .expect("decode StrictPrivacySnapshot fail-closed");
+            assert!(!roundtrip.whole_app_zero_egress_verified);
+            assert_ne!(roundtrip.tx_accounting_basis, TxAccountingBasis::Measured);
+            assert_eq!(
+                roundtrip.tx_accounting_basis,
+                TxAccountingBasis::ZeroEgressBlocked
+            );
+        }
+
+        // Forged JSON claiming `"tx_accounting_basis": "measured"` while `unmeasured_platform`
+        // must never survive as `TxAccountingBasis::Measured`.
+        let forged_measured_unmeasured = serde_json::json!({
+            "privacy_mode": "sovereign_device_only",
+            "cloud_bytes_sent": 0,
+            "air_gap_locked": true,
+            "os_socket_measurement_state": { "state": "unmeasured_platform" },
+            "whole_app_zero_egress_verified": false,
+            "tx_accounting_basis": "measured"
+        })
+        .to_string();
+        let decoded =
+            StrictPrivacySnapshot::from_json_fail_closed(&forged_measured_unmeasured).unwrap();
+        assert!(!decoded.whole_app_zero_egress_verified);
+        assert_ne!(decoded.tx_accounting_basis, TxAccountingBasis::Measured);
+        assert_eq!(
+            decoded.tx_accounting_basis,
+            TxAccountingBasis::ZeroEgressBlocked
+        );
     }
 }

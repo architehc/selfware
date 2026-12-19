@@ -681,7 +681,7 @@ data class PrivacyLedger(
     val vaultEncrypted: Boolean? = null,
     val activeModels: List<VerifiedModelEntry>,
     val lastAuditTimestamp: String? = null,
-    val cloudBytesMeasured: Boolean = true,
+    val cloudBytesMeasured: Boolean = false,
     val lanBytesMeasured: Boolean = true,
     val egressBlocks: Long = 0L,
     val consentBlocks: Long = 0L,
@@ -695,20 +695,24 @@ data class PrivacyLedger(
     val decideAckVerified: Boolean? = null,
     val pollAckVerified: Boolean? = null,
     val pairedAckVerified: Boolean? = null,
-    val idempotentReplay: Boolean? = null
+    val idempotentReplay: Boolean? = null,
+    val txAccountingBasis: String = "zero_egress_blocked",
+    val osSocketPosture: String = "unmeasured",
+    val estimatedHeaderTxBytes: Long = 0L,
+    val measuredBodyTxBytes: Long = 0L
 ) {
     val isFailClosedBlocked: Boolean
         get() = securityStatus == LedgerSecurityStatus.UNKNOWN_BLOCKED ||
-            !cloudBytesMeasured ||
+            cloudBytesSent < 0L ||
             !lanBytesMeasured ||
             lanBytesSent < 0L ||
             lanBytesReceived < 0L
 
     val cloudBytesDisplay: String
-        get() = if (!cloudBytesMeasured || isFailClosedBlocked || cloudBytesSent < 0L) {
-            "UNKNOWN / BLOCKED"
-        } else {
-            "$cloudBytesSent B"
+        get() = when {
+            isFailClosedBlocked || cloudBytesSent < 0L -> "UNKNOWN / BLOCKED"
+            !cloudBytesMeasured -> "UNMEASURED"
+            else -> "$cloudBytesSent B"
         }
 
     val lanBytesDisplay: String
@@ -717,6 +721,28 @@ data class PrivacyLedger(
         } else {
             "$lanBytesSent B"
         }
+
+    companion object {
+        val MEASURED_OS_SOCKET_POSTURES: Set<String> = setOf(
+            "measured_zero",
+            "measured_lan_or_pinned_only",
+            "measured_non_zero"
+        )
+        val MEASURED_TX_ACCOUNTING_BASES: Set<String> = setOf(
+            "measured",
+            "estimated_headers_measured_body"
+        )
+
+        fun computeCloudBytesMeasured(
+            isFailClosedBlocked: Boolean,
+            ledgerDegraded: Boolean,
+            osSocketPosture: String,
+            txAccountingBasis: String
+        ): Boolean = !isFailClosedBlocked &&
+            !ledgerDegraded &&
+            osSocketPosture in MEASURED_OS_SOCKET_POSTURES &&
+            txAccountingBasis in MEASURED_TX_ACCOUNTING_BASES
+    }
 }
 
 data class VoiceIntentResult(
@@ -1343,6 +1369,19 @@ object MeshWireValidator {
     ): String =
         "selfware-mesh-paired-ack:v1:${deviceId.trim()}:${devicePublicKeyHex.trim().lowercase(Locale.US)}:$timestampMs"
 
+    fun buildPairedAckTranscriptV2(
+        deviceId: String,
+        devicePublicKeyHex: String,
+        timestampMs: Long,
+        requestChallengeNonceHex: String
+    ): String {
+        val cleanNonce = requestChallengeNonceHex.trim().lowercase(Locale.US)
+        require(cleanNonce.length in 32..128 && isValidHex(cleanNonce)) {
+            "request_challenge_nonce must be 32..128 hex characters"
+        }
+        return "selfware-mesh-paired-ack:v2:${deviceId.trim()}:${devicePublicKeyHex.trim().lowercase(Locale.US)}:$timestampMs:$cleanNonce"
+    }
+
     fun buildPollApprovalsTranscript(
         deviceId: String,
         timestampMs: Long
@@ -1365,6 +1404,24 @@ object MeshWireValidator {
     ): String =
         "selfware-mesh-poll-ack:v1:${deviceId.trim()}:$requestTsMs:$polledAtUnixMs:$count:${approvalsDigestSha256Lower.trim().lowercase(Locale.US)}"
 
+    val VALID_TOCTOU_MODES: Set<String> = setOf("workspace_files", "closure", "none")
+
+    fun requireCanonicalToctouMode(raw: String): String {
+        val clean = raw.trim().lowercase(Locale.US)
+        require(clean in VALID_TOCTOU_MODES) {
+            "Unsupported toctou_mode '$raw' (strictly expected 'workspace_files', 'closure', or 'none')"
+        }
+        return clean
+    }
+
+    fun buildCriticalIntentBiometricTranscript(
+        intentId: String,
+        action: String,
+        challengeNonce: String,
+        timestampMs: Long
+    ): String =
+        "selfware-critical-intent:v1:${intentId.trim()}:${action.trim()}:${challengeNonce.trim()}:$timestampMs"
+
     fun buildDecideAckTranscript(
         approvalId: String,
         deviceId: String,
@@ -1379,8 +1436,10 @@ object MeshWireValidator {
         hardwareAttestationVerified: Boolean,
         decidedAtUnixMs: Long,
         cloudBytesSent: Long = 0L
-    ): String =
-        "selfware-mesh-decide-ack:v2:${approvalId.trim()}:${deviceId.trim()}:${decision.trim().lowercase(Locale.US)}:${permissionAnswer.trim().lowercase(Locale.US)}:${payloadSha256.trim().lowercase(Locale.US)}:${toctouMode.trim().lowercase(Locale.US)}:$toctouVerified:$workspaceToctouVerified:$closureToctouVerified:$idempotentReplay:$hardwareAttestationVerified:$decidedAtUnixMs:$cloudBytesSent"
+    ): String {
+        val cleanMode = requireCanonicalToctouMode(toctouMode)
+        return "selfware-mesh-decide-ack:v2:${approvalId.trim()}:${deviceId.trim()}:${decision.trim().lowercase(Locale.US)}:${permissionAnswer.trim().lowercase(Locale.US)}:${payloadSha256.trim().lowercase(Locale.US)}:$cleanMode:$toctouVerified:$workspaceToctouVerified:$closureToctouVerified:$idempotentReplay:$hardwareAttestationVerified:$decidedAtUnixMs:$cloudBytesSent"
+    }
 
     fun buildBiometricAssertionTranscript(
         deviceId: String,
@@ -1700,7 +1759,8 @@ data class MeshRemoteApprovalCard(
     val payloadSha256: String,
     val biometricChallengeNonce: String,
     val createdAtMs: Long = 0L,
-    val expiresAtMs: Long = 0L
+    val expiresAtMs: Long = 0L,
+    val toctouMode: String = "workspace_files"
 ) {
     val expiresAtUnixMs: Long
         get() = expiresAtMs
@@ -1713,7 +1773,8 @@ data class MeshRemoteApprovalCard(
             toolName.isNotBlank() &&
             MeshWireValidator.isValidHex(payloadSha256, 32) &&
             MeshWireValidator.isValidMeshSlug(biometricChallengeNonce, 8, 128) &&
-            expiresAtUnixMs > 0L
+            expiresAtUnixMs > 0L &&
+            toctouMode.trim().lowercase(Locale.US) in MeshWireValidator.VALID_TOCTOU_MODES
 }
 
 /** Decoded `{ approvals: [...], count: Int, cloud_bytes_sent: 0 }` envelope from `GET /api/mesh/approvals`. */
@@ -1871,9 +1932,10 @@ data class MeshDecideAckEnvelope(
             )
         }
 
-        val cleanToctouMode = toctouMode.trim().lowercase(Locale.US)
-        if (cleanToctouMode !in setOf("workspace_files", "closure", "none")) {
-            throw IllegalStateException("Unsupported desktop decide ack toctou_mode '$toctouMode'")
+        val cleanToctouMode = try {
+            MeshWireValidator.requireCanonicalToctouMode(toctouMode)
+        } catch (err: IllegalArgumentException) {
+            throw IllegalStateException("Unsupported desktop decide ack toctou_mode '$toctouMode'", err)
         }
         if (cleanToctouMode == "closure" && workspaceToctouVerified == true) {
             throw IllegalStateException(
@@ -1890,6 +1952,11 @@ data class MeshDecideAckEnvelope(
         if (canonicalRequested == "once" && cleanToctouMode == "none") {
             throw IllegalStateException(
                 "Desktop decide ack reported toctou_mode 'none' on 'once'; refusing unverified decision"
+            )
+        }
+        if (!hardwareAttestationVerified || !biometricVerified || !biometricKeySignatureValid) {
+            throw IllegalStateException(
+                "Desktop hub did not confirm hardware_attestation_verified == true && biometric_verified == true for '$canonicalRequested' decision; keeping approval pending"
             )
         }
 
@@ -2002,7 +2069,25 @@ data class MeshDecideAckEnvelope(
                 )
             }
         } else {
-            // canonicalRequested == "deny": allow toctouVerified == false ONLY when signed desktop decide-ack is verified!
+            // canonicalRequested == "deny": allow toctouVerified == false ONLY when signed desktop decide-ack is verified
+            // and TOCTOU flags remain internally consistent!
+            if (cleanToctouMode == "closure" && closureToctouVerified != null && toctouVerified != closureToctouVerified) {
+                throw IllegalStateException(
+                    "Desktop decide ack 'deny' with toctou_mode 'closure' has inconsistent toctou_verified vs closure_toctou_verified"
+                )
+            }
+            if (cleanToctouMode == "workspace_files") {
+                if (toctouVerified && !effectiveWorkspaceToctou) {
+                    throw IllegalStateException(
+                        "Desktop decide ack 'deny' with toctou_mode 'workspace_files' and toctou_verified == true requires workspace_toctou_verified == true"
+                    )
+                }
+                if (!toctouVerified && (workspaceToctouVerified == true || closureToctouVerified == true)) {
+                    throw IllegalStateException(
+                        "Desktop decide ack 'deny' with toctou_verified == false cannot claim workspace/closure TOCTOU verified"
+                    )
+                }
+            }
             if (!toctouVerified && !desktopSigVerified) {
                 throw IllegalStateException(
                     "Desktop hub reported toctou_verified == false on 'deny' without verified desktop_signature_hex; keeping approval pending"
@@ -3785,6 +3870,55 @@ object SelfwareJsonParser {
         )
     }
 
+    internal fun parseTxAccountingBasis(root: JSONObject, obj: JSONObject): String {
+        val strictSnap = root.optJSONObject("strict_snapshot")
+        val raw = obj.firstNonBlankString("tx_accounting_basis", "accounting_basis", "txAccountingBasis")
+            ?: root.firstNonBlankString("tx_accounting_basis", "accounting_basis", "txAccountingBasis")
+            ?: strictSnap?.firstNonBlankString("tx_accounting_basis", "accounting_basis", "txAccountingBasis")
+            ?: return "zero_egress_blocked"
+        return when (val clean = raw.trim().lowercase(Locale.US)) {
+            "blocked_pre_connect" -> "zero_egress_blocked"
+            "mixed_estimated_header_measured_body",
+            "mixed_estimated_headers_measured_body" -> "estimated_headers_measured_body"
+            else -> clean
+        }
+    }
+
+    internal fun parseOsSocketPosture(root: JSONObject, obj: JSONObject): String {
+        val strictSnap = root.optJSONObject("strict_snapshot")
+        fun normalizePostureToken(token: String?): String? = when (val clean = token?.trim()?.lowercase(Locale.US)) {
+            null, "", "unmeasured", "unmeasured_platform" -> null
+            "measured_zero" -> "measured_zero"
+            "measured_lan_or_pinned_only" -> "measured_lan_or_pinned_only"
+            "measured_non_zero", "measured_cloud_non_zero" -> "measured_non_zero"
+            else -> clean
+        }
+        fun extractMeasurementStateTag(container: JSONObject?): String? {
+            if (container == null) return null
+            val raw = container.opt("os_socket_measurement_state")
+                ?: container.opt("osSocketMeasurementState")
+                ?: return null
+            return when (raw) {
+                is JSONObject -> raw.firstNonBlankString("state")
+                is String -> raw
+                else -> null
+            }
+        }
+        val fromPostureField = normalizePostureToken(
+            obj.firstNonBlankString("os_socket_posture", "osSocketPosture")
+                ?: root.firstNonBlankString("os_socket_posture", "osSocketPosture")
+                ?: strictSnap?.firstNonBlankString("os_socket_posture", "osSocketPosture")
+        )
+        if (fromPostureField != null) return fromPostureField
+
+        val fromStateObj = normalizePostureToken(
+            extractMeasurementStateTag(obj)
+                ?: extractMeasurementStateTag(root)
+                ?: extractMeasurementStateTag(strictSnap)
+        )
+        return fromStateObj ?: "unmeasured"
+    }
+
     private fun parsePrivacyLedgerObject(root: JSONObject, obj: JSONObject): PrivacyLedger {
         val rawMode = obj.firstNonNullAny("privacy_mode", "privacyMode")
             ?: root.firstNonNullAny("privacy_mode", "privacyMode")
@@ -3796,12 +3930,44 @@ object SelfwareJsonParser {
             obj,
             "verified_download_bytes_sent",
             "verifiedDownloadBytesSent"
+        ) ?: parseStrictNonNegativeJsonInteger(
+            root,
+            "verified_download_bytes_sent",
+            "verifiedDownloadBytesSent"
         ) ?: 0L
         val verifiedDlReceived = parseStrictNonNegativeJsonInteger(
             obj,
             "verified_download_bytes_received",
             "verifiedDownloadBytesReceived"
+        ) ?: parseStrictNonNegativeJsonInteger(
+            root,
+            "verified_download_bytes_received",
+            "verifiedDownloadBytesReceived"
         ) ?: 0L
+        val estimatedHeaderTxBytes = parseStrictNonNegativeJsonInteger(
+            obj,
+            "total_estimated_header_tx_bytes",
+            "estimated_header_tx_bytes",
+            "estimatedHeaderTxBytes"
+        ) ?: parseStrictNonNegativeJsonInteger(
+            root,
+            "estimated_header_tx_bytes",
+            "total_estimated_header_tx_bytes",
+            "estimatedHeaderTxBytes"
+        ) ?: 0L
+        val measuredBodyTxBytes = parseStrictNonNegativeJsonInteger(
+            obj,
+            "total_measured_body_tx_bytes",
+            "measured_body_tx_bytes",
+            "measuredBodyTxBytes"
+        ) ?: parseStrictNonNegativeJsonInteger(
+            root,
+            "measured_body_tx_bytes",
+            "total_measured_body_tx_bytes",
+            "measuredBodyTxBytes"
+        ) ?: 0L
+        val txAccountingBasis = parseTxAccountingBasis(root, obj)
+        val osSocketPosture = parseOsSocketPosture(root, obj)
         val degradedFlag = (root.opt("ledger_degraded") == true) ||
             (obj.opt("ledger_degraded") == true) ||
             (root.opt("ledgerDegraded") == true) ||
@@ -3816,6 +3982,7 @@ object SelfwareJsonParser {
             ?: obj.firstNullableBool("poll_ack_verified", "pollAckVerified")
         val pairedAckVerified = root.firstNullableBool("paired_ack_verified", "pairedAckVerified")
             ?: obj.firstNullableBool("paired_ack_verified", "pairedAckVerified")
+            ?: pairedMeshSession?.desktopAckVerified
         val idempotentReplay = root.firstNullableBool("idempotent_replay", "idempotentReplay")
             ?: obj.firstNullableBool("idempotent_replay", "idempotentReplay")
 
@@ -3846,7 +4013,7 @@ object SelfwareJsonParser {
                 vaultEncrypted = obj.firstNullableBool("vault_encrypted", "vaultEncrypted"),
                 activeModels = models,
                 lastAuditTimestamp = obj.firstString("last_audit_timestamp", "lastAuditTimestamp"),
-                cloudBytesMeasured = strictCloudBytes != null,
+                cloudBytesMeasured = false,
                 lanBytesMeasured = strictLanBytes != null && strictLanBytesReceived != null,
                 egressBlocks = egressBlocks,
                 consentBlocks = consentBlocks,
@@ -3860,7 +4027,11 @@ object SelfwareJsonParser {
                 decideAckVerified = decideAckVerified,
                 pollAckVerified = pollAckVerified,
                 pairedAckVerified = pairedAckVerified,
-                idempotentReplay = idempotentReplay
+                idempotentReplay = idempotentReplay,
+                txAccountingBasis = txAccountingBasis,
+                osSocketPosture = osSocketPosture,
+                estimatedHeaderTxBytes = estimatedHeaderTxBytes,
+                measuredBodyTxBytes = measuredBodyTxBytes
             )
         }
 
@@ -3868,6 +4039,12 @@ object SelfwareJsonParser {
         val airGapLocked = root.firstNullableBool("airgapped")
             ?: obj.firstNullableBool("air_gap_locked", "airGapLocked")
             ?: (resolvedMode == PrivacyMode.SOVEREIGN_DEVICE_ONLY)
+        val cloudMeasured = PrivacyLedger.computeCloudBytesMeasured(
+            isFailClosedBlocked = false,
+            ledgerDegraded = degradedFlag,
+            osSocketPosture = osSocketPosture,
+            txAccountingBasis = txAccountingBasis
+        )
 
         return PrivacyLedger(
             privacyMode = resolvedMode,
@@ -3880,7 +4057,7 @@ object SelfwareJsonParser {
             vaultEncrypted = obj.firstNullableBool("vault_encrypted", "vaultEncrypted"),
             activeModels = models,
             lastAuditTimestamp = obj.firstString("last_audit_timestamp", "lastAuditTimestamp"),
-            cloudBytesMeasured = true,
+            cloudBytesMeasured = cloudMeasured,
             lanBytesMeasured = true,
             egressBlocks = egressBlocks,
             consentBlocks = consentBlocks,
@@ -3894,7 +4071,11 @@ object SelfwareJsonParser {
             decideAckVerified = decideAckVerified,
             pollAckVerified = pollAckVerified,
             pairedAckVerified = pairedAckVerified,
-            idempotentReplay = idempotentReplay
+            idempotentReplay = idempotentReplay,
+            txAccountingBasis = txAccountingBasis,
+            osSocketPosture = osSocketPosture,
+            estimatedHeaderTxBytes = estimatedHeaderTxBytes,
+            measuredBodyTxBytes = measuredBodyTxBytes
         )
     }
 
@@ -4515,6 +4696,12 @@ object SelfwareJsonParser {
             if (!MeshWireValidator.isValidMeshSlug(challengeNonce, 8, 128)) {
                 throw IllegalArgumentException("Approval card '$approvalId' has invalid biometric_challenge_nonce")
             }
+            val rawCardToctouMode = c.firstNonBlankString("toctou_mode", "toctouMode")
+            val cardToctouMode = if (rawCardToctouMode != null) {
+                MeshWireValidator.requireCanonicalToctouMode(rawCardToctouMode)
+            } else {
+                "workspace_files"
+            }
             MeshRemoteApprovalCard(
                 approvalId = approvalId,
                 toolName = toolName,
@@ -4536,7 +4723,8 @@ object SelfwareJsonParser {
                     "expiresAtUnixMs",
                     "expiresAtMs",
                     defaultValue = 0L
-                )
+                ),
+                toctouMode = cardToctouMode
             )
         }
 
@@ -4644,7 +4832,8 @@ object SelfwareJsonParser {
     fun parseAndVerifyMeshPairServerAck(
         json: String,
         expectedHandshake: MeshPairHandshakeBundle,
-        requireJcaSignatureIfNoNative: Boolean = true
+        requireJcaSignatureIfNoNative: Boolean = true,
+        expectedRequestChallengeNonceHex: String? = null
     ): MeshPairServerAck {
         val root = JSONObject(json)
         val status = root.firstNonBlankString("status")
@@ -4688,11 +4877,31 @@ object SelfwareJsonParser {
         val desktopSigBytes = MeshWireValidator.decodeHexOrNull(desktopSigHex, 64)
             ?: throw IllegalStateException("Malformed 64-byte desktop_signature_hex")
 
-        val transcript = MeshWireValidator.buildPairedAckTranscript(
-            deviceId = expectedHandshake.deviceId,
-            devicePublicKeyHex = expectedHandshake.devicePublicKeyHex,
-            timestampMs = expectedHandshake.timestampMs
-        )
+        val ackVersion = root.optInt("ack_transcript_version", if (!expectedRequestChallengeNonceHex.isNullOrBlank()) 2 else 1)
+        val respNonce = root.firstNonBlankString("request_challenge_nonce", "requestChallengeNonce")?.trim()?.lowercase(Locale.US)
+        if (!expectedRequestChallengeNonceHex.isNullOrBlank()) {
+            val expNonce = expectedRequestChallengeNonceHex.trim().lowercase(Locale.US)
+            if (ackVersion != 2 || respNonce != expNonce) {
+                throw IllegalStateException("Desktop pairing ack v2 request_challenge_nonce mismatch or downgrade")
+            }
+        }
+        val transcript = if (ackVersion == 2) {
+            val nonceToBind = expectedRequestChallengeNonceHex?.trim()?.lowercase(Locale.US)
+                ?: respNonce
+                ?: throw IllegalStateException("Desktop pairing ack v2 missing request_challenge_nonce")
+            MeshWireValidator.buildPairedAckTranscriptV2(
+                deviceId = expectedHandshake.deviceId,
+                devicePublicKeyHex = expectedHandshake.devicePublicKeyHex,
+                timestampMs = expectedHandshake.timestampMs,
+                requestChallengeNonceHex = nonceToBind
+            )
+        } else {
+            MeshWireValidator.buildPairedAckTranscript(
+                deviceId = expectedHandshake.deviceId,
+                devicePublicKeyHex = expectedHandshake.devicePublicKeyHex,
+                timestampMs = expectedHandshake.timestampMs
+            )
+        }
         val jcaVerified = MeshWireValidator.verifyEd25519SignatureOrNull(
             publicKey32 = desktopPkBytes,
             messageUtf8 = transcript.toByteArray(StandardCharsets.UTF_8),
@@ -4849,12 +5058,6 @@ object SelfwareJsonParser {
             )
         }
 
-        val bioSigValid = parseOptionalStrictBoolean(
-            root,
-            "Desktop decision ack",
-            "biometric_key_signature_valid",
-            "biometricKeySignatureValid"
-        ) ?: false
         val hwAttested = parseOptionalStrictBoolean(
             root,
             "Desktop decision ack",
@@ -4866,7 +5069,13 @@ object SelfwareJsonParser {
             "Desktop decision ack",
             "biometric_verified",
             "biometricVerified"
-        ) ?: hwAttested
+        ) ?: false
+        val bioSigValid = parseOptionalStrictBoolean(
+            root,
+            "Desktop decision ack",
+            "biometric_key_signature_valid",
+            "biometricKeySignatureValid"
+        ) ?: (bioVerified && hwAttested)
         val expiresAtUnixMs = parseOptionalStrictPositiveTimestamp(
             root,
             "Desktop decision ack",
@@ -5313,6 +5522,36 @@ object StrictPrivacySnapshotParser {
             ?.takeIf { it.isNotBlank() }
             ?: if (degradedFlag) "native privacy ledger reported ledger_degraded=true" else null
         val pairedMeshSession = SelfwareJsonParser.parseNativePairedMeshSessionOrNull(root, obj)
+        val txAccountingBasis = SelfwareJsonParser.parseTxAccountingBasis(root, obj)
+        val osSocketPosture = SelfwareJsonParser.parseOsSocketPosture(root, obj)
+        val estimatedHeaderTxBytes = parseStrictNonNegativeLong(
+            obj,
+            "total_estimated_header_tx_bytes",
+            "estimated_header_tx_bytes",
+            "estimatedHeaderTxBytes"
+        ) ?: parseStrictNonNegativeLong(
+            root,
+            "estimated_header_tx_bytes",
+            "total_estimated_header_tx_bytes",
+            "estimatedHeaderTxBytes"
+        ) ?: 0L
+        val measuredBodyTxBytes = parseStrictNonNegativeLong(
+            obj,
+            "total_measured_body_tx_bytes",
+            "measured_body_tx_bytes",
+            "measuredBodyTxBytes"
+        ) ?: parseStrictNonNegativeLong(
+            root,
+            "measured_body_tx_bytes",
+            "total_measured_body_tx_bytes",
+            "measuredBodyTxBytes"
+        ) ?: 0L
+        val cloudMeasured = PrivacyLedger.computeCloudBytesMeasured(
+            isFailClosedBlocked = false,
+            ledgerDegraded = degradedFlag,
+            osSocketPosture = osSocketPosture,
+            txAccountingBasis = txAccountingBasis
+        )
 
         return PrivacyDecodeState.Verified(
             ledger = PrivacyLedger(
@@ -5326,12 +5565,17 @@ object StrictPrivacySnapshotParser {
                 vaultEncrypted = parsedVaultEncrypted ?: false,
                 activeModels = models,
                 lastAuditTimestamp = auditTs,
+                cloudBytesMeasured = cloudMeasured,
                 lanBytesReceived = parsedLanBytesReceived,
                 verifiedDownloadBytesSent = verifiedDlSent,
                 verifiedDownloadBytesReceived = verifiedDlReceived,
                 ledgerDegraded = degradedFlag,
                 ledgerDegradedReason = degradedReason,
-                pairedMeshSession = pairedMeshSession
+                pairedMeshSession = pairedMeshSession,
+                txAccountingBasis = txAccountingBasis,
+                osSocketPosture = osSocketPosture,
+                estimatedHeaderTxBytes = estimatedHeaderTxBytes,
+                measuredBodyTxBytes = measuredBodyTxBytes
             )
         )
     }

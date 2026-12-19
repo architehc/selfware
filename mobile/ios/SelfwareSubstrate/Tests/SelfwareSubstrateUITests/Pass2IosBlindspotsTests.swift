@@ -528,8 +528,8 @@ final class Pass2IosBlindspotsTests: XCTestCase {
         XCTAssertFalse(policy.downloadWindowExplicitlyUnlocked)
         XCTAssertTrue(netController.isHardLocked, "AirGapNetworkController must roll back to hard-locked")
 
-        // 4. OS-wide kernel socket traffic on iOS is honestly labeled "Unmeasured (iOS sandbox)"
-        XCTAssertEqual(PrivacyLedgerView.osKernelSocketTrafficLabel, "Unmeasured (iOS sandbox)")
+        // 4. OS-wide kernel socket traffic on iOS is honestly labeled "UNMEASURED (No iOS UID API)"
+        XCTAssertEqual(PrivacyLedgerView.osKernelSocketTrafficLabel, "UNMEASURED (No iOS UID API)")
     }
 
     @MainActor

@@ -74,7 +74,26 @@ public struct PqRecoveryKeyExportResult: Codable, Equatable, Sendable {
     public let recovery_fingerprint_hex: String
     public let kem_public_key_sha256: String
     public let dsa_public_key_sha256: String
+    public let biometric_gate: String?
     public let egress_cloud_bytes: UInt64
+
+    public init(
+        ok: Bool,
+        recovery_key_swpq1: String,
+        recovery_fingerprint_hex: String,
+        kem_public_key_sha256: String,
+        dsa_public_key_sha256: String,
+        biometric_gate: String? = nil,
+        egress_cloud_bytes: UInt64
+    ) {
+        self.ok = ok
+        self.recovery_key_swpq1 = recovery_key_swpq1
+        self.recovery_fingerprint_hex = recovery_fingerprint_hex
+        self.kem_public_key_sha256 = kem_public_key_sha256
+        self.dsa_public_key_sha256 = dsa_public_key_sha256
+        self.biometric_gate = biometric_gate
+        self.egress_cloud_bytes = egress_cloud_bytes
+    }
 }
 
 public struct RecoveryKeyVerificationModel: Codable, Equatable, Sendable {
@@ -246,11 +265,21 @@ public extension SelfwareSubstrateClient {
     }
 
     /// Export the offline user-held BIP-350 Bech32m recovery key (`swpq1...`, `0 B` cloud escrow).
-    func exportPqRecoveryKey() throws -> PqRecoveryKeyExportResult {
-        let raw = try invokeStringOperation("sw_mobile_pq_export_recovery_key_json") { h in
-            sw_mobile_pq_export_recovery_key_json(h)
+    /// When a `biometricAssertionSigner` (or `registeredBiometricTranscriptSigner` / `enrolledBiometricKeyManager`)
+    /// is provided, executes the native `"__stage__"` -> `selfware-critical-intent:v1:...` P-256 ECDSA-SHA256
+    /// proof -> one-shot confirm -> `sw_mobile_pq_export_recovery_key_json` hardware gate (`P0 #3`).
+    func exportPqRecoveryKey(
+        biometricAssertionSigner: ((_ canonicalTranscript: String) throws -> String)? = nil
+    ) throws -> PqRecoveryKeyExportResult {
+        let raw = try invokeCriticalBiometricGatedPqOperation(
+            action: "pq_export_recovery_key",
+            operationName: "sw_mobile_pq_export_recovery_key_json",
+            biometricAssertionSigner: biometricAssertionSigner
+        ) {
+            try self.invokeStringOperation("sw_mobile_pq_export_recovery_key_json") { h in
+                sw_mobile_pq_export_recovery_key_json(h)
+            }
         }
-        try checkFfiError(raw)
         return try decode(
             PqRecoveryKeyExportResult.self,
             from: raw,
@@ -374,11 +403,21 @@ public extension SelfwareSubstrateClient {
     }
 
     /// 1-tap cryptographic shred of the local PQ identity root, Social Airlock, and optional Keychain slots.
-    func shredPqIdentity(alsoDeletePlatformKeys: Bool = false) throws -> PqKeyShredReceiptModel {
-        let raw = try invokeStringOperation("sw_mobile_pq_shred_identity_json") { h in
-            sw_mobile_pq_shred_identity_json(h)
+    /// Executes the native `"__stage__"` -> `selfware-critical-intent:v1:...` P-256 ECDSA-SHA256 proof ->
+    /// one-shot confirm -> `sw_mobile_pq_shred_identity_json` hardware gate when enrolled or signed (`P0 #3`).
+    func shredPqIdentity(
+        alsoDeletePlatformKeys: Bool = false,
+        biometricAssertionSigner: ((_ canonicalTranscript: String) throws -> String)? = nil
+    ) throws -> PqKeyShredReceiptModel {
+        let raw = try invokeCriticalBiometricGatedPqOperation(
+            action: "pq_shred_identity",
+            operationName: "sw_mobile_pq_shred_identity_json",
+            biometricAssertionSigner: biometricAssertionSigner
+        ) {
+            try self.invokeStringOperation("sw_mobile_pq_shred_identity_json") { h in
+                sw_mobile_pq_shred_identity_json(h)
+            }
         }
-        try checkFfiError(raw)
         let receipt = try decode(
             PqShredEnvelope.self,
             from: raw,
@@ -391,9 +430,18 @@ public extension SelfwareSubstrateClient {
     }
 
     /// Split the device's 256-bit `R_pq` sovereign identity into `M`-of-`N` `swpqs1...` Bech32m
-    /// `GF(256)` Shamir shares (`2 <= M <= N <= 7`, `0 B` cloud egress).
-    func splitPqShamirShares(thresholdM: UInt8, totalN: UInt8) throws -> ShamirRecoveryKitModel {
-        let raw = try splitPqShamirSharesJson(thresholdM: thresholdM, totalN: totalN)
+    /// `GF(256)` Shamir shares (`2 <= M <= N <= 7`, `0 B` cloud egress), executing the native
+    /// `"__stage__"` -> `selfware-critical-intent:v1:...` P-256 proof -> confirm hardware gate (`P0 #3`).
+    func splitPqShamirShares(
+        thresholdM: UInt8,
+        totalN: UInt8,
+        biometricAssertionSigner: ((_ canonicalTranscript: String) throws -> String)? = nil
+    ) throws -> ShamirRecoveryKitModel {
+        let raw = try splitPqShamirSharesJson(
+            thresholdM: thresholdM,
+            totalN: totalN,
+            biometricAssertionSigner: biometricAssertionSigner
+        )
         let envelope = try decode(
             PqSplitShamirEnvelope.self,
             from: raw,
@@ -405,6 +453,19 @@ public extension SelfwareSubstrateClient {
             recoveryFingerprintHex: envelope.kit.recoveryFingerprintHex,
             sharesBech32m: envelope.kit.sharesBech32m,
             cloudEgressBytes: envelope.cloud_egress_bytes ?? envelope.kit.cloudEgressBytes
+        )
+    }
+
+    /// Alias for `splitPqShamirShares(thresholdM:totalN:biometricAssertionSigner:)` (`P0 #3`).
+    func splitPqRecoveryShamir(
+        thresholdM: UInt8,
+        totalN: UInt8,
+        biometricAssertionSigner: ((_ canonicalTranscript: String) throws -> String)? = nil
+    ) throws -> ShamirRecoveryKitModel {
+        try splitPqShamirShares(
+            thresholdM: thresholdM,
+            totalN: totalN,
+            biometricAssertionSigner: biometricAssertionSigner
         )
     }
 
@@ -465,5 +526,230 @@ public extension SelfwareSubstrateClient {
             from: raw,
             operation: "sw_mobile_confirm_biometric_intent_json"
         )
+    }
+
+    // MARK: - P0 #3: Native Critical-Intent Challenge -> P-256 ECDSA-SHA256 Proof -> One-Shot Confirm Gate
+
+    internal func invokeCriticalBiometricGatedPqOperation(
+        action: String,
+        operationName: String,
+        biometricAssertionSigner: ((_ canonicalTranscript: String) throws -> String)?,
+        executeFfi: () throws -> String
+    ) throws -> String {
+        if let explicitSigner = biometricAssertionSigner {
+            try stageSignAndConfirmCriticalBiometricIntent(
+                action: action,
+                preStagedEnvelope: nil,
+                signer: explicitSigner
+            )
+            let raw = try executeFfi()
+            try throwTypedBiometricGateOrBackendError(raw: raw, action: action)
+            return raw
+        }
+
+        if let registeredSigner = self.registeredBiometricTranscriptSigner {
+            try stageSignAndConfirmCriticalBiometricIntent(
+                action: action,
+                preStagedEnvelope: nil,
+                signer: { tx in try registeredSigner(tx) }
+            )
+            let raw = try executeFfi()
+            try throwTypedBiometricGateOrBackendError(raw: raw, action: action)
+            return raw
+        }
+
+        let firstRaw = try executeFfi()
+        if let firstData = firstRaw.data(using: .utf8),
+           let firstObj = (try? JSONSerialization.jsonObject(with: firstData)) as? [String: Any],
+           (firstObj["ok"] as? Bool) == false
+        {
+            let errCode = ((firstObj["error"] as? String) ?? (firstObj["error_code"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if errCode == "hardware_biometric_assertion_required" {
+                let rawDetail = ((firstObj["detail"] as? String) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if let keyManager = self.enrolledBiometricKeyManager {
+                    do {
+                        try stageSignAndConfirmCriticalBiometricIntent(
+                            action: action,
+                            preStagedEnvelope: firstObj,
+                            signer: { tx in try keyManager.signCriticalIntentTranscript(tx) }
+                        )
+                    } catch let coreErr as SelfwareCoreError {
+                        if case .hardwareBiometricAssertionRequired = coreErr {
+                            throw coreErr
+                        }
+                        throw SelfwareCoreError.hardwareBiometricAssertionRequired(
+                            action: action,
+                            detail: "Hardware biometric P-256 authorization failed: \(coreErr.localizedDescription)"
+                        )
+                    } catch {
+                        throw SelfwareCoreError.hardwareBiometricAssertionRequired(
+                            action: action,
+                            detail: "Hardware biometric P-256 authorization failed: \(error.localizedDescription)"
+                        )
+                    }
+                    let secondRaw = try executeFfi()
+                    try throwTypedBiometricGateOrBackendError(raw: secondRaw, action: action)
+                    return secondRaw
+                }
+                let fallbackDetail = rawDetail.isEmpty
+                    ? "Hardware biometric P-256 authorization is required before '\(action)' (\(operationName))."
+                    : rawDetail
+                throw SelfwareCoreError.hardwareBiometricAssertionRequired(
+                    action: action,
+                    detail: fallbackDetail
+                )
+            }
+        }
+
+        try throwTypedBiometricGateOrBackendError(raw: firstRaw, action: action)
+        return firstRaw
+    }
+
+    private func stageSignAndConfirmCriticalBiometricIntent(
+        action: String,
+        preStagedEnvelope: [String: Any]?,
+        signer: (_ canonicalTranscript: String) throws -> String
+    ) throws {
+        let stageObj: [String: Any]
+        if let preStagedEnvelope,
+           Self.extractCriticalStagedFields(from: preStagedEnvelope, fallbackAction: action) != nil
+        {
+            stageObj = preStagedEnvelope
+        } else {
+            let stageRaw = try invokeStringOperation("sw_mobile_confirm_biometric_intent_json") { h in
+                "__stage__".withCString { stagePtr in
+                    action.withCString { optPtr in
+                        "{}".withCString { proofPtr in
+                            sw_mobile_confirm_biometric_intent_json(h, stagePtr, optPtr, proofPtr)
+                        }
+                    }
+                }
+            }
+            try throwTypedBiometricGateOrBackendError(raw: stageRaw, action: action)
+            guard let stageData = stageRaw.data(using: .utf8),
+                  let parsed = (try? JSONSerialization.jsonObject(with: stageData)) as? [String: Any]
+            else {
+                throw SelfwareCoreError.decodingFailed(
+                    operation: "sw_mobile_confirm_biometric_intent_json",
+                    detail: "Failed decoding __stage__ response JSON"
+                )
+            }
+            stageObj = parsed
+        }
+
+        guard let staged = Self.extractCriticalStagedFields(from: stageObj, fallbackAction: action) else {
+            throw SelfwareCoreError.decodingFailed(
+                operation: "sw_mobile_confirm_biometric_intent_json",
+                detail: "Staged critical biometric intent missing intent_id / challenge_nonce / intent_sha256"
+            )
+        }
+
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let timestampMs = max(nowMs, staged.createdAtMs)
+        let canonicalTranscript = MeshProtocolSchemas.buildCriticalIntentBiometricTranscript(
+            intentId: staged.intentId,
+            action: staged.action,
+            challengeNonce: staged.challengeNonce,
+            timestampMs: timestampMs
+        )
+        let signatureHexOrB64 = try signer(canonicalTranscript).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !signatureHexOrB64.isEmpty else {
+            throw SelfwareCoreError.biometricSignatureFailed(
+                "Hardware biometric P-256 signer returned an empty signature for '\(staged.action)'."
+            )
+        }
+
+        let proofObj: [String: Any] = [
+            "intent_id": staged.intentId,
+            "action": staged.action,
+            "challenge_nonce": staged.challengeNonce,
+            "intent_sha256": staged.intentSha256,
+            "timestamp_ms": NSNumber(value: timestampMs),
+            "verified_at_ms": NSNumber(value: timestampMs),
+            "verified_at_unix": NSNumber(value: timestampMs / 1000),
+            "hsm_posture": "secure_enclave",
+            "biometric_assertion_sig_hex": signatureHexOrB64,
+            "biometric_p256_sig_der_hex": signatureHexOrB64,
+            "attestation_payload": signatureHexOrB64,
+        ]
+        let proofData = try JSONSerialization.data(withJSONObject: proofObj, options: [])
+        guard let proofJson = String(data: proofData, encoding: .utf8) else {
+            throw SelfwareCoreError.decodingFailed(
+                operation: "sw_mobile_confirm_biometric_intent_json",
+                detail: "Failed encoding P-256 critical-intent proof JSON"
+            )
+        }
+
+        let confirmRaw = try invokeStringOperation("sw_mobile_confirm_biometric_intent_json") { h in
+            staged.confirmationNonce.withCString { noncePtr in
+                staged.action.withCString { optPtr in
+                    proofJson.withCString { proofPtr in
+                        sw_mobile_confirm_biometric_intent_json(h, noncePtr, optPtr, proofPtr)
+                    }
+                }
+            }
+        }
+        try throwTypedBiometricGateOrBackendError(raw: confirmRaw, action: staged.action)
+        guard let confirmData = confirmRaw.data(using: .utf8),
+              let confirmObj = (try? JSONSerialization.jsonObject(with: confirmData)) as? [String: Any],
+              (confirmObj["ok"] as? Bool) == true,
+              (confirmObj["approved"] as? Bool) == true
+        else {
+            throw SelfwareCoreError.hardwareBiometricAssertionRequired(
+                action: staged.action,
+                detail: "sw_mobile_confirm_biometric_intent_json did not return approved == true."
+            )
+        }
+    }
+
+    private static func extractCriticalStagedFields(
+        from root: [String: Any],
+        fallbackAction: String
+    ) -> (intentId: String, action: String, challengeNonce: String, confirmationNonce: String, intentSha256: String, createdAtMs: UInt64)? {
+        let nested = root["staged_intent"] as? [String: Any]
+        let intentId = ((root["intent_id"] as? String) ?? (nested?["intent_id"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let action = ((root["action"] as? String) ?? (nested?["action"] as? String) ?? fallbackAction)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let challengeNonce = ((root["challenge_nonce"] as? String) ?? (nested?["challenge_nonce"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let confirmationNonce = ((root["confirmation_nonce"] as? String) ?? (nested?["confirmation_nonce"] as? String) ?? challengeNonce)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let intentSha256 = ((root["intent_sha256"] as? String) ?? (nested?["intent_sha256"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let createdAtMs: UInt64 = {
+            if let num = (nested?["created_at_ms"] as? NSNumber) ?? (root["created_at_ms"] as? NSNumber) {
+                return num.uint64Value
+            }
+            return 0
+        }()
+        guard !intentId.isEmpty, !action.isEmpty, !challengeNonce.isEmpty, !confirmationNonce.isEmpty, !intentSha256.isEmpty else {
+            return nil
+        }
+        return (intentId, action, challengeNonce, confirmationNonce, intentSha256, createdAtMs)
+    }
+
+    private func throwTypedBiometricGateOrBackendError(raw: String, action: String) throws {
+        if let data = raw.data(using: .utf8),
+           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           (obj["ok"] as? Bool) == false
+        {
+            let errStr = ((obj["error"] as? String) ?? (obj["error_code"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let detailStr = ((obj["detail"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if errStr.contains("hardware_biometric_assertion_required")
+                || detailStr.contains("hardware_biometric_assertion_required")
+            {
+                let resolvedDetail = detailStr.isEmpty ? errStr : detailStr
+                throw SelfwareCoreError.hardwareBiometricAssertionRequired(
+                    action: action,
+                    detail: resolvedDetail
+                )
+            }
+        }
+        try checkFfiError(raw)
     }
 }

@@ -18,15 +18,25 @@ import design.selfware.substrate.ui.resolveDualRingColors
 import design.selfware.substrate.ui.resolveOnboardingUndoBorderColor
 import design.selfware.substrate.ui.resolveOnboardingUndoLabelColor
 import design.selfware.substrate.ui.wcagContrastRatio
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.BufferedReader
 import java.io.File
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class EndpointEnablementStudioUnitTest {
 
@@ -498,5 +508,141 @@ class EndpointEnablementStudioUnitTest {
             EndpointEnablementConstants.INSUFFICIENT_MIX_RAM_REFUSAL,
             oomBlocked.multimodelMixStatusBadgeLabel
         )
+    }
+
+    @Test
+    fun healthProbeFailsClosedOnSimulatedMainThreadAndReachesHealthReadyOnDispatchersIoAgainstEphemeralHttpServer() {
+        val healthHits = AtomicInteger(0)
+        val running = AtomicBoolean(true)
+        val serverSocket = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val ephemeralPort = serverSocket.localPort
+        val serverThread = Thread({
+            while (running.get() && !serverSocket.isClosed) {
+                val client = runCatching { serverSocket.accept() }.getOrNull() ?: break
+                try {
+                    client.soTimeout = 1_500
+                    val reader = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.US_ASCII))
+                    val requestLine = reader.readLine().orEmpty()
+                    while (true) {
+                        val header = reader.readLine() ?: break
+                        if (header.isEmpty()) break
+                    }
+                    val isHealthGet = requestLine.startsWith("GET /health ")
+                    val bodyBytes = if (isHealthGet) {
+                        healthHits.incrementAndGet()
+                        """{"status":"ok"}""".toByteArray(Charsets.UTF_8)
+                    } else {
+                        """{"status":"not_found"}""".toByteArray(Charsets.UTF_8)
+                    }
+                    val statusLine = if (isHealthGet) "HTTP/1.1 200 OK" else "HTTP/1.1 404 Not Found"
+                    val headerBytes = (
+                        "$statusLine\r\n" +
+                            "Content-Type: application/json\r\n" +
+                            "Content-Length: ${bodyBytes.size}\r\n" +
+                            "Connection: close\r\n\r\n"
+                        ).toByteArray(Charsets.US_ASCII)
+                    client.getOutputStream().apply {
+                        write(headerBytes)
+                        write(bodyBytes)
+                        flush()
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    runCatching { client.close() }
+                }
+            }
+        }, "ephemeral-loopback-http-server").apply {
+            isDaemon = true
+            start()
+        }
+        val tempDir = Files.createTempDirectory("sw_ee3_off_main_io").toFile()
+
+        try {
+            val callerMainThread = Thread.currentThread()
+            EndpointEnablementEvaluator.withAndroidMainThreadPredicate({
+                Thread.currentThread() === callerMainThread
+            }) {
+                // (b) Invoking probeLoopbackHealthStatusCode on the simulated Android UI main thread
+                // MUST fail closed immediately with IllegalStateException (never swallowed into -1!).
+                val thrown = assertThrows(IllegalStateException::class.java) {
+                    EndpointEnablementEvaluator.probeLoopbackHealthStatusCode("127.0.0.1", ephemeralPort)
+                }
+                assertTrue(
+                    "Expected NetworkOnMainThreadForbidden guard message, got: ${thrown.message}",
+                    thrown.message.orEmpty().contains("NetworkOnMainThreadForbidden")
+                )
+                assertEquals("Main-thread guard must reject before opening any socket", 0, healthHits.get())
+
+                // Calling synchronous spawnLocalStack directly on the simulated main thread also fails closed.
+                val unpersisted = EndpointEnablementStudioState()
+                assertThrows(IllegalStateException::class.java) {
+                    EndpointEnablementEvaluator.spawnLocalStack(
+                        current = unpersisted,
+                        requestedPort = ephemeralPort
+                    )
+                }
+                assertEquals(0, healthHits.get())
+
+                // (a) Off-main-thread probeLoopbackHealthStatusCodeOnIo and spawnLocalStackOnIo execute
+                // network I/O on a Dispatchers.IO worker thread (!== callerMainThread) and reach HEALTH_READY!
+                val observedProbeWorker = AtomicReference<Thread?>(null)
+                val registered = runBlocking {
+                    EndpointEnablementEvaluator.registerTomlProfilePersistedIo(
+                        current = EndpointEnablementStudioState(),
+                        baseFilesDir = tempDir,
+                        ioDispatcher = Dispatchers.IO
+                    )
+                }
+                assertNotNull(registered.persistedTomlConfigPath)
+
+                val statusOnIo = runBlocking {
+                    EndpointEnablementEvaluator.probeLoopbackHealthStatusCodeOnIo(
+                        host = "127.0.0.1",
+                        port = ephemeralPort,
+                        ioDispatcher = Dispatchers.IO
+                    )
+                }
+                assertEquals(200, statusOnIo)
+                assertEquals(1, healthHits.get())
+
+                // Verify worker thread identity and end-to-end real HttpURLConnection spawnLocalStackOnIo -> HEALTH_READY
+                val spawnedWithRealHttpOnIo = runBlocking {
+                    EndpointEnablementEvaluator.spawnLocalStackOnIo(
+                        current = registered,
+                        requestedPort = ephemeralPort,
+                        ioDispatcher = Dispatchers.IO
+                    )
+                }
+                assertEquals(LocalStackHealthStatus.HEALTH_READY, spawnedWithRealHttpOnIo.stackHealthStatus)
+                assertEquals(200, spawnedWithRealHttpOnIo.lastHealthHttpStatusCode)
+                assertEquals(2, healthHits.get())
+                assertEquals(0L, spawnedWithRealHttpOnIo.cloudEgressBytes)
+
+                val spawnedWithTrackedWorker = runBlocking {
+                    EndpointEnablementEvaluator.spawnLocalStackOnIo(
+                        current = registered,
+                        requestedPort = ephemeralPort,
+                        loopbackHealthStatusProbe = { host, port ->
+                            observedProbeWorker.set(Thread.currentThread())
+                            EndpointEnablementEvaluator.probeLoopbackHealthStatusCode(host, port)
+                        },
+                        ioDispatcher = Dispatchers.IO
+                    )
+                }
+                assertEquals(LocalStackHealthStatus.HEALTH_READY, spawnedWithTrackedWorker.stackHealthStatus)
+                assertNotNull(observedProbeWorker.get())
+                assertNotEquals(
+                    "HTTP /health probe MUST execute on a background Dispatchers.IO worker, never callerMainThread",
+                    callerMainThread,
+                    observedProbeWorker.get()
+                )
+                assertEquals(3, healthHits.get())
+            }
+        } finally {
+            running.set(false)
+            runCatching { serverSocket.close() }
+            runCatching { serverThread.join(500) }
+            tempDir.deleteRecursively()
+        }
     }
 }

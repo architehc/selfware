@@ -70,6 +70,12 @@ typedef int32_t (*SwMobileTokenCallbackV2)(const char *token_utf8, void *user_da
 /**
  * Initialize a Selfware Mobile runtime instance and open its AES-256-GCM vault.
  *
+ * When `sw_mobile_init` returns `NULL`, call
+ * `sw_mobile_permission_guide_json(NULL, "__last_init_error__")` on the same thread (or as a
+ * process-wide fallback from a UI observer thread) to retrieve the structured typed diagnostic
+ * JSON receipt containing `error_code`, `detail`, `recoverable`, and `timestamp_ms` (plus
+ * `failed_phase`, `retryable`, `remediation`, and `has_error`; free with `sw_mobile_free_string`).
+ *
  * @param vault_dir_utf8 NUL-terminated UTF-8 path to the app sandbox vault directory.
  * @param device_key_32  Pointer to a 32-byte non-zero key from Secure Enclave / StrongBox.
  * @param device_key_len Must equal `SW_MOBILE_KEY_LEN` (32).
@@ -1409,6 +1415,13 @@ char *sw_mobile_sacred_space_disclaimer_json(void);
 /**
  * Build a plain-language `PlainLanguagePermissionGuide` JSON for `task_utf8` using the
  * runtime's effective device capabilities, user toggles, and active `PrivacyMode` (`0 B` egress).
+ *
+ * Pre-handle `sw_mobile_init` diagnostic contract: pass `handle == NULL` and
+ * `task_utf8 == "__last_init_error__"` (`sw_mobile_permission_guide_json(NULL, "__last_init_error__")`)
+ * after a failed `sw_mobile_init` call to inspect the thread-local (with process-wide fallback)
+ * typed startup failure JSON fields `error_code`, `detail`, `recoverable`, and `timestamp_ms`
+ * (alongside `has_error`, `failed_phase`, `retryable`, `remediation`, and `diagnostic`).
+ *
  * Caller must free the returned string with `sw_mobile_free_string`.
  */
 char *sw_mobile_permission_guide_json(

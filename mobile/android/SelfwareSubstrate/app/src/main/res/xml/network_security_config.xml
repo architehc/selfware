@@ -5,4 +5,14 @@
             <certificates src="system" />
         </trust-anchors>
     </base-config>
+    <!--
+        B-P2-17: Permit cleartext HTTP strictly on local kernel loopback (127.0.0.1, ::1, localhost)
+        for on-device inference health probes and adb-reverse loopback pairing. Never include 10.0.2.2
+        here because 10.0.2.2 is a routable RFC-1918 LAN IP on real physical networks.
+    -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">::1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
 </network-security-config>

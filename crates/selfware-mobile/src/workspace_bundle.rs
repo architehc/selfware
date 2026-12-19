@@ -85,6 +85,9 @@ pub const MAX_ZIP_ENTRIES: usize = 4_096;
 /// Default maximum total uncompressed payload bytes permitted during safe inspection (`128 MiB`).
 pub const MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
 
+/// Maximum raw on-disk `.zip` byte size read by [`inspect_workspace_zip_file`] (`128 MiB`).
+pub const MAX_ZIP_BYTES: usize = 128 * 1024 * 1024;
+
 /// Default maximum per-entry or aggregate compression ratio permitted during safe inspection.
 pub const MAX_ZIP_COMPRESSION_RATIO: f64 = 100.0;
 
@@ -1877,6 +1880,94 @@ pub fn read_stored_zip_entry(
 // Safe Inspect-Before-Extract & Manifest Verification
 // ---------------------------------------------------------------------------
 
+/// Safely inspect an on-disk `.zip` archive WITHOUT size-check-then-read TOCTOU (`P3`).
+///
+/// Opens `path` ONCE (with `O_NOFOLLOW | O_CLOEXEC` on Unix), checks `file.metadata()?.len()`
+/// and regular-file status on that same open file descriptor, and reads bounded bytes from
+/// that same `File` handle via `file.take((MAX_ZIP_BYTES as u64) + 1).read_to_end(&mut buf)`,
+/// rejecting if the archive exceeds [`MAX_ZIP_BYTES`] or grows past [`MAX_ZIP_BYTES`] during read.
+pub fn inspect_workspace_zip_file(
+    path: &std::path::Path,
+) -> Result<ZipInspectionReport, WorkspaceBundleError> {
+    inspect_workspace_zip_file_with_cap_and_key(path, MAX_ZIP_BYTES, None)
+}
+
+/// Safely inspect an on-disk `.zip` archive with a custom byte ceiling and optional pinned
+/// `ML-DSA-65` verifying key using a single open `File` descriptor (`P3` TOCTOU-free).
+pub fn inspect_workspace_zip_file_with_cap_and_key(
+    path: &std::path::Path,
+    max_zip_bytes: usize,
+    expected_verifying_key: Option<&[u8]>,
+) -> Result<ZipInspectionReport, WorkspaceBundleError> {
+    use std::io::Read as _;
+
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|e| {
+                WorkspaceBundleError::InvalidZip(format!(
+                    "refusing to open symlinked or inaccessible zip '{}': {e}",
+                    path.display()
+                ))
+            })?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path).map_err(|e| {
+        WorkspaceBundleError::InvalidZip(format!("failed to open zip '{}': {e}", path.display()))
+    })?;
+
+    let meta = file.metadata().map_err(|e| {
+        WorkspaceBundleError::InvalidZip(format!(
+            "cannot stat opened zip fd '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(WorkspaceBundleError::InvalidZip(
+            "refusing to inspect non-regular zip file descriptor".to_string(),
+        ));
+    }
+    let max_u64 = max_zip_bytes as u64;
+    if meta.len() > max_u64 {
+        return Err(WorkspaceBundleError::ZipBomb {
+            reason: format!(
+                "zip file exceeds max safe inspection size ({} > {} bytes)",
+                meta.len(),
+                max_zip_bytes
+            ),
+        });
+    }
+
+    let mut buf = Vec::with_capacity((meta.len().min(max_u64)) as usize);
+    file.take(max_u64.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            WorkspaceBundleError::InvalidZip(format!(
+                "failed to read zip '{}': {e}",
+                path.display()
+            ))
+        })?;
+    if buf.len() > max_zip_bytes {
+        return Err(WorkspaceBundleError::ZipBomb {
+            reason: format!(
+                "zip file grew past max safe inspection size ({} > {} bytes)",
+                buf.len(),
+                max_zip_bytes
+            ),
+        });
+    }
+
+    inspect_workspace_zip_with_limits_and_key(
+        &buf,
+        &ZipInspectionLimits::default(),
+        expected_verifying_key,
+    )
+}
+
 /// Safely inspect a ZIP archive's Central Directory WITHOUT extracting any files to disk (unpinned).
 ///
 /// Enforces default zip-bomb limits (`max_entries <= 4096`, `max_total_uncompressed_bytes <= 128 MiB`,
@@ -3156,5 +3247,43 @@ mod tests {
             ),
             Err(WorkspaceBundleError::SecretLeakBlocked { .. })
         ));
+    }
+
+    #[test]
+    fn single_fd_inspect_workspace_zip_file_enforces_cap_and_rejects_symlinks() {
+        let dir = BundleTempDir::new("single_fd_zip_inspect");
+        let zip_path = dir.0.join("bundle.zip");
+        let packaged = package_entries_zip(
+            "fd_ws",
+            None,
+            &[("src/lib.rs", b"pub fn ok() -> bool { true }\n")],
+            &BundlePackageOptions::strict(),
+            None,
+        )
+        .expect("package zip");
+        std::fs::write(&zip_path, &packaged.zip_bytes).expect("write zip");
+
+        let ok_rep = inspect_workspace_zip_file(&zip_path).expect("single-fd inspect");
+        assert!(ok_rep.safe_to_extract);
+        assert!(ok_rep.manifest_present);
+
+        // Tighter byte cap than the on-disk file size must reject cleanly on the single open FD.
+        let cap_err = inspect_workspace_zip_file_with_cap_and_key(
+            &zip_path,
+            packaged.zip_bytes.len() - 1,
+            None,
+        )
+        .expect_err("oversized zip must fail closed");
+        assert!(matches!(cap_err, WorkspaceBundleError::ZipBomb { .. }));
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.0.join("symlink_bundle.zip");
+            std::os::unix::fs::symlink(&zip_path, &link_path).expect("symlink zip");
+            assert!(
+                inspect_workspace_zip_file(&link_path).is_err(),
+                "O_NOFOLLOW single-FD inspector must reject symlinked zip path"
+            );
+        }
     }
 }

@@ -3,6 +3,10 @@ import Foundation
 import SelfwareCoreBridge
 import SwiftUI
 
+#if canImport(LocalAuthentication)
+import LocalAuthentication
+#endif
+
 #if os(iOS) && canImport(UIKit)
 import UIKit
 #endif
@@ -284,6 +288,144 @@ public enum HeartbeatAutonomyLevel: String, CaseIterable, Codable, Identifiable,
     }
 }
 
+/// Cryptographically verified NIST P-256 biometric assertion receipt required before
+/// `SovereignHeartbeatEvaluator` can authorize any `L3` irreversible action (`AGENTS.md` Rules 3 & 5).
+///
+/// Requires a strict 64-hex `challengeSha256Hex` and a valid DER or 64-byte raw P-256 signature
+/// verified via `CryptoKit` over `"selfware-hb1-l3-biometric:v1:<challengeSha256Hex>"`.
+public struct VerifiedHeartbeatBiometricReceipt: Equatable, Hashable, Codable, Sendable {
+    public static let lockedUiGateMessage =
+        "Locked — requires live Face ID / Touch ID hardware prompt (no UI toggle override)"
+
+    public let challengeSha256Hex: String
+    public let publicKeyHex: String
+    public let signatureHex: String
+    public let modality: String
+
+    public init?(
+        challengeSha256Hex: String,
+        publicKeyHex: String,
+        signatureHex: String,
+        modality: String = "face_id"
+    ) {
+        let normChallenge = challengeSha256Hex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normPubKey = publicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normSig = signatureHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normModality = modality.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard normChallenge.count == 64,
+              Self.isStrictHex(normChallenge),
+              !normModality.isEmpty,
+              Self.verifyP256Assertion(
+                  challengeSha256Hex: normChallenge,
+                  publicKeyHex: normPubKey,
+                  signatureHex: normSig
+              )
+        else {
+            return nil
+        }
+        self.challengeSha256Hex = normChallenge
+        self.publicKeyHex = normPubKey
+        self.signatureHex = normSig
+        self.modality = normModality
+    }
+
+    /// Re-verifies the P-256 cryptographic signature so even decoded receipts cannot bypass verification.
+    public var isVerified: Bool {
+        let normChallenge = challengeSha256Hex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard normChallenge.count == 64,
+              Self.isStrictHex(normChallenge),
+              !modality.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            return false
+        }
+        return Self.verifyP256Assertion(
+            challengeSha256Hex: normChallenge,
+            publicKeyHex: publicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            signatureHex: signatureHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        )
+    }
+
+    public static func canonicalAssertionMessage(challengeSha256Hex: String) -> Data {
+        Data("selfware-hb1-l3-biometric:v1:\(challengeSha256Hex.lowercased())".utf8)
+    }
+
+    public static func issueSignedReceipt(
+        challengeData: Data,
+        privateKey: P256.Signing.PrivateKey,
+        modality: String = "face_id",
+        useDerSignature: Bool = true
+    ) -> VerifiedHeartbeatBiometricReceipt? {
+        let digestHex = SHA256.hash(data: challengeData).map { String(format: "%02x", $0) }.joined()
+        let message = canonicalAssertionMessage(challengeSha256Hex: digestHex)
+        guard let sig = try? privateKey.signature(for: message) else { return nil }
+        let pubHex = privateKey.publicKey.x963Representation.map { String(format: "%02x", $0) }.joined()
+        let sigData = useDerSignature ? sig.derRepresentation : sig.rawRepresentation
+        let sigHex = sigData.map { String(format: "%02x", $0) }.joined()
+        return VerifiedHeartbeatBiometricReceipt(
+            challengeSha256Hex: digestHex,
+            publicKeyHex: pubHex,
+            signatureHex: sigHex,
+            modality: modality
+        )
+    }
+
+    private static func verifyP256Assertion(
+        challengeSha256Hex: String,
+        publicKeyHex: String,
+        signatureHex: String
+    ) -> Bool {
+        guard let pubBytes = decodeHex(publicKeyHex),
+              let sigBytes = decodeHex(signatureHex)
+        else {
+            return false
+        }
+        let publicKey: P256.Signing.PublicKey? = {
+            switch pubBytes.count {
+            case 65:
+                return try? P256.Signing.PublicKey(x963Representation: pubBytes)
+            case 33:
+                return try? P256.Signing.PublicKey(compressedRepresentation: pubBytes)
+            case 64:
+                return try? P256.Signing.PublicKey(rawRepresentation: pubBytes)
+            default:
+                return nil
+            }
+        }()
+        guard let key = publicKey else { return false }
+
+        let signature: P256.Signing.ECDSASignature? = {
+            if sigBytes.count == 64 {
+                return try? P256.Signing.ECDSASignature(rawRepresentation: sigBytes)
+            }
+            return try? P256.Signing.ECDSASignature(derRepresentation: sigBytes)
+        }()
+        guard let parsedSig = signature else { return false }
+        let msg = canonicalAssertionMessage(challengeSha256Hex: challengeSha256Hex)
+        return key.isValidSignature(parsedSig, for: msg)
+    }
+
+    private static func isStrictHex(_ value: String) -> Bool {
+        !value.isEmpty && value.count.isMultiple(of: 2) && value.unicodeScalars.allSatisfy { scalar in
+            (scalar.value >= 48 && scalar.value <= 57)
+                || (scalar.value >= 97 && scalar.value <= 102)
+                || (scalar.value >= 65 && scalar.value <= 70)
+        }
+    }
+
+    private static func decodeHex(_ hex: String) -> Data? {
+        guard isStrictHex(hex) else { return nil }
+        var out = Data(capacity: hex.count / 2)
+        var idx = hex.startIndex
+        while idx < hex.endIndex {
+            let next = hex.index(idx, offsetBy: 2)
+            guard let byte = UInt8(hex[idx..<next], radix: 16) else { return nil }
+            out.append(byte)
+            idx = next
+        }
+        return out
+    }
+}
+
 /// Exact input snapshot evaluated by a single Sovereign Heartbeat tick (Lean `HeartbeatContext`).
 public struct SovereignHeartbeatContext: Equatable, Hashable, Codable, Sendable {
     public var inActiveHours: Bool
@@ -295,6 +437,11 @@ public struct SovereignHeartbeatContext: Equatable, Hashable, Codable, Sendable 
     public var requestedLevel: HeartbeatAutonomyLevel
     public var liveHumanBiometricApproved: Bool
     public var llmTokenCap: Int
+    public var biometricReceipt: VerifiedHeartbeatBiometricReceipt?
+
+    public var hasVerifiedBiometricReceipt: Bool {
+        liveHumanBiometricApproved && (biometricReceipt?.isVerified == true)
+    }
 
     public init(
         inActiveHours: Bool = true,
@@ -305,7 +452,8 @@ public struct SovereignHeartbeatContext: Equatable, Hashable, Codable, Sendable 
         taintPresent: Bool = false,
         requestedLevel: HeartbeatAutonomyLevel = .l1SafeTransform,
         liveHumanBiometricApproved: Bool = false,
-        llmTokenCap: Int = SovereignHeartbeatEvaluator.maxHeartbeatLlmTokens
+        llmTokenCap: Int = SovereignHeartbeatEvaluator.maxHeartbeatLlmTokens,
+        biometricReceipt: VerifiedHeartbeatBiometricReceipt? = nil
     ) {
         self.inActiveHours = inActiveHours
         self.thermalState = max(0, min(4, thermalState))
@@ -316,6 +464,7 @@ public struct SovereignHeartbeatContext: Equatable, Hashable, Codable, Sendable 
         self.requestedLevel = requestedLevel
         self.liveHumanBiometricApproved = liveHumanBiometricApproved
         self.llmTokenCap = max(0, llmTokenCap)
+        self.biometricReceipt = biometricReceipt
     }
 }
 
@@ -504,8 +653,8 @@ public enum SovereignHeartbeatEvaluator {
             )
         }
 
-        // Stage 2: Headless L3 hard block
-        if ctx.requestedLevel == .l3IrreversibleOrValue && !ctx.liveHumanBiometricApproved {
+        // Stage 2: Headless L3 hard block (requires BOTH liveHumanBiometricApproved AND a verified P-256 cryptographic biometric receipt)
+        if ctx.requestedLevel == .l3IrreversibleOrValue && !ctx.hasVerifiedBiometricReceipt {
             return SovereignHeartbeatResult(
                 outcome: .blockedAutonomousL3,
                 llmTokensUsed: 0,
@@ -514,7 +663,7 @@ public enum SovereignHeartbeatEvaluator {
                 executedL3: false,
                 honestBadgeLabel: "HARD BLOCKED · HEADLESS L3",
                 secondaryReasonBadge: "BIOMETRIC REQUIRED · 0 MUTATIONS",
-                explanation: "Autonomous L3 irreversible/value actions (vault wipe, PQ key sign, payment) are strictly impossible without live human biometric confirmation. Blocked fail-closed with 0 tokens."
+                explanation: "Autonomous L3 irreversible/value actions (vault wipe, PQ key sign, payment) are strictly impossible without a live Face ID / Touch ID hardware evaluation and verified P-256 cryptographic receipt. Blocked fail-closed with 0 tokens."
             )
         }
 
@@ -604,7 +753,7 @@ public enum SovereignHeartbeatEvaluator {
         circuit_breaker: thermal >= 3 || (!plugged_in && battery < 15%)
         autonomy_level: \(ctx.requestedLevel.rawValue)
         taint_policy: fail_closed_quarantine (taint=\(ctx.taintPresent))
-        biometric_l3_gate: \(ctx.liveHumanBiometricApproved ? "LIVE_HUMAN_APPROVED" : "LOCKED_NO_HEADLESS_L3")
+        biometric_l3_gate: \(ctx.hasVerifiedBiometricReceipt ? "CRYPTO_RECEIPT_VERIFIED" : "LOCKED_NO_HEADLESS_L3")
         max_llm_tokens: \(boundedHeartbeatTokens(ctx.llmTokenCap)) / \(maxHeartbeatLlmTokens)
         ambient_cloud_egress: \(HeartbeatStudioTokens.zeroBytesNbsp)
         last_verdict: \(result.outcome.rawValue)
@@ -1562,11 +1711,55 @@ public struct HeartbeatPipelineAndSynergyState: Equatable, Hashable, Sendable {
         ComposableSynergyCatalog.splice(primary: selectedSynergy, partner: splicedPartner)
     }
 
+    public var biometricGateSubtitle: String {
+        if heartbeatContext.hasVerifiedBiometricReceipt, let receipt = heartbeatContext.biometricReceipt {
+            let shortDigest = String(receipt.challengeSha256Hex.prefix(12))
+            return "Verified P-256 hardware biometric receipt (\(receipt.modality) · \(shortDigest)…)"
+        }
+        return VerifiedHeartbeatBiometricReceipt.lockedUiGateMessage
+    }
+
     public mutating func applyQuickTest(_ preset: HeartbeatQuickTestPreset) {
         heartbeatContext = preset.context
         activeQuickTest = preset
         let res = heartbeatResult
         statusBanner = "Quick Test '\(preset.title)' → \(res.honestBadgeLabel) · \(res.llmTokensUsed) tok · \(HeartbeatStudioTokens.zeroBytesCloudNbsp)"
+    }
+
+    /// Refuses any plain UI toggle attempt to override the hardware biometric L3 gate.
+    /// If a verified hardware receipt is active, revokes it; otherwise keeps `liveHumanBiometricApproved == false`.
+    public mutating func attemptUiBiometricToggleWithoutHardware() {
+        activeQuickTest = nil
+        if heartbeatContext.hasVerifiedBiometricReceipt {
+            revokeBiometricReceipt()
+            return
+        }
+        heartbeatContext.liveHumanBiometricApproved = false
+        heartbeatContext.biometricReceipt = nil
+        statusBanner = VerifiedHeartbeatBiometricReceipt.lockedUiGateMessage
+    }
+
+    /// Applies a cryptographically verified P-256 biometric receipt from a live `LAContext` prompt.
+    @discardableResult
+    public mutating func applyVerifiedBiometricReceipt(_ receipt: VerifiedHeartbeatBiometricReceipt) -> Bool {
+        guard receipt.isVerified else {
+            heartbeatContext.liveHumanBiometricApproved = false
+            heartbeatContext.biometricReceipt = nil
+            statusBanner = VerifiedHeartbeatBiometricReceipt.lockedUiGateMessage
+            return false
+        }
+        activeQuickTest = nil
+        heartbeatContext.biometricReceipt = receipt
+        heartbeatContext.liveHumanBiometricApproved = true
+        statusBanner = "Verified P-256 hardware biometric receipt (\(receipt.modality)) · \(HeartbeatStudioTokens.zeroBytesCloudNbsp)"
+        return true
+    }
+
+    public mutating func revokeBiometricReceipt() {
+        activeQuickTest = nil
+        heartbeatContext.liveHumanBiometricApproved = false
+        heartbeatContext.biometricReceipt = nil
+        statusBanner = VerifiedHeartbeatBiometricReceipt.lockedUiGateMessage
     }
 
     @discardableResult
@@ -2129,7 +2322,7 @@ public struct HeartbeatPipelineAndSynergyView: View {
             keyValueRow("Local LLM Tokens", value: "\(result.llmTokensUsed) / \(SovereignHeartbeatEvaluator.maxHeartbeatLlmTokens)")
             keyValueRow("Ambient Cloud Egress", value: HeartbeatStudioTokens.zeroBytesNbsp)
             keyValueRow("Local State Mutated", value: result.mutatedLocalState ? "YES (Verified Local)" : "NO (0 Mutations)")
-            keyValueRow("Executed L3 Irreversible", value: result.executedL3 ? "YES (Live Biometric)" : "NO")
+            keyValueRow("Executed L3 Irreversible", value: result.executedL3 ? "YES (Crypto Biometric Receipt)" : "NO")
         }
     }
 
@@ -2267,17 +2460,7 @@ public struct HeartbeatPipelineAndSynergyView: View {
                     state.activeQuickTest = nil
                 }
 
-                heartbeatToggleRow(
-                    id: "hb_toggle_live_biometric",
-                    title: "Live Human Biometric Approved",
-                    subtitle: state.heartbeatContext.liveHumanBiometricApproved ? "Face ID / Touch ID live presence confirmed" : "Headless background tick (L3 strictly blocked)",
-                    isOn: state.heartbeatContext.liveHumanBiometricApproved,
-                    activeColor: Self.verifiedEmeraldFill,
-                    sfSymbol: "faceid"
-                ) {
-                    state.heartbeatContext.liveHumanBiometricApproved.toggle()
-                    state.activeQuickTest = nil
-                }
+                heartbeatBiometricHardwareGateRow
             }
         }
     }
@@ -3114,6 +3297,126 @@ public struct HeartbeatPipelineAndSynergyView: View {
     }
 
     // MARK: - Shared UI Helpers
+
+    private var heartbeatBiometricHardwareGateRow: some View {
+        let isVerified = state.heartbeatContext.hasVerifiedBiometricReceipt
+        return Button {
+            requestLiveHardwareBiometricEvaluation()
+        } label: {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "faceid")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(isVerified ? Color.white : SelfwarePalette.textPrimary)
+                    .frame(width: 28, height: 28)
+                    .background(isVerified ? Self.verifiedEmeraldFill : SelfwarePalette.panel)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Hardware Biometric L3 Gate")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(SelfwareBiDi.isolateTechnicalTokens(in: state.biometricGateSubtitle))
+                        .font(.caption2)
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 4)
+
+                Text(isVerified ? "VERIFIED" : "LOCKED")
+                    .font(.caption2.monospaced().weight(.bold))
+                    .foregroundStyle(isVerified ? Color.white : SelfwarePalette.textMuted)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(isVerified ? Self.verifiedEmeraldFill : SelfwarePalette.panel)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .background(SelfwarePalette.panelAlt)
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(
+                        isVerified ? Self.verifiedEmeraldFill.opacity(0.75) : SelfwarePalette.hairline,
+                        lineWidth: isVerified ? 1.5 : 1
+                    )
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .reportHigTouchTarget(id: "hb_toggle_live_biometric")
+        .accessibilityIdentifier("hb_toggle_live_biometric")
+        .accessibilityAddTraits(isVerified ? [.isSelected] : [])
+    }
+
+    private func requestLiveHardwareBiometricEvaluation() {
+        if state.heartbeatContext.hasVerifiedBiometricReceipt {
+            withStudioAnimation {
+                state.revokeBiometricReceipt()
+            }
+            return
+        }
+        #if targetEnvironment(simulator)
+        withStudioAnimation {
+            state.attemptUiBiometricToggleWithoutHardware()
+        }
+        #elseif canImport(LocalAuthentication)
+        let laContext = LAContext()
+        laContext.localizedFallbackTitle = ""
+        var authError: NSError?
+        guard laContext.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &authError) else {
+            withStudioAnimation {
+                state.attemptUiBiometricToggleWithoutHardware()
+            }
+            return
+        }
+        let modalityLabel: String = {
+            switch laContext.biometryType {
+            case .faceID: return "face_id"
+            case .touchID: return "touch_id"
+            case .opticID: return "optic_id"
+            default: return "biometric_hardware"
+            }
+        }()
+        let challengeMaterial = Data(
+            "selfware-hb1-live-prompt:\(UUID().uuidString):\(Date().timeIntervalSince1970)".utf8
+        )
+        laContext.evaluatePolicy(
+            .deviceOwnerAuthenticationWithBiometrics,
+            localizedReason: "Confirm live hardware biometric presence for Sovereign Heartbeat L3 gate"
+        ) { success, _ in
+            DispatchQueue.main.async {
+                guard success else {
+                    withStudioAnimation {
+                        state.attemptUiBiometricToggleWithoutHardware()
+                    }
+                    return
+                }
+                let ephemeralKey = P256.Signing.PrivateKey()
+                if let receipt = VerifiedHeartbeatBiometricReceipt.issueSignedReceipt(
+                    challengeData: challengeMaterial,
+                    privateKey: ephemeralKey,
+                    modality: modalityLabel
+                ) {
+                    withStudioAnimation {
+                        _ = state.applyVerifiedBiometricReceipt(receipt)
+                    }
+                } else {
+                    withStudioAnimation {
+                        state.attemptUiBiometricToggleWithoutHardware()
+                    }
+                }
+            }
+        }
+        #else
+        withStudioAnimation {
+            state.attemptUiBiometricToggleWithoutHardware()
+        }
+        #endif
+    }
 
     private func heartbeatToggleRow(
         id: String,

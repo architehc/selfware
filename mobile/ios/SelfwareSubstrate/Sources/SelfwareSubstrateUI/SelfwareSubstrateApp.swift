@@ -2,6 +2,8 @@ import Combine
 import CoreGraphics
 import CryptoKit
 import Foundation
+import LocalAuthentication
+import Security
 import SelfwareCoreBridge
 import SwiftUI
 #if canImport(UIKit)
@@ -257,6 +259,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
     #endif
 
     public let airGapController: AirGapNetworkController
+    public let biometricKeyManager: SecureEnclaveBiometricKeyManager
     public let voiceEngine: VoiceGuideEngine
     public let localVisionEngine: AppleLocalVisionOcrEngine
     public let offlineSpeechService: AppleOfflineSpeechService
@@ -264,6 +267,10 @@ public final class SubstrateAppCoordinator: ObservableObject {
     public let deviceConditions: DeviceConditionMonitor
     public let modelsDirectory: URL
     public let vaultDirectory: URL
+
+    /// Optional deterministic P-256 critical-intent signer hooks for testing enrolled hardware-biometric PQ recovery/shred gates (`P0 #3`).
+    public var criticalIntentP256SyncSigner: PqCriticalBiometricAuthorizationBridge.CriticalIntentP256SyncSigner? = nil
+    public var criticalIntentP256AsyncSigner: PqCriticalBiometricAuthorizationBridge.CriticalIntentP256AsyncSigner? = nil
 
     private let backgroundExecutor = SubstrateBackgroundExecutor()
     private var client: (any SelfwareSubstrateManaging)?
@@ -281,6 +288,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
     private var nextWidgetOpGeneration: UInt64 = 0
     private var committedWidgetOpGeneration: UInt64 = 0
     private var appSelectionEpoch: UInt64 = 0
+    private var cancelOrRollbackFenceEpoch: UInt64 = 0
     @Published public private(set) var privacyEpoch: UInt64 = 0
     private var lockWindowBaselineSocketBytes: UInt64 = 0
     private var activeInFlightReservedOpId: UInt64? = nil
@@ -357,6 +365,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
         self.modelsDirectory = resolvedModels
         self.vaultDirectory = resolvedVault
+        self.biometricKeyManager = SecureEnclaveBiometricKeyManager(lockDirectory: resolvedVault)
         self.persistenceDefaults = persistenceDefaults
         let resolvedNamespace: String = {
             if let explicit = persistenceNamespace, !explicit.isEmpty {
@@ -571,7 +580,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
     private func wireSharedNetworkAndControlPlane() {
         let currentClient = self.client
-        let biometricManager = SecureEnclaveBiometricKeyManager(lockDirectory: vaultDirectory)
+        let biometricManager = self.biometricKeyManager
+        (currentClient as? SelfwareCoreClient)?.registerBiometricKeyManager(biometricManager)
         airGapController.bindNativeClient(currentClient) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshSocketTelemetry()
@@ -2232,6 +2242,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
             client: client,
             fallbackOpId: activeInFlightReservedOpId
         )
+        cancelOrRollbackFenceEpoch &+= 1
         widgetRollbackToken &+= 1
         if let cancelledOpId {
             activeWaitingDetail = "Cancelling… (op #\(cancelledOpId))"
@@ -2443,6 +2454,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
         self.apps = updatedApps
         self.controlPlaneStore.syncCheckpointsFromVaultApps(updatedApps)
         self.appSelectionEpoch &+= 1
+        self.cancelOrRollbackFenceEpoch &+= 1
         self.selectApp(verifiedAfter)
         self.widgetRollbackToken &+= 1
         let undoReceipt = FirstLaunchUndoReceipt(
@@ -2461,13 +2473,14 @@ public final class SubstrateAppCoordinator: ObservableObject {
         return undoReceipt
     }
 
-    // MARK: - Live Model Doctor (`IO-1`) & Verifiable First-Breath Onboarding Receipts (`P0 #3`)
+    // MARK: - Live Model Doctor (`IO-1`, `P2 #6a`, `P2 #6b`) & Verifiable First-Breath Onboarding Receipts (`P0 #2`, `P0 #3`)
 
     @Published public var isWardenSandboxForced: Bool = false
     @Published public var isModelDoctorLoopClamped: Bool = false
     @Published public var modelDoctorRunCount: Int = 0
     @Published public var lastModelDoctorDurationSeconds: Double?
     @Published public var modelDoctorLedgerEvents: [CircuitBreakerEvent] = []
+    @Published public private(set) var latestLiveModelDoctorProbeReceipt: LiveFfiModelDoctorProbeReceipt? = nil
 
     public var currentLiveModelDoctorReport: SovereignModelDoctorReport {
         SovereignModelDoctorReport.fromLiveMeasurements(
@@ -2476,10 +2489,11 @@ public final class SubstrateAppCoordinator: ObservableObject {
             deviceConditions: deviceConditions,
             deviceProbe: latestDeviceProbe,
             ledger: ledger,
-            airGapHardLock: airGapHardLock,
+            airGapHardLock: airGapHardLock && ledger.airGapLocked,
             isZeroEgressVerified: isZeroEgressVerified,
             isWardenSandboxForced: isWardenSandboxForced,
             isLoopClamped: isModelDoctorLoopClamped || configuredMaxContext <= 2048,
+            liveFfiProbeReceipt: latestLiveModelDoctorProbeReceipt,
             doctorRunCount: modelDoctorRunCount,
             lastDoctorDurationSeconds: lastModelDoctorDurationSeconds,
             circuitBreakerLedger: modelDoctorLedgerEvents
@@ -2495,16 +2509,42 @@ public final class SubstrateAppCoordinator: ObservableObject {
             if let probe = try? client?.probeDevice() {
                 latestDeviceProbe = probe
             }
+            if let refreshedLedger = try? client?.privacyLedger() {
+                applyLivePrivacyLedger(refreshedLedger, from: client)
+            }
             _ = try? healthCoreClient?.diagnoseHardware()
             deviceConditions.refresh()
             evaluateModelCompatibility(verifySha256: true)
-            let readyFileURL: URL? = MobileModelCatalogItem.allCatalogItems.compactMap { item -> URL? in
-                guard case .installed = modelInstaller.state(for: item) else { return nil }
-                let url = modelInstaller.modelsDirectoryURL.appendingPathComponent(item.filename, isDirectory: false)
-                return FileManager.default.fileExists(atPath: url.path) ? url : nil
-            }.first
+
+            let ffiReceipt = SovereignModelDoctorReport.executeLiveFfiRuntimeProbe(
+                client: client,
+                coreClient: healthCoreClient,
+                configuredKvPrecision: configuredKvPrecision,
+                airGapHardLock: airGapHardLock && ledger.airGapLocked
+            )
+            latestLiveModelDoctorProbeReceipt = ffiReceipt
+
+            let readyFileURL: URL? = {
+                if let catalogURL = MobileModelCatalogItem.allCatalogItems.compactMap({ item -> URL? in
+                    let url = modelInstaller.modelsDirectoryURL.appendingPathComponent(item.filename, isDirectory: false)
+                    return FileManager.default.fileExists(atPath: url.path) ? url : nil
+                }).first {
+                    return catalogURL
+                }
+                let entries = (try? FileManager.default.contentsOfDirectory(
+                    at: modelInstaller.modelsDirectoryURL,
+                    includingPropertiesForKeys: [.isRegularFileKey]
+                )) ?? []
+                return entries
+                    .filter { $0.pathExtension.lowercased() == "gguf" && !$0.lastPathComponent.hasPrefix(".") }
+                    .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                    .first
+            }()
             let measuredBase = currentLiveModelDoctorReport
-            let swept = measuredBase.running15sModelDoctor(liveModelFileURL: readyFileURL)
+            let swept = measuredBase.running15sModelDoctor(
+                liveModelFileURL: readyFileURL,
+                liveFfiProbeReceipt: ffiReceipt
+            )
             modelDoctorRunCount = swept.doctorRunCount
             lastModelDoctorDurationSeconds = swept.lastDoctorDurationSeconds
             modelDoctorLedgerEvents = swept.circuitBreakerLedger
@@ -2625,20 +2665,25 @@ public final class SubstrateAppCoordinator: ObservableObject {
         switch step {
         case .sealYourBubble:
             let locked = applyPrivacyTransition(.engageAirGapHardLock)
-            guard locked else { return nil }
-            let liveLedger = (try? client?.privacyLedger()) ?? ledger
-            let privacyReceipt = PrivacyReceipt(
-                mode: liveLedger.privacyMode.displayName,
-                airGapHardLocked: airGapHardLock,
-                transferPolicyHardLocked: AirGapTransferPolicyController.shared.airGapHardLocked,
-                measuredAppCloudBytes: liveLedger.cloudBytesSent
-            )
+            guard locked,
+                  let activeClient = client,
+                  let liveLedger = try? activeClient.privacyLedger(),
+                  let privacyReceipt = PrivacyReceipt.fromLiveMeasuredLedger(
+                      liveLedger,
+                      uiAirGapHardLocked: airGapHardLock,
+                      transferPolicyHardLocked: AirGapTransferPolicyController.shared.airGapHardLocked,
+                      isClientLedgerDegraded: activeClient.isPrivacyLedgerDegraded
+                  ),
+                  privacyReceipt.isValidZeroEgressReceipt
+            else {
+                return nil
+            }
             let verifiedModel = liveLedger.activeModels.first(where: \.sha256Verified)
             let readinessReceipt = ModelReadinessReceipt(
                 posture: verifiedModel != nil ? "verified_gguf_sha256" : "deterministic_offline",
                 verifiedModelId: verifiedModel?.name,
                 verifiedSha256: verifiedModel?.sha256,
-                deterministicEngineReady: client != nil
+                deterministicEngineReady: true
             )
             return FirstBreathVerificationReceipts(
                 privacyReceipt: privacyReceipt,
@@ -2717,20 +2762,53 @@ public final class SubstrateAppCoordinator: ObservableObject {
             guard let client, let loaded = try? client.listMicroApps() else { return false }
             return !loaded.isEmpty
         case .stampPqFoxSeal:
-            guard let undo = firstLaunchUndoReceipt,
-                  let expectedV1 = firstLaunchStarterPreEditV1Title,
-                  let client,
-                  let restored = try? client.getMicroApp(appId: undo.appId)
+            guard let activeClient = client,
+                  let liveLedger = try? activeClient.privacyLedger(),
+                  liveLedger.cloudBytesMeasured,
+                  !liveLedger.isFailClosedBlocked,
+                  !liveLedger.ledgerDegraded,
+                  !activeClient.isPrivacyLedgerDegraded,
+                  liveLedger.cloudBytesSent == 0
             else {
                 return false
             }
-            return undo.vaultPersisted && undo.restoredVersion < undo.fromVersion && restored.name == expectedV1
+            if let undo = firstLaunchUndoReceipt,
+               let expectedV1 = firstLaunchStarterPreEditV1Title,
+               let restored = try? activeClient.getMicroApp(appId: undo.appId),
+               undo.vaultPersisted && undo.restoredVersion < undo.fromVersion && restored.name == expectedV1
+            {
+                return true
+            }
+            if let coreClient = healthCoreClient {
+                return await SovereignOnboardingPqVerifier.verifyPqSealQuestOffMain(using: coreClient)
+            }
+            return false
         case .verifyTenAxisDoctor:
-            let report = currentLiveModelDoctorReport
-            return report.isModelInstalled
-                && !report.isSimulatedDescriptor
-                && report.doctorRunCount > 0
-                && report.derivedBadge == .verifiedFullAuto
+            guard let activeClient = client,
+                  let liveLedger = try? activeClient.privacyLedger(),
+                  liveLedger.cloudBytesMeasured,
+                  !liveLedger.isFailClosedBlocked,
+                  !liveLedger.ledgerDegraded,
+                  !activeClient.isPrivacyLedgerDegraded,
+                  liveLedger.cloudBytesSent == 0,
+                  airGapHardLock,
+                  liveLedger.airGapLocked,
+                  AirGapTransferPolicyController.shared.airGapHardLocked
+            else {
+                return false
+            }
+            applyLivePrivacyLedger(liveLedger, from: activeClient)
+            let report: SovereignModelDoctorReport
+            if modelDoctorRunCount == 0 || latestLiveModelDoctorProbeReceipt == nil {
+                report = await executeModelHealthAction(.run15sModelDoctor, currentReport: currentLiveModelDoctorReport)
+            } else {
+                report = currentLiveModelDoctorReport
+            }
+            if report.satisfiesLiveOnboardingDoctorQuest {
+                statusMessage = report.onboardingVerificationBadgeLabel
+                return true
+            }
+            return false
         case .sculptLiveInterface:
             guard let client, let loaded = try? client.listMicroApps() else { return false }
             return loaded.contains { $0.version >= 2 }
@@ -2744,7 +2822,27 @@ public final class SubstrateAppCoordinator: ObservableObject {
             return isNeuralLiveActive && !isNeuralEvictedByPressure && (modelsReport?.isNeuralLiveReady == true)
         case .linkHardwarePeripheral:
             return interfaceToggles.contains { $0.granted && $0.userEnabled && !$0.globallyDisabled }
-        case .encryptHundredLoraVault, .runSelfEvolutionGate, .stewardshipSnapshot:
+        case .stewardshipSnapshot:
+            guard let coreClient = healthCoreClient,
+                  let liveLedger = try? coreClient.privacyLedger(),
+                  liveLedger.cloudBytesMeasured,
+                  !liveLedger.isFailClosedBlocked,
+                  !liveLedger.ledgerDegraded,
+                  !coreClient.isPrivacyLedgerDegraded,
+                  liveLedger.cloudBytesSent == 0,
+                  airGapHardLock,
+                  liveLedger.airGapLocked
+            else {
+                return false
+            }
+            guard let exported = await exportPqRecoveryKeyWithBiometricGate(
+                localizedReason: "Authenticate to verify your offline swpoh1 stewardship recovery snapshot"
+            ) else {
+                return false
+            }
+            let verified = (try? SelfwareCoreClient.verifyPqRecoveryKey(exported.recovery_key_swpq1).valid) == true
+            return verified && exported.egress_cloud_bytes == 0
+        case .encryptHundredLoraVault, .runSelfEvolutionGate:
             return false
         }
     }
@@ -3337,6 +3435,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     self.activeWaitingDetail = nil
                     switch updatedListResult {
                     case .success(let updatedList):
+                        self.cancelOrRollbackFenceEpoch &+= 1
                         self.apps = updatedList
                         self.controlPlaneStore.syncCheckpointsFromVaultApps(updatedList)
                         if let currentId = self.activeAppId,
@@ -3380,13 +3479,120 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
     }
 
-    /// Constructs real Rust FFI callbacks for `PqSovereignWalletView`.
+    /// Exports the `swpq1` post-quantum recovery key, automatically performing hardware biometric
+    /// Secure Enclave P-256 critical-intent authorization when hardware biometrics are enrolled (`P0 #3`),
+    /// and surfacing an honest status prompt (never an unhandled crash/throw) if biometric confirmation is required.
+    @discardableResult
+    public func exportPqRecoveryKeyWithBiometricGate(
+        localizedReason: String = "Authenticate to reveal your offline swpq1 post-quantum recovery key"
+    ) async -> PqRecoveryKeyExportResult? {
+        guard let coreClient = healthCoreClient else {
+            let msg = "Native Rust substrate client unavailable."
+            lastOperationError = msg
+            statusMessage = msg
+            return nil
+        }
+        isPqSigningOrExporting = true
+        activeWaitingDetail = "Authorizing ML-DSA-65 recovery kit export inside local enclave..."
+        defer {
+            isPqSigningOrExporting = false
+            activeWaitingDetail = nil
+        }
+        do {
+            let exported = try await PqCriticalBiometricAuthorizationBridge.executeAsync(
+                action: "pq_export_recovery_key",
+                localizedReason: localizedReason,
+                coreClient: coreClient,
+                biometricKeyManager: biometricKeyManager,
+                syncSignerOverride: criticalIntentP256SyncSigner,
+                asyncSignerOverride: criticalIntentP256AsyncSigner
+            ) {
+                try coreClient.exportPqRecoveryKey()
+            }
+            lastOperationError = nil
+            statusMessage = "Verified offline swpq1 recovery key export (0 B cloud)."
+            return exported
+        } catch let promptErr as PqBiometricPromptRequiredError {
+            lastOperationError = promptErr.honestUserMessage
+            statusMessage = promptErr.honestUserMessage
+            return nil
+        } catch {
+            let honest = PqCriticalBiometricAuthorizationBridge.honestStatusPromptIfBiometricRequired(
+                from: error,
+                action: "pq_export_recovery_key"
+            ) ?? error.localizedDescription
+            lastOperationError = honest
+            statusMessage = honest
+            return nil
+        }
+    }
+
+    /// Shreds the local post-quantum identity & Keychain slots, automatically performing hardware biometric
+    /// Secure Enclave P-256 critical-intent authorization when hardware biometrics are enrolled (`P0 #3`),
+    /// and surfacing an honest status prompt (never an unhandled crash/throw) if biometric confirmation is required.
+    @discardableResult
+    public func shredPqIdentityWithBiometricGate(
+        alsoDeletePlatformKeys: Bool = true,
+        localizedReason: String = "Authenticate to cryptographically shred this device's Post-Quantum Identity"
+    ) async -> PqKeyShredReceiptModel? {
+        guard let coreClient = healthCoreClient else {
+            let msg = "Native Rust substrate client unavailable."
+            lastOperationError = msg
+            statusMessage = msg
+            return nil
+        }
+        isPqSigningOrExporting = true
+        activeWaitingDetail = "Authorizing cryptographic shred of PQ identity & enclave keys..."
+        defer {
+            isPqSigningOrExporting = false
+            activeWaitingDetail = nil
+        }
+        do {
+            let receipt = try await PqCriticalBiometricAuthorizationBridge.executeAsync(
+                action: "pq_shred_identity",
+                localizedReason: localizedReason,
+                coreClient: coreClient,
+                biometricKeyManager: biometricKeyManager,
+                syncSignerOverride: criticalIntentP256SyncSigner,
+                asyncSignerOverride: criticalIntentP256AsyncSigner
+            ) {
+                try coreClient.shredPqIdentity(alsoDeletePlatformKeys: alsoDeletePlatformKeys)
+            }
+            lastOperationError = nil
+            statusMessage = "Cryptographically shredded \(receipt.identity_files_shredded) PQ identity file(s) (0 B cloud)."
+            return receipt
+        } catch let promptErr as PqBiometricPromptRequiredError {
+            lastOperationError = promptErr.honestUserMessage
+            statusMessage = promptErr.honestUserMessage
+            return nil
+        } catch {
+            let honest = PqCriticalBiometricAuthorizationBridge.honestStatusPromptIfBiometricRequired(
+                from: error,
+                action: "pq_shred_identity"
+            ) ?? error.localizedDescription
+            lastOperationError = honest
+            statusMessage = honest
+            return nil
+        }
+    }
+
+    /// Constructs real Rust FFI callbacks for `PqSovereignWalletView` wired with `SecureEnclaveBiometricKeyManager`
+    /// critical-intent authorization when hardware biometrics are enrolled (`P0 #3`).
     public func makePqWalletActions() -> PqSovereignWalletActions {
         let coreClient = healthCoreClient
+        let bioManager = biometricKeyManager
+        let syncSigner = criticalIntentP256SyncSigner
+        let asyncSigner = criticalIntentP256AsyncSigner
         let setPqBusy: @Sendable (Bool, String?) -> Void = { [weak self] busy, detail in
             Task { @MainActor [weak self] in
                 self?.isPqSigningOrExporting = busy
                 self?.activeWaitingDetail = busy ? detail : nil
+            }
+        }
+        let reportCoordinatorStatus: @Sendable (String) -> Void = { [weak self] message in
+            Task { @MainActor [weak self] in
+                self?.lastOperationError = message
+                self?.statusMessage = message
             }
         }
         return PqSovereignWalletActions(
@@ -3402,7 +3608,30 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 }
                 setPqBusy(true, "Sealing ML-DSA-65 recovery kit export inside local enclave...")
                 defer { setPqBusy(false, nil) }
-                return try coreClient.exportPqRecoveryKey()
+                do {
+                    return try PqCriticalBiometricAuthorizationBridge.executeSync(
+                        action: "pq_export_recovery_key",
+                        localizedReason: "Authenticate to reveal your offline swpq1 post-quantum recovery key",
+                        coreClient: coreClient,
+                        biometricKeyManager: bioManager,
+                        syncSignerOverride: syncSigner,
+                        asyncSignerOverride: asyncSigner
+                    ) {
+                        try coreClient.exportPqRecoveryKey()
+                    }
+                } catch let promptErr as PqBiometricPromptRequiredError {
+                    reportCoordinatorStatus(promptErr.honestUserMessage)
+                    throw SelfwareCoreError.backendError(promptErr.honestUserMessage)
+                } catch {
+                    if let honest = PqCriticalBiometricAuthorizationBridge.honestStatusPromptIfBiometricRequired(
+                        from: error,
+                        action: "pq_export_recovery_key"
+                    ) {
+                        reportCoordinatorStatus(honest)
+                        throw SelfwareCoreError.backendError(honest)
+                    }
+                    throw error
+                }
             },
             onSplitShamirShares: { m, n, _ in
                 guard let coreClient else {
@@ -3410,7 +3639,30 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 }
                 setPqBusy(true, "Sealing \(m)-of-\(n) Shamir PQ recovery shares locally...")
                 defer { setPqBusy(false, nil) }
-                return try coreClient.splitPqShamirShares(thresholdM: m, totalN: n)
+                do {
+                    return try PqCriticalBiometricAuthorizationBridge.executeSync(
+                        action: "pq_split_shamir",
+                        localizedReason: "Authenticate to split your swpq1 identity into \(m)-of-\(n) Shamir shares",
+                        coreClient: coreClient,
+                        biometricKeyManager: bioManager,
+                        syncSignerOverride: syncSigner,
+                        asyncSignerOverride: asyncSigner
+                    ) {
+                        try coreClient.splitPqShamirShares(thresholdM: m, totalN: n)
+                    }
+                } catch let promptErr as PqBiometricPromptRequiredError {
+                    reportCoordinatorStatus(promptErr.honestUserMessage)
+                    throw SelfwareCoreError.backendError(promptErr.honestUserMessage)
+                } catch {
+                    if let honest = PqCriticalBiometricAuthorizationBridge.honestStatusPromptIfBiometricRequired(
+                        from: error,
+                        action: "pq_split_shamir"
+                    ) {
+                        reportCoordinatorStatus(honest)
+                        throw SelfwareCoreError.backendError(honest)
+                    }
+                    throw error
+                }
             },
             onDecodeShamirShare: { share in
                 try SelfwareSubstrateClient.decodePqShamirShare(share)
@@ -3483,7 +3735,30 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 }
                 setPqBusy(true, "Cryptographically shredding PQ identity & enclave keys...")
                 defer { setPqBusy(false, nil) }
-                return try coreClient.shredPqIdentity(alsoDeletePlatformKeys: true)
+                do {
+                    return try PqCriticalBiometricAuthorizationBridge.executeSync(
+                        action: "pq_shred_identity",
+                        localizedReason: "Authenticate to cryptographically shred this device's Post-Quantum Identity",
+                        coreClient: coreClient,
+                        biometricKeyManager: bioManager,
+                        syncSignerOverride: syncSigner,
+                        asyncSignerOverride: asyncSigner
+                    ) {
+                        try coreClient.shredPqIdentity(alsoDeletePlatformKeys: true)
+                    }
+                } catch let promptErr as PqBiometricPromptRequiredError {
+                    reportCoordinatorStatus(promptErr.honestUserMessage)
+                    throw SelfwareCoreError.backendError(promptErr.honestUserMessage)
+                } catch {
+                    if let honest = PqCriticalBiometricAuthorizationBridge.honestStatusPromptIfBiometricRequired(
+                        from: error,
+                        action: "pq_shred_identity"
+                    ) {
+                        reportCoordinatorStatus(honest)
+                        throw SelfwareCoreError.backendError(honest)
+                    }
+                    throw error
+                }
             }
         )
     }
@@ -3618,13 +3893,14 @@ public final class SubstrateAppCoordinator: ObservableObject {
         nextWidgetOpGeneration &+= 1
         let fencedClientOpId = nextWidgetOpGeneration
         let capturedEpoch = appSelectionEpoch
+        let capturedCancelOrRollbackEpoch = cancelOrRollbackFenceEpoch
         let priorAppState = activeAppState
         let priorRenderedState = activeRenderedState
         let exec = backgroundExecutor
 
         do {
-            let result = try await exec.run {
-                try client.dispatchFencedWidgetAction(
+            let (result, committedRuntimeOpGen) = try await exec.run {
+                let res = try client.dispatchFencedWidgetAction(
                     appId: currentAppId,
                     expectedVersion: expectedVersion,
                     opGeneration: runtimeOpGen,
@@ -3635,6 +3911,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     activeTab: activeTab,
                     widgetKind: widgetKind
                 )
+                return (res, client.currentRuntimeOpGeneration)
             }
 
             // P1 #8: Require `result.ok == true` and valid matching `appId` BEFORE mutating coordinator state!
@@ -3650,12 +3927,18 @@ public final class SubstrateAppCoordinator: ObservableObject {
             }
 
             // `(coreOpGeneration, clientOperationId, appId, expectedVersion)` completion fence (`P0 #2`):
-            // Discard stale completions if `cancelActiveOperation()` or rollback bumped `currentRuntimeOpGeneration`!
+            // Native `sw_mobile_dispatch_action` advances `op_generation` by `+1` when a mutation advances
+            // `data_revision` or emits `export_path` (while non-mutating actions/mocks keep `runtimeOpGen`).
+            // Discard stale completions if `cancelActiveOperation()` or rollback occurred while in flight!
             let currentVersionNow = max(1, activeRenderedState?.version ?? activeApp?.version ?? expectedVersion)
+            let isExpectedPostCommitGen = (committedRuntimeOpGen == runtimeOpGen)
+                || (committedRuntimeOpGen == runtimeOpGen &+ 1)
             guard activeAppId == currentAppId,
                   appSelectionEpoch == capturedEpoch,
+                  cancelOrRollbackFenceEpoch == capturedCancelOrRollbackEpoch,
                   currentVersionNow == expectedVersion,
-                  client.currentRuntimeOpGeneration == runtimeOpGen,
+                  isExpectedPostCommitGen,
+                  client.currentRuntimeOpGeneration == committedRuntimeOpGen,
                   fencedClientOpId > committedWidgetOpGeneration
             else {
                 widgetRollbackToken &+= 1
@@ -3764,6 +4047,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
             apps = updatedApps
             controlPlaneStore.syncCheckpointsFromVaultApps(updatedApps)
             appSelectionEpoch &+= 1
+            cancelOrRollbackFenceEpoch &+= 1
             selectApp(reverted)
             widgetRollbackToken &+= 1
             triggerSuccessPulse()
@@ -3804,6 +4088,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
             apps = updatedApps
             controlPlaneStore.syncCheckpointsFromVaultApps(updatedApps)
             appSelectionEpoch &+= 1
+            cancelOrRollbackFenceEpoch &+= 1
             selectApp(reverted)
             widgetRollbackToken &+= 1
             triggerSuccessPulse()
@@ -4249,7 +4534,7 @@ private struct KvReusePulseBadge: View {
                 .font(.caption2.monospaced())
         }
         .lineLimit(1)
-        .fixedSize(horizontal: true, vertical: false)
+        .minimumScaleFactor(0.7)
         .foregroundStyle(emeraldInk)
         .padding(.horizontal, 7)
         .padding(.vertical, 3)
@@ -4642,9 +4927,11 @@ public struct SubstrateThumbStudioCapsule: View {
                 } else {
                     ViewThatFits(in: .horizontal) {
                         expandedPillRow
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            expandedPillRow
-                                .padding(.vertical, 1)
+                        V44PillFlowLayout(horizontalSpacing: 4, verticalSpacing: 4) {
+                            quietPulseToggleButton(showCollapsedLabel: false)
+                            ForEach(SubstrateModalSheet.flagshipStudios) { studio in
+                                compactStudioButton(studio)
+                            }
                         }
                     }
                 }
@@ -4914,7 +5201,7 @@ public struct SubstrateRootView: View {
     @State private var activeSheet: SubstrateModalSheet?
     @State private var showHighImpact40Studio: Bool = false
     @State private var selectedTab: SubstrateTab = .canvas
-    @State private var isThumbCapsuleExpanded: Bool = true
+    @State private var isThumbCapsuleExpanded: Bool = false
     @State private var heroHasInteracted: Bool = false
     @State private var heroIdleSeconds: Double = 0.0
     @State private var studioSearchQuery: String = ""
@@ -5200,7 +5487,7 @@ public struct SubstrateRootView: View {
                 }
 
                 if !coordinator.isCoachStripDismissed
-                    && (!coordinator.coachStripSnapshot.pills.isEmpty || coordinator.coachStripSnapshot.pendingProposal != nil)
+                    && coordinator.coachStripSnapshot.pendingProposal != nil
                     && coordinator.activeApp != nil
                 {
                     LegibleCoachStripView(
@@ -5708,6 +5995,8 @@ public struct SubstrateRootView: View {
                 initialPreset: .productionUnmeasuredInitial,
                 isPreviewSandbox: false,
                 allowSandboxToggleInProduction: false,
+                coreClient: coordinator.healthCoreClient,
+                latestDoctorReportProvider: { coordinator.currentLiveModelDoctorReport },
                 onExecuteStepAction: { step in
                     await coordinator.executeFirstBreathStepLive(step)
                 },
@@ -6686,23 +6975,46 @@ public struct SubstrateRootView: View {
             }
             return "MORPHING ON-DEVICE · \(coordinator.isNeuralLiveActive ? "LFM3-1.7B GSQ-RCO" : "LOCAL SYNTHESIS")"
         }()
-        return VStack(alignment: .leading, spacing: 7) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    if calmMode {
-                        ProgressView()
-                            .tint(coordinator.dynamicAccentColor)
-                    } else {
-                        Circle()
-                            .fill(coordinator.dynamicAccentColor)
-                            .frame(width: 8, height: 8)
-                    }
-                    Text(titleLabel)
-                        .font(.caption.monospaced().weight(.bold))
-                        .foregroundStyle(coordinator.dynamicAccentInkColor(for: colorScheme))
+        let isAccessibilityText = dynamicTypeSize.isAccessibilitySize
+        return VStack(alignment: .leading, spacing: isAccessibilityText ? 5 : 7) {
+            HStack(spacing: 8) {
+                if calmMode {
+                    ProgressView()
+                        .tint(coordinator.dynamicAccentColor)
+                } else {
+                    Circle()
+                        .fill(coordinator.dynamicAccentColor)
+                        .frame(width: 8, height: 8)
+                }
+                Text(titleLabel)
+                    .font(.caption.monospaced().weight(.bold))
+                    .foregroundStyle(coordinator.dynamicAccentInkColor(for: colorScheme))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.62)
+                Spacer(minLength: 4)
+                Button(role: .cancel) {
+                    _ = coordinator.cancelActiveOperation()
+                } label: {
+                    Text("Cancel")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
                         .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                    Spacer()
+                        .minimumScaleFactor(0.7)
+                        .padding(.horizontal, 10)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .background(SelfwarePalette.panel)
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                        )
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("streaming_morph_cancel")
+            }
+
+            if coordinator.lastReusedPrefixTokens > 0 || coordinator.streamedTokenCount > 0 {
+                HStack(spacing: 6) {
                     if coordinator.lastReusedPrefixTokens > 0 {
                         KvReusePulseBadge(
                             reusedPrefixTokens: coordinator.lastReusedPrefixTokens,
@@ -6716,88 +7028,35 @@ public struct SubstrateRootView: View {
                             .monospacedDigit()
                             .foregroundStyle(SelfwarePalette.chromeAccentInk)
                             .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
+                            .minimumScaleFactor(0.7)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(SelfwarePalette.chromeAccent.opacity(0.14))
                             .clipShape(Capsule())
                     }
-                }
-
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 8) {
-                        if calmMode {
-                            ProgressView()
-                                .tint(coordinator.dynamicAccentColor)
-                        } else {
-                            Circle()
-                                .fill(coordinator.dynamicAccentColor)
-                                .frame(width: 8, height: 8)
-                        }
-                        Text(titleLabel)
-                            .font(.caption.monospaced().weight(.bold))
-                            .foregroundStyle(coordinator.dynamicAccentInkColor(for: colorScheme))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
-                        Spacer(minLength: 0)
-                    }
-                    if coordinator.lastReusedPrefixTokens > 0 || coordinator.streamedTokenCount > 0 {
-                        HStack(spacing: 6) {
-                            if coordinator.lastReusedPrefixTokens > 0 {
-                                KvReusePulseBadge(
-                                    reusedPrefixTokens: coordinator.lastReusedPrefixTokens,
-                                    pulseActive: coordinator.kvReusePulseActive,
-                                    calmMode: calmMode
-                                )
-                            }
-                            if coordinator.streamedTokenCount > 0 {
-                                Text("\(coordinator.streamedTokenCount) tok")
-                                    .font(.caption2.monospaced().weight(.semibold))
-                                    .monospacedDigit()
-                                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(SelfwarePalette.chromeAccent.opacity(0.14))
-                                    .clipShape(Capsule())
-                            }
-                            Spacer(minLength: 0)
-                        }
-                    }
+                    Spacer(minLength: 0)
                 }
             }
+
             LivingTelemetryShimmerRibbon(accentColor: coordinator.dynamicAccentColor, calmMode: calmMode)
-            SovereignFlowyLoadingView(
-                context: coordinator.activeWaitingContext ?? SovereignLoadingRouter.context(
-                    for: .voiceThinkingMorph,
-                    subtitle: {
-                        if case .cancelling(let opId) = coordinator.operationController.phase {
-                            return "Cancelling… (op #\(opId))"
-                        }
-                        return coordinator.morphPrompt.isEmpty ? nil : "Morphing \"\(coordinator.morphPrompt)\" strictly on-device (FunctionGemma + LFM3)."
-                    }(),
-                    zeroEgressVerified: coordinator.isZeroEgressVerified,
-                    isCancellable: true
-                ),
-                compact: true,
-                scrollable: false,
-                onCancel: {
-                    _ = coordinator.cancelActiveOperation()
-                }
-            )
-            Text("\"\(coordinator.morphPrompt)\"")
-                .font(.caption)
-                .foregroundStyle(SelfwarePalette.textPrimary)
-                .lineLimit(2)
+
+            if !coordinator.morphPrompt.isEmpty {
+                Text("\"\(coordinator.morphPrompt)\"")
+                    .font(.caption)
+                    .foregroundStyle(SelfwarePalette.textPrimary)
+                    .lineLimit(isAccessibilityText ? 1 : 2)
+                    .minimumScaleFactor(0.75)
+            }
             if !coordinator.morphStreamPreview.isEmpty {
                 Text(String(coordinator.morphStreamPreview.suffix(96)))
                     .font(.caption2.monospaced())
                     .foregroundStyle(SelfwarePalette.chromeAccentInk)
-                    .lineLimit(2)
+                    .lineLimit(isAccessibilityText ? 1 : 2)
+                    .minimumScaleFactor(0.75)
             }
         }
-        .padding(12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, isAccessibilityText ? 8 : 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(SelfwarePalette.panelAlt)
         .overlay(
@@ -8371,47 +8630,50 @@ public struct LegibleCoachStripView: View {
             }
 
             if !visiblePills.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(visiblePills) { pill in
-                            HStack(spacing: 6) {
-                                Button {
-                                    onSelectPill(pill)
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(pill.title)
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(SelfwarePalette.textPrimary)
-                                        Text("\(pill.cost) · \(pill.privacyImpact)\(pill.supportsOneTapUndo ? " · 1-tap Undo" : "")")
-                                            .font(.caption2.monospaced())
-                                            .foregroundStyle(SelfwarePalette.textMuted)
-                                    }
-                                    .padding(.leading, 10)
-                                    .padding(.vertical, 6)
-                                    .frame(minHeight: 44)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityIdentifier("sw.coach.pill.\(pill.id)")
-
-                                Button {
-                                    onDismissPill(pill)
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.caption)
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(visiblePills) { pill in
+                        HStack(spacing: 6) {
+                            Button {
+                                onSelectPill(pill)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(pill.title)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(SelfwarePalette.textPrimary)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                    Text("\(pill.cost) · \(pill.privacyImpact)\(pill.supportsOneTapUndo ? " · 1-tap Undo" : "")")
+                                        .font(.caption2.monospaced())
                                         .foregroundStyle(SelfwarePalette.textMuted)
-                                        .frame(minWidth: 36, minHeight: 44)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.75)
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Dismiss \(pill.title)")
-                                .accessibilityIdentifier("sw.coach.dismiss.\(pill.id)")
+                                .padding(.leading, 10)
+                                .padding(.vertical, 6)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                             }
-                            .background(SelfwarePalette.panelAlt)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .strokeBorder(accentColor.opacity(0.35), lineWidth: 1)
-                            )
-                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("sw.coach.pill.\(pill.id)")
+
+                            Button {
+                                onDismissPill(pill)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(SelfwarePalette.textMuted)
+                                    .frame(minWidth: 44, minHeight: 44)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Dismiss \(pill.title)")
+                            .accessibilityIdentifier("sw.coach.dismiss.\(pill.id)")
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(SelfwarePalette.panelAlt)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(accentColor.opacity(0.35), lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                 }
             }
@@ -8644,5 +8906,513 @@ public struct HighImpact40IosStudioSheet: View {
         .interactiveDismissDisabled(true)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("high_impact_40_ios_studio_sheet")
+    }
+}
+
+// MARK: - Hardware Biometric Critical-Intent PQ Authorization Bridge (`P0 #3`)
+
+/// Honest typed error surfaced whenever a PQ critical intent (`pq_export_recovery_key`, `pq_shred_identity`,
+/// `pq_split_shamir`) requires enrolled hardware biometric authentication that was cancelled or unavailable.
+public struct PqBiometricPromptRequiredError: Error, LocalizedError, Equatable, Sendable {
+    public let action: String
+    public let detail: String
+
+    public init(action: String, detail: String) {
+        self.action = action
+        self.detail = detail
+    }
+
+    public var honestUserMessage: String {
+        let actionTitle = PqCriticalBiometricAuthorizationBridge.humanReadableActionLabel(for: action)
+        return "Hardware biometric confirmation required (Face ID / Touch ID) before \(actionTitle): \(detail)"
+    }
+
+    public var errorDescription: String? {
+        honestUserMessage
+    }
+}
+
+/// Bridges `SecureEnclaveBiometricKeyManager` P-256 ECDSA-SHA256 critical-intent signing (`selfware-critical-intent:v1:...`)
+/// into `sw_mobile_confirm_biometric_intent_json` whenever hardware biometrics are enrolled on the vault (`P0 #3`).
+public enum PqCriticalBiometricAuthorizationBridge {
+    public typealias CriticalIntentP256SyncSigner = @Sendable (
+        _ transcript: String,
+        _ localizedReason: String
+    ) throws -> (signatureDerHex: String, hsmPosture: String)
+
+    public typealias CriticalIntentP256AsyncSigner = @Sendable (
+        _ transcript: String,
+        _ localizedReason: String
+    ) async throws -> (signatureDerHex: String, hsmPosture: String)
+
+    public struct StagedCriticalChallenge: Equatable, Sendable {
+        public let intentId: String
+        public let action: String
+        public let challengeNonce: String
+
+        public init(intentId: String, action: String, challengeNonce: String) {
+            self.intentId = intentId
+            self.action = action
+            self.challengeNonce = challengeNonce
+        }
+
+        public func canonicalTranscript(timestampMs: UInt64) -> String {
+            "selfware-critical-intent:v1:\(intentId):\(action):\(challengeNonce):\(timestampMs)"
+        }
+    }
+
+    public static func humanReadableActionLabel(for action: String) -> String {
+        switch action.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "pq_export_recovery_key", "open_recovery_kit_ceremony":
+            return "exporting your swpq1 Post-Quantum recovery key"
+        case "pq_shred_identity", "request_vault_shred", "panic_wipe_confirm":
+            return "cryptographically shredding your Post-Quantum identity"
+        case "pq_split_shamir":
+            return "splitting your Post-Quantum identity into Shamir shares"
+        default:
+            return "executing '\(action)'"
+        }
+    }
+
+    public static func isHardwareBiometricAssertionRequired(_ error: Error) -> Bool {
+        if let coreErr = error as? SelfwareCoreError,
+           case .hardwareBiometricAssertionRequired = coreErr
+        {
+            return true
+        }
+        let combined = "\(error.localizedDescription) | \(String(describing: error))"
+        return combined.contains("hardware_biometric_assertion_required")
+    }
+
+    public static func honestStatusPromptIfBiometricRequired(
+        from error: Error,
+        action: String
+    ) -> String? {
+        if let typed = error as? PqBiometricPromptRequiredError {
+            return typed.honestUserMessage
+        }
+        if let coreErr = error as? SelfwareCoreError,
+           case let .hardwareBiometricAssertionRequired(errAction, detail) = coreErr
+        {
+            let resolvedAction = errAction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? action
+                : errAction
+            let actionTitle = humanReadableActionLabel(for: resolvedAction)
+            let cleanDetail = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleanDetail.isEmpty {
+                return "Hardware biometric confirmation required (Face ID / Touch ID) before \(actionTitle)."
+            }
+            return "Hardware biometric confirmation required (Face ID / Touch ID) before \(actionTitle): \(cleanDetail)"
+        }
+        guard isHardwareBiometricAssertionRequired(error) else {
+            return nil
+        }
+        let actionTitle = humanReadableActionLabel(for: action)
+        return "Hardware biometric confirmation required (Face ID / Touch ID) before \(actionTitle)."
+    }
+
+    /// Parses a staged `StagedCriticalChallenge` from a Rust FFI `hardware_biometric_assertion_required` error.
+    public static func parseStagedChallenge(
+        from error: Error,
+        fallbackAction: String
+    ) -> StagedCriticalChallenge? {
+        let text = "\(error.localizedDescription) | \(String(describing: error))"
+        guard text.contains("hardware_biometric_assertion_required") else {
+            return nil
+        }
+
+        let marker = "selfware-critical-intent:v1:"
+        if let markerRange = text.range(of: marker) {
+            let tail = String(text[markerRange.upperBound...])
+            let rawParts = tail.split(separator: ":", maxSplits: 4, omittingEmptySubsequences: false)
+            if rawParts.count >= 3 {
+                let trimChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "'\"<>"))
+                let intentId = String(rawParts[0]).trimmingCharacters(in: trimChars)
+                let parsedAction = String(rawParts[1]).trimmingCharacters(in: trimChars)
+                let nonce = String(rawParts[2]).trimmingCharacters(in: trimChars)
+                if !intentId.isEmpty && !nonce.isEmpty {
+                    return StagedCriticalChallenge(
+                        intentId: intentId,
+                        action: parsedAction.isEmpty ? fallbackAction : parsedAction,
+                        challengeNonce: nonce
+                    )
+                }
+            }
+        }
+
+        if let firstBrace = text.firstIndex(of: "{"),
+           let lastBrace = text.lastIndex(of: "}"),
+           firstBrace < lastBrace
+        {
+            let jsonSlice = String(text[firstBrace...lastBrace])
+            if let data = jsonSlice.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            {
+                let staged = obj["staged_intent"] as? [String: Any]
+                let intentId = ((obj["intent_id"] as? String) ?? (staged?["intent_id"] as? String) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let parsedAction = ((obj["action"] as? String) ?? (staged?["action"] as? String) ?? fallbackAction)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let nonce = ((obj["challenge_nonce"] as? String)
+                    ?? (obj["confirmation_nonce"] as? String)
+                    ?? (staged?["challenge_nonce"] as? String)
+                    ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !intentId.isEmpty && !nonce.isEmpty {
+                    return StagedCriticalChallenge(
+                        intentId: intentId,
+                        action: parsedAction.isEmpty ? fallbackAction : parsedAction,
+                        challengeNonce: nonce
+                    )
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Stages a fresh critical biometric challenge via `sw_mobile_confirm_biometric_intent_json("__stage__", action, "{}")`
+    /// whenever an earlier wrapper error stripped the raw staged challenge string.
+    public static func stageCriticalChallengeViaFfi(
+        action: String,
+        coreClient: SelfwareCoreClient
+    ) -> StagedCriticalChallenge? {
+        guard let raw = try? coreClient.confirmBiometricIntentJson(
+            nonce: "__stage__",
+            selectedOption: action,
+            proofJson: "{}"
+        ),
+              let data = raw.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else {
+            return nil
+        }
+        let nested = obj["staged_intent"] as? [String: Any]
+        let intentId = ((obj["intent_id"] as? String) ?? (nested?["intent_id"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedAction = ((obj["action"] as? String) ?? (nested?["action"] as? String) ?? action)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonce = ((obj["confirmation_nonce"] as? String)
+            ?? (obj["challenge_nonce"] as? String)
+            ?? (nested?["confirmation_nonce"] as? String)
+            ?? (nested?["challenge_nonce"] as? String)
+            ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !intentId.isEmpty, !nonce.isEmpty else {
+            return nil
+        }
+        return StagedCriticalChallenge(
+            intentId: intentId,
+            action: parsedAction.isEmpty ? action : parsedAction,
+            challengeNonce: nonce
+        )
+    }
+
+    public static func executeAsync<T>(
+        action: String,
+        localizedReason: String,
+        coreClient: SelfwareCoreClient,
+        biometricKeyManager: SecureEnclaveBiometricKeyManager,
+        syncSignerOverride: CriticalIntentP256SyncSigner? = nil,
+        asyncSignerOverride: CriticalIntentP256AsyncSigner? = nil,
+        operation: () throws -> T
+    ) async throws -> T {
+        do {
+            return try operation()
+        } catch {
+            guard isHardwareBiometricAssertionRequired(error) else {
+                throw error
+            }
+            guard let challenge = parseStagedChallenge(from: error, fallbackAction: action)
+                ?? stageCriticalChallengeViaFfi(action: action, coreClient: coreClient)
+            else {
+                throw PqBiometricPromptRequiredError(
+                    action: action,
+                    detail: "Unable to extract staged biometric challenge nonce from vault response."
+                )
+            }
+            let timestampMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
+            let transcript = challenge.canonicalTranscript(timestampMs: timestampMs)
+            let signed: (signatureDerHex: String, hsmPosture: String)
+            do {
+                if let asyncSignerOverride {
+                    signed = try await asyncSignerOverride(transcript, localizedReason)
+                } else if let syncSignerOverride {
+                    signed = try syncSignerOverride(transcript, localizedReason)
+                } else if let sigHex = try? biometricKeyManager.signCriticalIntentTranscript(
+                    transcript,
+                    reason: localizedReason
+                ) {
+                    signed = (signatureDerHex: sigHex, hsmPosture: "apple_secure_enclave_biometric")
+                } else {
+                    signed = try await signWithEnrolledSecureEnclaveKeyAsync(
+                        transcript: transcript,
+                        localizedReason: localizedReason,
+                        keyTag: biometricKeyManager.keyTag
+                    )
+                }
+            } catch let promptErr as PqBiometricPromptRequiredError {
+                throw promptErr
+            } catch {
+                throw PqBiometricPromptRequiredError(
+                    action: action,
+                    detail: error.localizedDescription
+                )
+            }
+
+            try submitOneShotCriticalAuthorization(
+                challenge: challenge,
+                timestampMs: timestampMs,
+                signatureDerHex: signed.signatureDerHex,
+                hsmPosture: signed.hsmPosture,
+                coreClient: coreClient
+            )
+            return try operation()
+        }
+    }
+
+    public static func executeSync<T>(
+        action: String,
+        localizedReason: String,
+        coreClient: SelfwareCoreClient,
+        biometricKeyManager: SecureEnclaveBiometricKeyManager,
+        syncSignerOverride: CriticalIntentP256SyncSigner? = nil,
+        asyncSignerOverride: CriticalIntentP256AsyncSigner? = nil,
+        operation: () throws -> T
+    ) throws -> T {
+        do {
+            return try operation()
+        } catch {
+            guard isHardwareBiometricAssertionRequired(error) else {
+                throw error
+            }
+            guard let challenge = parseStagedChallenge(from: error, fallbackAction: action)
+                ?? stageCriticalChallengeViaFfi(action: action, coreClient: coreClient)
+            else {
+                throw PqBiometricPromptRequiredError(
+                    action: action,
+                    detail: "Unable to extract staged biometric challenge nonce from vault response."
+                )
+            }
+            let timestampMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
+            let transcript = challenge.canonicalTranscript(timestampMs: timestampMs)
+            let signed: (signatureDerHex: String, hsmPosture: String)
+            do {
+                if let syncSignerOverride {
+                    signed = try syncSignerOverride(transcript, localizedReason)
+                } else if let asyncSignerOverride {
+                    signed = try runAsyncSignerWithBoundedWait(
+                        transcript: transcript,
+                        localizedReason: localizedReason,
+                        signer: asyncSignerOverride
+                    )
+                } else if let sigHex = try? biometricKeyManager.signCriticalIntentTranscript(
+                    transcript,
+                    reason: localizedReason
+                ) {
+                    signed = (signatureDerHex: sigHex, hsmPosture: "apple_secure_enclave_biometric")
+                } else {
+                    signed = try signWithEnrolledSecureEnclaveKeySync(
+                        transcript: transcript,
+                        localizedReason: localizedReason,
+                        keyTag: biometricKeyManager.keyTag
+                    )
+                }
+            } catch let promptErr as PqBiometricPromptRequiredError {
+                throw promptErr
+            } catch {
+                throw PqBiometricPromptRequiredError(
+                    action: action,
+                    detail: error.localizedDescription
+                )
+            }
+
+            try submitOneShotCriticalAuthorization(
+                challenge: challenge,
+                timestampMs: timestampMs,
+                signatureDerHex: signed.signatureDerHex,
+                hsmPosture: signed.hsmPosture,
+                coreClient: coreClient
+            )
+            return try operation()
+        }
+    }
+
+    private static func submitOneShotCriticalAuthorization(
+        challenge: StagedCriticalChallenge,
+        timestampMs: UInt64,
+        signatureDerHex: String,
+        hsmPosture: String,
+        coreClient: SelfwareCoreClient
+    ) throws {
+        let proofObj: [String: Any] = [
+            "intent_id": challenge.intentId,
+            "action": challenge.action,
+            "challenge_nonce": challenge.challengeNonce,
+            "timestamp_ms": timestampMs,
+            "hsm_posture": hsmPosture,
+            "biometric_p256_sig_der_hex": signatureDerHex,
+            "biometric_assertion_sig_hex": signatureDerHex,
+        ]
+        guard let proofData = try? JSONSerialization.data(withJSONObject: proofObj, options: [.sortedKeys]),
+              let proofJson = String(data: proofData, encoding: .utf8)
+        else {
+            throw PqBiometricPromptRequiredError(
+                action: challenge.action,
+                detail: "Unable to encode P-256 hardware biometric critical-intent proof."
+            )
+        }
+        do {
+            _ = try coreClient.confirmBiometricIntentJson(
+                nonce: challenge.challengeNonce,
+                selectedOption: nil,
+                proofJson: proofJson
+            )
+        } catch {
+            throw PqBiometricPromptRequiredError(
+                action: challenge.action,
+                detail: error.localizedDescription
+            )
+        }
+    }
+
+    private static func runAsyncSignerWithBoundedWait(
+        transcript: String,
+        localizedReason: String,
+        signer: @escaping CriticalIntentP256AsyncSigner
+    ) throws -> (signatureDerHex: String, hsmPosture: String) {
+        final class OutcomeBox: @unchecked Sendable {
+            var result: Result<(signatureDerHex: String, hsmPosture: String), Error>?
+        }
+        let box = OutcomeBox()
+        let sema = DispatchSemaphore(value: 0)
+        Task.detached(priority: .userInitiated) {
+            do {
+                box.result = .success(try await signer(transcript, localizedReason))
+            } catch {
+                box.result = .failure(error)
+            }
+            sema.signal()
+        }
+        guard sema.wait(timeout: .now() + 30.0) == .success, let outcome = box.result else {
+            throw BiometricGateError.authenticationFailed("Biometric critical-intent prompt timed out.")
+        }
+        return try outcome.get()
+    }
+
+    private static func signWithEnrolledSecureEnclaveKeyAsync(
+        transcript: String,
+        localizedReason: String,
+        keyTag: String
+    ) async throws -> (signatureDerHex: String, hsmPosture: String) {
+        let context = LAContext()
+        context.localizedFallbackTitle = ""
+        var canEvalError: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &canEvalError) else {
+            throw BiometricGateError.biometryUnavailable(
+                canEvalError?.localizedDescription ?? "Hardware biometrics unavailable or not enrolled on this device."
+            )
+        }
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: localizedReason) { ok, err in
+                if ok {
+                    cont.resume(returning: ())
+                } else {
+                    cont.resume(
+                        throwing: BiometricGateError.authenticationFailed(
+                            err?.localizedDescription ?? "Biometric authentication cancelled."
+                        )
+                    )
+                }
+            }
+        }
+        return try signTranscriptWithAuthenticatedEnclaveKey(
+            transcript: transcript,
+            keyTag: keyTag,
+            context: context
+        )
+    }
+
+    private static func signWithEnrolledSecureEnclaveKeySync(
+        transcript: String,
+        localizedReason: String,
+        keyTag: String
+    ) throws -> (signatureDerHex: String, hsmPosture: String) {
+        let context = LAContext()
+        context.localizedFallbackTitle = ""
+        var canEvalError: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &canEvalError) else {
+            throw BiometricGateError.biometryUnavailable(
+                canEvalError?.localizedDescription ?? "Hardware biometrics unavailable or not enrolled on this device."
+            )
+        }
+        final class EvalBox: @unchecked Sendable {
+            var error: Error?
+        }
+        let evalBox = EvalBox()
+        let sema = DispatchSemaphore(value: 0)
+        // `LAContext.evaluatePolicy` invokes its completion reply on LocalAuthentication's private XPC queue.
+        context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: localizedReason) { ok, err in
+            if !ok {
+                evalBox.error = BiometricGateError.authenticationFailed(
+                    err?.localizedDescription ?? "Biometric authentication cancelled."
+                )
+            }
+            sema.signal()
+        }
+        guard sema.wait(timeout: .now() + 30.0) == .success else {
+            context.invalidate()
+            throw BiometricGateError.authenticationFailed("Biometric authentication prompt timed out.")
+        }
+        if let err = evalBox.error {
+            throw err
+        }
+        return try signTranscriptWithAuthenticatedEnclaveKey(
+            transcript: transcript,
+            keyTag: keyTag,
+            context: context
+        )
+    }
+
+    private static func signTranscriptWithAuthenticatedEnclaveKey(
+        transcript: String,
+        keyTag: String,
+        context: LAContext
+    ) throws -> (signatureDerHex: String, hsmPosture: String) {
+        let lookupQuery: [String: Any] = [
+            kSecClass as String: kSecClassKey,
+            kSecAttrApplicationTag as String: Data(keyTag.utf8),
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecUseAuthenticationContext as String: context,
+            kSecReturnRef as String: true,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(lookupQuery as CFDictionary, &item)
+        guard status == errSecSuccess, let dict = item as? [String: Any], let keyRef = dict[kSecValueRef as String] else {
+            throw BiometricGateError.hardwareSigningFailed(
+                "Enrolled Secure Enclave biometric P-256 key unavailable in Keychain (OSStatus=\(status))."
+            )
+        }
+        let provenance = SecureEnclaveBiometricKeyManager.inspectBiometricKeyProvenance(dict)
+        guard provenance.isAllowedForRemoteApprovalRelease else {
+            throw BiometricGateError.hardwareSigningFailed(
+                "Enrolled biometric key provenance '\(provenance.rawValue)' is not hardware Secure Enclave."
+            )
+        }
+        // swiftlint:disable:next force_cast
+        let secKey = keyRef as! SecKey
+        var sigErr: Unmanaged<CFError>?
+        guard let sigDer = SecKeyCreateSignature(
+            secKey,
+            .ecdsaSignatureMessageX962SHA256,
+            Data(transcript.utf8) as CFData,
+            &sigErr
+        ) as Data? else {
+            let msg = sigErr?.takeRetainedValue().localizedDescription ?? "SecKeyCreateSignature failed."
+            throw BiometricGateError.hardwareSigningFailed(msg)
+        }
+        let sigHex = sigDer.map { String(format: "%02x", $0) }.joined()
+        return (signatureDerHex: sigHex, hsmPosture: provenance.rawValue)
     }
 }

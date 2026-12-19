@@ -285,6 +285,91 @@ pub fn build_paired_ack_transcript(
     format!("selfware-mesh-paired-ack:v1:{device_id}:{pk_lower}:{timestamp_ms}")
 }
 
+/// Build the canonical `v2` acknowledgment transcript signed by the desktop hub in
+/// `POST /api/mesh/pair` responses when `request_challenge_nonce` is supplied (`B-P2-3` / `CM-6`).
+pub fn build_paired_ack_transcript_v2(
+    device_id: &str,
+    device_public_key_hex: &str,
+    timestamp_ms: u64,
+    request_challenge_nonce_hex: &str,
+) -> String {
+    let pk_lower = device_public_key_hex.trim().to_ascii_lowercase();
+    let nonce_lower = request_challenge_nonce_hex.trim().to_ascii_lowercase();
+    format!("selfware-mesh-paired-ack:v2:{device_id}:{pk_lower}:{timestamp_ms}:{nonce_lower}")
+}
+
+/// Validate an optional pairing request challenge nonce (`32..=128` ASCII hexadecimal characters).
+pub fn validate_request_challenge_nonce_hex(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if !(32..=128).contains(&trimmed.len()) {
+        return Err(format!(
+            "request_challenge_nonce must be 32..=128 hex characters, got {}",
+            trimmed.len()
+        ));
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(
+            "request_challenge_nonce must contain only ASCII hexadecimal characters".to_string(),
+        );
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Verify the desktop hub's Ed25519 signature over the `POST /api/mesh/pair` acknowledgment (`B-P2-3` / `CM-6`).
+///
+/// - When `expected_request_nonce_hex` is `Some(nonce)`: validates `nonce` (`32..=128` hex chars) and
+///   verifies **strictly** against [`build_paired_ack_transcript_v2`], returning `Ok(2)` and rejecting
+///   any replayed `v1` signature, empty/malformed nonce, or mismatched nonce.
+/// - When `expected_request_nonce_hex` is `None`: verifies against legacy [`build_paired_ack_transcript`]
+///   (`v1`), returning `Ok(1)`.
+pub fn verify_paired_ack_signature(
+    pinned_desktop_pk: &[u8; 32],
+    device_id: &str,
+    device_public_key_hex: &str,
+    timestamp_ms: u64,
+    expected_request_nonce_hex: Option<&str>,
+    desktop_sig: &[u8; 64],
+) -> Result<u8, String> {
+    if !is_valid_ed25519_public_key(pinned_desktop_pk) {
+        return Err(
+            "pinned desktop Ed25519 public key is non-canonical or small-order".to_string(),
+        );
+    }
+    let dev_id = device_id.trim();
+    if dev_id.is_empty() || dev_id.contains(':') {
+        return Err("device_id must be non-empty without ':'".to_string());
+    }
+    let dev_pk = hex_decode_exact::<32>(device_public_key_hex.trim())
+        .map_err(|e| format!("invalid device_public_key_hex: {e}"))?;
+    if timestamp_ms == 0 {
+        return Err("timestamp_ms must be > 0".to_string());
+    }
+    let pk_lower = hex_encode(&dev_pk);
+    match expected_request_nonce_hex {
+        Some(raw_nonce) => {
+            let nonce_lower = validate_request_challenge_nonce_hex(raw_nonce)?;
+            let tx_v2 =
+                build_paired_ack_transcript_v2(dev_id, &pk_lower, timestamp_ms, &nonce_lower);
+            if !ed25519_verify(pinned_desktop_pk, tx_v2.as_bytes(), desktop_sig) {
+                return Err(
+                    "Ed25519 signature verification failed on pair-ack v2 transcript (mismatched request_challenge_nonce or replayed pre-revocation ack)"
+                        .to_string(),
+                );
+            }
+            Ok(2)
+        }
+        None => {
+            let tx_v1 = build_paired_ack_transcript(dev_id, &pk_lower, timestamp_ms);
+            if !ed25519_verify(pinned_desktop_pk, tx_v1.as_bytes(), desktop_sig) {
+                return Err(
+                    "Ed25519 signature verification failed on pair-ack v1 transcript".to_string(),
+                );
+            }
+            Ok(1)
+        }
+    }
+}
+
 /// Build the canonical transcript signed by a paired device for `POST /api/mesh/offload`.
 pub fn build_offload_transcript(
     device_id: &str,
@@ -535,6 +620,41 @@ pub struct VerifiedMeshPendingApprovalCard {
     pub tool_name: Option<String>,
 }
 
+/// Audience-aware verified pending approval card parsed from `GET /api/mesh/approvals` (`P3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedPolledApprovalCard {
+    /// Approval card identifier (`4..=64` slug chars, no `:`).
+    pub approval_id: String,
+    /// Lowercase 64-char `SHA-256` payload digest bound to the staged tool call.
+    pub payload_sha256: String,
+    /// Lowercase challenge nonce bound into hardware biometric assertion transcripts.
+    pub biometric_challenge_nonce: String,
+    /// Server card expiration timestamp in Unix milliseconds.
+    pub expires_at_ms: u64,
+    /// Advertised TOCTOU verification scope (`"workspace_files"`, `"closure"`, or `"none"`).
+    #[serde(default)]
+    pub toctou_mode: MeshApprovalToctouMode,
+    /// Optional tool name displayed on the approval card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    /// Optional paired `device_id` to which this approval card is audience-bound (`P3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_device_id: Option<String>,
+}
+
+impl From<VerifiedPolledApprovalCard> for VerifiedMeshPendingApprovalCard {
+    fn from(card: VerifiedPolledApprovalCard) -> Self {
+        Self {
+            approval_id: card.approval_id,
+            payload_sha256: card.payload_sha256,
+            biometric_challenge_nonce: card.biometric_challenge_nonce,
+            expires_at_ms: card.expires_at_ms,
+            toctou_mode: card.toctou_mode,
+            tool_name: card.tool_name,
+        }
+    }
+}
+
 /// Verified desktop `GET /api/mesh/approvals` poll response (`P0 #3`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifiedMeshPollApprovalsAck {
@@ -689,6 +809,31 @@ pub fn parse_and_verify_mesh_decide_response(
         expected_approval_expires_at_ms,
         client_now_unix_ms,
         true,
+    )
+}
+
+/// Canonical alias for [`parse_and_verify_mesh_decide_response`] used by cross-platform
+/// `selfware_mesh_golden_vectors_v2` protocol conformance suites (`P1 #5`).
+#[allow(clippy::too_many_arguments)]
+pub fn parse_and_verify_mesh_decision_ack(
+    response_json: &str,
+    expected_desktop_public_key_hex: &str,
+    expected_approval_id: Option<&str>,
+    expected_device_id: &str,
+    expected_decision: Option<&str>,
+    expected_payload_sha256: Option<&str>,
+    expected_approval_expires_at_ms: Option<u64>,
+    client_now_unix_ms: Option<u64>,
+) -> Result<VerifiedMeshApprovalDecisionAck, String> {
+    parse_and_verify_mesh_decide_response(
+        response_json,
+        expected_desktop_public_key_hex,
+        expected_approval_id,
+        expected_device_id,
+        expected_decision,
+        expected_payload_sha256,
+        expected_approval_expires_at_ms,
+        client_now_unix_ms,
     )
 }
 
@@ -1039,6 +1184,8 @@ struct RawPollCardWire {
     toctou_mode: Option<String>,
     #[serde(default)]
     tool_name: Option<String>,
+    #[serde(default)]
+    target_device_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1156,6 +1303,14 @@ pub fn parse_and_verify_mesh_poll_response(
         }
         if card.expires_at_ms == 0 {
             return Err(format!("expires_at_ms must be > 0 in polled card[{idx}]"));
+        }
+        if let Some(ref target) = card.target_device_id {
+            if target.trim() != exp_dev {
+                return Err(format!(
+                    "poll card audience mismatch: card[{idx}] target_device_id '{}' != expected_device_id '{exp_dev}'",
+                    target.trim()
+                ));
+            }
         }
         let toctou_mode = match card
             .toctou_mode
@@ -8996,5 +9151,393 @@ pub(crate) mod tests {
                 .is_err(),
             "foreign bundle ID must fail default canonical RP-ID check"
         );
+    }
+
+    #[test]
+    fn bp2_3_verify_paired_ack_signature_enforces_v2_nonce_and_rejects_pre_revocation_replay() {
+        let desktop_sk = [0x44u8; 32];
+        let desktop_pk = ed25519_public_key(&desktop_sk);
+        let device_sk = [0x55u8; 32];
+        let device_pk = ed25519_public_key(&device_sk);
+        let device_pk_hex = hex_encode(&device_pk);
+        let ts_ms = 1_785_000_123_456u64;
+
+        let nonce_1 = "0123456789abcdef0123456789abcdef";
+        let nonce_2 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+        // (a) Desktop v2 pair-ack verifies in mobile `verify_paired_ack_signature` with matching nonce (`Ok(2)`).
+        let desktop_v2_tx_1 =
+            build_paired_ack_transcript_v2("seeker-01", &device_pk_hex, ts_ms, nonce_1);
+        assert_eq!(
+            desktop_v2_tx_1,
+            format!("selfware-mesh-paired-ack:v2:seeker-01:{device_pk_hex}:{ts_ms}:{nonce_1}")
+        );
+        let desktop_v2_sig_1 = ed25519_sign(&desktop_sk, desktop_v2_tx_1.as_bytes());
+
+        let ver = verify_paired_ack_signature(
+            &desktop_pk,
+            "seeker-01",
+            &device_pk_hex.to_ascii_uppercase(),
+            ts_ms,
+            Some(&nonce_1.to_ascii_uppercase()),
+            &desktop_v2_sig_1,
+        )
+        .expect("matching v2 pair-ack nonce must verify");
+        assert_eq!(ver, 2);
+
+        // Legacy v1 verifies ONLY when `expected_request_nonce_hex` is `None`.
+        let desktop_v1_tx = build_paired_ack_transcript("seeker-01", &device_pk_hex, ts_ms);
+        let desktop_v1_sig = ed25519_sign(&desktop_sk, desktop_v1_tx.as_bytes());
+        assert_eq!(
+            verify_paired_ack_signature(
+                &desktop_pk,
+                "seeker-01",
+                &device_pk_hex,
+                ts_ms,
+                None,
+                &desktop_v1_sig
+            )
+            .expect("legacy v1 pair-ack without nonce"),
+            1
+        );
+
+        // (b) Replaying an older pre-revocation pair-ack (either legacy v1 OR older v2 signed over `nonce_1`)
+        //     against a new pairing request nonce (`nonce_2`) MUST fail closed!
+        assert!(
+            verify_paired_ack_signature(
+                &desktop_pk,
+                "seeker-01",
+                &device_pk_hex,
+                ts_ms,
+                Some(nonce_2),
+                &desktop_v2_sig_1
+            )
+            .is_err(),
+            "pre-revocation v2 pair-ack signed over older nonce must fail closed against new nonce"
+        );
+        assert!(
+            verify_paired_ack_signature(
+                &desktop_pk,
+                "seeker-01",
+                &device_pk_hex,
+                ts_ms,
+                Some(nonce_1),
+                &desktop_v1_sig
+            )
+            .is_err(),
+            "replayed v1 pair-ack must be rejected whenever expected_request_nonce_hex is Some"
+        );
+
+        // Empty `Some("")`, malformed non-hex, <32 chars, >128 chars must all fail closed without v1 downgrade!
+        for bad_nonce in [
+            "",
+            "   ",
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdeg",
+            &"a".repeat(129),
+        ] {
+            assert!(
+                verify_paired_ack_signature(
+                    &desktop_pk,
+                    "seeker-01",
+                    &device_pk_hex,
+                    ts_ms,
+                    Some(bad_nonce),
+                    &desktop_v1_sig
+                )
+                .is_err(),
+                "malformed nonce '{bad_nonce}' must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn p3_parse_and_verify_mesh_poll_response_enforces_target_device_audience_binding() {
+        let desktop_sk = [0x66u8; 32];
+        let desktop_pk = ed25519_public_key(&desktop_sk);
+        let desktop_pk_hex = hex_encode(&desktop_pk);
+        let desktop_fp_hex = ed25519_fingerprint_hex(&desktop_pk);
+        let payload_sha = sha256_hex(b"cargo test --workspace");
+        let req_ts = 1_785_100_000_000u64;
+        let polled_at = 1_785_100_000_050u64;
+
+        let polled_card = VerifiedPolledApprovalCard {
+            approval_id: "appr_aud_01".to_string(),
+            payload_sha256: payload_sha.clone(),
+            biometric_challenge_nonce: "chal_aud_11223344".to_string(),
+            expires_at_ms: polled_at + 60_000,
+            toctou_mode: MeshApprovalToctouMode::Closure,
+            tool_name: Some("shell_exec".to_string()),
+            target_device_id: Some("iphone-16-pro".to_string()),
+        };
+        let card_for_digest: VerifiedMeshPendingApprovalCard = polled_card.clone().into();
+        let digest = compute_poll_approvals_digest_sha256(std::slice::from_ref(&card_for_digest));
+
+        // 1. Matching `target_device_id == expected_device_id` verifies cleanly.
+        let ok_tx =
+            build_poll_approvals_ack_transcript("iphone-16-pro", req_ts, polled_at, 1, &digest);
+        let ok_sig = hex_encode(&ed25519_sign(&desktop_sk, ok_tx.as_bytes()));
+        let ok_json = serde_json::json!({
+            "approvals": [polled_card],
+            "count": 1,
+            "request_ts_ms": req_ts,
+            "device_id": "iphone-16-pro",
+            "polled_at_unix_ms": polled_at,
+            "approvals_digest_sha256": digest,
+            "desktop_public_key_hex": desktop_pk_hex,
+            "desktop_fingerprint_hex": desktop_fp_hex,
+            "desktop_signature_hex": ok_sig,
+            "cloud_bytes_sent": 0,
+        })
+        .to_string();
+        let verified =
+            parse_and_verify_mesh_poll_response(&ok_json, &desktop_pk_hex, "iphone-16-pro", req_ts)
+                .expect("matching audience-bound poll card must verify");
+        assert_eq!(verified.count, 1);
+        assert_eq!(verified.approvals[0].approval_id, "appr_aud_01");
+
+        // 2. Mismatched `target_device_id` (even when desktop signed the poll envelope for `seeker-02`)
+        //    MUST be rejected on mobile with `"poll card audience mismatch"`!
+        let mis_tx =
+            build_poll_approvals_ack_transcript("seeker-02", req_ts, polled_at, 1, &digest);
+        let mis_sig = hex_encode(&ed25519_sign(&desktop_sk, mis_tx.as_bytes()));
+        let mis_json = serde_json::json!({
+            "approvals": [{
+                "approval_id": "appr_aud_01",
+                "payload_sha256": payload_sha,
+                "biometric_challenge_nonce": "chal_aud_11223344",
+                "expires_at_ms": polled_at + 60_000,
+                "toctou_mode": "closure",
+                "tool_name": "shell_exec",
+                "target_device_id": "iphone-16-pro",
+            }],
+            "count": 1,
+            "request_ts_ms": req_ts,
+            "device_id": "seeker-02",
+            "polled_at_unix_ms": polled_at,
+            "approvals_digest_sha256": digest,
+            "desktop_public_key_hex": desktop_pk_hex,
+            "desktop_fingerprint_hex": desktop_fp_hex,
+            "desktop_signature_hex": mis_sig,
+            "cloud_bytes_sent": 0,
+        })
+        .to_string();
+        let err =
+            parse_and_verify_mesh_poll_response(&mis_json, &desktop_pk_hex, "seeker-02", req_ts)
+                .expect_err("audience-mismatched poll card must fail closed");
+        assert!(
+            err.contains("poll card audience mismatch"),
+            "expected 'poll card audience mismatch', got: {err}"
+        );
+    }
+
+    #[test]
+    fn p1_5_canonical_mesh_protocol_golden_vectors_v2_conformance() {
+        let raw_fixture =
+            include_str!("../../../tests/fixtures/mesh_protocol_golden_vectors_v2.json");
+        let doc: serde_json::Value =
+            serde_json::from_str(raw_fixture).expect("parse mesh_protocol_golden_vectors_v2.json");
+        assert_eq!(doc["schema_version"], "selfware_mesh_golden_vectors_v2");
+
+        let desktop_seed =
+            hex_decode_exact::<32>(doc["desktop_ed25519_seed_hex"].as_str().unwrap()).unwrap();
+        let desktop_pk_hex = doc["desktop_public_key_hex"].as_str().unwrap();
+        let desktop_fp_hex = doc["desktop_fingerprint_hex"].as_str().unwrap();
+        let desktop_pk = ed25519_public_key(&desktop_seed);
+        assert_eq!(hex_encode(&desktop_pk), desktop_pk_hex);
+        assert_eq!(ed25519_fingerprint_hex(&desktop_pk), desktop_fp_hex);
+
+        let device_id = doc["device_id"].as_str().unwrap();
+        assert_eq!(device_id, "golden-seeker-01");
+        let device_seed =
+            hex_decode_exact::<32>(doc["device_ed25519_seed_hex"].as_str().unwrap()).unwrap();
+        let device_pk_hex = doc["device_public_key_hex"].as_str().unwrap();
+        let device_pk = ed25519_public_key(&device_seed);
+        assert_eq!(hex_encode(&device_pk), device_pk_hex);
+
+        let bio_pk_raw = hex_decode(
+            doc["biometric_p256_pubkey_uncompressed_hex"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bio_pk_raw.len(), 65);
+        assert_eq!(bio_pk_raw[0], 0x04);
+        assert!(p256_normalize_uncompressed_pubkey(&bio_pk_raw).is_some());
+
+        // 1. `pair_ack_v1` & `pair_ack_v2` via `verify_paired_ack_signature`
+        let pair_v1 = &doc["pair_ack_v1"];
+        let ts_v1 = pair_v1["timestamp_ms"].as_u64().unwrap();
+        let sig_v1 =
+            hex_decode_exact::<64>(pair_v1["desktop_signature_hex"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            pair_v1["transcript"].as_str().unwrap(),
+            build_paired_ack_transcript(device_id, device_pk_hex, ts_v1)
+        );
+        assert_eq!(
+            verify_paired_ack_signature(
+                &desktop_pk,
+                device_id,
+                device_pk_hex,
+                ts_v1,
+                None,
+                &sig_v1
+            ),
+            Ok(1)
+        );
+
+        let pair_v2 = &doc["pair_ack_v2"];
+        let ts_v2 = pair_v2["timestamp_ms"].as_u64().unwrap();
+        let nonce_v2 = pair_v2["request_challenge_nonce"].as_str().unwrap();
+        let sig_v2 =
+            hex_decode_exact::<64>(pair_v2["desktop_signature_hex"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            pair_v2["transcript"].as_str().unwrap(),
+            build_paired_ack_transcript_v2(device_id, device_pk_hex, ts_v2, nonce_v2)
+        );
+        assert_eq!(
+            verify_paired_ack_signature(
+                &desktop_pk,
+                device_id,
+                device_pk_hex,
+                ts_v2,
+                Some(nonce_v2),
+                &sig_v2
+            ),
+            Ok(2)
+        );
+        // Replaying `v1` signature when `v2` challenge nonce is expected must fail closed.
+        assert!(verify_paired_ack_signature(
+            &desktop_pk,
+            device_id,
+            device_pk_hex,
+            ts_v1,
+            Some(nonce_v2),
+            &sig_v1
+        )
+        .is_err());
+
+        // 2. `poll_ack_v1` via `parse_and_verify_mesh_poll_response`
+        let poll_v1 = &doc["poll_ack_v1"];
+        let poll_req_ts = poll_v1["request_ts_ms"].as_u64().unwrap();
+        let poll_resp_str = serde_json::to_string(&poll_v1["response_json"]).unwrap();
+        let verified_poll = parse_and_verify_mesh_poll_response(
+            &poll_resp_str,
+            desktop_pk_hex,
+            device_id,
+            poll_req_ts,
+        )
+        .expect("poll_ack_v1 golden vector must verify");
+        assert_eq!(verified_poll.count, 2);
+        assert_eq!(
+            verified_poll.approvals[0].toctou_mode,
+            MeshApprovalToctouMode::WorkspaceFiles
+        );
+        assert_eq!(
+            verified_poll.approvals[1].toctou_mode,
+            MeshApprovalToctouMode::Closure
+        );
+        assert_eq!(
+            verified_poll.approvals_digest_sha256,
+            poll_v1["approvals_digest_sha256"].as_str().unwrap()
+        );
+        assert_eq!(
+            verified_poll.desktop_signature_hex,
+            poll_v1["desktop_signature_hex"].as_str().unwrap()
+        );
+
+        // 3. Positive `/decide` v2 golden vectors via `parse_and_verify_mesh_decision_ack`
+        for (key, exp_dec, exp_mode, exp_toctou, exp_ws, exp_cl) in [
+            (
+                "decide_ack_v2_once_workspace",
+                "once",
+                MeshApprovalToctouMode::WorkspaceFiles,
+                true,
+                true,
+                false,
+            ),
+            (
+                "decide_ack_v2_once_closure",
+                "once",
+                MeshApprovalToctouMode::Closure,
+                true,
+                false,
+                true,
+            ),
+            (
+                "decide_ack_v2_deny",
+                "deny",
+                MeshApprovalToctouMode::WorkspaceFiles,
+                false,
+                false,
+                false,
+            ),
+        ] {
+            let entry = &doc[key];
+            let resp_str = serde_json::to_string(&entry["response_json"]).unwrap();
+            let appr_id = entry["approval_id"].as_str().unwrap();
+            let payload_sha = entry["payload_sha256"].as_str().unwrap();
+            let expires_ms = entry["expires_at_ms"].as_u64().unwrap();
+            let commit_ms = entry["server_commit_timestamp_ms"].as_u64().unwrap();
+            let ack = parse_and_verify_mesh_decision_ack(
+                &resp_str,
+                desktop_pk_hex,
+                Some(appr_id),
+                device_id,
+                Some(exp_dec),
+                Some(payload_sha),
+                Some(expires_ms),
+                Some(commit_ms),
+            )
+            .unwrap_or_else(|e| panic!("positive golden vector '{key}' failed verification: {e}"));
+            assert_eq!(ack.decision, exp_dec);
+            assert_eq!(ack.permission_answer, exp_dec);
+            assert_eq!(ack.toctou_mode, exp_mode);
+            assert_eq!(ack.toctou_verified, exp_toctou);
+            assert_eq!(ack.workspace_toctou_verified, exp_ws);
+            assert_eq!(ack.closure_toctou_verified, exp_cl);
+            assert!(ack.hardware_attestation_verified);
+            assert!(ack.biometric_verified);
+        }
+
+        // 4. Negative vectors: signed with valid desktop Ed25519 signatures, MUST still fail closed!
+        let negs = &doc["negative_vectors"];
+        for (neg_key, expected_err_substr) in [
+            (
+                "invalid_toctou_mode_git_tree_sha256",
+                "unsupported /decide toctou_mode 'git_tree_sha256'",
+            ),
+            (
+                "deny_with_false_hardware_attestation",
+                "missing verified hardware biometric attestation flags",
+            ),
+        ] {
+            let entry = &negs[neg_key];
+            let tx = entry["transcript"].as_str().unwrap();
+            let sig =
+                hex_decode_exact::<64>(entry["desktop_signature_hex"].as_str().unwrap()).unwrap();
+            assert!(
+                ed25519_verify(&desktop_pk, tx.as_bytes(), &sig),
+                "negative vector '{neg_key}' must carry a genuine desktop Ed25519 signature"
+            );
+            let resp_str = serde_json::to_string(&entry["response_json"]).unwrap();
+            let err = parse_and_verify_mesh_decision_ack(
+                &resp_str,
+                desktop_pk_hex,
+                entry["approval_id"].as_str(),
+                device_id,
+                entry["decision"].as_str(),
+                entry["payload_sha256"].as_str(),
+                entry["expires_at_ms"].as_u64(),
+                entry["server_commit_timestamp_ms"].as_u64(),
+            )
+            .expect_err(&format!(
+                "negative golden vector '{neg_key}' MUST fail closed"
+            ));
+            assert!(
+                err.contains(expected_err_substr),
+                "negative vector '{neg_key}' rejected with unexpected error '{err}' (expected substring '{expected_err_substr}')"
+            );
+        }
     }
 }

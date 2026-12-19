@@ -261,6 +261,16 @@ When `privacy_mode` is explicitly switched to `AllowPrivateLanPairing (1)`, mobi
      ```
    - `toctou_verified` is `true` **only** when `DeviceMeshHub` re-reads the regular single-link workspace target via `O_NOFOLLOW` under the decision mutex and confirms its live SHA-256 still matches `payload_sha256`.
 
+### Unified Desktop ↔ Mobile LAN Pairing Transport Contract
+
+Desktop `DeviceMeshHub`, Android (`SelfwareSubstrate`), and iOS (`SelfwareSubstrate`) enforce a unified fail-closed transport security contract across private-LAN peers and local loopback:
+
+- **LAN Peers (`192.168.x.x` / `10.x.x.x` / `172.16-31.x.x` / Tailscale `100.64.0.0/10`)**:
+  - Served over `https://<lan-ip>:<port>` using `DeviceMeshHub`'s built-in self-signed X.509v3 `PinnedLanTlsIdentity` (`tokio-rustls` listener) with zero public CA dependency.
+  - Verified fail-closed on Android (`PinnedTlsSocketFactory` / `PinnedInetAddressSslSocketFactory`) and iOS (`URLSessionDelegate` / `NWConnection` peer-verified LAN transport) by pinning the SHA-256 certificate / SPKI fingerprint embedded in the `selfware://mesh/pair` QR URI (with TLS SNI preserved, resolved peer IP + port pinning against DNS-rebinding TOCTOU, and `0` HTTP redirects permitted on `/api/mesh/*`).
+- **Strict Local Loopback (`127.0.0.1`, `::1`, `localhost`)**:
+  - Permitted strictly for local on-device / `adb reverse` / USB tunnel loopback via Android `network_security_config.xml` `<domain-config>` (`10.0.2.2` excluded from physical-device release builds) and iOS `Info.plist` `NSAllowsLocalNetworking = true` (with `NSAllowsArbitraryLoads` absent / `false` so arbitrary cleartext WAN traffic remains blocked by ATS).
+
 ### `AirGapNetworkController` Quiescence & Honest Core-vs-Socket Telemetry
 
 Both native shells route all optional outbound sockets (GGUF weight downloads from pinned Hugging Face digests and private-LAN `DeviceMeshHub` requests) through a single `AirGapNetworkController` gatekeeper:

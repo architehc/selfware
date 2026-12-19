@@ -15,7 +15,11 @@
 //!   decrypt portable `SWMV` v2 (`ML-KEM-768` + `AES-256-GCM` + `ML-DSA-65`) backups on a
 //!   new device — OR perform a 1-tap cryptographic key shred that destroys all local keys.
 
-use std::path::PathBuf;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 
 use aes_gcm::{
     aead::{Aead, KeyInit as AeadKeyInit, Payload},
@@ -41,9 +45,148 @@ use crate::health_diagnostics::{
 };
 use crate::vault::{
     atomic_write_file_confined, confined_path_exists, ensure_private_dir_confined,
-    read_regular_file_confined, wipe_tree_recursive, EncryptedVault,
-    EnrolledHardwareBiometricRecord, VaultError, VaultLockMode,
+    read_regular_file_confined, verify_confined_path_no_symlinks, wipe_tree_recursive,
+    EncryptedVault, EnrolledHardwareBiometricRecord, VaultError, VaultLockMode,
 };
+
+/// Advisory OS `flock` lockfile name inside `<vault_root>/` serializing PQ identity creation,
+/// recovery, persistence, and cryptographic shred across concurrent threads and handles (`P3`).
+pub const PQ_IDENTITY_LOCK_FILENAME: &str = ".pq_identity.lock";
+
+#[derive(Debug)]
+struct RawPqFlockHandle {
+    file: File,
+}
+
+impl Drop for RawPqFlockHandle {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: `self.file` owns a valid open file descriptor until `Drop` completes;
+            // keeping `.pq_identity.lock` on disk avoids Unix `flock` + `unlink` split-inode races.
+            let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        }
+        let _ = &self.file;
+    }
+}
+
+#[cfg(unix)]
+thread_local! {
+    static THREAD_HELD_PQ_IDENTITY_FLOCKS: RefCell<BTreeMap<(u64, u64), Weak<RawPqFlockHandle>>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+struct PqIdentityLockGuard {
+    _handle: Arc<RawPqFlockHandle>,
+    #[cfg(unix)]
+    reentrant_key: Option<(u64, u64)>,
+}
+
+impl PqIdentityLockGuard {
+    fn acquire(root_dir: &Path) -> Result<Self, PqIdentityError> {
+        ensure_private_dir_confined(root_dir, root_dir)?;
+        let lock_path = root_dir.join(PQ_IDENTITY_LOCK_FILENAME);
+        verify_confined_path_no_symlinks(root_dir, &lock_path, true)?;
+        if let Ok(lock_meta) = fs::symlink_metadata(&lock_path) {
+            if lock_meta.file_type().is_symlink() || !lock_meta.file_type().is_file() {
+                return Err(PqIdentityError::VaultError(format!(
+                    "refusing symlinked or non-regular {PQ_IDENTITY_LOCK_FILENAME} at '{}'",
+                    lock_path.display()
+                )));
+            }
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+        }
+        let file = opts.open(&lock_path).map_err(|e| {
+            PqIdentityError::VaultError(format!(
+                "failed to open {PQ_IDENTITY_LOCK_FILENAME} at '{}': {e}",
+                lock_path.display()
+            ))
+        })?;
+        let file_meta = file.metadata().map_err(|e| {
+            PqIdentityError::VaultError(format!(
+                "failed to stat {PQ_IDENTITY_LOCK_FILENAME} at '{}': {e}",
+                lock_path.display()
+            ))
+        })?;
+        if !file_meta.file_type().is_file() {
+            return Err(PqIdentityError::VaultError(format!(
+                "opened {PQ_IDENTITY_LOCK_FILENAME} at '{}' is not a regular file",
+                lock_path.display()
+            )));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::io::AsRawFd;
+            let key = (file_meta.dev(), file_meta.ino());
+            if let Some(existing_arc) = THREAD_HELD_PQ_IDENTITY_FLOCKS
+                .try_with(|map| map.borrow().get(&key).and_then(Weak::upgrade))
+                .ok()
+                .flatten()
+            {
+                drop(file);
+                return Ok(Self {
+                    _handle: existing_arc,
+                    reentrant_key: Some(key),
+                });
+            }
+            loop {
+                // SAFETY: `file` owns a valid open file descriptor.
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+                if rc == 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(PqIdentityError::VaultError(format!(
+                    "flock(LOCK_EX) on '{}' failed: {err}",
+                    lock_path.display()
+                )));
+            }
+            let handle = Arc::new(RawPqFlockHandle { file });
+            let _ = THREAD_HELD_PQ_IDENTITY_FLOCKS.try_with(|map| {
+                map.borrow_mut().insert(key, Arc::downgrade(&handle));
+            });
+            Ok(Self {
+                _handle: handle,
+                reentrant_key: Some(key),
+            })
+        }
+
+        #[cfg(not(unix))]
+        {
+            Ok(Self {
+                _handle: Arc::new(RawPqFlockHandle { file }),
+            })
+        }
+    }
+}
+
+impl Drop for PqIdentityLockGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(key) = self.reentrant_key {
+            let _ = THREAD_HELD_PQ_IDENTITY_FLOCKS.try_with(|map| {
+                let mut map = map.borrow_mut();
+                if Arc::strong_count(&self._handle) <= 1 {
+                    map.remove(&key);
+                }
+            });
+        }
+    }
+}
 
 /// Human-readable Bech32m prefix for offline Selfware Post-Quantum Recovery Keys (`swpq1...`).
 pub const SWPQ_BECH32M_HRP: &str = "swpq";
@@ -359,6 +502,7 @@ impl PqIdentityMaterial {
     pub fn load_or_create_in_vault(
         vault: &EncryptedVault,
     ) -> Result<(Self, bool), PqIdentityError> {
+        let _pq_lock = PqIdentityLockGuard::acquire(vault.root_dir())?;
         let _flock = vault.acquire_flock(VaultLockMode::Exclusive)?;
         let path = identity_root_path(vault);
         if confined_path_exists(vault.root_dir(), &path)? {
@@ -387,6 +531,7 @@ impl PqIdentityMaterial {
         vault: &EncryptedVault,
         swpq_key: &str,
     ) -> Result<Self, PqIdentityError> {
+        let _pq_lock = PqIdentityLockGuard::acquire(vault.root_dir())?;
         let _flock = vault.acquire_flock(VaultLockMode::Exclusive)?;
         let mat = Self::from_swpq_recovery_key(swpq_key)?;
         mat.persist_to_vault(vault)?;
@@ -396,6 +541,7 @@ impl PqIdentityMaterial {
     /// Seal `R_pq` into `<vault_root>/identity/pq_root_v2.enc` using `EncryptedVault`'s
     /// hardware-wrapped AES-256-GCM key with crash-atomic, symlink-free I/O.
     pub fn persist_to_vault(&self, vault: &EncryptedVault) -> Result<(), PqIdentityError> {
+        let _pq_lock = PqIdentityLockGuard::acquire(vault.root_dir())?;
         let _flock = vault.acquire_flock(VaultLockMode::Exclusive)?;
         let id_dir = vault.root_dir().join("identity");
         ensure_private_dir_confined(vault.root_dir(), &id_dir)?;
@@ -468,6 +614,7 @@ impl PqIdentityMaterial {
 pub fn shred_pq_identity_in_vault(
     vault: &EncryptedVault,
 ) -> Result<PqKeyShredReceipt, PqIdentityError> {
+    let _pq_lock = PqIdentityLockGuard::acquire(vault.root_dir())?;
     let _flock = vault.acquire_flock(VaultLockMode::Exclusive)?;
     let id_dir = vault.root_dir().join("identity");
     let files_shredded = if id_dir.exists() || id_dir.symlink_metadata().is_ok() {
@@ -2247,5 +2394,72 @@ mod tests {
         let mut empty_aad = legit;
         empty_aad.aad_label = String::new();
         assert!(open_portable_backup(&recipient, &empty_aad).is_err());
+    }
+
+    #[test]
+    fn concurrent_pq_identity_flock_prevents_creation_race_and_rejects_symlink_lock() {
+        use std::sync::Barrier;
+
+        let dir = std::env::temp_dir().join(format!(
+            "sw_pq_flock_race_{}_{}",
+            std::process::id(),
+            rand::rng().next_u64()
+        ));
+        fs::create_dir_all(&dir).expect("create temp vault dir");
+        let key = [0x6Bu8; 32];
+        let _init_vault = EncryptedVault::open(&dir, key).expect("init vault");
+
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let b = Arc::clone(&barrier);
+            let d = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                let v = EncryptedVault::open(&d, key).expect("open sibling vault");
+                b.wait();
+                let (mat, created) =
+                    PqIdentityMaterial::load_or_create_in_vault(&v).expect("load_or_create");
+                (mat.public().recovery_fingerprint_hex.clone(), created)
+            }));
+        }
+
+        let mut results = Vec::new();
+        for h in handles {
+            results.push(h.join().expect("join thread"));
+        }
+
+        let created_count = results.iter().filter(|(_, created)| *created).count();
+        assert_eq!(
+            created_count, 1,
+            "advisory .pq_identity.lock flock must allow exactly 1 creator across 8 racing threads"
+        );
+        let first_fp = &results[0].0;
+        for (fp, _) in &results {
+            assert_eq!(
+                fp, first_fp,
+                "all concurrent handles must observe identical PQ identity fingerprint"
+            );
+        }
+        assert!(dir.join(PQ_IDENTITY_LOCK_FILENAME).is_file());
+
+        let v_main = EncryptedVault::open(&dir, key).expect("reopen vault");
+        let shred = shred_pq_identity_in_vault(&v_main).expect("shred pq identity");
+        assert!(shred.ok);
+        assert_eq!(shred.identity_files_shredded, 1);
+
+        #[cfg(unix)]
+        {
+            let lock_path = dir.join(PQ_IDENTITY_LOCK_FILENAME);
+            fs::remove_file(&lock_path).expect("remove regular lockfile");
+            let target = dir.join("decoy_target");
+            fs::write(&target, b"decoy").unwrap();
+            std::os::unix::fs::symlink(&target, &lock_path).expect("create symlink lockfile");
+            assert!(
+                PqIdentityMaterial::load_or_create_in_vault(&v_main).is_err(),
+                "symlinked .pq_identity.lock must fail closed"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
