@@ -208,12 +208,31 @@ class HeartbeatPipelineAndSynergyUnitTest {
         assertEquals(0, l0Active.llmTokensUsed)
         assertFalse(l0Active.mutatedLocalState)
 
+        // Rule-2 Approved (B-P1-5): Plain manual UI toggle (liveHumanBiometricApproved = true without
+        // cryptographicBiometricReceiptSha256) stays strictly in [SIMULATED PREVIEW] dry-run with 0 mutations & executedL3 = false!
+        val simulatedPreviewToggleL3 = SovereignHeartbeatEvaluator.evaluate(
+            SovereignHeartbeatContext(
+                inActiveHours = true, thermalState = 0, batteryPct = 90, pluggedIn = false,
+                prefilterDeltaDetected = true, taintPresent = false,
+                requestedLevel = HeartbeatAutonomyLevel.L3_IRREVERSIBLE_OR_VALUE,
+                liveHumanBiometricApproved = true, llmTokenCap = 256,
+                cryptographicBiometricReceiptSha256 = null
+            )
+        )
+        assertEquals(SovereignHeartbeatOutcome.SURFACED_REVIEW_CARD, simulatedPreviewToggleL3.outcome)
+        assertFalse(simulatedPreviewToggleL3.mutatedLocalState)
+        assertFalse(simulatedPreviewToggleL3.executedL3)
+        assertTrue(simulatedPreviewToggleL3.honestBadgeLabel.contains("[SIMULATED PREVIEW]"))
+        assertFalse(simulatedPreviewToggleL3.secondaryReasonBadge.contains("L3 BIOMETRIC-VERIFIED"))
+
+        // With a real 64-hex cryptographic BiometricPrompt receipt, untainted L3 executes locally
         val liveBioL3 = SovereignHeartbeatEvaluator.evaluate(
             SovereignHeartbeatContext(
                 inActiveHours = true, thermalState = 0, batteryPct = 90, pluggedIn = false,
                 prefilterDeltaDetected = true, taintPresent = false,
                 requestedLevel = HeartbeatAutonomyLevel.L3_IRREVERSIBLE_OR_VALUE,
-                liveHumanBiometricApproved = true, llmTokenCap = 256
+                liveHumanBiometricApproved = true, llmTokenCap = 256,
+                cryptographicBiometricReceiptSha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
             )
         )
         assertEquals(SovereignHeartbeatOutcome.EXECUTED_LOCAL_ZERO_EGRESS, liveBioL3.outcome)
@@ -221,6 +240,7 @@ class HeartbeatPipelineAndSynergyUnitTest {
         assertEquals(0, liveBioL3.ambientEgressBytes)
         assertTrue(liveBioL3.mutatedLocalState)
         assertTrue(liveBioL3.executedL3)
+        assertTrue(liveBioL3.secondaryReasonBadge.contains("L3 BIOMETRIC-VERIFIED"))
 
         // 7. All 4 One-Tap Quick-Test Presets match exact Lean HB1 outcomes
         assertEquals(4, HeartbeatQuickTestPreset.entries.size)

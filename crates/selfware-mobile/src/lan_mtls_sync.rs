@@ -34,6 +34,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::pq_identity::{
+    verify_pq_signature, ML_DSA_65_SIG_BYTES, ML_DSA_65_VK_BYTES, ML_KEM_768_CT_BYTES,
+};
+
+/// Domain context string bound into FIPS 204 `ML-DSA-65` hybrid handshake proofs.
+pub const LAN_PQ_HYBRID_PROOF_CONTEXT: &str = "selfware-lan-mtls-v1:pq-hybrid-proof";
+
 /// Default mTLS port for paired Selfware Private-LAN nodes.
 pub const DEFAULT_LAN_MTLS_PORT: u16 = 8443;
 
@@ -955,6 +962,58 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Cryptographic proof material for NIST FIPS 203 `ML-KEM-768` + `X25519` hybrid key agreement
+/// authenticated by a NIST FIPS 204 `ML-DSA-65` transcript signature.
+#[derive(Debug, Clone, Copy)]
+pub struct LanPqHybridProof<'a> {
+    /// Raw DER-encoded leaf X.509 certificate of the local node (hashed with SHA-256 into the transcript).
+    pub local_cert_der: &'a [u8],
+    /// Raw 1088-byte `ML-KEM-768` ciphertext exchanged during the hybrid handshake.
+    pub ml_kem_768_ciphertext: &'a [u8],
+    /// Non-zero 32-byte `ML-KEM-768` shared secret.
+    pub ml_kem_768_shared_secret: &'a [u8; 32],
+    /// Non-zero 32-byte `X25519` ECDH shared secret.
+    pub x25519_shared_secret: &'a [u8; 32],
+    /// Transcript-bound hybrid session ID derived by [`LanPeerTrustPin::derive_hybrid_session_id`].
+    pub session_id_sha256: &'a str,
+    /// Raw 1952-byte `ML-DSA-65` verifying key of the remote peer.
+    pub peer_ml_dsa_65_verifying_key: &'a [u8],
+    /// Raw 3309-byte `ML-DSA-65` signature over [`build_pq_hybrid_transcript_challenge`].
+    pub peer_ml_dsa_65_signature: &'a [u8],
+}
+
+/// Cryptographic proof material for verifying a peer's mTLS leaf certificate and optional PQ hybrid exchange.
+#[derive(Debug, Clone, Copy)]
+pub struct LanHandshakeProof<'a> {
+    /// Raw DER-encoded leaf X.509 certificate presented by the remote peer (hashed via SHA-256).
+    pub presented_cert_der: &'a [u8],
+    /// Optional cryptographic `ML-KEM-768 + X25519 + ML-DSA-65` hybrid handshake proof.
+    pub pq_hybrid_proof: Option<LanPqHybridProof<'a>>,
+}
+
+/// Computes the deterministic 32-byte transcript challenge signed with `ML-DSA-65` during a PQ hybrid LAN handshake.
+pub fn build_pq_hybrid_transcript_challenge(
+    peer_id: &str,
+    session_epoch: u64,
+    session_id_sha256: &str,
+    ml_kem_768_ciphertext: &[u8],
+) -> [u8; 32] {
+    let ct_digest = Sha256::digest(ml_kem_768_ciphertext);
+    let mut hasher = Sha256::new();
+    hasher.update(b"selfware:lan-mtls:v1:pq-hybrid-challenge:");
+    hasher.update(peer_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(session_epoch.to_be_bytes());
+    hasher.update(b":");
+    hasher.update(session_id_sha256.trim().to_ascii_lowercase().as_bytes());
+    hasher.update(b":");
+    hasher.update(ct_digest);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
 /// Result of a verified mTLS + PQ hybrid handshake against a [`LanPeerTrustPin`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandshakeVerification {
@@ -1047,11 +1106,18 @@ impl LanPeerTrustPin {
         Ok(self)
     }
 
-    /// Verifies a peer's presented mTLS leaf certificate pin, PQ hybrid negotiation, and capability scope.
+    /// Legacy caller-boolean handshake check.
+    ///
+    /// Per `AGENTS.md` Rule 3 (honest status over optimistic success), caller-supplied booleans
+    /// and pre-hashed strings without raw certificate DER bytes and PQ cryptographic proof NEVER
+    /// produce `cert_pin_verified: true` or `pq_hybrid_verified: true`. When
+    /// `self.pq_hybrid_kem_required` is `true`, this unverified path fails closed with
+    /// [`LanSyncError::PqHybridRequired`]; use [`Self::verify_handshake_with_proof`] to supply
+    /// actual X.509 DER and `ML-KEM-768` + `ML-DSA-65` proof material.
     pub fn verify_handshake(
         &self,
         presented_cert_sha256: &str,
-        pq_hybrid_negotiated: bool,
+        _pq_hybrid_negotiated: bool,
         required_scope: LanCapabilityScope,
     ) -> Result<HandshakeVerification, LanSyncError> {
         let expected_pin = normalize_sha256_hex(&self.cert_sha256_pin, true)?;
@@ -1064,7 +1130,7 @@ impl LanPeerTrustPin {
                 presented_prefix: presented_pin[..8].to_string(),
             });
         }
-        if self.pq_hybrid_kem_required && !pq_hybrid_negotiated {
+        if self.pq_hybrid_kem_required {
             return Err(LanSyncError::PqHybridRequired {
                 peer_id: self.peer_id.clone(),
             });
@@ -1079,8 +1145,107 @@ impl LanPeerTrustPin {
         Ok(HandshakeVerification {
             peer_id: self.peer_id.clone(),
             session_epoch: self.session_epoch,
+            cert_pin_verified: false,
+            pq_hybrid_verified: false,
+            authorized_scope: required_scope,
+        })
+    }
+
+    /// Cryptographically verifies a peer's raw DER mTLS leaf certificate against `self.cert_sha256_pin`,
+    /// verifies the `ML-KEM-768 + X25519` transcript digest and `ML-DSA-65` signature when present
+    /// (or mandatory under `self.pq_hybrid_kem_required`), and enforces `required_scope`.
+    pub fn verify_handshake_with_proof(
+        &self,
+        proof: &LanHandshakeProof<'_>,
+        required_scope: LanCapabilityScope,
+    ) -> Result<HandshakeVerification, LanSyncError> {
+        let expected_pin = normalize_sha256_hex(&self.cert_sha256_pin, true)?;
+        if proof.presented_cert_der.is_empty() {
+            return Err(LanSyncError::InvalidDigestFormat {
+                reason: "presented_cert_der must not be empty".to_string(),
+            });
+        }
+        let presented_pin = hex::encode(Sha256::digest(proof.presented_cert_der));
+        if !constant_time_eq(expected_pin.as_bytes(), presented_pin.as_bytes()) {
+            return Err(LanSyncError::CertPinMismatch {
+                peer_id: self.peer_id.clone(),
+                expected_prefix: expected_pin[..8].to_string(),
+                presented_prefix: presented_pin[..8].to_string(),
+            });
+        }
+
+        let pq_hybrid_verified = if let Some(pq) = &proof.pq_hybrid_proof {
+            if pq.local_cert_der.is_empty()
+                || pq.ml_kem_768_ciphertext.len() != ML_KEM_768_CT_BYTES
+                || pq.ml_kem_768_ciphertext.iter().all(|&b| b == 0)
+                || pq.peer_ml_dsa_65_verifying_key.len() != ML_DSA_65_VK_BYTES
+                || pq.peer_ml_dsa_65_signature.len() != ML_DSA_65_SIG_BYTES
+            {
+                return Err(LanSyncError::PqHybridRequired {
+                    peer_id: self.peer_id.clone(),
+                });
+            }
+            let local_pin = hex::encode(Sha256::digest(pq.local_cert_der));
+            let expected_sid = self.derive_hybrid_session_id(
+                &local_pin,
+                pq.ml_kem_768_shared_secret,
+                pq.x25519_shared_secret,
+            )?;
+            let claimed_sid = normalize_sha256_hex(pq.session_id_sha256, true)?;
+            if !constant_time_eq(expected_sid.as_bytes(), claimed_sid.as_bytes()) {
+                return Err(LanSyncError::PqHybridRequired {
+                    peer_id: self.peer_id.clone(),
+                });
+            }
+            if let Some(ref pinned_vk_sha) = self.pq_dsa_verifying_key_sha256 {
+                let normalized_vk_pin = normalize_sha256_hex(pinned_vk_sha, true)?;
+                let actual_vk_sha = hex::encode(Sha256::digest(pq.peer_ml_dsa_65_verifying_key));
+                if !constant_time_eq(normalized_vk_pin.as_bytes(), actual_vk_sha.as_bytes()) {
+                    return Err(LanSyncError::PqHybridRequired {
+                        peer_id: self.peer_id.clone(),
+                    });
+                }
+            }
+            let challenge = build_pq_hybrid_transcript_challenge(
+                &self.peer_id,
+                self.session_epoch,
+                &expected_sid,
+                pq.ml_kem_768_ciphertext,
+            );
+            let sig_ok = verify_pq_signature(
+                pq.peer_ml_dsa_65_verifying_key,
+                &challenge,
+                LAN_PQ_HYBRID_PROOF_CONTEXT,
+                pq.peer_ml_dsa_65_signature,
+            )
+            .unwrap_or(false);
+            if !sig_ok {
+                return Err(LanSyncError::PqHybridRequired {
+                    peer_id: self.peer_id.clone(),
+                });
+            }
+            true
+        } else {
+            if self.pq_hybrid_kem_required {
+                return Err(LanSyncError::PqHybridRequired {
+                    peer_id: self.peer_id.clone(),
+                });
+            }
+            false
+        };
+
+        if !self.allowed_scopes.contains(&required_scope) {
+            return Err(LanSyncError::CapabilityScopeDenied {
+                peer_id: self.peer_id.clone(),
+                required: required_scope,
+            });
+        }
+
+        Ok(HandshakeVerification {
+            peer_id: self.peer_id.clone(),
+            session_epoch: self.session_epoch,
             cert_pin_verified: true,
-            pq_hybrid_verified: pq_hybrid_negotiated,
+            pq_hybrid_verified,
             authorized_scope: required_scope,
         })
     }
@@ -1482,6 +1647,75 @@ impl SyncDeltaEnvelope {
             pq_hybrid_verified: handshake.pq_hybrid_verified,
         })
     }
+
+    /// Cryptographically verifies an incoming [`SyncDeltaEnvelope`] against raw certificate DER
+    /// and `ML-KEM-768 + X25519 + ML-DSA-65` [`LanHandshakeProof`] before advancing `replay_guard`.
+    pub fn verify_with_proof(
+        &self,
+        pin: &LanPeerTrustPin,
+        proof: &LanHandshakeProof<'_>,
+        replay_guard: &mut PeerReplayGuard,
+    ) -> Result<SyncVerificationReceipt, LanSyncError> {
+        if self.wan_egress_bytes != 0 {
+            return Err(LanSyncError::WanEgressViolation {
+                wan_egress_bytes: self.wan_egress_bytes,
+            });
+        }
+        if self.sync_blocked_burnable {
+            return Err(LanSyncError::BurnableRecordSyncRefused {
+                record_id: format!("envelope:{}:{}", self.peer_id, self.sequence_nonce),
+            });
+        }
+        for chunk in &self.chunks {
+            if !chunk.privacy_tier.is_lan_sync_eligible() || chunk.sync_blocked_burnable {
+                return Err(LanSyncError::BurnableRecordSyncRefused {
+                    record_id: chunk.record_id.clone(),
+                });
+            }
+        }
+        if self.peer_id != pin.peer_id {
+            return Err(LanSyncError::InvalidTrustPin {
+                reason: format!(
+                    "envelope peer_id '{}' does not match trust pin '{}'",
+                    self.peer_id, pin.peer_id
+                ),
+            });
+        }
+        let handshake =
+            pin.verify_handshake_with_proof(proof, LanCapabilityScope::VaultDeltaSync)?;
+        if self.session_epoch != pin.session_epoch {
+            return Err(LanSyncError::SessionEpochMismatch {
+                peer_id: self.peer_id.clone(),
+                expected_epoch: pin.session_epoch,
+                received_epoch: self.session_epoch,
+            });
+        }
+        let computed_root = compute_merkle_root(&self.chunks);
+        let expected_root = normalize_sha256_hex(&self.merkle_root_sha256, false)?;
+        if !constant_time_eq(expected_root.as_bytes(), computed_root.as_bytes()) {
+            return Err(LanSyncError::MerkleRootMismatch {
+                expected: expected_root,
+                computed: computed_root,
+            });
+        }
+
+        let accepted_nonce = replay_guard.check_and_advance(
+            &self.peer_id,
+            self.session_epoch,
+            self.sequence_nonce,
+        )?;
+
+        Ok(SyncVerificationReceipt {
+            peer_id: self.peer_id.clone(),
+            session_epoch: self.session_epoch,
+            accepted_nonce,
+            merkle_root_sha256: computed_root,
+            chunk_count: self.chunks.len(),
+            lan_bytes_transferred: self.lan_bytes_transferred,
+            wan_egress_bytes: 0,
+            pq_hybrid_verified: handshake.pq_hybrid_verified,
+        })
+    }
 }
 
 /// Supported Private-LAN hardware and heavy AI offload workloads.
@@ -1570,6 +1804,11 @@ impl LanOffloadWorkload {
                         reason: "LfmCoderLan model_id must not be empty".to_string(),
                     });
                 }
+                if let Err(q_err) =
+                    crate::model_compatibility::enforce_model_execution_not_quarantined(model_id)
+                {
+                    return Err(LanSyncError::OffloadPayloadInvalid { reason: q_err });
+                }
                 if !(CODER_MIN_CONTEXT_TOKENS..=CODER_MAX_CONTEXT_TOKENS)
                     .contains(max_context_tokens)
                 {
@@ -1598,6 +1837,11 @@ impl LanOffloadWorkload {
                     return Err(LanSyncError::OffloadPayloadInvalid {
                         reason: "VisionVlmLan model_id must not be empty".to_string(),
                     });
+                }
+                if let Err(q_err) =
+                    crate::model_compatibility::enforce_model_execution_not_quarantined(trimmed)
+                {
+                    return Err(LanSyncError::OffloadPayloadInvalid { reason: q_err });
                 }
                 if *image_tile_count == 0 || *image_tile_count > VLM_MAX_IMAGE_TILES {
                     return Err(LanSyncError::OffloadPayloadInvalid {
@@ -1783,23 +2027,182 @@ impl LanOffloadRequest {
             taint_quarantine_tag: self.workload.taint_quarantine_tag().map(str::to_string),
         })
     }
+
+    /// Cryptographically validates all SSRF, privacy-tier, workload, raw X.509 DER pin,
+    /// `ML-KEM-768 + X25519 + ML-DSA-65` hybrid proof, scope, and replay invariants.
+    pub fn validate_and_authorize_with_proof(
+        &self,
+        pin: &LanPeerTrustPin,
+        proof: &LanHandshakeProof<'_>,
+        replay_guard: &mut PeerReplayGuard,
+    ) -> Result<LanOffloadAuthorization, LanSyncError> {
+        if self.request_id.trim().is_empty() {
+            return Err(LanSyncError::OffloadPayloadInvalid {
+                reason: "request_id must not be empty".to_string(),
+            });
+        }
+        if self.wan_egress_bytes != 0 {
+            return Err(LanSyncError::WanEgressViolation {
+                wan_egress_bytes: self.wan_egress_bytes,
+            });
+        }
+        if !self.source_privacy_tier.is_lan_sync_eligible() {
+            return Err(LanSyncError::BurnableRecordSyncRefused {
+                record_id: self.request_id.clone(),
+            });
+        }
+        let _ = validate_private_lan_ip(&self.endpoint.validated_addr.canonical_host)?;
+        if self.endpoint.scheme != "mtls" && self.endpoint.scheme != "https" {
+            return Err(LanSyncError::InsecureTransportScheme {
+                scheme: self.endpoint.scheme.clone(),
+            });
+        }
+        if self.endpoint.port == 0 {
+            return Err(LanSyncError::MalformedEndpoint {
+                reason: "endpoint port must be in 1..=65535".to_string(),
+            });
+        }
+        let _ = normalize_sha256_hex(&self.payload_sha256, false)?;
+        self.workload.validate_invariants()?;
+
+        if self.peer_id != pin.peer_id {
+            return Err(LanSyncError::InvalidTrustPin {
+                reason: format!(
+                    "request peer_id '{}' does not match trust pin '{}'",
+                    self.peer_id, pin.peer_id
+                ),
+            });
+        }
+
+        let handshake = pin.verify_handshake_with_proof(proof, self.required_scope())?;
+
+        if self.session_epoch != pin.session_epoch {
+            return Err(LanSyncError::SessionEpochMismatch {
+                peer_id: self.peer_id.clone(),
+                expected_epoch: pin.session_epoch,
+                received_epoch: self.session_epoch,
+            });
+        }
+
+        let accepted_nonce = replay_guard.check_and_advance(
+            &self.peer_id,
+            self.session_epoch,
+            self.sequence_nonce,
+        )?;
+
+        Ok(LanOffloadAuthorization {
+            request_id: self.request_id.clone(),
+            peer_id: self.peer_id.clone(),
+            canonical_endpoint_uri: self.endpoint.canonical_uri(),
+            authorized_scope: handshake.authorized_scope,
+            accepted_nonce,
+            tx_allowed: false,
+            wan_egress_bytes: 0,
+            lan_payload_bytes: self.lan_payload_bytes,
+            pq_hybrid_verified: handshake.pq_hybrid_verified,
+            taint_quarantine_tag: self.workload.taint_quarantine_tag().map(str::to_string),
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pq_identity::{encapsulate_ml_kem_768, PqIdentityMaterial};
 
-    const PIN_MAC: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    const CERT_MAC_DER: &[u8] = b"\x30\x82\x01\x0aselfware-mac-studio-mtls-leaf-cert-der-v1";
+    const CERT_LOCAL_DER: &[u8] = b"\x30\x82\x01\x0aselfware-phone-local-mtls-leaf-cert-der-v1";
+    const CERT_WRONG_DER: &[u8] = b"\x30\x82\x01\x0aselfware-attacker-rogue-leaf-cert-der-v1";
     const PIN_LOCAL: &str = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
     const PIN_WRONG: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
     const SAMPLE_HASH_1: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const SAMPLE_HASH_2: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
+    struct OwnedHandshakeProofFixture {
+        presented_cert_der: Vec<u8>,
+        local_cert_der: Vec<u8>,
+        ml_kem_768_ciphertext: Vec<u8>,
+        ml_kem_768_shared_secret: [u8; 32],
+        x25519_shared_secret: [u8; 32],
+        session_id_sha256: String,
+        peer_ml_dsa_65_verifying_key: Vec<u8>,
+        peer_ml_dsa_65_signature: Vec<u8>,
+    }
+
+    impl OwnedHandshakeProofFixture {
+        fn build_for_pin(pin: &LanPeerTrustPin, presented_cert_der: &[u8]) -> Self {
+            let peer_pq = PqIdentityMaterial::generate_random().expect("generate peer PQ identity");
+            let ek_bytes =
+                hex::decode(&peer_pq.public().kem_public_key_hex).expect("decode ML-KEM-768 EK");
+            let (ct, ss_enc) = encapsulate_ml_kem_768(&ek_bytes).expect("encapsulate ML-KEM-768");
+            let ss_dec = peer_pq
+                .decapsulate_ml_kem_768(&ct)
+                .expect("decapsulate ML-KEM-768");
+            assert_eq!(ss_enc.as_slice(), ss_dec.as_slice());
+
+            let mut ml_kem_768_shared_secret = [0u8; 32];
+            ml_kem_768_shared_secret.copy_from_slice(ss_enc.as_slice());
+            let x25519_shared_secret = [0x5Au8; 32];
+            let local_pin = hex::encode(Sha256::digest(CERT_LOCAL_DER));
+            let session_id_sha256 = pin
+                .derive_hybrid_session_id(
+                    &local_pin,
+                    &ml_kem_768_shared_secret,
+                    &x25519_shared_secret,
+                )
+                .expect("derive hybrid session id");
+            let challenge = build_pq_hybrid_transcript_challenge(
+                &pin.peer_id,
+                pin.session_epoch,
+                &session_id_sha256,
+                &ct,
+            );
+            let sig_bundle = peer_pq
+                .sign_challenge(&challenge, LAN_PQ_HYBRID_PROOF_CONTEXT)
+                .expect("sign PQ hybrid transcript");
+            let peer_ml_dsa_65_verifying_key =
+                hex::decode(&sig_bundle.verifying_key_hex).expect("decode ML-DSA-65 VK");
+            let peer_ml_dsa_65_signature =
+                hex::decode(&sig_bundle.signature_hex).expect("decode ML-DSA-65 signature");
+
+            Self {
+                presented_cert_der: presented_cert_der.to_vec(),
+                local_cert_der: CERT_LOCAL_DER.to_vec(),
+                ml_kem_768_ciphertext: ct,
+                ml_kem_768_shared_secret,
+                x25519_shared_secret,
+                session_id_sha256,
+                peer_ml_dsa_65_verifying_key,
+                peer_ml_dsa_65_signature,
+            }
+        }
+
+        fn as_proof(&self) -> LanHandshakeProof<'_> {
+            LanHandshakeProof {
+                presented_cert_der: &self.presented_cert_der,
+                pq_hybrid_proof: Some(LanPqHybridProof {
+                    local_cert_der: &self.local_cert_der,
+                    ml_kem_768_ciphertext: &self.ml_kem_768_ciphertext,
+                    ml_kem_768_shared_secret: &self.ml_kem_768_shared_secret,
+                    x25519_shared_secret: &self.x25519_shared_secret,
+                    session_id_sha256: &self.session_id_sha256,
+                    peer_ml_dsa_65_verifying_key: &self.peer_ml_dsa_65_verifying_key,
+                    peer_ml_dsa_65_signature: &self.peer_ml_dsa_65_signature,
+                }),
+            }
+        }
+    }
+
+    fn cert_mac_pin_hex() -> String {
+        hex::encode(Sha256::digest(CERT_MAC_DER))
+    }
+
     fn sample_mac_pin(scopes: &[LanCapabilityScope]) -> LanPeerTrustPin {
+        let pin_hex = cert_mac_pin_hex();
         LanPeerTrustPin::new(
             "mac-studio-home",
             "Mac Studio M3 Ultra",
-            PIN_MAC,
+            &pin_hex,
             true,
             scopes.iter().copied(),
             1_734_000_000,
@@ -1989,29 +2392,103 @@ mod tests {
     #[test]
     fn cert_pin_mismatch_pq_downgrade_and_scope_denial_fail_closed() {
         let pin = sample_mac_pin(&[LanCapabilityScope::VaultDeltaSync]);
+        let fixture = OwnedHandshakeProofFixture::build_for_pin(&pin, CERT_MAC_DER);
+        let proof = fixture.as_proof();
 
-        // Valid handshake succeeds.
+        // Valid cryptographic handshake proof succeeds with honest true badges.
         let ok = pin
-            .verify_handshake(PIN_MAC, true, LanCapabilityScope::VaultDeltaSync)
-            .expect("valid pin + PQ + scope should pass");
+            .verify_handshake_with_proof(&proof, LanCapabilityScope::VaultDeltaSync)
+            .expect("valid DER cert + ML-KEM-768 + ML-DSA-65 proof + scope should pass");
         assert!(ok.cert_pin_verified);
         assert!(ok.pq_hybrid_verified);
 
-        // Cert pin mismatch fails closed.
+        // Unverified caller boolean (`pq_hybrid_negotiated = true` without proof) MUST NOT spoof
+        // `cert_pin_verified: true` or `pq_hybrid_verified: true`; rejects fail-closed when PQ is required.
+        let mac_pin_hex = cert_mac_pin_hex();
+        let spoofed_bool = pin
+            .verify_handshake(&mac_pin_hex, true, LanCapabilityScope::VaultDeltaSync)
+            .expect_err("caller boolean without PQ proof must reject when pq_hybrid_kem_required");
+        assert!(matches!(
+            spoofed_bool,
+            LanSyncError::PqHybridRequired { .. }
+        ));
+
+        // Even when `pq_hybrid_kem_required == false`, caller-boolean `verify_handshake` honestly
+        // reports `cert_pin_verified: false` and `pq_hybrid_verified: false` without raw proof material.
+        let optional_pq_pin = LanPeerTrustPin::new(
+            "mac-studio-home",
+            "Mac Studio M3 Ultra",
+            &mac_pin_hex,
+            false,
+            [LanCapabilityScope::VaultDeltaSync],
+            1_734_000_000,
+            1,
+        )
+        .expect("optional PQ pin");
+        let unverified_status = optional_pq_pin
+            .verify_handshake(&mac_pin_hex, true, LanCapabilityScope::VaultDeltaSync)
+            .expect("optional PQ legacy call allowed with honest false flags");
+        assert!(!unverified_status.cert_pin_verified);
+        assert!(!unverified_status.pq_hybrid_verified);
+
+        // Raw DER cert pin mismatch fails closed.
+        let wrong_cert_proof = LanHandshakeProof {
+            presented_cert_der: CERT_WRONG_DER,
+            pq_hybrid_proof: proof.pq_hybrid_proof,
+        };
         let mismatch = pin
-            .verify_handshake(PIN_WRONG, true, LanCapabilityScope::VaultDeltaSync)
-            .expect_err("wrong cert pin must fail");
+            .verify_handshake_with_proof(&wrong_cert_proof, LanCapabilityScope::VaultDeltaSync)
+            .expect_err("wrong DER cert pin must fail");
         assert!(matches!(mismatch, LanSyncError::CertPinMismatch { .. }));
 
-        // PQ hybrid downgrade fails closed.
+        // PQ hybrid downgrade (`pq_hybrid_proof: None`) fails closed.
+        let no_pq_proof = LanHandshakeProof {
+            presented_cert_der: CERT_MAC_DER,
+            pq_hybrid_proof: None,
+        };
         let downgrade = pin
-            .verify_handshake(PIN_MAC, false, LanCapabilityScope::VaultDeltaSync)
+            .verify_handshake_with_proof(&no_pq_proof, LanCapabilityScope::VaultDeltaSync)
             .expect_err("PQ downgrade must fail");
         assert!(matches!(downgrade, LanSyncError::PqHybridRequired { .. }));
 
+        // Tampered ML-DSA-65 signature in PQ proof fails closed.
+        let mut tampered_sig = fixture.peer_ml_dsa_65_signature.clone();
+        tampered_sig[0] ^= 0xFF;
+        let bad_sig_proof = LanHandshakeProof {
+            presented_cert_der: CERT_MAC_DER,
+            pq_hybrid_proof: Some(LanPqHybridProof {
+                peer_ml_dsa_65_signature: &tampered_sig,
+                ..proof.pq_hybrid_proof.unwrap()
+            }),
+        };
+        assert!(matches!(
+            pin.verify_handshake_with_proof(&bad_sig_proof, LanCapabilityScope::VaultDeltaSync),
+            Err(LanSyncError::PqHybridRequired { .. })
+        ));
+
+        // Pinned ML-DSA-65 verifying key SHA-256 mismatch fails closed; exact match succeeds.
+        let vk_sha = hex::encode(Sha256::digest(&fixture.peer_ml_dsa_65_verifying_key));
+        let pinned_vk_peer = pin
+            .clone()
+            .with_pq_dsa_verifying_key_sha256(&vk_sha)
+            .expect("attach pinned ML-DSA-65 VK sha256");
+        let pinned_ok = pinned_vk_peer
+            .verify_handshake_with_proof(&proof, LanCapabilityScope::VaultDeltaSync)
+            .expect("matching ML-DSA-65 VK pin should pass");
+        assert!(pinned_ok.cert_pin_verified && pinned_ok.pq_hybrid_verified);
+
+        let wrong_vk_peer = pin
+            .clone()
+            .with_pq_dsa_verifying_key_sha256(PIN_WRONG)
+            .expect("attach wrong ML-DSA-65 VK sha256");
+        assert!(matches!(
+            wrong_vk_peer.verify_handshake_with_proof(&proof, LanCapabilityScope::VaultDeltaSync),
+            Err(LanSyncError::PqHybridRequired { .. })
+        ));
+
         // Unauthorized capability scope fails closed.
         let denied = pin
-            .verify_handshake(PIN_MAC, true, LanCapabilityScope::RtlSdrRxStream)
+            .verify_handshake_with_proof(&proof, LanCapabilityScope::RtlSdrRxStream)
             .expect_err("missing scope must fail");
         assert!(matches!(
             denied,
@@ -2089,6 +2566,8 @@ mod tests {
     #[test]
     fn sync_envelope_verifies_merkle_monotonic_nonces_and_zero_wan_egress() {
         let pin = sample_mac_pin(&[LanCapabilityScope::VaultDeltaSync]);
+        let fixture = OwnedHandshakeProofFixture::build_for_pin(&pin, CERT_MAC_DER);
+        let proof = fixture.as_proof();
         let mut guard = PeerReplayGuard::new();
 
         let chunk1 = SyncDeltaChunk::new(
@@ -2119,7 +2598,7 @@ mod tests {
         let mut tampered = env1.clone();
         tampered.merkle_root_sha256 = PIN_WRONG.to_string();
         assert!(matches!(
-            tampered.verify(&pin, PIN_MAC, true, &mut guard),
+            tampered.verify_with_proof(&pin, &proof, &mut guard),
             Err(LanSyncError::MerkleRootMismatch { .. })
         ));
         assert_eq!(guard.last_nonce("mac-studio-home", 1), 0);
@@ -2128,24 +2607,33 @@ mod tests {
         let mut wan_leak = env1.clone();
         wan_leak.wan_egress_bytes = 1;
         assert_eq!(
-            wan_leak.verify(&pin, PIN_MAC, true, &mut guard),
+            wan_leak.verify_with_proof(&pin, &proof, &mut guard),
             Err(LanSyncError::WanEgressViolation {
                 wan_egress_bytes: 1
             })
         );
         assert_eq!(guard.last_nonce("mac-studio-home", 1), 0);
 
-        // Valid envelope succeeds and advances watermark to 1.
+        // Unverified caller boolean `verify(..., true, ...)` MUST fail closed without advancing watermark.
+        let mac_pin_hex = cert_mac_pin_hex();
+        assert!(matches!(
+            env1.verify(&pin, &mac_pin_hex, true, &mut guard),
+            Err(LanSyncError::PqHybridRequired { .. })
+        ));
+        assert_eq!(guard.last_nonce("mac-studio-home", 1), 0);
+
+        // Valid envelope with cryptographic proof succeeds and advances watermark to 1.
         let receipt = env1
-            .verify(&pin, PIN_MAC, true, &mut guard)
+            .verify_with_proof(&pin, &proof, &mut guard)
             .expect("valid envelope should verify");
         assert_eq!(receipt.accepted_nonce, 1);
         assert_eq!(receipt.wan_egress_bytes, 0);
         assert_eq!(receipt.chunk_count, 2);
+        assert!(receipt.pq_hybrid_verified);
 
         // Replaying nonce 1 MUST fail closed.
         let replay = env1
-            .verify(&pin, PIN_MAC, true, &mut guard)
+            .verify_with_proof(&pin, &proof, &mut guard)
             .expect_err("replayed nonce must fail");
         assert_eq!(
             replay,
@@ -2161,23 +2649,26 @@ mod tests {
         bad_epoch.session_epoch = 2;
         bad_epoch.sequence_nonce = 2;
         assert!(matches!(
-            bad_epoch.verify(&pin, PIN_MAC, true, &mut guard),
+            bad_epoch.verify_with_proof(&pin, &proof, &mut guard),
             Err(LanSyncError::SessionEpochMismatch { .. })
         ));
     }
 
     #[test]
     fn rtl_sdr_offload_enforces_tx_allowed_false_band_bounds_and_scope() {
+        let mac_pin_hex = cert_mac_pin_hex();
         let pi_pin = LanPeerTrustPin::new(
             "attic-pi-sdr",
             "Attic Raspberry Pi RTL-SDR",
-            PIN_MAC,
+            &mac_pin_hex,
             true,
             [LanCapabilityScope::RtlSdrRxStream],
             1_734_000_000,
             1,
         )
         .expect("pi pin");
+        let fixture = OwnedHandshakeProofFixture::build_for_pin(&pi_pin, CERT_MAC_DER);
+        let proof = fixture.as_proof();
         let ep = LanPeerEndpoint::parse_uri("mtls://10.0.0.25:8443", "Attic Pi", true)
             .expect("valid RFC-1918 endpoint");
         let mut guard = PeerReplayGuard::new();
@@ -2200,7 +2691,7 @@ mod tests {
             wan_egress_bytes: 0,
         };
         assert_eq!(
-            tx_attempt.validate_and_authorize(&pi_pin, PIN_MAC, true, &mut guard),
+            tx_attempt.validate_and_authorize_with_proof(&pi_pin, &proof, &mut guard),
             Err(LanSyncError::RtlSdrTxForbidden)
         );
         assert_eq!(guard.last_nonce("attic-pi-sdr", 1), 0);
@@ -2215,7 +2706,7 @@ mod tests {
             ..tx_attempt.clone()
         };
         assert_eq!(
-            bad_freq.validate_and_authorize(&pi_pin, PIN_MAC, true, &mut guard),
+            bad_freq.validate_and_authorize_with_proof(&pi_pin, &proof, &mut guard),
             Err(LanSyncError::RtlSdrFrequencyOutOfBounds { freq_mhz: 2_450 })
         );
 
@@ -2230,9 +2721,10 @@ mod tests {
             ..tx_attempt
         };
         let auth = valid_rx
-            .validate_and_authorize(&pi_pin, PIN_MAC, true, &mut guard)
+            .validate_and_authorize_with_proof(&pi_pin, &proof, &mut guard)
             .expect("valid RX-only RTL-SDR request should pass");
         assert!(!auth.tx_allowed);
+        assert!(auth.pq_hybrid_verified);
         assert_eq!(auth.wan_egress_bytes, 0);
         assert_eq!(
             auth.taint_quarantine_tag.as_deref(),
@@ -2257,7 +2749,7 @@ mod tests {
             wan_egress_bytes: 0,
         };
         assert!(matches!(
-            ai_on_pi.validate_and_authorize(&pi_pin, PIN_MAC, true, &mut guard),
+            ai_on_pi.validate_and_authorize_with_proof(&pi_pin, &proof, &mut guard),
             Err(LanSyncError::CapabilityScopeDenied {
                 required: LanCapabilityScope::LanModelOffload,
                 ..
@@ -2268,6 +2760,8 @@ mod tests {
     #[test]
     fn ai_lan_offload_supports_whisper_coder_vlm_and_blocks_burnable_inputs() {
         let mac_pin = sample_mac_pin(&[LanCapabilityScope::LanModelOffload]);
+        let fixture = OwnedHandshakeProofFixture::build_for_pin(&mac_pin, CERT_MAC_DER);
+        let proof = fixture.as_proof();
         let ep = LanPeerEndpoint::parse_uri("mtls://192.168.1.42:8443", "Mac Studio", true)
             .expect("valid Mac endpoint");
         let mut guard = PeerReplayGuard::new();
@@ -2289,8 +2783,9 @@ mod tests {
             wan_egress_bytes: 0,
         };
         let w_auth = whisper_req
-            .validate_and_authorize(&mac_pin, PIN_MAC, true, &mut guard)
+            .validate_and_authorize_with_proof(&mac_pin, &proof, &mut guard)
             .expect("whisper offload should pass");
+        assert!(w_auth.pq_hybrid_verified);
         assert_eq!(
             w_auth.taint_quarantine_tag.as_deref(),
             Some(UNTRUSTED_AUDIO_QUARANTINE_TAG)
@@ -2305,7 +2800,7 @@ mod tests {
             ..whisper_req
         };
         assert_eq!(
-            burnable_whisper.validate_and_authorize(&mac_pin, PIN_MAC, true, &mut guard),
+            burnable_whisper.validate_and_authorize_with_proof(&mac_pin, &proof, &mut guard),
             Err(LanSyncError::BurnableRecordSyncRefused {
                 record_id: "req-whisper-burn".to_string()
             })
@@ -2329,7 +2824,7 @@ mod tests {
             wan_egress_bytes: 0,
         };
         assert!(matches!(
-            med_unacked.validate_and_authorize(&mac_pin, PIN_MAC, true, &mut guard),
+            med_unacked.validate_and_authorize_with_proof(&mac_pin, &proof, &mut guard),
             Err(LanSyncError::OffloadPayloadInvalid { .. })
         ));
 
@@ -2342,7 +2837,7 @@ mod tests {
             ..med_unacked
         };
         let v_auth = med_acked
-            .validate_and_authorize(&mac_pin, PIN_MAC, true, &mut guard)
+            .validate_and_authorize_with_proof(&mac_pin, &proof, &mut guard)
             .expect("acked medgemma offload should pass");
         assert_eq!(v_auth.accepted_nonce, 2);
         assert_eq!(v_auth.wan_egress_bytes, 0);
@@ -2369,7 +2864,7 @@ mod tests {
             serde_json::from_str(&encoded).expect("deserialize request");
         assert_eq!(decoded, coder_req);
         let c_auth = decoded
-            .validate_and_authorize(&mac_pin, PIN_MAC, true, &mut guard)
+            .validate_and_authorize_with_proof(&mac_pin, &proof, &mut guard)
             .expect("coder offload should pass");
         assert_eq!(c_auth.accepted_nonce, 3);
     }
@@ -2402,5 +2897,26 @@ mod tests {
             "27bdf3385ca3b442e92b0f4f1a1b7344d80ba2328894035c49eb2db557ab1d92"
         );
         assert_ne!(root_one, root_two);
+    }
+
+    #[test]
+    fn lan_offload_refuses_quarantined_lfm3_ouro_stock_and_nanbeige_models() {
+        for bad in [
+            "lfm3-1.7b-gsq-iq4_xs_rco",
+            "lfm3-1.7b-gsq-1gb",
+            "lfm3-omni-2b-looped-latent-v2.1-i1-iq4_xs",
+            "ouro-1.4b-thinking-q4_k_m-stock-base",
+            "nanbeige4.3-3b-qat-hawq",
+        ] {
+            let w = LanOffloadWorkload::LfmCoderLan {
+                model_id: bad.to_string(),
+                max_context_tokens: 4_096,
+                max_output_tokens: 512,
+            };
+            assert!(
+                w.validate_invariants().is_err(),
+                "expected LAN coder offload to reject quarantined {bad}"
+            );
+        }
     }
 }

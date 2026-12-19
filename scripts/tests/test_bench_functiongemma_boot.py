@@ -1131,6 +1131,163 @@ class TestBenchFunctionGemmaBoot(unittest.TestCase):
                 self.assertIn(r_key, evaluated["finetuned"]["slices"])
                 self.assertGreater(evaluated["finetuned"]["slices"][r_key]["n_rows"], 0)
 
+    def test_p0_5_axis3_functiongemma_status_never_pass_when_scout_incomplete(self) -> None:
+        # 1/3 scout probes passing (historical optimistic bug) must NEVER be "Pass" -> "Partial"
+        st_partial = self.mod.normalize_axis3_functiongemma_status(
+            raw_status="Pass",
+            passed=6,
+            total=8,
+            required_passed=8,
+            required_total=8,
+            zero_fabrication=8,
+            scout_passed=1,
+            scout_total=3,
+        )
+        self.assertEqual(st_partial, "Partial")
+
+        # 0/3 scout + 0 routing -> "Fail"
+        st_fail = self.mod.normalize_axis3_functiongemma_status(
+            raw_status="Pass",
+            passed=0,
+            total=8,
+            required_passed=0,
+            required_total=8,
+            zero_fabrication=0,
+            scout_passed=0,
+            scout_total=3,
+        )
+        self.assertEqual(st_fail, "Fail")
+
+        # 3/3 scout + >=6/8 routing + 8/8 required + 8/8 zero fabrication -> "Pass"
+        st_pass = self.mod.normalize_axis3_functiongemma_status(
+            raw_status="Pass",
+            passed=7,
+            total=8,
+            required_passed=8,
+            required_total=8,
+            zero_fabrication=8,
+            scout_passed=3,
+            scout_total=3,
+        )
+        self.assertEqual(st_pass, "Pass")
+
+        # Skipped preserved when 0 probes executed
+        st_skip = self.mod.normalize_axis3_functiongemma_status(
+            raw_status="Skipped",
+            passed=0,
+            total=0,
+            required_passed=0,
+            required_total=0,
+            zero_fabrication=0,
+            scout_passed=0,
+            scout_total=0,
+        )
+        self.assertEqual(st_skip, "Skipped")
+
+        # Mock `selfware boot --bench --json` returning optimistic `"axis3_functiongemma_status": "Pass"` with `1/3` scout
+        fake_rust_report = {
+            "tool_routing_passed": 6,
+            "tool_routing_total": 8,
+            "required_tool_routing_passed": 8,
+            "required_tool_routing_total": 8,
+            "zero_fabrication_passed": 8,
+            "scout_passed": 1,
+            "scout_total": 3,
+            "axis1_hardware_status": "Pass",
+            "axis2_chaos_status": "Pass",
+            "axis3_functiongemma_status": "Pass",
+            "axis4_perf_status": "Pass",
+            "perf_matrix": [],
+        }
+        fake_proc = subprocess.CompletedProcess(args=["selfware"], returncode=0, stdout=json.dumps(fake_rust_report), stderr="")
+        with tempfile.TemporaryDirectory() as td, mock.patch("subprocess.run", return_value=fake_proc):
+            gguf = Path(td) / "m.gguf"
+            gguf.write_bytes(b"GGUF")
+            res = self.mod.run_rust_boot_bench_for_model(selfware_bin=Path(td) / "selfware", gguf_path=gguf)
+            self.assertEqual(res["axis3_functiongemma_status"], "Partial")
+            self.assertEqual(res["boot_chat"]["axis3_status"], "Partial")
+            self.assertEqual(res["boot_chat"]["axis3_functiongemma_status"], "Partial")
+
+        # `evaluate_existing_bench_report` & `build_bench_summary` also sanitize stale 1/3 `"Pass"` reports
+        base = _make_variant("baseline", valid_acc=0.14, onb_acc=0.04, hammer_acc=0.20)
+        ft = _make_variant("rlvr_q8_0", valid_acc=0.84, onb_acc=0.88, hammer_acc=0.45)
+        for v in (base, ft):
+            v["boot_chat"].update(
+                {
+                    "required_passed": 8,
+                    "required_total": 8,
+                    "zero_fabrication": 8,
+                    "scout_passed": 1,
+                    "scout_total": 3,
+                    "axis3_status": "Pass",
+                }
+            )
+        summary = self.mod.build_bench_summary(variants={"baseline": base, "rlvr_q8_0": ft}, disk_guard_free_mb=225000)
+        self.assertEqual(summary["baseline"]["boot_chat"]["axis3_status"], "Partial")
+        self.assertEqual(summary["baseline"]["boot_chat"]["axis3_functiongemma_status"], "Partial")
+        self.assertEqual(summary["finetuned"]["boot_chat"]["axis3_status"], "Partial")
+        self.assertEqual(summary["finetuned"]["boot_chat"]["axis3_functiongemma_status"], "Partial")
+
+    def test_p1_4_hammer_ood_v2_abstention_corpus_and_wax_seal_preserved(self) -> None:
+        # 1. Verify v1 61-row wax seal remains 100% untouched
+        v1_gz = REPO_ROOT / "benchmarks" / "frozen_boot_fg" / "eval_hammer_ood.jsonl.gz"
+        self.assertTrue(v1_gz.is_file())
+        import gzip
+
+        v1_raw = gzip.decompress(v1_gz.read_bytes())
+        self.assertEqual(
+            hashlib.sha256(v1_raw).hexdigest(),
+            "1e01bc0c0ef3fa6a84bfc84339b8575cf35bacc1e3c3544aab5fefece97316ad",
+        )
+        v1_rows = [json.loads(ln) for ln in v1_raw.decode("utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(v1_rows), 61)
+
+        # 2. Verify v2 77-row Hammer OOD archive + manifest (`abstention_rate > 0`, zero overlap with heldout)
+        v2_rows = self.mod.load_hammer_ood_v2_rows()
+        self.assertEqual(len(v2_rows), 77)
+        stats = self.mod.summarize_ood_abstention_corpus(v2_rows)
+        self.assertEqual(stats["tool_call_n"], 61)
+        self.assertEqual(stats["abstention_n"], 16)
+        self.assertGreater(stats["abstention_rate"], 0.0)
+        self.assertAlmostEqual(stats["abstention_rate"], round(16 / 77, 4), places=4)
+
+        held_gz = REPO_ROOT / "benchmarks" / "frozen_boot_fg" / "eval_heldout.jsonl.gz"
+        held_rows = [json.loads(ln) for ln in gzip.decompress(held_gz.read_bytes()).decode("utf-8").splitlines() if ln.strip()]
+        held_prompts = {
+            str(m.get("content") or "").strip().lower()
+            for r in held_rows
+            for m in (r.get("messages") or [])
+            if m.get("role") == "user"
+        }
+        v1_prompts = {
+            str(m.get("content") or "").strip().lower()
+            for r in v1_rows
+            for m in (r.get("messages") or [])
+            if m.get("role") == "user"
+        }
+        new_rows = v2_rows[61:]
+        self.assertEqual(len(new_rows), 16)
+        for r in new_rows:
+            self.assertTrue(r["hammer_masked"])
+            self.assertEqual(r["expected_calls"], [])
+            u_prompts = {str(m.get("content") or "").strip().lower() for m in r["messages"] if m["role"] == "user"}
+            self.assertEqual(u_prompts & held_prompts, set())
+            self.assertEqual(u_prompts & v1_prompts, set())
+
+        # 3. Verify OOD abstention reply grader catches false-positive tool calls and rewards clean abstentions
+        gold_replies = [str(r["target_completion"]) for r in v2_rows]
+        perfect = self.mod.evaluate_hammer_ood_v2_abstention_predictions(v2_rows, gold_replies)
+        self.assertEqual(perfect["abstention_accuracy"], 1.0)
+        self.assertEqual(perfect["abstention_fp_rate"], 0.0)
+
+        hallucinated_replies = [
+            "<start_function_call>call:fn_dead{}<end_function_call>" if not r["expected_calls"] else str(r["target_completion"])
+            for r in v2_rows
+        ]
+        fp_all = self.mod.evaluate_hammer_ood_v2_abstention_predictions(v2_rows, hallucinated_replies)
+        self.assertEqual(fp_all["abstention_accuracy"], 0.0)
+        self.assertEqual(fp_all["abstention_fp_rate"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

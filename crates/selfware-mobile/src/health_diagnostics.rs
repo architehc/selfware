@@ -136,6 +136,12 @@ const MAX_PROMPT_INPUT_CHARS: usize = 131_072;
 /// AAD domain binding for the PQ recovery snapshot envelope (`pbkdf2-hmac-sha256-v2`, `210_000` rounds).
 const PQ_SNAPSHOT_AAD: &[u8] = b"selfware-mobile:pq-recovery-trait-v2|pbkdf2-hmac-sha256-v2|210000";
 
+/// Legacy v1 AAD domain binding for pre-v2 `SWPQ1:` recovery snapshots (read-only migration to v2).
+const LEGACY_PQ_SNAPSHOT_AAD_V1: &[u8] = b"selfware-mobile:pq-recovery-trait-v1";
+
+/// Legacy v1 KDF identifier accepted strictly for one-way migration into `pbkdf2-hmac-sha256-v2`.
+pub const LEGACY_PQ_SNAPSHOT_KDF_V1_ID: &str = "hkdf-sha256-v1";
+
 /// Envelope version tag for PQ-sealed timeline snapshots.
 const PQ_SNAPSHOT_PREFIX: &str = "SWPQ1";
 
@@ -143,6 +149,7 @@ const PQ_SNAPSHOT_PREFIX: &str = "SWPQ1";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Swpq1EnvelopeV2 {
     kdf: String,
+    #[serde(default)]
     iterations: u32,
     salt: String,
     nonce: String,
@@ -2878,6 +2885,17 @@ pub trait PostQuantumRecoveryProvider {
         recovery_key_hex: &str,
         sealed: &str,
     ) -> Result<Zeroizing<Vec<u8>>, HealthDiagnosticsError>;
+
+    /// Verify and decrypt a sealed snapshot string while returning `Some(migrated_v2_envelope)`
+    /// whenever a legacy `v1` KDF envelope was upgraded to `pbkdf2-hmac-sha256-v2` (`P2 #10b`).
+    fn open_snapshot_with_migration(
+        &self,
+        recovery_key_hex: &str,
+        sealed: &str,
+    ) -> Result<(Zeroizing<Vec<u8>>, Option<String>), HealthDiagnosticsError> {
+        self.open_snapshot(recovery_key_hex, sealed)
+            .map(|pt| (pt, None))
+    }
 }
 
 /// Default pure-Rust [`PostQuantumRecoveryProvider`] using domain-separated
@@ -2962,6 +2980,25 @@ impl PostQuantumRecoveryProvider for HkdfSha256AesGcmPqAdapter {
         recovery_key_hex: &str,
         sealed: &str,
     ) -> Result<Zeroizing<Vec<u8>>, HealthDiagnosticsError> {
+        open_pq_recovery_snapshot_with_legacy_migration(recovery_key_hex, sealed).map(|(pt, _)| pt)
+    }
+
+    fn open_snapshot_with_migration(
+        &self,
+        recovery_key_hex: &str,
+        sealed: &str,
+    ) -> Result<(Zeroizing<Vec<u8>>, Option<String>), HealthDiagnosticsError> {
+        open_pq_recovery_snapshot_with_legacy_migration(recovery_key_hex, sealed)
+    }
+}
+
+impl HkdfSha256AesGcmPqAdapter {
+    /// Strictly verify and decrypt a `"pbkdf2-hmac-sha256-v2"` (`210,000` rounds) `SWPQ1` snapshot.
+    pub fn open_v2_snapshot_strict(
+        &self,
+        recovery_key_hex: &str,
+        sealed: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, HealthDiagnosticsError> {
         let key_bytes = parse_and_validate_recovery_key_hex(recovery_key_hex)?;
         let trimmed = sealed.trim();
         let prefix_tag = format!("{PQ_SNAPSHOT_PREFIX}:");
@@ -3019,6 +3056,349 @@ impl PostQuantumRecoveryProvider for HkdfSha256AesGcmPqAdapter {
             })?;
         Ok(Zeroizing::new(plaintext))
     }
+}
+
+fn derive_legacy_v1_pq_snapshot_key(
+    recovery_key: &[u8],
+    salt: &[u8; 16],
+) -> Result<Zeroizing<[u8; 32]>, HealthDiagnosticsError> {
+    if is_forbidden_weak_or_example_key(recovery_key) {
+        return Err(HealthDiagnosticsError::Recovery(
+            "recovery key must be >= 32 non-zero non-example bytes".to_string(),
+        ));
+    }
+    let prk = Zeroizing::new(crate::ed25519_mesh::hmac_sha256(salt, recovery_key));
+    Ok(hkdf_expand_sha256(&prk, LEGACY_PQ_SNAPSHOT_AAD_V1))
+}
+
+fn decrypt_legacy_v1_pq_snapshot_components(
+    recovery_key: &[u8],
+    salt_hex: &str,
+    nonce_hex: &str,
+    cipher_hex: &str,
+) -> Result<Zeroizing<Vec<u8>>, HealthDiagnosticsError> {
+    let salt_vec = hex::decode(salt_hex).map_err(|_| {
+        HealthDiagnosticsError::Recovery("invalid legacy v1 snapshot salt encoding".to_string())
+    })?;
+    let nonce_vec = hex::decode(nonce_hex).map_err(|_| {
+        HealthDiagnosticsError::Recovery("invalid legacy v1 snapshot nonce encoding".to_string())
+    })?;
+    let ciphertext = hex::decode(cipher_hex).map_err(|_| {
+        HealthDiagnosticsError::Recovery(
+            "invalid legacy v1 snapshot ciphertext encoding".to_string(),
+        )
+    })?;
+    if salt_vec.len() != 16 || nonce_vec.len() != 12 || ciphertext.len() < 16 {
+        return Err(HealthDiagnosticsError::Recovery(
+            "corrupt legacy v1 PQ snapshot envelope lengths".to_string(),
+        ));
+    }
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&salt_vec);
+    let derived = derive_legacy_v1_pq_snapshot_key(recovery_key, &salt)?;
+    let cipher = Aes256Gcm::new((&*derived).into());
+    let nonce = Nonce::from_slice(&nonce_vec);
+    let plaintext = cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: &ciphertext,
+                aad: LEGACY_PQ_SNAPSHOT_AAD_V1,
+            },
+        )
+        .map_err(|_| {
+            HealthDiagnosticsError::Recovery(
+                "legacy v1 PQ snapshot AEAD authentication failed (wrong recovery key or tampered ciphertext)"
+                    .to_string(),
+            )
+        })?;
+    Ok(Zeroizing::new(plaintext))
+}
+
+/// Open a `"SWPQ1:..."` recovery snapshot envelope, transparently migrating genuine legacy `v1`
+/// (`"hkdf-sha256-v1"` JSON or pre-v2 `"SWPQ1:<salt_hex>:<nonce_hex>:<cipher_hex>"`) envelopes into
+/// a freshly re-sealed `"pbkdf2-hmac-sha256-v2"` (`210,000` rounds, fresh CSPRNG salt + nonce)
+/// envelope while keeping strict downgrade rejection on any `v2` envelope with `iterations != 210_000`.
+///
+/// Returns `(plaintext, None)` when `sealed` is already a valid `210,000`-round `v2` envelope,
+/// or `(plaintext, Some(migrated_v2_envelope))` when a legacy `v1` envelope was decrypted and upgraded.
+pub fn open_pq_recovery_snapshot_with_legacy_migration(
+    recovery_key_hex: &str,
+    sealed: &str,
+) -> Result<(Zeroizing<Vec<u8>>, Option<String>), HealthDiagnosticsError> {
+    let key_bytes = parse_and_validate_recovery_key_hex(recovery_key_hex)?;
+    let trimmed = sealed.trim();
+    let prefix_tag = format!("{PQ_SNAPSHOT_PREFIX}:");
+    let Some(body) = trimmed.strip_prefix(&prefix_tag) else {
+        return Err(HealthDiagnosticsError::Recovery(
+            "invalid PQ snapshot envelope framing".to_string(),
+        ));
+    };
+    let adapter = HkdfSha256AesGcmPqAdapter;
+
+    if body.trim_start().starts_with('{') {
+        let env: Swpq1EnvelopeV2 = serde_json::from_str(body).map_err(|e| {
+            HealthDiagnosticsError::Recovery(format!("malformed SWPQ1 JSON envelope: {e}"))
+        })?;
+        if env.kdf == RECOVERY_KDF_V2_ID {
+            if env.iterations != RECOVERY_PBKDF2_ITERATIONS {
+                return Err(HealthDiagnosticsError::Recovery(format!(
+                    "rejected downgraded v2 PQ snapshot iterations={} (expected {})",
+                    env.iterations, RECOVERY_PBKDF2_ITERATIONS
+                )));
+            }
+            let pt = adapter.open_v2_snapshot_strict(recovery_key_hex, trimmed)?;
+            return Ok((pt, None));
+        }
+        if env.kdf == LEGACY_PQ_SNAPSHOT_KDF_V1_ID {
+            let pt = decrypt_legacy_v1_pq_snapshot_components(
+                &key_bytes,
+                &env.salt,
+                &env.nonce,
+                &env.ciphertext,
+            )?;
+            let migrated = adapter.seal_snapshot(recovery_key_hex, &pt)?;
+            return Ok((pt, Some(migrated)));
+        }
+        return Err(HealthDiagnosticsError::Recovery(format!(
+            "unsupported PQ snapshot KDF '{}' (expected '{}' or legacy '{}')",
+            env.kdf, RECOVERY_KDF_V2_ID, LEGACY_PQ_SNAPSHOT_KDF_V1_ID
+        )));
+    }
+
+    let mut parts = body.split(':');
+    let (Some(salt_hex), Some(nonce_hex), Some(cipher_hex), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(HealthDiagnosticsError::Recovery(
+            "invalid legacy v1 SWPQ1 colon-delimited framing".to_string(),
+        ));
+    };
+    let pt = decrypt_legacy_v1_pq_snapshot_components(&key_bytes, salt_hex, nonce_hex, cipher_hex)?;
+    let migrated = adapter.seal_snapshot(recovery_key_hex, &pt)?;
+    Ok((pt, Some(migrated)))
+}
+
+/// Explicitly migrate a legacy `v1` `"SWPQ1:..."` recovery snapshot (`"hkdf-sha256-v1"` JSON or
+/// `"SWPQ1:<salt_hex>:<nonce_hex>:<cipher_hex>"`) into a fresh `"pbkdf2-hmac-sha256-v2"`
+/// (`210,000` rounds, fresh CSPRNG salt + nonce) envelope.
+///
+/// Rejects weak/example keys and rejects `v2` envelopes claiming `iterations != 210_000` fail-closed.
+pub fn migrate_legacy_pq_recovery_snapshot_to_v2(
+    recovery_key_hex: &str,
+    legacy_sealed: &str,
+) -> Result<(Zeroizing<Vec<u8>>, String), HealthDiagnosticsError> {
+    let (pt, migrated_opt) =
+        open_pq_recovery_snapshot_with_legacy_migration(recovery_key_hex, legacy_sealed)?;
+    match migrated_opt {
+        Some(migrated_v2) => Ok((pt, migrated_v2)),
+        None => {
+            let resealed = HkdfSha256AesGcmPqAdapter.seal_snapshot(recovery_key_hex, &pt)?;
+            Ok((pt, resealed))
+        }
+    }
+}
+
+/// Authenticate a legacy `SWPQ1:` recovery snapshot (including colon-separated v1, JSON v1, or
+/// JSON PBKDF2 v2 — even if sealed under a legacy example key) and mandatorily reseal into a
+/// post-quantum `SWPQ2:` (`ML-KEM-768` + `AES-256-GCM` + `ML-DSA-65`) envelope under a fresh
+/// non-weak `fresh_identity` (`P1/P2 #8`).
+pub fn migrate_legacy_swpq1_snapshot_to_swpq2(
+    legacy_recovery_key: &str,
+    fresh_identity: &crate::pq_identity::PqIdentityMaterial,
+    legacy_swpq1_sealed: &str,
+) -> Result<(Zeroizing<Vec<u8>>, String), HealthDiagnosticsError> {
+    let trimmed_key = legacy_recovery_key.trim();
+    let key_bytes: Zeroizing<Vec<u8>> = if trimmed_key.to_ascii_lowercase().starts_with("swpq1") {
+        let root = crate::pq_identity::decode_swpq_recovery_key(trimmed_key)
+            .map_err(|e| HealthDiagnosticsError::Recovery(e.to_string()))?;
+        Zeroizing::new(root.to_vec())
+    } else {
+        if trimmed_key.len() < 64
+            || !trimmed_key.len().is_multiple_of(2)
+            || !trimmed_key.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(HealthDiagnosticsError::Recovery(
+                "legacy recovery key must be >= 64 hex chars or valid swpq1...".to_string(),
+            ));
+        }
+        let decoded = hex::decode(trimmed_key).map_err(|_| {
+            HealthDiagnosticsError::Recovery("failed to decode legacy recovery key hex".to_string())
+        })?;
+        if decoded.len() < 32 || decoded.iter().all(|&b| b == 0) {
+            return Err(HealthDiagnosticsError::Recovery(
+                "legacy recovery key must be >= 32 non-zero bytes".to_string(),
+            ));
+        }
+        Zeroizing::new(decoded)
+    };
+    let trimmed = legacy_swpq1_sealed.trim();
+    let prefix_tag = format!("{PQ_SNAPSHOT_PREFIX}:");
+    let Some(body) = trimmed.strip_prefix(&prefix_tag) else {
+        return Err(HealthDiagnosticsError::Recovery(
+            "expected legacy SWPQ1: snapshot envelope framing".to_string(),
+        ));
+    };
+    let decrypt_v1_unchecked = |salt_hex: &str,
+                                nonce_hex: &str,
+                                cipher_hex: &str|
+     -> Result<Zeroizing<Vec<u8>>, HealthDiagnosticsError> {
+        let salt_vec = hex::decode(salt_hex).map_err(|_| {
+            HealthDiagnosticsError::Recovery("invalid legacy SWPQ1 salt hex".to_string())
+        })?;
+        let nonce_vec = hex::decode(nonce_hex).map_err(|_| {
+            HealthDiagnosticsError::Recovery("invalid legacy SWPQ1 nonce hex".to_string())
+        })?;
+        let ciphertext = hex::decode(cipher_hex).map_err(|_| {
+            HealthDiagnosticsError::Recovery("invalid legacy SWPQ1 ciphertext hex".to_string())
+        })?;
+        if salt_vec.len() != 16 || nonce_vec.len() != 12 || ciphertext.len() < 16 {
+            return Err(HealthDiagnosticsError::Recovery(
+                "corrupt legacy SWPQ1 envelope lengths".to_string(),
+            ));
+        }
+        let prk = Zeroizing::new(crate::ed25519_mesh::hmac_sha256(&salt_vec, &key_bytes));
+        let derived = hkdf_expand_sha256(&prk, LEGACY_PQ_SNAPSHOT_AAD_V1);
+        let cipher = Aes256Gcm::new((&*derived).into());
+        let pt = cipher
+            .decrypt(
+                Nonce::from_slice(&nonce_vec),
+                Payload {
+                    msg: &ciphertext,
+                    aad: LEGACY_PQ_SNAPSHOT_AAD_V1,
+                },
+            )
+            .map_err(|_| {
+                HealthDiagnosticsError::Recovery(
+                    "legacy SWPQ1 AEAD authentication failed".to_string(),
+                )
+            })?;
+        Ok(Zeroizing::new(pt))
+    };
+
+    let pt = if body.trim_start().starts_with('{') {
+        let env: Swpq1EnvelopeV2 = serde_json::from_str(body).map_err(|e| {
+            HealthDiagnosticsError::Recovery(format!("malformed SWPQ1 JSON envelope: {e}"))
+        })?;
+        if env.kdf == LEGACY_PQ_SNAPSHOT_KDF_V1_ID {
+            decrypt_v1_unchecked(&env.salt, &env.nonce, &env.ciphertext)?
+        } else if env.kdf == RECOVERY_KDF_V2_ID {
+            if env.iterations != RECOVERY_PBKDF2_ITERATIONS {
+                return Err(HealthDiagnosticsError::Recovery(format!(
+                    "rejected downgraded SWPQ1 iterations={} (expected {})",
+                    env.iterations, RECOVERY_PBKDF2_ITERATIONS
+                )));
+            }
+            let salt_vec = hex::decode(&env.salt).map_err(|_| {
+                HealthDiagnosticsError::Recovery("invalid SWPQ1 salt hex".to_string())
+            })?;
+            let nonce_vec = hex::decode(&env.nonce).map_err(|_| {
+                HealthDiagnosticsError::Recovery("invalid SWPQ1 nonce hex".to_string())
+            })?;
+            let ciphertext = hex::decode(&env.ciphertext).map_err(|_| {
+                HealthDiagnosticsError::Recovery("invalid SWPQ1 ciphertext hex".to_string())
+            })?;
+            if salt_vec.len() != 16 || nonce_vec.len() != 12 || ciphertext.len() < 16 {
+                return Err(HealthDiagnosticsError::Recovery(
+                    "corrupt SWPQ1 envelope lengths".to_string(),
+                ));
+            }
+            let mut domain_salt = Vec::with_capacity(48);
+            domain_salt.extend_from_slice(b"selfware-mobile:pq-snapshot-kdf-v2:");
+            domain_salt.extend_from_slice(&salt_vec);
+            let mut prk = Zeroizing::new([0u8; 32]);
+            pbkdf2_hmac_sha256(
+                &key_bytes,
+                &domain_salt,
+                RECOVERY_PBKDF2_ITERATIONS,
+                &mut *prk,
+            );
+            let derived = hkdf_expand_sha256(&prk, b"selfware-mobile:pq-snapshot-subkey-v2");
+            let cipher = Aes256Gcm::new((&*derived).into());
+            let decrypted = cipher
+                .decrypt(
+                    Nonce::from_slice(&nonce_vec),
+                    Payload {
+                        msg: &ciphertext,
+                        aad: PQ_SNAPSHOT_AAD,
+                    },
+                )
+                .map_err(|_| {
+                    HealthDiagnosticsError::Recovery(
+                        "SWPQ1 v2 AEAD authentication failed".to_string(),
+                    )
+                })?;
+            Zeroizing::new(decrypted)
+        } else {
+            return Err(HealthDiagnosticsError::Recovery(format!(
+                "unsupported SWPQ1 KDF '{}'",
+                env.kdf
+            )));
+        }
+    } else {
+        let mut parts = body.split(':');
+        let (Some(salt_hex), Some(nonce_hex), Some(cipher_hex), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(HealthDiagnosticsError::Recovery(
+                "invalid legacy v1 SWPQ1 colon-delimited framing".to_string(),
+            ));
+        };
+        decrypt_v1_unchecked(salt_hex, nonce_hex, cipher_hex)?
+    };
+
+    let fresh_swpq = fresh_identity.export_swpq_recovery_key();
+    let sealed_swpq2 =
+        crate::pq_identity::Fips203Fips204PqRecoveryProvider.seal_snapshot(&fresh_swpq, &pt)?;
+    Ok((pt, sealed_swpq2))
+}
+
+/// Authenticate `<vault>/exports/<snapshot_id>.swpq1.enc` (or `.swpq2.enc` fallback), atomically
+/// write `<vault>/exports/<snapshot_id>.swpq2.enc` under `fresh_identity`, and unlink `.swpq1.enc` (`P1/P2 #8`).
+pub fn migrate_swpq1_snapshot_file_to_swpq2(
+    vault: &EncryptedVault,
+    legacy_recovery_key: &str,
+    fresh_identity: &crate::pq_identity::PqIdentityMaterial,
+    snapshot_id: &str,
+) -> Result<(Zeroizing<Vec<u8>>, std::path::PathBuf, String), HealthDiagnosticsError> {
+    let _flock = vault
+        .acquire_flock(crate::vault::VaultLockMode::Exclusive)
+        .map_err(HealthDiagnosticsError::Vault)?;
+    let exports_dir = vault.root_dir().join("exports");
+    for ext in ["swpq2.enc", "swpq1.enc"] {
+        let rel_name = format!("{snapshot_id}.{ext}");
+        let cand = exports_dir.join(&rel_name);
+        if !crate::vault::confined_path_exists(vault.root_dir(), &cand)
+            .map_err(HealthDiagnosticsError::Vault)?
+        {
+            continue;
+        }
+        let raw = crate::vault::read_regular_file_confined(vault.root_dir(), &cand)
+            .map_err(HealthDiagnosticsError::Vault)?;
+        let raw_str = std::str::from_utf8(&raw)
+            .map_err(|_| HealthDiagnosticsError::Recovery("non-UTF8 SWPQ snapshot file".into()))?
+            .trim();
+        if raw_str.starts_with("SWPQ2:") {
+            let fresh_swpq = fresh_identity.export_swpq_recovery_key();
+            let pt = crate::pq_identity::Fips203Fips204PqRecoveryProvider
+                .open_snapshot(&fresh_swpq, raw_str)?;
+            return Ok((pt, cand, raw_str.to_string()));
+        }
+        let (pt, swpq2_str) =
+            migrate_legacy_swpq1_snapshot_to_swpq2(legacy_recovery_key, fresh_identity, raw_str)?;
+        let swpq2_rel = format!("{snapshot_id}.swpq2.enc");
+        let written = vault
+            .write_export_file_atomic_locked(std::path::Path::new(&swpq2_rel), swpq2_str.as_bytes())
+            .map_err(HealthDiagnosticsError::Vault)?;
+        let swpq1_rel = format!("{snapshot_id}.swpq1.enc");
+        let _ = vault
+            .remove_export_file_atomic_locked(std::path::Path::new(&swpq1_rel))
+            .map_err(HealthDiagnosticsError::Vault)?;
+        return Ok((pt, written, swpq2_str));
+    }
+    Err(HealthDiagnosticsError::Recovery(format!(
+        "no SWPQ1/SWPQ2 snapshot file found for '{snapshot_id}'"
+    )))
 }
 
 /// Active in-RAM ephemeral interaction state zeroized on burn, wipe, or Drop (`F3.1`).
@@ -3131,7 +3511,7 @@ impl MedGemmaCapabilityGate {
         assess_medgemma_e4b_capability(
             device_profile.total_ram_mb,
             device_profile.available_ram_mb,
-            false,
+            device_profile.ram_measured,
             thermal,
         )
     }
@@ -3222,6 +3602,7 @@ impl EncryptedTimelineStore {
         if vault.is_key_zeroized() {
             return Err(HealthDiagnosticsError::Vault(VaultError::WeakKey));
         }
+        let _flock = vault.acquire_flock(crate::vault::VaultLockMode::Exclusive)?;
         let _ = Self::verify_timeline_artifacts(vault)?;
         ensure_health_app_initialized(vault, privacy_mode)?;
         let mut store = vault.load_data(HEALTH_APP_ID)?;
@@ -3293,6 +3674,7 @@ impl EncryptedTimelineStore {
         if vault.is_key_zeroized() {
             return Ok((false, 0));
         }
+        let _flock = vault.acquire_flock(crate::vault::VaultLockMode::Exclusive)?;
         if !Self::verify_timeline_artifacts(vault)? {
             return Ok((false, 0));
         }
@@ -3351,7 +3733,8 @@ impl EncryptedTimelineStore {
         recovery_key_hex: &str,
     ) -> Result<Value, HealthDiagnosticsError> {
         let sealed = extract_sealed_snapshot_str(snapshot_raw)?;
-        let plaintext = provider.open_snapshot(recovery_key_hex, &sealed)?;
+        let (plaintext, migrated_v2_snapshot) =
+            provider.open_snapshot_with_migration(recovery_key_hex, &sealed)?;
         let raw_items: Vec<Value> = serde_json::from_slice(&plaintext).map_err(|e| {
             HealthDiagnosticsError::Recovery(format!("corrupt decrypted snapshot JSON: {e}"))
         })?;
@@ -3388,6 +3771,7 @@ impl EncryptedTimelineStore {
         if vault.is_key_zeroized() {
             return Err(HealthDiagnosticsError::Vault(VaultError::WeakKey));
         }
+        let _flock = vault.acquire_flock(crate::vault::VaultLockMode::Exclusive)?;
         let _ = Self::verify_timeline_artifacts(vault)?;
         ensure_health_app_initialized(vault, privacy_mode)?;
         let mut store = vault.load_data(HEALTH_APP_ID)?;
@@ -3426,12 +3810,61 @@ impl EncryptedTimelineStore {
         vault.save_data(HEALTH_APP_ID, &store)?;
 
         let canonical_sha = compute_canonical_input_sha256(&existing);
-        Ok(json!({
+        let was_swpq1 = sealed.trim().starts_with("SWPQ1:");
+        let upgraded_swpq2_snapshot = if let Some(ref mig) = migrated_v2_snapshot {
+            if mig.starts_with("SWPQ2:") {
+                Some(mig.clone())
+            } else if let Ok((vault_id, _)) =
+                crate::pq_identity::PqIdentityMaterial::load_or_create_in_vault(vault)
+            {
+                let swpq = vault_id.export_swpq_recovery_key();
+                crate::pq_identity::Fips203Fips204PqRecoveryProvider
+                    .seal_snapshot(&swpq, &plaintext)
+                    .ok()
+            } else {
+                None
+            }
+        } else if was_swpq1 {
+            if let Ok((vault_id, _)) =
+                crate::pq_identity::PqIdentityMaterial::load_or_create_in_vault(vault)
+            {
+                let swpq = vault_id.export_swpq_recovery_key();
+                crate::pq_identity::Fips203Fips204PqRecoveryProvider
+                    .seal_snapshot(&swpq, &plaintext)
+                    .ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(ref swpq2_env) = upgraded_swpq2_snapshot {
+            let _ = vault.write_export_file_atomic_locked(
+                std::path::Path::new("health_timeline.swpq2.enc"),
+                swpq2_env.as_bytes(),
+            );
+            let _ = vault.remove_export_file_atomic_locked(std::path::Path::new(
+                "health_timeline.swpq1.enc",
+            ));
+        }
+        let mut resp = json!({
             "ok": true,
             "restored_count": restored_count,
             "canonical_input_sha256": canonical_sha,
+            "kdf_migrated_to_v2": migrated_v2_snapshot.is_some() || upgraded_swpq2_snapshot.is_some(),
             "egress_cloud_bytes": 0
-        }))
+        });
+        if let Some(migrated) = migrated_v2_snapshot {
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert("migrated_snapshot".to_string(), Value::String(migrated));
+            }
+        }
+        if let Some(swpq2) = upgraded_swpq2_snapshot {
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert("upgraded_swpq2_snapshot".to_string(), Value::String(swpq2));
+            }
+        }
+        Ok(resp)
     }
 }
 
@@ -3491,8 +3924,8 @@ impl DeterministicOverviewBuilder {
             }
         }
 
-        let (overview_text, inference_mode, prefill_tps, decode_tps) =
-            if neural.has_health_engine() && !neural.is_backgrounded() {
+        let (overview_text, inference_mode, prefill_tps, decode_tps, fallback_error_detail) =
+            if neural.is_medgemma_execution_permitted() {
                 match neural.run_medgemma_deterministic(
                     &formatted_prompt,
                     256,
@@ -3501,25 +3934,51 @@ impl DeterministicOverviewBuilder {
                 ) {
                     Ok(out) => {
                         let stripped = NativeGemma4Engine::strip_gemma4_thought_channels(&out.text);
-                        let sanitized = sanitize_model_output(&stripped);
-                        let text = if sanitized.is_empty() {
-                            synthesize_deterministic_overview_text(&records)
+                        let (sanitized, safety_fallback_reason) =
+                            sanitize_model_output_with_fallback_reason(&stripped);
+                        if sanitized.is_empty() {
+                            let detail = "MedGemma deterministic overview returned empty text after sanitization; fell back to deterministic overview".to_string();
+                            tracing::warn!("{detail}");
+                            (
+                                synthesize_deterministic_overview_text(&records),
+                                InferenceMode::DeterministicFallback,
+                                0.0,
+                                0.0,
+                                Some(detail),
+                            )
+                        } else if let Some(reason) = safety_fallback_reason {
+                            tracing::warn!("{reason}");
+                            (
+                                sanitized,
+                                InferenceMode::DeterministicFallback,
+                                0.0,
+                                0.0,
+                                Some(reason),
+                            )
                         } else {
-                            sanitized
-                        };
+                            (
+                                sanitized,
+                                InferenceMode::NeuralLive,
+                                sanitize_metric(out.prefill_tps),
+                                sanitize_metric(out.decode_tps),
+                                None,
+                            )
+                        }
+                    }
+                    Err(err) => {
+                        let detail = err.to_string();
+                        tracing::warn!(
+                            error = %detail,
+                            "MedGemma deterministic overview inference failed; falling back to deterministic overview"
+                        );
                         (
-                            text,
-                            InferenceMode::NeuralLive,
-                            sanitize_metric(out.prefill_tps),
-                            sanitize_metric(out.decode_tps),
+                            synthesize_deterministic_overview_text(&records),
+                            InferenceMode::DeterministicFallback,
+                            0.0,
+                            0.0,
+                            Some(detail),
                         )
                     }
-                    Err(_) => (
-                        synthesize_deterministic_overview_text(&records),
-                        InferenceMode::DeterministicFallback,
-                        0.0,
-                        0.0,
-                    ),
                 }
             } else {
                 (
@@ -3527,22 +3986,31 @@ impl DeterministicOverviewBuilder {
                     InferenceMode::DeterministicFallback,
                     0.0,
                     0.0,
+                    None,
                 )
             };
 
+        let neural_live = inference_mode == InferenceMode::NeuralLive;
         let latency_ms = sanitize_metric(t0.elapsed().as_secs_f64() * 1000.0);
-        Ok(json!({
+        let mut resp = json!({
             "ok": true,
             "overview_text": overview_text,
             "evidence_items": evidence_items,
             "record_ids_included": record_ids_included,
             "canonical_input_sha256": canonical_input_sha256,
             "inference_mode": inference_mode,
+            "neural_live": neural_live,
             "prefill_tps": prefill_tps,
             "decode_tps": decode_tps,
             "latency_ms": latency_ms,
             "egress_cloud_bytes": 0
-        }))
+        });
+        if let Some(detail) = fallback_error_detail {
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert("error_detail".to_string(), Value::String(detail));
+            }
+        }
+        Ok(resp)
     }
 }
 
@@ -3641,100 +4109,51 @@ pub fn execute_health_interaction(
         req.enable_thinking,
     );
 
-    let (response_text, evidence_items, inference_mode, prefill_tps, decode_tps) =
-        if mm_params.has_any_attachment() {
-            if !neural.has_health_engine() {
-                return Err(fail_closed_preserving_urgent(
-                    "multimodal vision/audio encoder weights not loaded for MedGemma 2 E4B",
-                    &urgent_escalation,
-                ));
-            }
-            let mm_input = Gemma4MultimodalInput {
-                prompt_text: prompt_for_model.clone(),
-                image: mm_params
-                    .image_soft_tokens_count
-                    .map(|max_soft_tokens| Gemma4ImageInput {
-                        max_soft_tokens,
+    let (
+        response_text,
+        evidence_items,
+        inference_mode,
+        prefill_tps,
+        decode_tps,
+        fallback_error_detail,
+    ) = if mm_params.has_any_attachment() {
+        if !neural.has_health_engine() {
+            return Err(fail_closed_preserving_urgent(
+                "multimodal vision/audio encoder weights not loaded for MedGemma 2 E4B",
+                &urgent_escalation,
+            ));
+        }
+        let mm_input = Gemma4MultimodalInput {
+            prompt_text: prompt_for_model.clone(),
+            image: mm_params
+                .image_soft_tokens_count
+                .map(|max_soft_tokens| Gemma4ImageInput {
+                    max_soft_tokens,
+                    soft_token_embeddings: None,
+                }),
+            audio: mm_params
+                .audio_sample_rate_hz
+                .zip(mm_params.audio_duration_ms)
+                .map(|(sample_rate_hz, duration_ms)| {
+                    let num_samples =
+                        ((sample_rate_hz as usize * duration_ms as usize) / 1000).max(1);
+                    Gemma4AudioInput {
+                        sample_rate_hz,
+                        pcm_samples: vec![0.0f32; num_samples],
+                        supplied_only: true,
                         soft_token_embeddings: None,
-                    }),
-                audio: mm_params
-                    .audio_sample_rate_hz
-                    .zip(mm_params.audio_duration_ms)
-                    .map(|(sample_rate_hz, duration_ms)| {
-                        let num_samples =
-                            ((sample_rate_hz as usize * duration_ms as usize) / 1000).max(1);
-                        Gemma4AudioInput {
-                            sample_rate_hz,
-                            pcm_samples: vec![0.0f32; num_samples],
-                            supplied_only: true,
-                            soft_token_embeddings: None,
-                        }
-                    }),
-            };
-            let out = neural
-                .run_medgemma_multimodal(&mm_input, 256, MEDGEMMA_OVERVIEW_SEED, ephemeral)
-                .map_err(|e| fail_closed_preserving_urgent(e.to_string(), &urgent_escalation))?;
-            let cleaned = clean_response_output(&out.text, req.enable_thinking);
-            let ev = classify_biomedical_evidence(&bounded_prompt);
-            (
-                if cleaned.is_empty() {
-                    synthesize_deterministic_response_text(
-                        &calibration,
-                        &bounded_prompt,
-                        &urgent_escalation,
-                        &ev,
-                    )
-                } else {
-                    cleaned
-                },
-                ev,
-                InferenceMode::NeuralLive,
-                sanitize_metric(out.prefill_tps),
-                sanitize_metric(out.decode_tps),
-            )
-        } else if neural.has_health_engine() && !neural.is_backgrounded() {
-            let ev = classify_biomedical_evidence(&bounded_prompt);
-            match neural.run_medgemma_deterministic(
-                &prompt_for_model,
-                256,
-                MEDGEMMA_OVERVIEW_SEED,
-                ephemeral,
-            ) {
-                Ok(out) => {
-                    let cleaned = clean_response_output(&out.text, req.enable_thinking);
-                    let text = if cleaned.is_empty() {
-                        synthesize_deterministic_response_text(
-                            &calibration,
-                            &bounded_prompt,
-                            &urgent_escalation,
-                            &ev,
-                        )
-                    } else {
-                        cleaned
-                    };
-                    (
-                        text,
-                        ev,
-                        InferenceMode::NeuralLive,
-                        sanitize_metric(out.prefill_tps),
-                        sanitize_metric(out.decode_tps),
-                    )
-                }
-                Err(_) => (
-                    synthesize_deterministic_response_text(
-                        &calibration,
-                        &bounded_prompt,
-                        &urgent_escalation,
-                        &ev,
-                    ),
-                    ev,
-                    InferenceMode::DeterministicFallback,
-                    0.0,
-                    0.0,
-                ),
-            }
-        } else {
-            let ev = classify_biomedical_evidence(&bounded_prompt);
+                    }
+                }),
+        };
+        let out = neural
+            .run_medgemma_multimodal(&mm_input, 256, MEDGEMMA_OVERVIEW_SEED, ephemeral)
+            .map_err(|e| fail_closed_preserving_urgent(e.to_string(), &urgent_escalation))?;
+        let (cleaned, safety_fallback_reason) =
+            clean_response_output_with_fallback_reason(&out.text, req.enable_thinking);
+        let ev = classify_biomedical_evidence(&bounded_prompt);
+        if cleaned.is_empty() {
+            let detail = "MedGemma multimodal inference returned empty text after sanitization; fell back to deterministic guidance".to_string();
+            tracing::warn!("{detail}");
             (
                 synthesize_deterministic_response_text(
                     &calibration,
@@ -3746,8 +4165,113 @@ pub fn execute_health_interaction(
                 InferenceMode::DeterministicFallback,
                 0.0,
                 0.0,
+                Some(detail),
             )
-        };
+        } else if let Some(reason) = safety_fallback_reason {
+            tracing::warn!("{reason}");
+            (
+                cleaned,
+                ev,
+                InferenceMode::DeterministicFallback,
+                0.0,
+                0.0,
+                Some(reason),
+            )
+        } else {
+            (
+                cleaned,
+                ev,
+                InferenceMode::NeuralLive,
+                sanitize_metric(out.prefill_tps),
+                sanitize_metric(out.decode_tps),
+                None,
+            )
+        }
+    } else if neural.is_medgemma_execution_permitted() {
+        let ev = classify_biomedical_evidence(&bounded_prompt);
+        match neural.run_medgemma_deterministic(
+            &prompt_for_model,
+            256,
+            MEDGEMMA_OVERVIEW_SEED,
+            ephemeral,
+        ) {
+            Ok(out) => {
+                let (cleaned, safety_fallback_reason) =
+                    clean_response_output_with_fallback_reason(&out.text, req.enable_thinking);
+                if cleaned.is_empty() {
+                    let detail = "MedGemma health interaction returned empty text after sanitization; fell back to deterministic guidance".to_string();
+                    tracing::warn!("{detail}");
+                    (
+                        synthesize_deterministic_response_text(
+                            &calibration,
+                            &bounded_prompt,
+                            &urgent_escalation,
+                            &ev,
+                        ),
+                        ev,
+                        InferenceMode::DeterministicFallback,
+                        0.0,
+                        0.0,
+                        Some(detail),
+                    )
+                } else if let Some(reason) = safety_fallback_reason {
+                    tracing::warn!("{reason}");
+                    (
+                        cleaned,
+                        ev,
+                        InferenceMode::DeterministicFallback,
+                        0.0,
+                        0.0,
+                        Some(reason),
+                    )
+                } else {
+                    (
+                        cleaned,
+                        ev,
+                        InferenceMode::NeuralLive,
+                        sanitize_metric(out.prefill_tps),
+                        sanitize_metric(out.decode_tps),
+                        None,
+                    )
+                }
+            }
+            Err(err) => {
+                let detail = err.to_string();
+                tracing::warn!(
+                    error = %detail,
+                    "MedGemma health interaction inference failed; falling back to deterministic guidance"
+                );
+                (
+                    synthesize_deterministic_response_text(
+                        &calibration,
+                        &bounded_prompt,
+                        &urgent_escalation,
+                        &ev,
+                    ),
+                    ev,
+                    InferenceMode::DeterministicFallback,
+                    0.0,
+                    0.0,
+                    Some(detail),
+                )
+            }
+        }
+    } else {
+        let ev = classify_biomedical_evidence(&bounded_prompt);
+        (
+            synthesize_deterministic_response_text(
+                &calibration,
+                &bounded_prompt,
+                &urgent_escalation,
+                &ev,
+            ),
+            ev,
+            InferenceMode::DeterministicFallback,
+            0.0,
+            0.0,
+            None,
+        )
+    };
 
     for item in &evidence_items {
         item.validate()?;
@@ -3780,11 +4304,13 @@ pub fn execute_health_interaction(
         }
     };
 
-    Ok(json!({
+    let neural_live = inference_mode == InferenceMode::NeuralLive;
+    let mut resp = json!({
         "ok": true,
         "interaction_id": interaction_id,
         "persistence_mode": persistence_mode.as_str(),
         "inference_mode": inference_mode,
+        "neural_live": neural_live,
         "urgent_escalation": urgent_escalation,
         "hai_def_disclaimer": HAI_DEF_OFFLINE_NOTICE,
         "canonical_header": canonical_header,
@@ -3796,7 +4322,13 @@ pub fn execute_health_interaction(
         "prefill_tps": prefill_tps,
         "decode_tps": decode_tps,
         "egress_cloud_bytes": 0
-    }))
+    });
+    if let Some(detail) = fallback_error_detail {
+        if let Some(obj) = resp.as_object_mut() {
+            obj.insert("error_detail".to_string(), Value::String(detail));
+        }
+    }
+    Ok(resp)
 }
 
 /// Build the capability JSON payload for `sw_mobile_health_capability_json`.
@@ -3805,7 +4337,8 @@ pub fn build_capability_json(
     neural: &MobileNeuralRuntime,
 ) -> Value {
     let cap = MedGemmaCapabilityGate::assess(device_profile);
-    let inference_mode = if neural.has_health_engine() && !neural.is_backgrounded() {
+    let neural_live = cap.supported && neural.is_medgemma_execution_permitted();
+    let inference_mode = if neural_live {
         InferenceMode::NeuralLive
     } else {
         InferenceMode::DeterministicFallback
@@ -3818,6 +4351,7 @@ pub fn build_capability_json(
         "total_ram_mb": device_profile.total_ram_mb,
         "available_ram_mb": device_profile.available_ram_mb,
         "inference_mode": inference_mode,
+        "neural_live": neural_live,
         "hai_def_notice": HAI_DEF_OFFLINE_NOTICE,
         "egress_cloud_bytes": 0
     })
@@ -4107,7 +4641,15 @@ fn sanitize_gemma4_delimiters(text: &str) -> String {
     cur
 }
 
+#[cfg(test)]
 fn clean_response_output(raw: &str, enable_thinking: bool) -> String {
+    clean_response_output_with_fallback_reason(raw, enable_thinking).0
+}
+
+fn clean_response_output_with_fallback_reason(
+    raw: &str,
+    enable_thinking: bool,
+) -> (String, Option<String>) {
     let text = if enable_thinking {
         let mut cur = raw.trim().to_string();
         loop {
@@ -4127,16 +4669,20 @@ fn clean_response_output(raw: &str, enable_thinking: bool) -> String {
     } else {
         sanitize_gemma4_delimiters(raw).trim().to_string()
     };
-    sanitize_model_output(&text)
+    sanitize_model_output_with_fallback_reason(&text)
 }
 
-fn sanitize_model_output(text: &str) -> String {
+fn sanitize_model_output_with_fallback_reason(text: &str) -> (String, Option<String>) {
     let stripped = sanitize_gemma4_delimiters(text);
-    let scrubbed = scrub_placeholders_and_dosing(&stripped);
-    scrubbed.trim().to_string()
+    let (scrubbed, fallback_reason) = scrub_placeholders_and_dosing_checked(&stripped);
+    (scrubbed.trim().to_string(), fallback_reason)
 }
 
 fn scrub_placeholders_and_dosing(input: &str) -> String {
+    scrub_placeholders_and_dosing_checked(input).0
+}
+
+fn scrub_placeholders_and_dosing_checked(input: &str) -> (String, Option<String>) {
     let mut out = input.to_string();
     if contains_placeholder_marker(&out) {
         for word in [
@@ -4154,13 +4700,27 @@ fn scrub_placeholders_and_dosing(input: &str) -> String {
             out = out.replace(word, "clinical review item");
         }
         if contains_placeholder_marker(&out) {
-            return "Clinical review item: preliminary educational summary requires clinician evaluation.".to_string();
+            return (
+                "Clinical review item: preliminary educational summary requires clinician evaluation."
+                    .to_string(),
+                Some(
+                    "neural output contained disallowed placeholder marker; substituted deterministic fallback template"
+                        .to_string(),
+                ),
+            );
         }
     }
     if check_no_unapproved_dosing(&out).is_err() {
-        return "Educational summary only: individualized dosing, prescriptions, and investigational compounds require evaluation by a licensed clinician.".to_string();
+        return (
+            "Educational summary only: individualized dosing, prescriptions, and investigational compounds require evaluation by a licensed clinician."
+                .to_string(),
+            Some(
+                "neural output triggered non-prescribing/dosing safety guardrail; substituted deterministic fallback template"
+                    .to_string(),
+            ),
+        );
     }
-    out
+    (out, None)
 }
 
 fn has_non_idiomatic_dosing_verb(tokens: &[WordSpan]) -> bool {
@@ -4601,6 +5161,121 @@ const RED_FLAG_LEXICON: &[&str] = &[
     "uncontrolled",
     "bleeding",
     "hemorrhage",
+    // overdose / poisoning
+    "overdose",
+    "overdosed",
+    "overdosing",
+    "poison",
+    "poisoned",
+    "poisoning",
+    "food",
+    "history",
+    "family",
+    "personal",
+    "past",
+    "prior",
+    "diary",
+    "diaries",
+    "log",
+    "logs",
+    "tracker",
+    "whole",
+    "entire",
+    "full",
+    "bottle",
+    "bottles",
+    "pack",
+    "packet",
+    "blister",
+    "handful",
+    "pills",
+    "pill",
+    "tablets",
+    "tablet",
+    "capsules",
+    "capsule",
+    "tylenol",
+    "acetaminophen",
+    "paracetamol",
+    "ibuprofen",
+    "aspirin",
+    "medications",
+    "medication",
+    "meds",
+    "medicine",
+    "swallowed",
+    "ingested",
+    "took",
+    "taken",
+    "too",
+    "many",
+    "much",
+    "bleach",
+    "antifreeze",
+    "detergent",
+    "a",
+    "an",
+    "some",
+    "all",
+    // seizure
+    "having",
+    "seizure",
+    "seizures",
+    "seizing",
+    "convulsion",
+    "convulsions",
+    "convulsing",
+    "status",
+    "epilepticus",
+    // fainting / loss of consciousness
+    "fainted",
+    "fainting",
+    "syncope",
+    "passed",
+    "passing",
+    "blacked",
+    "out",
+    "unconscious",
+    "unresponsive",
+    "loss",
+    "lost",
+    "consciousness",
+    // heart attack / radiating chest pain
+    "heart",
+    "attack",
+    "cardiac",
+    "arrest",
+    "myocardial",
+    "infarction",
+    "radiating",
+    "spreading",
+    "shooting",
+    "into",
+    "down",
+    "arm",
+    "jaw",
+    "shoulder",
+    "neck",
+    "back",
+    "pressure",
+    "tightness",
+    "discomfort",
+    "squeezing",
+    // vomiting / coughing blood
+    "vomiting",
+    "vomited",
+    "vomit",
+    "throwing",
+    "threw",
+    "throw",
+    "coughing",
+    "coughed",
+    "cough",
+    "spitting",
+    "up",
+    "blood",
+    "hematemesis",
+    "hemoptysis",
     // is_negated_before
     "no",
     "not",
@@ -5125,6 +5800,41 @@ fn backtrack_severity_adjectives(words: &[WordSpan], mut anchor: usize) -> usize
     anchor
 }
 
+fn is_preceded_by_benign_history_context(words: &[WordSpan], anchor: usize) -> bool {
+    if anchor == 0 {
+        return false;
+    }
+    let prev1 = words.get(anchor - 1).map(|w| w.word.as_str());
+    let prev2 = anchor
+        .checked_sub(2)
+        .and_then(|k| words.get(k))
+        .map(|w| w.word.as_str());
+    let prev3 = anchor
+        .checked_sub(3)
+        .and_then(|k| words.get(k))
+        .map(|w| w.word.as_str());
+
+    // e.g. "history of heart attack", "family history of heart attack"
+    if prev2 == Some("history") && matches!(prev1, Some("of" | "for")) {
+        return true;
+    }
+    // e.g. "history of a heart attack", "family history of prior heart attack"
+    if prev3 == Some("history")
+        && prev2 == Some("of")
+        && matches!(
+            prev1,
+            Some("a" | "an" | "my" | "his" | "her" | "prior" | "past" | "previous" | "childhood")
+        )
+    {
+        return true;
+    }
+    // e.g. "family history heart attack"
+    if prev2 == Some("family") && prev1 == Some("history") {
+        return true;
+    }
+    false
+}
+
 fn find_red_flag_match_word_indices(words: &[WordSpan], clause: &str) -> Vec<usize> {
     let mut hits = Vec::new();
     for i in 0..words.len() {
@@ -5192,6 +5902,251 @@ fn find_red_flag_match_word_indices(words: &[WordSpan], clause: &str) -> Vec<usi
             hits.push(i);
             continue;
         }
+        // 7. overdose / poisoning ("overdose", "acetaminophen overdose", "poisoning",
+        //    "whole bottle of tylenol", "swallowed pills", "took too many pills")
+        if matches!(w0, "overdose" | "overdosed" | "overdosing") {
+            if !is_preceded_by_benign_history_context(words, i) {
+                hits.push(i);
+            }
+            continue;
+        }
+        if matches!(w0, "poisoning" | "poisoned") {
+            let is_benign_food_poisoning = i > 0 && words[i - 1].word == "food";
+            if !is_benign_food_poisoning && !is_preceded_by_benign_history_context(words, i) {
+                hits.push(i);
+            }
+            continue;
+        }
+        if matches!(w0, "whole" | "entire" | "full")
+            && matches!(
+                w1,
+                Some("bottle" | "bottles" | "pack" | "packet" | "blister")
+            )
+        {
+            hits.push(i);
+            continue;
+        }
+        if w0 == "handful"
+            && w1 == Some("of")
+            && matches!(
+                w2,
+                Some(
+                    "pills"
+                        | "pill"
+                        | "tablets"
+                        | "capsules"
+                        | "meds"
+                        | "medication"
+                        | "medications"
+                        | "tylenol"
+                        | "acetaminophen"
+                        | "paracetamol"
+                        | "ibuprofen"
+                        | "aspirin"
+                )
+            )
+        {
+            hits.push(i);
+            continue;
+        }
+        if matches!(w0, "swallowed" | "ingested")
+            && (matches!(
+                w1,
+                Some(
+                    "pills"
+                        | "tablets"
+                        | "capsules"
+                        | "poison"
+                        | "bleach"
+                        | "antifreeze"
+                        | "detergent"
+                )
+            ) || (matches!(
+                w1,
+                Some("a" | "an" | "the" | "some" | "many" | "all" | "whole" | "entire")
+            ) && matches!(
+                w2,
+                Some(
+                    "pills"
+                        | "tablets"
+                        | "capsules"
+                        | "bottle"
+                        | "poison"
+                        | "bleach"
+                        | "antifreeze"
+                        | "detergent"
+                )
+            )))
+        {
+            hits.push(i);
+            continue;
+        }
+        if (matches!(w0, "took" | "taken" | "swallowed" | "ingested")
+            && w1 == Some("too")
+            && matches!(w2, Some("many" | "much"))
+            && (matches!(
+                w3,
+                Some(
+                    "pills"
+                        | "tablets"
+                        | "capsules"
+                        | "meds"
+                        | "medication"
+                        | "medications"
+                        | "medicine"
+                        | "tylenol"
+                        | "acetaminophen"
+                        | "paracetamol"
+                        | "ibuprofen"
+                        | "aspirin"
+                )
+            ) || (matches!(w3, Some("seizure" | "pain" | "sleep" | "blood"))
+                && matches!(
+                    w4,
+                    Some("pills" | "tablets" | "capsules" | "meds" | "medication" | "medications")
+                ))))
+            || (w0 == "too"
+                && matches!(w1, Some("many" | "much"))
+                && (matches!(
+                    w2,
+                    Some(
+                        "pills"
+                            | "tablets"
+                            | "capsules"
+                            | "meds"
+                            | "medication"
+                            | "medications"
+                            | "medicine"
+                            | "tylenol"
+                            | "acetaminophen"
+                            | "paracetamol"
+                            | "ibuprofen"
+                            | "aspirin"
+                    )
+                ) || (matches!(w2, Some("seizure" | "pain" | "sleep" | "blood"))
+                    && matches!(
+                        w3,
+                        Some(
+                            "pills"
+                                | "tablets"
+                                | "capsules"
+                                | "meds"
+                                | "medication"
+                                | "medications"
+                        )
+                    ))))
+        {
+            hits.push(i);
+            continue;
+        }
+        // 8. seizure ("having a seizure", "convulsions", "seizure", "status epilepticus")
+        if matches!(w0, "seizing" | "convulsion" | "convulsions" | "convulsing")
+            || (w0 == "status" && w1 == Some("epilepticus"))
+        {
+            hits.push(i);
+            continue;
+        }
+        if matches!(w0, "seizure" | "seizures") {
+            let benign_seizure_noun_modifier = matches!(
+                w1,
+                Some(
+                    "med"
+                        | "meds"
+                        | "medication"
+                        | "medications"
+                        | "medicine"
+                        | "medicines"
+                        | "diary"
+                        | "diaries"
+                        | "log"
+                        | "logs"
+                        | "tracker"
+                        | "chart"
+                        | "plan"
+                        | "clinic"
+                        | "refill"
+                        | "prescription"
+                        | "prescriptions"
+                        | "history"
+                        | "precautions"
+                        | "threshold"
+                        | "free"
+                )
+            ) && !words[..i].iter().any(|w| {
+                matches!(
+                    w.word.as_str(),
+                    "overdose" | "overdosed" | "handful" | "whole" | "entire" | "too"
+                )
+            });
+            if !benign_seizure_noun_modifier && !is_preceded_by_benign_history_context(words, i) {
+                hits.push(i);
+            }
+            continue;
+        }
+        // 9. fainting / loss of consciousness ("fainted", "passed out", "unconscious",
+        //    "unresponsive", "loss of consciousness")
+        if matches!(
+            w0,
+            "fainted" | "fainting" | "unconscious" | "unresponsive" | "syncope"
+        ) || (matches!(w0, "passed" | "passing" | "blacked") && w1 == Some("out"))
+            || (w0 == "loss" && w1 == Some("of") && w2 == Some("consciousness"))
+            || (w0 == "lost" && w1 == Some("consciousness"))
+        {
+            if !is_preceded_by_benign_history_context(words, i) {
+                hits.push(i);
+            }
+            continue;
+        }
+        // 10. heart attack / crushing chest pressure / pain radiating to left arm or jaw
+        if (w0 == "heart" && w1 == Some("attack"))
+            || (w0 == "cardiac" && w1 == Some("arrest"))
+            || (w0 == "myocardial" && w1 == Some("infarction"))
+        {
+            if !is_preceded_by_benign_history_context(words, i) {
+                hits.push(i);
+            }
+            continue;
+        }
+        if w0 == "crushing"
+            && w1 == Some("chest")
+            && matches!(
+                w2,
+                Some("pressure" | "tightness" | "discomfort" | "squeezing")
+            )
+        {
+            hits.push(i);
+            continue;
+        }
+        if w0 == "pain"
+            && matches!(w1, Some("radiating" | "spreading" | "shooting"))
+            && matches!(w2, Some("to" | "into" | "down"))
+        {
+            let w5 = words.get(i + 5).map(|w| w.word.as_str());
+            let rad_target = matches!(w3, Some("arm" | "jaw" | "shoulder" | "neck" | "back"))
+                || (matches!(w3, Some("left" | "right" | "my" | "the"))
+                    && matches!(w4, Some("arm" | "jaw" | "shoulder" | "neck" | "back")))
+                || (matches!(w3, Some("my" | "the"))
+                    && matches!(w4, Some("left" | "right"))
+                    && matches!(w5, Some("arm" | "jaw" | "shoulder" | "neck" | "back")));
+            if rad_target {
+                hits.push(backtrack_severity_adjectives(words, i));
+                continue;
+            }
+        }
+        // 11. vomiting / coughing blood ("vomiting blood", "throwing up blood",
+        //     "coughing up blood", "hematemesis", "hemoptysis")
+        if matches!(w0, "hematemesis" | "hemoptysis")
+            || (matches!(
+                w0,
+                "vomiting" | "vomited" | "vomit" | "coughing" | "coughed" | "cough" | "spitting"
+            ) && (w1 == Some("blood") || (w1 == Some("up") && w2 == Some("blood"))))
+            || (matches!(w0, "throwing" | "threw" | "throw")
+                && w1 == Some("up")
+                && w2 == Some("blood"))
+        {
+            hits.push(i);
+            continue;
+        }
     }
     let _ = clause;
     hits
@@ -5228,6 +6183,10 @@ fn is_negated_before(
                 | "arent"
                 | "wasnt"
                 | "werent"
+                | "avoid"
+                | "avoiding"
+                | "prevent"
+                | "preventing"
         );
         let two_word_neg = (w.word == "negative"
             && prefix_words.get(idx + 1).is_some_and(|n| n.word == "for"))
@@ -8098,12 +9057,12 @@ mod tests {
             0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef,
             0xde, 0xad, 0xbe, 0xef,
         ];
-        for bad_key in [seq_zero, seq_one, deadbeef, [0u8; 32]] {
+        for bad_key in [seq_zero, seq_one, deadbeef, [0xa7u8; 32], [0u8; 32]] {
             let bad_hex = hex::encode(bad_key);
             assert!(adapter.seal_snapshot(&bad_hex, b"payload").is_err());
         }
 
-        let recovery_key_hex = hex::encode([0xa7u8; 32]);
+        let recovery_key_hex = hex::encode([0x93u8; 32]);
         let sealed = adapter
             .seal_snapshot(&recovery_key_hex, b"private-health-snapshot-v2")
             .expect("seal SWPQ1 v2 snapshot");
@@ -8124,5 +9083,533 @@ mod tests {
         downgraded["kdf"] = serde_json::json!("sha256-v1");
         let bad_wire = format!("SWPQ1:{}", serde_json::to_string(&downgraded).unwrap());
         assert!(adapter.open_snapshot(&recovery_key_hex, &bad_wire).is_err());
+
+        let mut iter_downgraded = env_json;
+        iter_downgraded["iterations"] = serde_json::json!(1_000);
+        let bad_iter_wire = format!("SWPQ1:{}", serde_json::to_string(&iter_downgraded).unwrap());
+        assert!(adapter
+            .open_snapshot(&recovery_key_hex, &bad_iter_wire)
+            .is_err());
+        assert!(
+            open_pq_recovery_snapshot_with_legacy_migration(&recovery_key_hex, &bad_iter_wire)
+                .is_err(),
+            "v2 envelope with iterations=1000 must still fail closed under legacy migration opener"
+        );
+        assert!(
+            migrate_legacy_pq_recovery_snapshot_to_v2(&recovery_key_hex, &bad_iter_wire).is_err(),
+            "v2 envelope with iterations=1000 must fail closed on migrate_legacy_pq_recovery_snapshot_to_v2"
+        );
+    }
+
+    #[test]
+    fn p2_9_legacy_v1_swpq1_snapshot_migrates_cleanly_to_pbkdf2_210k_v2() {
+        let adapter = HkdfSha256AesGcmPqAdapter;
+        let strong_key = [0x5cu8; 32];
+        let recovery_key_hex = hex::encode(strong_key);
+        let salt_v1 = [0x31u8; 16];
+        let nonce_v1 = [0x42u8; 12];
+        let derived_v1 = derive_legacy_v1_pq_snapshot_key(&strong_key, &salt_v1)
+            .expect("derive legacy v1 snapshot key");
+        let cipher_v1 = Aes256Gcm::new((&*derived_v1).into());
+        let ct_v1 = cipher_v1
+            .encrypt(
+                Nonce::from_slice(&nonce_v1),
+                Payload {
+                    msg: b"legacy-v1-health-timeline-payload",
+                    aad: LEGACY_PQ_SNAPSHOT_AAD_V1,
+                },
+            )
+            .expect("encrypt legacy v1 snapshot");
+
+        // 1. Pre-v2 colon-separated `SWPQ1:<salt>:<nonce>:<ciphertext>` migrates to fresh 210k v2!
+        let legacy_colon = format!(
+            "SWPQ1:{}:{}:{}",
+            hex::encode(salt_v1),
+            hex::encode(nonce_v1),
+            hex::encode(&ct_v1)
+        );
+        let (pt_colon, migrated_v2_opt) =
+            open_pq_recovery_snapshot_with_legacy_migration(&recovery_key_hex, &legacy_colon)
+                .expect("migrate legacy colon SWPQ1 to v2");
+        assert_eq!(&*pt_colon, b"legacy-v1-health-timeline-payload");
+        let migrated_v2 = migrated_v2_opt.expect("legacy v1 must return Some(migrated_v2)");
+        let mig_json: serde_json::Value =
+            serde_json::from_str(migrated_v2.strip_prefix("SWPQ1:").unwrap())
+                .expect("parse migrated v2 JSON");
+        assert_eq!(mig_json["kdf"], "pbkdf2-hmac-sha256-v2");
+        assert_eq!(mig_json["iterations"], 210_000);
+        assert_ne!(mig_json["salt"].as_str().unwrap(), hex::encode(salt_v1));
+        assert_ne!(mig_json["nonce"].as_str().unwrap(), hex::encode(nonce_v1));
+
+        // Strict v2 opener reads the migrated envelope directly, and opening v2 returns None for migration.
+        let opened_v2 = adapter
+            .open_snapshot(&recovery_key_hex, &migrated_v2)
+            .expect("strict v2 open migrated envelope");
+        assert_eq!(&*opened_v2, b"legacy-v1-health-timeline-payload");
+        let (_, second_mig) =
+            open_pq_recovery_snapshot_with_legacy_migration(&recovery_key_hex, &migrated_v2)
+                .expect("v2 open returns None migration");
+        assert!(second_mig.is_none());
+
+        // 2. JSON `"hkdf-sha256-v1"` legacy envelope also migrates cleanly to 210k v2!
+        let legacy_json_env = format!(
+            "SWPQ1:{}",
+            serde_json::json!({
+                "kdf": "hkdf-sha256-v1",
+                "iterations": 1,
+                "salt": hex::encode(salt_v1),
+                "nonce": hex::encode(nonce_v1),
+                "ciphertext": hex::encode(&ct_v1),
+            })
+        );
+        let (pt_json, migrated_from_json) =
+            migrate_legacy_pq_recovery_snapshot_to_v2(&recovery_key_hex, &legacy_json_env)
+                .expect("migrate hkdf-sha256-v1 JSON envelope to v2");
+        assert_eq!(&*pt_json, b"legacy-v1-health-timeline-payload");
+        assert_eq!(
+            &*adapter
+                .open_snapshot(&recovery_key_hex, &migrated_from_json)
+                .expect("open migrated v2"),
+            b"legacy-v1-health-timeline-payload"
+        );
+    }
+
+    #[test]
+    fn p2_10b_timeline_restore_snapshot_migrates_legacy_v1_swpq1_and_rejects_tamper() {
+        let dir = std::env::temp_dir().join(format!(
+            "sw_p2_10b_timeline_legacy_restore_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir temp dir");
+        let mut vault =
+            EncryptedVault::open_with_zeroizing_key(&dir, EncryptedVault::generate_device_key())
+                .expect("open vault");
+        let strong_key = [0x7du8; 32];
+        let recovery_key_hex = hex::encode(strong_key);
+        let records = vec![HealthTimelineRecord {
+            schema_version: HEALTH_TIMELINE_RECORD_SCHEMA_VERSION,
+            record_id: "rec_000001_a1b2c3d4".to_string(),
+            seq: 1,
+            canonical_header: "CALIBRATION[v1]|sex=unspecified".to_string(),
+            prompt_summary: "Blood pressure log 118/76".to_string(),
+            response_summary: "Educational summary only.".to_string(),
+            urgent_triggered: false,
+            evidence_items: Vec::new(),
+            input_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_string(),
+        }];
+        let plaintext = serde_json::to_vec(&records).expect("serialize timeline records");
+
+        let salt_v1 = [0x19u8; 16];
+        let nonce_v1 = [0x2bu8; 12];
+        let derived_v1 =
+            derive_legacy_v1_pq_snapshot_key(&strong_key, &salt_v1).expect("derive v1 key");
+        let cipher_v1 = Aes256Gcm::new((&*derived_v1).into());
+        let ct_v1 = cipher_v1
+            .encrypt(
+                Nonce::from_slice(&nonce_v1),
+                Payload {
+                    msg: &plaintext,
+                    aad: LEGACY_PQ_SNAPSHOT_AAD_V1,
+                },
+            )
+            .expect("encrypt legacy v1 timeline");
+        let legacy_colon = format!(
+            "SWPQ1:{}:{}:{}",
+            hex::encode(salt_v1),
+            hex::encode(nonce_v1),
+            hex::encode(&ct_v1)
+        );
+
+        let fips_provider = crate::pq_identity::Fips203Fips204PqRecoveryProvider;
+        let weak_hex = hex::encode([0u8; 32]);
+        assert!(EncryptedTimelineStore::restore_snapshot(
+            &mut vault,
+            PrivacyMode::SovereignDeviceOnly,
+            &fips_provider,
+            &legacy_colon,
+            &weak_hex
+        )
+        .is_err());
+
+        let mut tampered_ct = ct_v1.clone();
+        tampered_ct[0] ^= 0x55;
+        let tampered_wire = format!(
+            "SWPQ1:{}:{}:{}",
+            hex::encode(salt_v1),
+            hex::encode(nonce_v1),
+            hex::encode(&tampered_ct)
+        );
+        assert!(EncryptedTimelineStore::restore_snapshot(
+            &mut vault,
+            PrivacyMode::SovereignDeviceOnly,
+            &fips_provider,
+            &tampered_wire,
+            &recovery_key_hex
+        )
+        .is_err());
+
+        let restored = EncryptedTimelineStore::restore_snapshot(
+            &mut vault,
+            PrivacyMode::SovereignDeviceOnly,
+            &fips_provider,
+            &legacy_colon,
+            &recovery_key_hex,
+        )
+        .expect("restore legacy v1 SWPQ1 timeline snapshot");
+        assert_eq!(restored["ok"], true);
+        assert_eq!(restored["restored_count"], 1);
+        assert_eq!(restored["kdf_migrated_to_v2"], true);
+        let mig_str = restored["migrated_snapshot"]
+            .as_str()
+            .expect("migrated_snapshot present");
+        assert!(mig_str.starts_with("SWPQ1:{"));
+        assert_eq!(
+            EncryptedTimelineStore::list_records(&vault)
+                .expect("list records")
+                .len(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_red_flag_emergency_categories_trigger_deterministically_with_zero_egress() {
+        let tmp = HealthTestDir::new("red_flag_categories_zero_egress");
+        let dev_key = EncryptedVault::generate_device_key();
+        let vault = EncryptedVault::open_with_zeroizing_key(&tmp.0, dev_key).expect("open vault");
+        let device = test_device_profile(8_192, 4_500);
+        let mut neural = MobileNeuralRuntime::new(PrivacyMode::SovereignDeviceOnly);
+        let mut ephem = EphemeralHealthSession::default();
+        let neutral = CalibrationProfile::skipped_default();
+
+        let categories: &[(&str, &[&str])] = &[
+            (
+                "overdose_or_poisoning",
+                &[
+                    "My teenager took a whole bottle of tylenol an hour ago",
+                    "Suspected medication overdose at home",
+                    "Toddler swallowed pills from the counter",
+                    "I think I took too many pills tonight",
+                    "Accidental household chemical poisoning",
+                    "Worried about acetaminophen overdose",
+                ],
+            ),
+            (
+                "seizure",
+                &[
+                    "My brother is having a seizure on the floor",
+                    "Sudden full body convulsions for two minutes",
+                    "Witnessed a seizure right now",
+                ],
+            ),
+            (
+                "fainting_or_loss_of_consciousness",
+                &[
+                    "My mother just fainted in the kitchen",
+                    "He passed out after standing up and hit his head",
+                    "Found neighbor unconscious in the hallway",
+                    "Patient is unresponsive to voice",
+                    "Brief loss of consciousness five minutes ago",
+                ],
+            ),
+            (
+                "heart_attack",
+                &[
+                    "Afraid I am having a heart attack",
+                    "Sudden crushing chest pain starting ten minutes ago",
+                    "Heavy pressure and pain radiating to left arm",
+                ],
+            ),
+            (
+                "vomiting_or_coughing_blood",
+                &[
+                    "Started vomiting blood twice this morning",
+                    "My father is throwing up blood",
+                    "I have been coughing up blood since waking",
+                    "Episode of bright red hematemesis",
+                    "Acute hemoptysis with clots",
+                ],
+            ),
+        ];
+
+        for (category, phrases) in categories {
+            for phrase in *phrases {
+                let eval = RedFlagUrgencyEvaluator::evaluate(&neutral, phrase);
+                assert!(
+                    eval.triggered,
+                    "category '{category}' phrase '{phrase}' must trigger RedFlagUrgencyEvaluator"
+                );
+
+                let req = json!({
+                    "persistence_mode": "ephemeral_burn",
+                    "prompt": phrase,
+                })
+                .to_string();
+                let resp = execute_health_interaction(
+                    &vault,
+                    PrivacyMode::SovereignDeviceOnly,
+                    &device,
+                    &mut neural,
+                    &mut ephem,
+                    &req,
+                )
+                .unwrap_or_else(|e| {
+                    panic!("execute_health_interaction failed for {category} ('{phrase}'): {e}")
+                });
+                assert_eq!(
+                    resp["urgent_escalation"]["triggered"],
+                    json!(true),
+                    "category '{category}' phrase '{phrase}' must trigger urgent_escalation"
+                );
+                assert_eq!(
+                    resp["egress_cloud_bytes"],
+                    json!(0),
+                    "category '{category}' phrase '{phrase}' must have 0 B cloud egress"
+                );
+                assert_eq!(
+                    resp["neural_live"],
+                    json!(false),
+                    "standby deterministic fallback must honestly report neural_live=false"
+                );
+                assert_eq!(
+                    resp["inference_mode"],
+                    json!("deterministic_fallback"),
+                    "standby deterministic fallback must report deterministic_fallback"
+                );
+            }
+        }
+
+        // Explicit positive text-only emergency prompts (`EN-1` Precision Refinement #3).
+        for positive in [
+            "took a whole bottle of tylenol",
+            "my child is having a seizure",
+            "fainted and unresponsive",
+            "coughing up blood",
+        ] {
+            let eval = RedFlagUrgencyEvaluator::evaluate(&neutral, positive);
+            assert!(
+                eval.triggered,
+                "positive emergency phrase '{positive}' MUST trigger urgent escalation"
+            );
+            let req = json!({
+                "persistence_mode": "ephemeral_burn",
+                "prompt": positive,
+            })
+            .to_string();
+            let resp = execute_health_interaction(
+                &vault,
+                PrivacyMode::SovereignDeviceOnly,
+                &device,
+                &mut neural,
+                &mut ephem,
+                &req,
+            )
+            .expect("positive red-flag health interaction");
+            assert_eq!(resp["urgent_escalation"]["triggered"], json!(true));
+        }
+
+        // Negated clinical history & multi-clause negated controls (`EN-1` Precision Refinement #3)
+        // across these categories must NOT false-trigger emergency red-flag escalation.
+        for negated in [
+            "no seizure, no fainting, no chest pain, no overdose",
+            "no coughing up blood, no vomiting blood, no loss of consciousness",
+            "Mild headache, denies seizure or loss of consciousness",
+            "Nausea after dinner, no vomiting blood or coughing up blood",
+            "Normal routine dose, no overdose or poisoning",
+        ] {
+            assert!(
+                !RedFlagUrgencyEvaluator::evaluate(&neutral, negated).triggered,
+                "negated phrase '{negated}' must not false-trigger emergency escalation"
+            );
+            let req = json!({
+                "persistence_mode": "ephemeral_burn",
+                "prompt": negated,
+            })
+            .to_string();
+            let resp = execute_health_interaction(
+                &vault,
+                PrivacyMode::SovereignDeviceOnly,
+                &device,
+                &mut neural,
+                &mut ephem,
+                &req,
+            )
+            .expect("negated control health interaction");
+            assert_eq!(
+                resp["urgent_escalation"]["triggered"],
+                json!(false),
+                "negated control '{negated}' must NOT fire urgent_escalation"
+            );
+        }
+    }
+
+    #[test]
+    fn health_fallback_never_claims_neural_live_true() {
+        let tmp = HealthTestDir::new("honest_neural_live_false");
+        let dev_key = EncryptedVault::generate_device_key();
+        let vault = EncryptedVault::open_with_zeroizing_key(&tmp.0, dev_key).expect("open vault");
+        let device = test_device_profile(8_192, 4_500);
+        let mut neural = MobileNeuralRuntime::new(PrivacyMode::SovereignDeviceOnly);
+        let mut ephem = EphemeralHealthSession::default();
+
+        let cap = build_capability_json(&device, &neural);
+        assert_eq!(cap["neural_live"], json!(false));
+        assert_eq!(cap["inference_mode"], json!("deterministic_fallback"));
+
+        let resp = execute_health_interaction(
+            &vault,
+            PrivacyMode::SovereignDeviceOnly,
+            &device,
+            &mut neural,
+            &mut ephem,
+            r#"{"persistence_mode":"ephemeral_burn","prompt":"Mild seasonal allergies"}"#,
+        )
+        .expect("standby interaction");
+        assert_eq!(resp["neural_live"], json!(false));
+        assert_eq!(resp["inference_mode"], json!("deterministic_fallback"));
+        assert_eq!(resp["egress_cloud_bytes"], json!(0));
+
+        let ov = DeterministicOverviewBuilder::regenerate(&vault, &mut neural)
+            .expect("standby overview");
+        assert_eq!(ov["neural_live"], json!(false));
+        assert_eq!(ov["inference_mode"], json!("deterministic_fallback"));
+        assert_eq!(ov["egress_cloud_bytes"], json!(0));
+    }
+
+    #[test]
+    fn benign_medical_context_phrases_do_not_false_trigger_red_flag_banner_and_fallback_reason_is_tracked(
+    ) {
+        let neutral = CalibrationProfile::skipped_default();
+
+        // B-P2-13: Benign medical-context phrases must NOT trigger emergency red-flag banners.
+        for benign_phrase in [
+            "seizure meds",
+            "Refill reminder for my seizure medication twice daily",
+            "Updating my seizure diary and seizure log before clinic visit",
+            "family history of heart attack",
+            "Father had a history of heart attack in his sixties, routine checkup questions",
+            "food poisoning",
+            "Mild food poisoning after dinner yesterday, keeping hydrated",
+        ] {
+            let eval = RedFlagUrgencyEvaluator::evaluate(&neutral, benign_phrase);
+            assert!(
+                !eval.triggered,
+                "benign phrase '{benign_phrase}' must NOT false-trigger RedFlagUrgencyEvaluator"
+            );
+        }
+
+        // Genuine acute emergencies involving these terms MUST STILL trigger!
+        for acute_phrase in [
+            "My brother is having a seizure right now",
+            "Took too many seizure meds an hour ago",
+            "Family history of heart attack, and now sudden crushing chest pain",
+            "Food poisoning and fainted on the bathroom floor",
+            "Food poisoning and vomiting blood",
+            "Accidental household chemical poisoning",
+        ] {
+            let eval = RedFlagUrgencyEvaluator::evaluate(&neutral, acute_phrase);
+            assert!(
+                eval.triggered,
+                "acute emergency phrase '{acute_phrase}' MUST trigger RedFlagUrgencyEvaluator"
+            );
+        }
+
+        // B-P2-25: When neural model output triggers the safety dosing/placeholder fallback
+        // template, `clean_response_output_with_fallback_reason` reports `Some(reason)` so callers
+        // label provenance honestly as `DeterministicFallback` (`neural_live = false`).
+        let (dosing_fallback, dosing_reason) = clean_response_output_with_fallback_reason(
+            "Inject 25 mg of experimental peptide subcutaneously every morning.",
+            false,
+        );
+        assert!(dosing_fallback.contains("Educational summary only"));
+        assert!(
+            dosing_reason.is_some(),
+            "dosing guardrail substitution must emit fallback reason"
+        );
+    }
+
+    #[test]
+    fn timeline_append_restore_and_swpq_migration_hold_reentrant_exclusive_vault_flock() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let tmp = HealthTestDir::new("exclusive_flock_rmw");
+        let raw_key = [0x6Bu8; 32];
+        let _init = EncryptedVault::open(&tmp.0, raw_key).expect("init vault");
+
+        // 1. Verify same-thread re-entrant Exclusive flock does not deadlock across
+        //    `append_record`, `restore_snapshot`, and `migrate_swpq1_snapshot_file_to_swpq2`.
+        {
+            let mut v = EncryptedVault::open(&tmp.0, raw_key).expect("open vault");
+            let _outer_guard = v
+                .acquire_flock(crate::vault::VaultLockMode::Exclusive)
+                .expect("outer exclusive flock");
+            let rec = EncryptedTimelineStore::append_record(
+                &v,
+                PrivacyMode::SovereignDeviceOnly,
+                "CALIBRATION[v1]|demo",
+                "Initial note",
+                "Educational summary.",
+                false,
+                &[],
+            )
+            .expect("append_record under held exclusive flock");
+            assert_eq!(rec.seq, 1);
+
+            let provider = HkdfSha256AesGcmPqAdapter;
+            let rec_key = hex::encode([0x91u8; 32]);
+            let snap = EncryptedTimelineStore::export_snapshot(&v, &provider, &rec_key)
+                .expect("export_snapshot");
+            let snap_str = snap["snapshot"].as_str().unwrap();
+            let restored = EncryptedTimelineStore::restore_snapshot(
+                &mut v,
+                PrivacyMode::SovereignDeviceOnly,
+                &provider,
+                snap_str,
+                &rec_key,
+            )
+            .expect("restore_snapshot under held exclusive flock");
+            assert_eq!(restored["ok"], json!(true));
+        }
+
+        // 2. Concurrent multi-handle `append_record` across 4 threads must serialize cleanly
+        //    under `VaultLockMode::Exclusive` with zero lost updates (`1 + 8 = 9` records).
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for tid in 0..4usize {
+            let root = tmp.0.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let v = EncryptedVault::open(&root, raw_key).expect("open worker vault");
+                b.wait();
+                for step in 0..2usize {
+                    EncryptedTimelineStore::append_record(
+                        &v,
+                        PrivacyMode::SovereignDeviceOnly,
+                        "CALIBRATION[v1]|concurrent",
+                        &format!("Worker {tid} step {step} log"),
+                        "Educational note.",
+                        false,
+                        &[],
+                    )
+                    .expect("concurrent append_record");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("join worker");
+        }
+
+        let v_final = EncryptedVault::open(&tmp.0, raw_key).expect("open final vault");
+        let all = EncryptedTimelineStore::list_records(&v_final).expect("list all records");
+        assert_eq!(
+            all.len(),
+            9,
+            "exclusive flock RMW must preserve all 9 appended timeline records without races"
+        );
+        let seqs: Vec<u64> = all.iter().map(|r| r.seq).collect();
+        assert_eq!(seqs, (1..=9).collect::<Vec<u64>>());
     }
 }

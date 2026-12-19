@@ -2194,7 +2194,27 @@ impl SmartCoachSession {
         else {
             return Ok(Self::new(CoachPersistenceMode::StandardEncryptedVault));
         };
+        crate::vault::check_json_schema_version(
+            &plain,
+            COACH_STATE_FILENAME,
+            COACH_STATE_SCHEMA_VERSION,
+        )?;
         let state: SmartCoachPersistedState = serde_json::from_slice(&plain)?;
+        if state.schema_version == 0 {
+            return Err(InvisibleForcesError::Vault(VaultError::TamperDetected {
+                artifact: COACH_STATE_FILENAME.to_string(),
+                reason: "schema_version 0 is invalid".to_string(),
+            }));
+        }
+        if state.schema_version > COACH_STATE_SCHEMA_VERSION {
+            return Err(InvisibleForcesError::Vault(
+                VaultError::DowngradeUnsupported {
+                    artifact: COACH_STATE_FILENAME.to_string(),
+                    found_version: state.schema_version,
+                    max_supported: COACH_STATE_SCHEMA_VERSION,
+                },
+            ));
+        }
         let mut undo_stack = VecDeque::with_capacity(MAX_UNDO_STACK);
         for snap in state.undo_stack.into_iter().take(MAX_UNDO_STACK) {
             undo_stack.push_back(snap);
@@ -2213,6 +2233,11 @@ impl SmartCoachSession {
     /// Active persistence mode.
     pub const fn persistence_mode(&self) -> CoachPersistenceMode {
         self.mode
+    }
+
+    /// Active context preferences retained by this coaching session.
+    pub const fn preferences(&self) -> &CoachPreferences {
+        &self.preferences
     }
 
     /// Current reminder items.

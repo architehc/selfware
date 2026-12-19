@@ -1422,6 +1422,16 @@ fn validate_slug(id: &str) -> Result<(), AutomationGraphError> {
     Ok(())
 }
 
+/// Return `true` iff `s` is strictly a 64-character ASCII hexadecimal SHA-256 digest (`#23`).
+pub fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Extract up to `max_chars` Unicode scalar values without ever panicking on UTF-8 byte boundaries.
+fn safe_char_prefix(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
 /// Compute the deterministic SHA-256 hex digest of an [`AutomationGraph`] (excluding its own `sha256` field).
 pub fn compute_graph_sha256(graph: &AutomationGraph) -> String {
     let mut normalized = graph.clone();
@@ -1430,6 +1440,33 @@ pub fn compute_graph_sha256(graph: &AutomationGraph) -> String {
         serde_json::to_vec(&normalized).expect("AutomationGraph serialization is infallible");
     let digest = Sha256::digest(&canonical_json);
     hex::encode(digest)
+}
+
+/// Fail-closed check verifying that any non-empty `graph.sha256` is both strictly 64 ASCII hex
+/// characters AND matches [`compute_graph_sha256`].
+fn verify_persisted_graph_sha256(
+    graph: &AutomationGraph,
+    artifact_label: &str,
+) -> Result<(), AutomationGraphError> {
+    if graph.sha256.is_empty() {
+        return Ok(());
+    }
+    if !is_valid_sha256_hex(&graph.sha256) {
+        return Err(AutomationGraphError::InvalidIdentifier {
+            id: safe_char_prefix(&graph.sha256, 64),
+            reason: format!(
+                "{artifact_label} has malformed sha256 (expected 64 ASCII hex characters)"
+            ),
+        });
+    }
+    let expected = compute_graph_sha256(graph);
+    if !graph.sha256.eq_ignore_ascii_case(&expected) {
+        return Err(AutomationGraphError::InvalidIdentifier {
+            id: safe_char_prefix(&graph.sha256, 64),
+            reason: format!("{artifact_label} sha256 digest mismatch (expected {expected})"),
+        });
+    }
+    Ok(())
 }
 
 /// Validate an [`AutomationGraph`] against all formal `ADG1`, `ADG2` (`DH2`), and `ADG3` invariants.
@@ -1446,6 +1483,13 @@ pub fn validate_graph(
     graph: &AutomationGraph,
 ) -> Result<ValidatedGraphSummary, AutomationGraphError> {
     validate_slug(&graph.graph_id)?;
+    if !graph.sha256.is_empty() && !is_valid_sha256_hex(&graph.sha256) {
+        return Err(AutomationGraphError::InvalidIdentifier {
+            id: safe_char_prefix(&graph.sha256, 64),
+            reason: "graph sha256 must be empty or strictly 64 ASCII hexadecimal characters"
+                .to_string(),
+        });
+    }
     if graph.nodes.is_empty() {
         return Err(AutomationGraphError::EmptyGraph {
             graph_id: graph.graph_id.clone(),
@@ -1935,10 +1979,10 @@ pub fn compute_requirements(
     GraphRequirementsManifest {
         schema_version: AUTOMATION_GRAPH_SCHEMA_VERSION,
         graph_id: graph.graph_id.clone(),
-        graph_sha256: if graph.sha256.is_empty() {
-            compute_graph_sha256(graph)
+        graph_sha256: if is_valid_sha256_hex(&graph.sha256) {
+            graph.sha256.to_ascii_lowercase()
         } else {
-            graph.sha256.clone()
+            compute_graph_sha256(graph)
         },
         peak_ram_mb,
         fallback_peak_ram_mb,
@@ -2389,11 +2433,15 @@ const fn join_taint(a: EdgeTaintClass, b: EdgeTaintClass) -> EdgeTaintClass {
 pub fn render_heartbeat_markdown(graph: &AutomationGraph) -> String {
     let trigger_key = graph.primary_heartbeat_trigger_key();
     let cooldown = graph.minimum_trigger_cooldown_sec();
-    let digest = if graph.sha256.is_empty() {
-        compute_graph_sha256(graph)
+    let digest = if is_valid_sha256_hex(&graph.sha256) {
+        graph.sha256.to_ascii_lowercase()
     } else {
-        graph.sha256.clone()
+        compute_graph_sha256(graph)
     };
+    let digest_prefix = digest
+        .get(..16)
+        .map(str::to_string)
+        .unwrap_or_else(|| safe_char_prefix(&digest, 16));
 
     let mut out = String::new();
     out.push_str("# HEARTBEAT.md\n\n");
@@ -2402,9 +2450,8 @@ pub fn render_heartbeat_markdown(graph: &AutomationGraph) -> String {
         graph.title, graph.graph_id
     ));
     out.push_str(&format!(
-        "**Revision:** v{} · **Digest:** `{}` · **Privacy:** `0 B` Cloud Egress\n\n",
+        "**Revision:** v{} · **Digest:** `{digest_prefix}` · **Privacy:** `0 B` Cloud Egress\n\n",
         graph.revision,
-        &digest[..digest.len().min(16)]
     ));
     out.push_str(&format!("{}\n\n", graph.description));
     out.push_str("```swl-heartbeat\n");
@@ -2642,18 +2689,28 @@ impl AutomationWorkspaceStore {
 
         let graph_path = self.automations_dir.join(GRAPH_JSON_FILENAME);
         let mut created_snapshot: Option<String> = None;
+        let mut prior_graph_revision: Option<u64> = None;
         let mut state = self.load_state_or_default();
 
         // Archive previous active GRAPH.json into immutable snapshots/ before mutating.
         if confined_path_exists(&self.workspace_root, &graph_path)? {
             let prior_bytes = read_regular_file_confined(&self.workspace_root, &graph_path)?;
             let mut prior_graph: AutomationGraph = serde_json::from_slice(&prior_bytes)?;
+            verify_persisted_graph_sha256(&prior_graph, "persisted GRAPH.json")?;
+            prior_graph_revision = Some(prior_graph.revision);
             let prior_digest = if prior_graph.sha256.is_empty() {
                 prior_graph.seal_digest()
             } else {
-                prior_graph.sha256.clone()
+                prior_graph.sha256.to_ascii_lowercase()
             };
-            let sha8 = &prior_digest[..prior_digest.len().min(8)];
+            let sha8 =
+                prior_digest
+                    .get(..8)
+                    .ok_or_else(|| AutomationGraphError::InvalidIdentifier {
+                        id: safe_char_prefix(&prior_digest, 64),
+                        reason: "prior graph sha256 digest shorter than 8 ASCII hex characters"
+                            .to_string(),
+                    })?;
             let snap_name = format!("v{:04}_{sha8}.json", prior_graph.revision);
             let snap_path = self.snapshots_dir.join(&snap_name);
             atomic_write_file_confined(&self.workspace_root, &snap_path, &prior_bytes)?;
@@ -2662,9 +2719,10 @@ impl AutomationWorkspaceStore {
         }
 
         let mut sealed = graph.clone();
-        if let Some(prior_rev) = created_snapshot.as_ref().map(|_| state.active_revision) {
-            if sealed.revision <= prior_rev {
-                sealed.revision = prior_rev + 1;
+        if let Some(prior_g_rev) = prior_graph_revision {
+            let floor_rev = state.active_revision.max(prior_g_rev);
+            if sealed.revision <= floor_rev {
+                sealed.revision = floor_rev.saturating_add(1);
             }
         }
         let digest = sealed.seal_digest();
@@ -2714,7 +2772,8 @@ impl AutomationWorkspaceStore {
         })
     }
 
-    /// Load the active [`AutomationGraph`] from `automations/GRAPH.json`.
+    /// Load the active [`AutomationGraph`] from `automations/GRAPH.json`, verifying its
+    /// deterministic `sha256` digest whenever non-empty.
     pub fn load_graph(&self) -> Result<AutomationGraph, AutomationGraphError> {
         let graph_path = self.automations_dir.join(GRAPH_JSON_FILENAME);
         if !confined_path_exists(&self.workspace_root, &graph_path)? {
@@ -2723,7 +2782,10 @@ impl AutomationWorkspaceStore {
             });
         }
         let bytes = read_regular_file_confined(&self.workspace_root, &graph_path)?;
-        Ok(serde_json::from_slice(&bytes)?)
+        let graph: AutomationGraph = serde_json::from_slice(&bytes)?;
+        verify_persisted_graph_sha256(&graph, "persisted GRAPH.json")?;
+        validate_graph(&graph)?;
+        Ok(graph)
     }
 
     /// Load the bijective `automations/HEARTBEAT.md` text.
@@ -2815,6 +2877,13 @@ impl AutomationWorkspaceStore {
         &self,
         receipt: &AutomationRunReceipt,
     ) -> Result<usize, AutomationGraphError> {
+        if !is_valid_sha256_hex(&receipt.graph_sha256) {
+            return Err(AutomationGraphError::InvalidIdentifier {
+                id: safe_char_prefix(&receipt.graph_sha256, 64),
+                reason: "run receipt graph_sha256 must be strictly 64 ASCII hexadecimal characters"
+                    .to_string(),
+            });
+        }
         if receipt.cloud_egress_bytes != 0 || receipt.biometric_egress_bytes != 0 {
             return Err(AutomationGraphError::NonZeroEgress {
                 location: format!("run_receipt:{}", receipt.seq_no),
@@ -2903,10 +2972,12 @@ impl AutomationWorkspaceStore {
 
         let snap_bytes = read_regular_file_confined(&self.workspace_root, &snap_path)?;
         let mut restored: AutomationGraph = serde_json::from_slice(&snap_bytes)?;
+        verify_persisted_graph_sha256(&restored, "snapshot GRAPH.json")?;
+        validate_graph(&restored)?;
         let digest = if restored.sha256.is_empty() {
             restored.seal_digest()
         } else {
-            restored.sha256.clone()
+            restored.sha256.to_ascii_lowercase()
         };
 
         let heartbeat_md = render_heartbeat_markdown(&restored);
@@ -4686,5 +4757,138 @@ mod tests {
             assert_eq!(report.total_cloud_egress_bytes, 0);
             assert_eq!(report.total_biometric_egress_bytes, 0);
         }
+    }
+
+    #[test]
+    fn issue_23_multibyte_utf8_and_malformed_sha256_never_panic_and_fail_closed() {
+        use rand::Rng;
+
+        let mut rnd = [0u8; 8];
+        rand::rng().fill_bytes(&mut rnd);
+        let ws_dir = std::env::temp_dir().join(format!(
+            "sw_adg_sha256_utf8_23_{}_{}",
+            std::process::id(),
+            hex::encode(rnd)
+        ));
+        std::fs::create_dir_all(&ws_dir).expect("create temp workspace");
+        let store = AutomationWorkspaceStore::open(&ws_dir).expect("open store");
+        let profile = AutomationDeviceProfile::flagship_8gb();
+
+        // Multibyte UTF-8 strings designed so byte offsets 8 and 16 fall strictly inside
+        // multibyte UTF-8 code points (which previously panicked on `&digest[..8]` / `&digest[..16]`).
+        let malformed_digests = [
+            "a🦀🦀🦀🦀🦀", // byte 8 is inside 2nd '🦀' (bytes 5..9), byte 16 inside 4th '🦀' (13..17)
+            "aéééééééééé", // byte 8 and byte 16 split 2-byte UTF-8 'é'
+            "日本語テスト文字列ハッシュ検証エラー", // 3-byte CJK where byte 8 and 16 split code points
+            "short",
+            "../../etc/passwd",
+            &"z".repeat(64),  // 64 ASCII chars, non-hex
+            &"🦀".repeat(16), // 64 bytes of 4-byte UTF-8, non-ASCII-hex
+        ];
+
+        let base_graph = blueprint_morning_sovereign_briefing();
+        let canonical_sha = compute_graph_sha256(&base_graph);
+        assert!(is_valid_sha256_hex(&canonical_sha));
+
+        for &bad_sha in &malformed_digests {
+            assert!(!is_valid_sha256_hex(bad_sha));
+            let mut g = base_graph.clone();
+            g.sha256 = bad_sha.to_string();
+
+            // 1. `validate_graph` rejects malformed/multibyte `sha256` fail-closed without panicking.
+            let err = validate_graph(&g).expect_err("malformed sha256 must fail validate_graph");
+            assert!(matches!(
+                err,
+                AutomationGraphError::InvalidIdentifier { .. }
+            ));
+
+            // 2. `render_heartbeat_markdown` and `compute_requirements` NEVER panic on direct call
+            //    with unvalidated multibyte `sha256`, falling back to canonical 64-hex SHA-256.
+            let md = render_heartbeat_markdown(&g);
+            assert!(md.contains(&canonical_sha[..16]));
+            let reqs = compute_requirements(&g, &profile);
+            assert_eq!(reqs.graph_sha256, canonical_sha);
+
+            // 3. `save_graph` rejects malformed `sha256` before touching disk.
+            assert!(store.save_graph(&g, &profile).is_err());
+        }
+
+        // 4. Save a valid v1 graph, then tamper on-disk `GRAPH.json` `sha256` with multibyte UTF-8
+        //    where byte 8 lands mid-codepoint (`"a🦀🦀"`). Saving v2 MUST NOT panic on `&prior_digest[..8]`
+        //    and MUST reject the tampered prior digest fail-closed!
+        let mut clean_v1 = base_graph.clone();
+        clean_v1.sha256.clear();
+        let saved = store
+            .save_graph(&clean_v1, &profile)
+            .expect("save clean v1");
+        assert!(is_valid_sha256_hex(&saved.sha256));
+
+        let graph_json_path = ws_dir.join("automations/GRAPH.json");
+        let mut raw_val: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&graph_json_path).expect("read GRAPH.json"))
+                .expect("parse GRAPH.json");
+        raw_val["sha256"] = serde_json::Value::String("a🦀🦀🦀🦀".to_string());
+        std::fs::write(
+            &graph_json_path,
+            serde_json::to_vec_pretty(&raw_val).expect("encode tampered GRAPH.json"),
+        )
+        .expect("overwrite GRAPH.json");
+
+        let mut clean_v2 = base_graph.clone();
+        clean_v2.sha256.clear();
+        clean_v2.revision = 2;
+        let tamper_err = store
+            .save_graph(&clean_v2, &profile)
+            .expect_err("tampered multibyte prior GRAPH.json sha256 must fail closed");
+        assert!(matches!(
+            tamper_err,
+            AutomationGraphError::InvalidIdentifier { .. }
+        ));
+        assert!(
+            store.load_graph().is_err(),
+            "load_graph must also reject malformed non-hex sha256 fail-closed"
+        );
+
+        // 5. Verify `load_graph` rejects a well-formed 64-hex `sha256` that does not match content,
+        //    AND verify `save_graph` bumps revision from `state.active_revision.max(prior_graph.revision)`
+        //    even if `STATE.json` was missing or stale!
+        let mut v5 = base_graph.clone();
+        v5.revision = 5;
+        v5.sha256.clear();
+        let _ = std::fs::remove_file(&graph_json_path);
+        let saved_v5 = store.save_graph(&v5, &profile).expect("save clean v5");
+        assert_eq!(saved_v5.revision, 5);
+
+        // Tamper `title` on disk while leaving the old 64-hex `sha256` intact -> `load_graph` rejects!
+        let mut tampered_content: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&graph_json_path).unwrap()).unwrap();
+        let orig_bytes = std::fs::read(&graph_json_path).unwrap();
+        tampered_content["title"] = serde_json::Value::String("Tampered Title".to_string());
+        std::fs::write(
+            &graph_json_path,
+            serde_json::to_vec_pretty(&tampered_content).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            store.load_graph().is_err(),
+            "load_graph must verify non-empty 64-hex sha256 against graph contents"
+        );
+
+        // Restore clean v5 `GRAPH.json`, delete `STATE.json` (`active_revision` defaults to 0),
+        // and save a graph with `revision = 1` -> must bump to `max(0, 5) + 1 = 6`!
+        std::fs::write(&graph_json_path, &orig_bytes).unwrap();
+        let _ = std::fs::remove_file(ws_dir.join("automations/STATE.json"));
+        let mut stale_rev_candidate = base_graph;
+        stale_rev_candidate.revision = 1;
+        stale_rev_candidate.sha256.clear();
+        let bumped = store
+            .save_graph(&stale_rev_candidate, &profile)
+            .expect("save bumped from prior_graph.revision");
+        assert_eq!(
+            bumped.revision, 6,
+            "revision must bump from state.active_revision.max(prior_graph.revision)"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws_dir);
     }
 }

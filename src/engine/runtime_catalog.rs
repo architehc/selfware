@@ -2524,7 +2524,7 @@ pub fn parse_llama_version_build_number(text: &str) -> Option<u32> {
 /// so forked descendants can never leak or deadlock (`P1 #6.5`).
 pub fn inspect_llama_binary_build(bin: &Path) -> Option<u32> {
     let combined =
-        crate::boot::model::probe_llama_binary_version_bounded(bin, Duration::from_millis(2_000))?;
+        crate::boot::model::probe_llama_binary_version_bounded(bin, Duration::from_millis(3_000))?;
     parse_llama_version_build_number(&combined)
 }
 

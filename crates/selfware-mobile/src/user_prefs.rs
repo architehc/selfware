@@ -28,7 +28,7 @@ use crate::micro_app::{check_safe_text_for_runtime, validate_hex_color};
 use crate::privacy::PrivacyMode;
 use crate::vault::{
     atomic_write_file_confined, confined_path_exists, ensure_private_dir_confined,
-    read_regular_file_confined, EncryptedVault, VaultError,
+    read_regular_file_confined, EncryptedVault, VaultError, VaultLockMode,
 };
 use crate::voice_router::UserPreferenceTag;
 
@@ -163,6 +163,10 @@ pub struct UserPreferences {
     /// Note: `"paired_lan"` NEVER overrides [`PrivacyMode::SovereignDeviceOnly`].
     #[serde(default = "default_coder_target")]
     pub default_coder_target: String,
+    /// Optional user-requested maximum context window override (`>= 128` tokens, `P1 #7`),
+    /// always upper-bounded by the live device/thermal ceiling (`min(override, thermal_device_cap)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context_override: Option<usize>,
     /// Monotonically increasing mutation revision counter.
     #[serde(default)]
     pub revision: u64,
@@ -180,6 +184,7 @@ impl Default for UserPreferences {
             quiet_hours: default_quiet_hours(),
             thermal_policy: default_thermal_policy(),
             default_coder_target: default_coder_target(),
+            max_context_override: None,
             revision: 0,
         }
     }
@@ -257,6 +262,15 @@ impl UserPreferences {
         validate_pref_key_value("quiet_hours", &self.quiet_hours)?;
         validate_pref_key_value("thermal_policy", &self.thermal_policy)?;
         validate_pref_key_value("default_coder_target", &self.default_coder_target)?;
+        if let Some(max_ctx) = self.max_context_override {
+            if max_ctx < 128 {
+                return Err(UserPrefsError::InvalidValue {
+                    key: "max_context".to_string(),
+                    value: max_ctx.to_string(),
+                    reason: "max_context must be >= 128 tokens".to_string(),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -315,6 +329,11 @@ impl UserPreferencesStore {
     /// Load encrypted preferences from `<vault_root>/prefs/user_prefs_v1.enc`, or return
     /// clean defaults if the file has not yet been created (zero disk writes on absence).
     pub fn load_or_default(vault: &EncryptedVault) -> Result<Self, UserPrefsError> {
+        let _flock = vault.acquire_flock(VaultLockMode::Shared)?;
+        Self::load_or_default_unlocked(vault)
+    }
+
+    fn load_or_default_unlocked(vault: &EncryptedVault) -> Result<Self, UserPrefsError> {
         let path = prefs_file_path(vault);
         if !confined_path_exists(vault.root_dir(), &path)? {
             return Ok(Self::default());
@@ -333,6 +352,31 @@ impl UserPreferencesStore {
         let prefs: UserPreferences = serde_json::from_slice(&plaintext)?;
         prefs.validate_all()?;
         Ok(Self { prefs })
+    }
+
+    /// Execute an atomic read-modify-write closure over [`UserPreferencesStore`] while holding
+    /// an exclusive OS `flock` on `<vault_root>/.vault.lock`.
+    pub fn update_in_vault<F, R>(vault: &EncryptedVault, f: F) -> Result<R, UserPrefsError>
+    where
+        F: FnOnce(&mut Self) -> Result<R, UserPrefsError>,
+    {
+        let _flock = vault.acquire_flock(VaultLockMode::Exclusive)?;
+        let mut store = Self::load_or_default_unlocked(vault)?;
+        f(&mut store)
+    }
+
+    fn sync_from_disk_if_newer_locked(
+        &mut self,
+        vault: &EncryptedVault,
+    ) -> Result<(), UserPrefsError> {
+        let path = prefs_file_path(vault);
+        if confined_path_exists(vault.root_dir(), &path)? {
+            let disk = Self::load_or_default_unlocked(vault)?;
+            if disk.prefs.revision > self.prefs.revision {
+                self.prefs = disk.prefs;
+            }
+        }
+        Ok(())
     }
 
     /// Borrow the current [`UserPreferences`] snapshot (read-only).
@@ -372,6 +416,8 @@ impl UserPreferencesStore {
         value: &str,
     ) -> Result<PrefMutationReceipt, UserPrefsError> {
         let (canonical, normalized) = validate_pref_key_value(key, value)?;
+        let _flock = vault.acquire_flock(VaultLockMode::Exclusive)?;
+        self.sync_from_disk_if_newer_locked(vault)?;
         let previous_value = get_field_str(&self.prefs, canonical);
         if previous_value == normalized {
             return Ok(PrefMutationReceipt {
@@ -412,6 +458,8 @@ impl UserPreferencesStore {
         key: &str,
     ) -> Result<PrefMutationReceipt, UserPrefsError> {
         reject_unsafe_pref_token("key", key)?;
+        let _flock = vault.acquire_flock(VaultLockMode::Exclusive)?;
+        self.sync_from_disk_if_newer_locked(vault)?;
         let trimmed_lower = key.trim().to_ascii_lowercase();
         let defaults = UserPreferences::default();
 
@@ -425,7 +473,8 @@ impl UserPreferencesStore {
                 || candidate.accent_hex != self.prefs.accent_hex
                 || candidate.quiet_hours != self.prefs.quiet_hours
                 || candidate.thermal_policy != self.prefs.thermal_policy
-                || candidate.default_coder_target != self.prefs.default_coder_target;
+                || candidate.default_coder_target != self.prefs.default_coder_target
+                || candidate.max_context_override != self.prefs.max_context_override;
 
             if !changed {
                 return Ok(PrefMutationReceipt {
@@ -483,6 +532,68 @@ impl UserPreferencesStore {
             key: canonical.to_string(),
             previous_value,
             new_value: default_val,
+            mutated: true,
+            revision: self.prefs.revision,
+            pref_wire_tag: self.prefs.to_compact_wire_tag(),
+            cloud_egress_bytes: 0,
+        })
+    }
+
+    /// Read the optional persisted `max_context` override (`>= 128` tokens, `P1 #7`).
+    pub const fn max_context_override(&self) -> Option<usize> {
+        self.prefs.max_context_override
+    }
+
+    /// Set or clear (`None`) the persisted `max_context` override (`>= 128` tokens, `P1 #7`)
+    /// inside `vault` without altering the closed 8-key `list()` map.
+    pub fn set_max_context_override(
+        &mut self,
+        vault: &EncryptedVault,
+        new_override: Option<usize>,
+    ) -> Result<PrefMutationReceipt, UserPrefsError> {
+        if let Some(ctx) = new_override {
+            if ctx < 128 {
+                return Err(UserPrefsError::InvalidValue {
+                    key: "max_context".to_string(),
+                    value: ctx.to_string(),
+                    reason: "max_context must be >= 128 tokens".to_string(),
+                });
+            }
+        }
+        let normalized = new_override.map(|c| c.min(32_768));
+        let _flock = vault.acquire_flock(VaultLockMode::Exclusive)?;
+        self.sync_from_disk_if_newer_locked(vault)?;
+        let previous_value = self
+            .prefs
+            .max_context_override
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "auto".to_string());
+        let new_value = normalized
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "auto".to_string());
+        let op = if normalized.is_some() { "set" } else { "reset" }.to_string();
+        if self.prefs.max_context_override == normalized {
+            return Ok(PrefMutationReceipt {
+                op,
+                key: "max_context".to_string(),
+                previous_value,
+                new_value,
+                mutated: false,
+                revision: self.prefs.revision,
+                pref_wire_tag: self.prefs.to_compact_wire_tag(),
+                cloud_egress_bytes: 0,
+            });
+        }
+        let mut candidate = self.prefs.clone();
+        candidate.max_context_override = normalized;
+        candidate.revision = candidate.revision.saturating_add(1);
+        persist_preferences(vault, &candidate)?;
+        self.prefs = candidate;
+        Ok(PrefMutationReceipt {
+            op,
+            key: "max_context".to_string(),
+            previous_value,
+            new_value,
             mutated: true,
             revision: self.prefs.revision,
             pref_wire_tag: self.prefs.to_compact_wire_tag(),
@@ -802,6 +913,7 @@ fn persist_preferences(
     vault: &EncryptedVault,
     prefs: &UserPreferences,
 ) -> Result<(), UserPrefsError> {
+    let _flock = vault.acquire_flock(VaultLockMode::Exclusive)?;
     let prefs_dir = vault.root_dir().join("prefs");
     ensure_private_dir_confined(vault.root_dir(), &prefs_dir)?;
     let plaintext = Zeroizing::new(serde_json::to_vec(prefs)?);
@@ -1063,5 +1175,43 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn concurrent_multi_handle_set_and_reset_serialize_under_vault_flock() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let dir = PrefsTempDir::new("flock_concurrent");
+        let raw_key = [0x53u8; 32];
+        let _init = EncryptedVault::open(&dir.0, raw_key).expect("init vault");
+        let barrier = Arc::new(Barrier::new(2));
+
+        let p1 = dir.0.clone();
+        let b1 = Arc::clone(&barrier);
+        let t1 = thread::spawn(move || {
+            let v = EncryptedVault::open(&p1, raw_key).unwrap();
+            let mut s = UserPreferencesStore::new();
+            b1.wait();
+            s.set(&v, "currency", "EUR").unwrap();
+        });
+
+        let p2 = dir.0.clone();
+        let b2 = Arc::clone(&barrier);
+        let t2 = thread::spawn(move || {
+            let v = EncryptedVault::open(&p2, raw_key).unwrap();
+            let mut s = UserPreferencesStore::new();
+            b2.wait();
+            s.set(&v, "locale", "de").unwrap();
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let v_check = EncryptedVault::open(&dir.0, raw_key).unwrap();
+        let merged = UserPreferencesStore::load_or_default(&v_check).unwrap();
+        assert_eq!(merged.get("currency").unwrap(), "EUR");
+        assert_eq!(merged.get("locale").unwrap(), "de");
+        assert_eq!(merged.revision(), 2);
     }
 }

@@ -3132,8 +3132,8 @@ pub fn resolve_offline_cached_gguf_plan(
         return Ok(None);
     }
 
-    // 2. Explicit local filesystem `.gguf` path (e.g. `/path/to/model.gguf` or `dir/model.gguf`)
-    if trimmed.to_ascii_lowercase().ends_with(".gguf") && !trimmed.contains(':') {
+    // 2. Explicit local filesystem `.gguf` path (e.g. `/path/to/model.gguf`, `dir/model.gguf`, or `C:\path\to\model.gguf`)
+    if is_local_gguf_path_spec(trimmed) {
         let candidate_path = Path::new(trimmed);
         crate::boot::model::validate_safe_host_target_path(candidate_path)?;
         if std::fs::symlink_metadata(candidate_path).is_ok() {
@@ -3192,6 +3192,31 @@ pub fn resolve_offline_cached_gguf_plan(
 /// Resolve an HF repo (`owner/repo` or `owner/repo:file`) to a verified GGUF
 /// artifact with a pinned 64-hex SHA-256 digest from HF LFS metadata.
 ///
+/// True when `trimmed` ends in `.gguf` and uses either no colon or a Windows
+/// drive-letter root (`C:\...`, `C:/...`, `\\?\C:\...`) with no trailing colon
+/// (rejecting `owner/repo:file.gguf`, URLs, and NTFS alternate data streams).
+fn is_local_gguf_path_spec(trimmed: &str) -> bool {
+    if !trimmed.to_ascii_lowercase().ends_with(".gguf") {
+        return false;
+    }
+    if !trimmed.contains(':') {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    let has_dos_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+        && !trimmed[2..].contains(':');
+    let has_verbatim_drive = trimmed.starts_with(r"\\?\")
+        && bytes.len() >= 7
+        && bytes[4].is_ascii_alphabetic()
+        && bytes[5] == b':'
+        && (bytes[6] == b'\\' || bytes[6] == b'/')
+        && !trimmed[6..].contains(':');
+    has_dos_drive || has_verbatim_drive
+}
+
 /// Note (`P2 #9c`): Online resolution fetches Hugging Face repository metadata
 /// (`/api/models/<owner>/<repo>`) without downloading weight bytes and records
 /// `metadata_fetched_online = true`. When `offline` is active, network egress
@@ -3517,6 +3542,7 @@ mod offline_egress_tests {
         // 4. Malformed SELFWARE_SIMULATE_HARDWARE_JSON fails closed before invoking live OS probing.
         {
             let _env = crate::test_support::EnvGuard::capture(&["SELFWARE_SIMULATE_HARDWARE_JSON"]);
+            let _probe_lock = crate::engine::hardware_probe::lock_hardware_probe_count_for_test();
             std::env::set_var("SELFWARE_SIMULATE_HARDWARE_JSON", "{malformed");
             let before = crate::engine::hardware_probe::live_hardware_probe_count();
             let err = search_models(&ModelDiscoveryQuery {
@@ -3755,5 +3781,23 @@ mod offline_egress_tests {
             .expect("typed OfflineDryRunMetadataRequiredError");
         assert_eq!(typed.repo_spec, "acme/uncached-custom-model-GGUF");
         assert!(typed.to_string().contains("curated catalog slug"));
+    }
+
+    #[test]
+    fn is_local_gguf_path_spec_accepts_windows_drive_paths_and_rejects_hf_specs() {
+        assert!(is_local_gguf_path_spec(
+            r"C:\Users\RUNNER~1\AppData\Local\Temp\.tmpwFO87z\local_cached_plan.gguf"
+        ));
+        assert!(is_local_gguf_path_spec("D:/models/local_cached_plan.GGUF"));
+        assert!(is_local_gguf_path_spec(
+            r"\\?\C:\Users\runner\AppData\Local\Temp\sub\model.gguf"
+        ));
+        assert!(is_local_gguf_path_spec("/tmp/local_cached_plan.gguf"));
+        assert!(is_local_gguf_path_spec("subdir/local_cached_plan.gguf"));
+
+        assert!(!is_local_gguf_path_spec("acme/repo:model.gguf"));
+        assert!(!is_local_gguf_path_spec("https://huggingface.co/m.gguf"));
+        assert!(!is_local_gguf_path_spec(r"C:\Temp\model.gguf:zone.gguf"));
+        assert!(!is_local_gguf_path_spec(r"C:\Temp\model.bin"));
     }
 }

@@ -230,6 +230,7 @@ class Wave13EndpointEnablementAndPolishInstrumentedTest {
                     measuredWidthDp = LocalConfiguration.current.screenWidthDp.toFloat().coerceAtLeast(320f)
                     SelfwareSubstrateTheme(darkTheme = darkMode) {
                         EndpointEnablementStudioScreen(
+                            initialState = design.selfware.substrate.ui.EndpointEnablementStudioState.previewSandbox(),
                             onClose = { closeCount++ },
                             modifier = Modifier
                                 .fillMaxSize()
@@ -418,6 +419,7 @@ class Wave13EndpointEnablementAndPolishInstrumentedTest {
                                 SovereignSingularityJourneySheet(
                                     initialPreset = SovereignJourneyPreset.freshAwakenedGuest,
                                     reduceMotion = true,
+                                    isPreviewSandbox = true,
                                     onClose = {},
                                     modifier = Modifier
                                         .fillMaxSize()

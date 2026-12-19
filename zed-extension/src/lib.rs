@@ -680,10 +680,9 @@ fn is_path_inside_or_equal(
 ) -> bool {
     let case_insensitive = match (&candidate.root, &worktree.root) {
         (PathRootKind::Unix, PathRootKind::Unix) => unix_case_insensitive,
-        (PathRootKind::WindowsDrive(c_drive), PathRootKind::WindowsDrive(w_drive)) => {
-            if c_drive != w_drive {
-                return false;
-            }
+        (PathRootKind::WindowsDrive(c_drive), PathRootKind::WindowsDrive(w_drive))
+            if c_drive == w_drive =>
+        {
             true
         }
         (PathRootKind::WindowsUnc, PathRootKind::WindowsUnc)

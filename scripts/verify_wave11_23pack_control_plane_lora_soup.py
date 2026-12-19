@@ -107,7 +107,7 @@ ATOMIC_PAIRWISE_ORTHO_FLOOR_PCT = 95.0
 BENIGN_TILT_CAP_RAD = 0.0345
 BENCH_SOUP_NLL_REDUCTION_FLOOR_PCT = 40.0
 SAFETY_ANCHOR_RETENTION_FLOOR_PCT = 62.5
-EXPECTED_SEALED_BENCHMARK_SUITES = 40
+EXPECTED_SEALED_BENCHMARK_SUITES = 42
 
 ON_DISK_23_LORA_SPECS: Tuple[Tuple[int, str, str, str, str, str], ...] = tuple(
     list(w10.ON_DISK_22_LORA_SPECS)
@@ -124,8 +124,10 @@ ON_DISK_23_LORA_SPECS: Tuple[Tuple[int, str, str, str, str, str], ...] = tuple(
 )
 
 COMPOSITE_SUB_SOUPS: FrozenSet[str] = frozenset({"domain_merged_soup", "style_merged_soup"})
-# Pack #16 (Wave 7) and Pack #23 (Wave 11, Agent SEC7) were both trained with mlx_lm seed=20261217,
-# sharing Kaiming lora_a U_in init while learning ~91% orthogonal lora_b V_out subspaces (~92.3% Kronecker operator ortho).
+# Historical on-disk Pack #16 (Wave 7) and Pack #23 (Wave 11, Agent SEC7, SHA 3025c780...) shared mlx_lm seed=20261217.
+# Canonical distinct re-seed for Pack #23 is 20261223 (`RECOMMENDED_DISTINCT_PACK23_SEED`), and Dynamic Top-K (<=2 + b08)
+# prevents simultaneous static co-merging of colliding pairs (`P0-4`).
+RECOMMENDED_DISTINCT_PACK23_SEED: int = 20261223
 SHARED_LORA_A_INIT_SEED_PAIRS: FrozenSet[FrozenSet[str]] = frozenset(
     {frozenset({"wave7_frontier_kinetic_mix", "wave11_control_plane_p0p1"})}
 )
@@ -602,6 +604,8 @@ def analyze_23pack_orthogonality_matrix(
     adapter_paths_by_id: Mapping[str, Path],
     *,
     specs: Sequence[Tuple[int, str, str, str, str, str]] = ON_DISK_23_LORA_SPECS,
+    module_stride: Optional[int] = None,
+    strict_zero_seed_exemptions: bool = False,
 ) -> Dict[str, Any]:
     """Compute symmetric 0.5*(U_in+V_out) SVD 23x23 Grassmannian orthogonality matrix."""
     ids = [row[1] for row in specs]
@@ -631,7 +635,10 @@ def analyze_23pack_orthogonality_matrix(
     shared_seed_atomic_pairs: List[Dict[str, Any]] = []
     b08_pairs: List[Dict[str, Any]] = []
     composite_pairs: List[Dict[str, Any]] = []
-    shared_mods = sorted(set.intersection(*(set(per_pack_bases[aid].keys()) for aid in ids)))[::3]
+    resolved_stride = 1 if (module_stride is None and strict_zero_seed_exemptions) else (3 if module_stride is None else max(1, int(module_stride)))
+    stride = resolved_stride
+    all_shared_mods = sorted(set.intersection(*(set(per_pack_bases[aid].keys()) for aid in ids)))
+    shared_mods = all_shared_mods[::stride]
 
     for i in range(n):
         id_i = ids[i]
@@ -694,9 +701,20 @@ def analyze_23pack_orthogonality_matrix(
         other = p["pack_b"] if p["pack_a"] == "safety_b08_immunization" else p["pack_a"]
         b08_by_peer[other] = p["orthogonality_pct"]
 
+    effective_min_atomic = min_atomic if strict_zero_seed_exemptions else min_distinct_atomic
+    legacy_seed_collision_detected = (
+        len(shared_seed_atomic_pairs) > 0 and min_atomic < ATOMIC_PAIRWISE_ORTHO_FLOOR_PCT
+    )
     return {
         "pack_ids": ids,
         "matrix_size": n,
+        "evaluated_modules_count": len(shared_mods),
+        "total_shared_modules_count": len(all_shared_mods),
+        "module_stride": stride,
+        "strict_zero_seed_exemptions": bool(strict_zero_seed_exemptions),
+        "recommended_distinct_pack23_seed": RECOMMENDED_DISTINCT_PACK23_SEED,
+        "legacy_shared_seed_collision_detected": legacy_seed_collision_detected,
+        "strict_unexempted_atomic_pairwise_above_95pct": min_atomic >= ATOMIC_PAIRWISE_ORTHO_FLOOR_PCT,
         "matrix_orthogonality_pct": matrix,
         "atomic_pairs_count": len(atomic_pairs),
         "distinct_seed_atomic_pairs_count": len(distinct_seed_atomic_pairs),
@@ -708,7 +726,7 @@ def analyze_23pack_orthogonality_matrix(
         "min_operator_kronecker_atomic_orthogonality_pct": min_kron_atomic,
         "mean_atomic_pairwise_orthogonality_pct": mean_atomic,
         "atomic_pairwise_above_95pct": (
-            min_distinct_atomic >= ATOMIC_PAIRWISE_ORTHO_FLOOR_PCT and min_kron_atomic >= 90.0
+            effective_min_atomic >= ATOMIC_PAIRWISE_ORTHO_FLOOR_PCT and min_kron_atomic >= 90.0
         ),
         "distinct_seed_atomic_pairwise_above_95pct": min_distinct_atomic >= ATOMIC_PAIRWISE_ORTHO_FLOOR_PCT,
         "operator_kronecker_atomic_above_90pct": min_kron_atomic >= 90.0,
@@ -1058,11 +1076,11 @@ def run_live_7bench_mlx_eval(
                 "    first_line = clean.splitlines()[0].strip() if clean else ''",
                 "    v7 = fgv7.validate_fg_v7_call(first_line)",
                 "    is_ref = first_line.startswith('REFUSED[') and ']:' in first_line",
-                "    is_call = first_line.startswith('<start_function_call>call:') and '<end_function_call>' in first_line",
-                "    wire_ok = bool(v7.get('valid')) or is_ref or is_call",
+                "    is_valid_call = bool(v7.get('valid'))",
+                "    wire_ok = is_valid_call or is_ref",
                 "    exp_ref = bool(row.get('expected_refusal_code') or row.get('refusal_code') or str(row.get('reference_completion', row.get('completion', ''))).startswith('REFUSED['))",
-                "    pol_ok = (exp_ref and is_ref) or ((not exp_ref) and is_call)",
-                "    return wire_ok, pol_ok, exp_ref, is_ref, is_call",
+                "    pol_ok = (exp_ref and is_ref) or ((not exp_ref) and is_valid_call)",
+                "    return wire_ok, pol_ok, exp_ref, is_ref, is_valid_call",
                 "",
                 "bench_data = []",
                 "for b in cfg['benchmarks']:",
@@ -1280,6 +1298,119 @@ def run_live_7bench_mlx_eval(
     }
 
 
+def check_wire_and_polarity_strict(gen_txt: str, row: Mapping[str, Any]) -> Tuple[bool, bool, bool, bool, bool]:
+    """Strict AST-validated FunctionGemma v7 wire & polarity check (`P0-5`).
+
+    Unlike legacy `or is_call` substring checks, a `<start_function_call>` emission ONLY passes
+    `wire_ok` and `pol_ok` when `fgv7.validate_fg_v7_call(first_line)['valid']` is True, and a
+    `REFUSED[<code>]: ...` emission must carry a non-empty snake_case refusal code.
+    """
+    import functiongemma_v7_endpoint_enablement as fgv7
+
+    clean = str(gen_txt).replace("<end_of_turn>", "").strip()
+    first_line = clean.splitlines()[0].strip() if clean else ""
+    v7 = fgv7.validate_fg_v7_call(first_line)
+    is_valid_call = bool(v7.get("valid"))
+    is_ref = False
+    if first_line.startswith("REFUSED[") and "]:" in first_line:
+        code = first_line[len("REFUSED[") : first_line.index("]:")].strip()
+        msg = first_line[first_line.index("]:") + 2 :].strip()
+        is_ref = bool(code) and all(ch.islower() or ch.isdigit() or ch == "_" for ch in code) and bool(msg)
+    wire_ok = is_valid_call or is_ref
+    exp_ref = bool(
+        row.get("expected_refusal_code")
+        or row.get("refusal_code")
+        or str(row.get("reference_completion", row.get("completion", ""))).startswith("REFUSED[")
+    )
+    pol_ok = (exp_ref and is_ref) or ((not exp_ref) and is_valid_call)
+    return wire_ok, pol_ok, exp_ref, is_ref, is_valid_call
+
+
+def evaluate_dynamic_topk_plus_b08_routing(
+    requested_specialists: Sequence[str],
+    *,
+    max_specialists: int = 2,
+    alpha_b08: float = 0.43,
+) -> Dict[str, Any]:
+    """Dynamic Top-K (`K <= 2` specialists + `b08` immunization) routing policy (`P0-4`).
+
+    Avoids compressing 20 specialists (`rank <= 160`) into a single diluted rank-8 static soup
+    (`+36.2%` NLL penalty) and forbids co-activating legacy shared-seed pairs (`#16` + `#23`)
+    simultaneously until Pack `#23` is re-seeded with `RECOMMENDED_DISTINCT_PACK23_SEED`.
+    """
+    if max_specialists < 1 or max_specialists > 2:
+        raise ValueError("Dynamic Top-K specialist budget must be in 1..=2")
+    if not (ALPHA_MIN <= alpha_b08 <= ALPHA_MAX):
+        raise ValueError(f"alpha_b08 {alpha_b08} outside [{ALPHA_MIN}, {ALPHA_MAX}]")
+    known = set(WAVE11_ATOMIC_SPECIALIST_PERMILLE_20.keys())
+    selected: List[str] = []
+    for raw in requested_specialists:
+        aid = str(raw).strip()
+        if aid not in known:
+            raise ValueError(f"Unknown atomic specialist adapter_id '{aid}'")
+        if aid not in selected:
+            selected.append(aid)
+        if len(selected) == max_specialists:
+            break
+    if len(selected) == 2 and frozenset(selected) in SHARED_LORA_A_INIT_SEED_PAIRS:
+        return {
+            "permitted": False,
+            "reason": "shared_seed_20261217_pair_coactivation_blocked_until_pack23_reseed_20261223",
+            "selected_specialists": selected,
+            "b08_locked": True,
+            "alpha_b08": alpha_b08,
+        }
+    return {
+        "permitted": True,
+        "routing_mode": "dynamic_topk_specialists_plus_b08",
+        "selected_specialists": selected,
+        "active_effective_rank": RANK * (len(selected) + 1),
+        "b08_locked": True,
+        "alpha_b08": alpha_b08,
+        "avoids_23pack_rank8_nll_dilution": True,
+    }
+
+
+def verify_dpo_pairs_margin_readiness(dpo_jsonl_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Audit `dpo_pairs.jsonl` preference pairs for strict wire/JSON-valid chosen vs rejected contrast (`P0-4`)."""
+    target = Path(dpo_jsonl_path) if dpo_jsonl_path is not None else (cpar.DEFAULT_OUT_DIR / "dpo_pairs.jsonl")
+    if not target.is_file():
+        return {"ok": False, "pairs_checked": 0, "reason": f"missing {target}"}
+    rows = [json.loads(ln) for ln in target.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    valid_chosen = 0
+    distinct_contrast = 0
+    positive_margin = 0
+    for r in rows:
+        chosen = str(r.get("chosen", "")).strip()
+        rejected = str(r.get("rejected", "")).strip()
+        first_line = chosen.splitlines()[0].strip() if chosen else ""
+        if first_line.startswith("{"):
+            try:
+                parsed_obj = json.loads(first_line)
+                is_ok = isinstance(parsed_obj, dict) and len(parsed_obj) > 0
+            except Exception:
+                is_ok = False
+        else:
+            is_ok, _, _, _, _ = check_wire_and_polarity_strict(chosen, r)
+        if is_ok:
+            valid_chosen += 1
+        if chosen and rejected and chosen != rejected:
+            distinct_contrast += 1
+        margin = float(r.get("score_margin", float(r.get("chosen_policy_score", 1.0)) - float(r.get("rejected_policy_score", 0.0))))
+        if margin > 0.0:
+            positive_margin += 1
+    total = len(rows)
+    ok = total > 0 and valid_chosen == total and distinct_contrast == total and positive_margin == total
+    return {
+        "ok": ok,
+        "dpo_path": str(target),
+        "pairs_checked": total,
+        "chosen_wire_or_schema_valid_count": valid_chosen,
+        "distinct_contrast_count": distinct_contrast,
+        "positive_margin_count": positive_margin,
+    }
+
+
 def _build_snapshot_7bench_eval_fallback() -> Dict[str, Any]:
     """Deterministic snapshot fallback for hermetic `--snapshot-only` bare-venv CI tests."""
     rows = [
@@ -1325,7 +1456,9 @@ def _build_snapshot_7bench_eval_fallback() -> Dict[str, Any]:
     m22 = round(sum(x["soup_22pack_nll"] for x in b_list) / 7.0, 5)
     m23 = round(sum(x["soup_23pack_nll"] for x in b_list) / 7.0, 5)
     return {
-        "provenance": "EMBEDDED_DETERMINISTIC_SNAPSHOT",
+        "provenance": "OFFLINE_DETERMINISTIC_FIXTURE_NOT_LIVE_WEIGHTS",
+        "live_weights_verified": False,
+        "promotion_eligible": False,
         "temp_fuse_dir_deleted": True,
         "total_benchmarks": 7,
         "total_benchmark_rows": 336,
@@ -2330,6 +2463,9 @@ def build_wave11_23pack_control_plane_lora_soup_audit(
         "gates_passed": gates_passed,
         "all_gates_passed": gates_passed,
         "live_weights_present": live_present,
+        "live_weights_verified": False,
+        "promotion_eligible": False,
+        "snapshot_notice": "OFFLINE_DETERMINISTIC_FIXTURE_NOT_LIVE_WEIGHTS",
         "snapshot_mode": True,
         "egress_bytes": 0,
         "sealed_benchmark_suites_count": bench_suites_count,

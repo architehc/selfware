@@ -5,7 +5,7 @@ import SwiftUI
 import Speech
 #endif
 
-// MARK: - Canonical Constants (Bit-Exact Parity with Rust `speech_transcribe.rs` & Android Kotlin)
+// MARK: - Canonical Constants (Bit-Exact Parity with Rust `speech_transcribe.rs`)
 
 /// Shared cross-platform constants and typography tokens for the Sovereign Offline Transcribe Engine.
 public enum OfflineTranscribeTokens {
@@ -17,15 +17,36 @@ public enum OfflineTranscribeTokens {
     public static let coldInstallBudgetMibTenths: UInt32 = 2_500
     /// Base cold-install footprint (`FunctionGemma-270M` 181.96 MiB + `Mirage-UI-51M` 20.61 MiB = 202.6 MiB).
     public static let baseRouterAndMirageBundleMibTenths: UInt32 = 2_026
-    /// Opening quarantine fence for untrusted external/meeting/recorded audio transcripts.
+    /// Opening quarantine fence for untrusted audio transcripts.
     public static let untrustedAudioOpenTag = "<UNTRUSTED_AUDIO_TRANSCRIPT>"
-    /// Closing quarantine fence for untrusted external/meeting/recorded audio transcripts.
+    /// Closing quarantine fence for untrusted audio transcripts.
     public static let untrustedAudioCloseTag = "</UNTRUSTED_AUDIO_TRANSCRIPT>"
+
+    /// Canonical catalog model identifier for Tier S1 99-language cold-install Whisper-Tiny (`28.49 MiB`).
+    public static let whisperTinyColdSttModelId = "whisper-tiny-q5_0-cold-stt"
+    /// Legacy English-only Tier S1 alias accepted transparently by `TranscribeModelTier.fromWireOrAlias(_:)`.
+    public static let legacyWhisperTinyEnQ5_1ModelId = "whisper-tiny-en-q5_1"
+    /// Exact measured on-disk GGUF byte size for `whisper-tiny-q5_0-cold-stt` (`29,875,738` B / `28.49 MiB`).
+    public static let whisperTinyColdSttSizeBytes: UInt64 = 29_875_738
+    /// Exact measured footprint of `whisper-tiny-q5_0-cold-stt` in hundredths of MiB (`2,849` = `28.49 MiB`).
+    public static let whisperTinyColdSttSizeMibHundredths: UInt32 = 2_849
+    /// Exact measured footprint of `whisper-tiny-q5_0-cold-stt` in MiB (`28.49 MiB`).
+    public static let whisperTinyColdSttSizeMib: Double = 28.49
+    /// Number of spoken languages supported offline by `whisper-tiny-q5_0-cold-stt` (`99`).
+    public static let whisperTinyColdSttLanguageCount: UInt32 = 99
+
+    /// Honest execution posture token when running dictation via Apple `SFSpeechRecognizer` (`AGENTS.md` Rule 3).
+    public static let appleSfSpeechBackendPosture = "apple_sfspeech_on_device_only_no_whisper_cpp"
+
     /// Canonical SHA-256 catalog parity prefix across Rust, iOS Swift, and Android Kotlin.
     public static let catalogParityPrefix = "selfware-stt-catalog-v1"
-    /// Expected lowercase 64-hex SHA-256 catalog parity digest across all 6 transcription tiers.
+    /// Expected lowercase 64-hex SHA-256 catalog parity digest across all 6 reconciled transcription tiers.
     public static let expectedCatalogParitySha256 =
+        "378e260b08d7e8d7400daf4743f041bcfd36067e29ac75c106c97b18d6767a61"
+    /// Historical pre-reconciliation (`whisper-tiny-en-q5_1`, `32.2 MiB`) catalog parity digest retained for audit reference.
+    public static let legacyV1EnOnlyCatalogParitySha256 =
         "0d0b99e9c0ce3a93748f43e44d3439fd6e329cf8e03b7bb2575596947e6d06bf"
+
     /// Default burnable PCM ring buffer capacity (`30 s` at `16 kHz` = `480,000` samples = `960 KiB`).
     public static let defaultBurnableRingCapacitySamples = 480_000
     /// Non-breaking zero-byte badge string (`0 B`) matching Selfware HIG typography rules.
@@ -34,23 +55,150 @@ public enum OfflineTranscribeTokens {
     public static let airplaneModeZeroBytesBadge = "Airplane-Mode · 0\u{00A0}B"
 }
 
+// MARK: - Honest Runtime Execution Backend Posture (`P1-1`, `AGENTS.md` Rule 3)
+
+/// Honest runtime execution posture distinguishing Apple `SFSpeechRecognizer` strictly on-device dictation
+/// from actual native `whisper.cpp` / ONNX local weight execution (`AGENTS.md` Rule 3).
+public enum TranscribeBackendPosture: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+    /// Running via Apple `SFSpeechRecognizer` (`requiresOnDeviceRecognition = true`); no `whisper.cpp` weights executed.
+    case appleSfSpeechOnDeviceOnlyNoWhisperCpp = "apple_sfspeech_on_device_only_no_whisper_cpp"
+    /// Running verified local `whisper.cpp` GGUF weights in-process.
+    case whisperCppVerifiedLocalWeights = "whisper_cpp_verified_local_weights"
+    /// Running verified local Moonshine INT4/INT8 ONNX streaming weights in-process.
+    case moonshineOnnxInt4VerifiedLocalWeights = "moonshine_onnx_int4_verified_local_weights"
+
+    /// Plain-language UI badge label containing zero raw `snake_case` wire tokens.
+    public var plainLanguageBadgeLabel: String {
+        switch self {
+        case .appleSfSpeechOnDeviceOnlyNoWhisperCpp:
+            return "Apple On-Device Speech · SFSpeech (No whisper.cpp)"
+        case .whisperCppVerifiedLocalWeights:
+            return "Verified Local GGUF Weights (whisper.cpp)"
+        case .moonshineOnnxInt4VerifiedLocalWeights:
+            return "Verified Local ONNX Streaming Weights"
+        }
+    }
+}
+
+/// Structured, honest execution posture receipt for iOS on-device speech recognition (`AGENTS.md` Rule 3).
+public struct AppleOnDeviceSpeechPostureReceipt: Codable, Equatable, Sendable {
+    public let selectedTier: TranscribeModelTier
+    public let selectedModelWireId: String
+    public let backendPosture: String
+    public let requiresOnDeviceRecognition: Bool
+    public let sfSpeechOnDeviceAvailable: Bool
+    public let whisperCppWeightsExecuted: Bool
+    public let toolsDisabled: Bool
+    public let cloudEgressBytes: UInt64
+    public let localeIdentifier: String
+
+    enum CodingKeys: String, CodingKey {
+        case selectedTier = "selected_tier"
+        case selectedModelWireId = "selected_model_wire_id"
+        case backendPosture = "backend_posture"
+        case requiresOnDeviceRecognition = "requires_on_device_recognition"
+        case sfSpeechOnDeviceAvailable = "sfspeech_on_device_available"
+        case whisperCppWeightsExecuted = "whisper_cpp_weights_executed"
+        case toolsDisabled = "tools_disabled"
+        case cloudEgressBytes = "cloud_egress_bytes"
+        case localeIdentifier = "locale_identifier"
+    }
+
+    public func toJsonDictionary() -> [String: Any] {
+        [
+            "selected_tier": selectedTier.rawValue,
+            "selected_model_wire_id": selectedModelWireId,
+            "backend_posture": backendPosture,
+            "requires_on_device_recognition": requiresOnDeviceRecognition,
+            "sfspeech_on_device_available": sfSpeechOnDeviceAvailable,
+            "whisper_cpp_weights_executed": whisperCppWeightsExecuted,
+            "tools_disabled": toolsDisabled,
+            "cloud_egress_bytes": cloudEgressBytes,
+            "locale_identifier": localeIdentifier,
+        ]
+    }
+}
+
 // MARK: - 1. 6-Tier Offline Transcription Model Catalog
 
 /// Canonical 6-variant offline speech-to-text model tiers spanning 2 GB phones to 16 GB flagships.
 public enum TranscribeModelTier: String, CaseIterable, Codable, Equatable, Hashable, Sendable {
     case moonshineTinyQ4 = "moonshine_tiny_q4"
-    case whisperTinyEnQ5_1 = "whisper_tiny_en_q5_1"
+    case whisperTinyQ5_0 = "whisper_tiny_q5_0"
     case whisperBaseMultiQ5_0 = "whisper_base_multi_q5_0"
     case whisperSmallMultiQ5_1 = "whisper_small_multi_q5_1"
     case whisperLargeV3TurboQ4K = "whisper_large_v3_turbo_q4_k"
     case nativeOsOnDevice = "native_os_on_device"
+
+    /// Backwards-compatible alias for legacy `whisperTinyEnQ5_1` callers (`P1-1`).
+    public static let whisperTinyEnQ5_1: TranscribeModelTier = .whisperTinyQ5_0
+
+    /// Resolves a canonical `wireId`, `snake_case` wire name, tier code (`S0`..`OS`), or legacy alias
+    /// (including `"whisper-tiny-en-q5_1"` / `"whisper_tiny_en_q5_1"` / `"whisper_tiny"`) into `TranscribeModelTier`.
+    public static func fromWireOrAlias(_ raw: String) -> TranscribeModelTier? {
+        let cleaned = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "_", with: "-")
+        switch cleaned {
+        case "moonshine-tiny-en-q4",
+             "moonshine-tiny-q4",
+             "moonshine-tiny-int8-onnx-stt",
+             "moonshine-tiny-int8",
+             "s0":
+            return .moonshineTinyQ4
+        case "whisper-tiny-q5-0-cold-stt",
+             "whisper-tiny-q5-0",
+             "whisper-tiny-en-q5-1",
+             "whisper-tiny",
+             "stt-s1-whisper-tiny-universal",
+             "s1":
+            return .whisperTinyQ5_0
+        case "whisper-base-multilingual-q5-0",
+             "whisper-base-multi-q5-0",
+             "s2":
+            return .whisperBaseMultiQ5_0
+        case "whisper-small-multilingual-q5-1",
+             "whisper-small-multi-q5-1",
+             "s3":
+            return .whisperSmallMultiQ5_1
+        case "whisper-large-v3-turbo-q4-k",
+             "whisper-large-v3-turbo-q4k",
+             "s3+":
+            return .whisperLargeV3TurboQ4K
+        case "native-os-on-device",
+             "apple-sfspeech-on-device",
+             "os":
+            return .nativeOsOnDevice
+        default:
+            return nil
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        if let exact = TranscribeModelTier(rawValue: raw) ?? TranscribeModelTier.fromWireOrAlias(raw) {
+            self = exact
+            return
+        }
+        throw DecodingError.dataCorruptedError(
+            in: container,
+            debugDescription: "Unknown TranscribeModelTier wire ID or alias: '\(raw)'"
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
 
     /// Static specification metadata matching Rust `TRANSCRIBE_MODEL_CATALOG` 1:1.
     public var spec: TranscribeTierSpec {
         switch self {
         case .moonshineTinyQ4:
             return OfflineTranscribeEngine.modelCatalog[0]
-        case .whisperTinyEnQ5_1:
+        case .whisperTinyQ5_0:
             return OfflineTranscribeEngine.modelCatalog[1]
         case .whisperBaseMultiQ5_0:
             return OfflineTranscribeEngine.modelCatalog[2]
@@ -61,6 +209,33 @@ public enum TranscribeModelTier: String, CaseIterable, Codable, Equatable, Hasha
         case .nativeOsOnDevice:
             return OfflineTranscribeEngine.modelCatalog[5]
         }
+    }
+
+    /// Exact measured on-disk byte size for cold-install verified artifacts (`29_875_738` B for Tier S1).
+    public var exactSizeBytes: UInt64? {
+        switch self {
+        case .moonshineTinyQ4:
+            return 28_109_347
+        case .whisperTinyQ5_0:
+            return OfflineTranscribeTokens.whisperTinyColdSttSizeBytes
+        default:
+            return nil
+        }
+    }
+
+    /// Exact measured model footprint in MiB (`28.49` for Tier S1 `whisper-tiny-q5_0-cold-stt`).
+    public var exactSizeMib: Double {
+        switch self {
+        case .whisperTinyQ5_0:
+            return OfflineTranscribeTokens.whisperTinyColdSttSizeMib
+        default:
+            return Double(sizeMibTenths) / 10.0
+        }
+    }
+
+    /// Number of spoken languages supported offline (`99` for multilingual Whisper / OS tiers, `1` for English Moonshine).
+    public var supportedLanguageCount: UInt32 {
+        supportsMultilingual ? OfflineTranscribeTokens.whisperTinyColdSttLanguageCount : 1
     }
 
     public var wireId: String { spec.wireId }
@@ -91,10 +266,13 @@ public struct TranscribeTierSpec: Equatable, Sendable {
     public let airplaneModeSafe: Bool
     public let latencyBand: String
 
-    /// Formatted human-readable footprint string (e.g. `"27.0 MiB"`, `"32.2 MiB"`, `"OS Pack"`).
+    /// Formatted human-readable footprint string (e.g. `"27.0 MiB"`, `"28.49 MiB"`, `"OS Pack"`).
     public var formattedSizeLabel: String {
         if sizeMibTenths == 0 {
             return "OS Pack"
+        }
+        if tier == .whisperTinyQ5_0 {
+            return "28.49 MiB"
         }
         return "\(sizeMibTenths / 10).\(sizeMibTenths % 10) MiB"
     }
@@ -143,7 +321,8 @@ public struct TranscribeDeviceConstraints: Codable, Equatable, Sendable {
     }
 }
 
-/// Deterministic tier selection receipt mirroring Rust `TranscribeSelectionReceipt` 1:1.
+/// Deterministic tier selection receipt mirroring Rust `TranscribeSelectionReceipt` 1:1,
+/// plus honest iOS runtime `backend_posture` reporting (`AGENTS.md` Rule 3).
 public struct TranscribeSelectionReceipt: Codable, Equatable, Sendable {
     public let selectedTier: TranscribeModelTier
     public let idealTier: TranscribeModelTier
@@ -160,6 +339,49 @@ public struct TranscribeSelectionReceipt: Codable, Equatable, Sendable {
     public let airplaneModeVerified: Bool
     public let gmsIndependent: Bool
     public let rationale: String
+    /// Honest runtime execution posture (`"apple_sfspeech_on_device_only_no_whisper_cpp"` whenever
+    /// running via Apple `SFSpeechRecognizer` so we never falsely claim `whisper.cpp` weights executed).
+    public let backendPosture: String
+    /// `true` ONLY when actual `whisper.cpp` GGUF weights executed in-process; `false` under `SFSpeechRecognizer`.
+    public let whisperCppWeightsExecuted: Bool
+
+    public init(
+        selectedTier: TranscribeModelTier,
+        idealTier: TranscribeModelTier,
+        wasDownshifted: Bool,
+        downshiftReason: String?,
+        normalizedLanguage: String,
+        requiresMultilingual: Bool,
+        diarizationEnabled: Bool,
+        lanMtlsOffloadEligible: Bool,
+        fallbackChain: [TranscribeModelTier],
+        estimatedRamMb: UInt32,
+        estimatedDiskMibTenths: UInt32,
+        cloudEgressBytes: UInt64,
+        airplaneModeVerified: Bool,
+        gmsIndependent: Bool,
+        rationale: String,
+        backendPosture: String = OfflineTranscribeTokens.appleSfSpeechBackendPosture,
+        whisperCppWeightsExecuted: Bool = false
+    ) {
+        self.selectedTier = selectedTier
+        self.idealTier = idealTier
+        self.wasDownshifted = wasDownshifted
+        self.downshiftReason = downshiftReason
+        self.normalizedLanguage = normalizedLanguage
+        self.requiresMultilingual = requiresMultilingual
+        self.diarizationEnabled = diarizationEnabled
+        self.lanMtlsOffloadEligible = lanMtlsOffloadEligible
+        self.fallbackChain = fallbackChain
+        self.estimatedRamMb = estimatedRamMb
+        self.estimatedDiskMibTenths = estimatedDiskMibTenths
+        self.cloudEgressBytes = cloudEgressBytes
+        self.airplaneModeVerified = airplaneModeVerified
+        self.gmsIndependent = gmsIndependent
+        self.rationale = rationale
+        self.backendPosture = backendPosture
+        self.whisperCppWeightsExecuted = whisperCppWeightsExecuted
+    }
 
     enum CodingKeys: String, CodingKey {
         case selectedTier = "selected_tier"
@@ -177,6 +399,31 @@ public struct TranscribeSelectionReceipt: Codable, Equatable, Sendable {
         case airplaneModeVerified = "airplane_mode_verified"
         case gmsIndependent = "gms_independent"
         case rationale
+        case backendPosture = "backend_posture"
+        case whisperCppWeightsExecuted = "whisper_cpp_weights_executed"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.selectedTier = try container.decode(TranscribeModelTier.self, forKey: .selectedTier)
+        self.idealTier = try container.decode(TranscribeModelTier.self, forKey: .idealTier)
+        self.wasDownshifted = try container.decode(Bool.self, forKey: .wasDownshifted)
+        self.downshiftReason = try container.decodeIfPresent(String.self, forKey: .downshiftReason)
+        self.normalizedLanguage = try container.decode(String.self, forKey: .normalizedLanguage)
+        self.requiresMultilingual = try container.decode(Bool.self, forKey: .requiresMultilingual)
+        self.diarizationEnabled = try container.decode(Bool.self, forKey: .diarizationEnabled)
+        self.lanMtlsOffloadEligible = try container.decode(Bool.self, forKey: .lanMtlsOffloadEligible)
+        self.fallbackChain = try container.decode([TranscribeModelTier].self, forKey: .fallbackChain)
+        self.estimatedRamMb = try container.decode(UInt32.self, forKey: .estimatedRamMb)
+        self.estimatedDiskMibTenths = try container.decode(UInt32.self, forKey: .estimatedDiskMibTenths)
+        self.cloudEgressBytes = try container.decode(UInt64.self, forKey: .cloudEgressBytes)
+        self.airplaneModeVerified = try container.decode(Bool.self, forKey: .airplaneModeVerified)
+        self.gmsIndependent = try container.decode(Bool.self, forKey: .gmsIndependent)
+        self.rationale = try container.decode(String.self, forKey: .rationale)
+        self.backendPosture = try container.decodeIfPresent(String.self, forKey: .backendPosture)
+            ?? OfflineTranscribeTokens.appleSfSpeechBackendPosture
+        self.whisperCppWeightsExecuted = try container.decodeIfPresent(Bool.self, forKey: .whisperCppWeightsExecuted)
+            ?? false
     }
 
     /// Plain-language downshift status label for SwiftUI pills (zero `snake_case`).
@@ -192,7 +439,8 @@ public struct TranscribeSelectionReceipt: Codable, Equatable, Sendable {
         case "ram_floor_downshift",
              "ram_below_bundled_floor_native_os_fallback",
              "ram_floor_multilingual_native_os_fallback",
-             "ram_floor_non_gms_english_fallback":
+             "ram_floor_non_gms_english_fallback",
+             "ram_floor_non_gms_cold_stt_99lang_fallback":
             return "Memory Safe · \(selectedTier.tierCode)"
         case "non_gms_bundled_override":
             return "Bundled Offline · \(selectedTier.tierCode)"
@@ -400,7 +648,7 @@ public struct EnergyVadChunker: Equatable, Sendable {
     }
 }
 
-// MARK: - 3. `<UNTRUSTED_AUDIO_TRANSCRIPT>` Taint Quarantine & Spoken Injection Guard
+// MARK: - 3. `<UNTRUSTED_AUDIO_TRANSCRIPT>` Structural Quarantine & Multilingual Injection Guard
 
 /// Provenance and trust level of an audio stream being transcribed on-device.
 public enum AudioSourceTrust: String, CaseIterable, Codable, Equatable, Hashable, Sendable {
@@ -409,13 +657,11 @@ public enum AudioSourceTrust: String, CaseIterable, Codable, Equatable, Hashable
     case importedAudioRecording = "imported_audio_recording"
     case healthConsultBurnable = "health_consult_burnable"
 
+    /// Unconditionally `true` (`P1-1` structural quarantine): every raw audio transcript —
+    /// regardless of language or source classification — MUST be wrapped in `<UNTRUSTED_AUDIO_TRANSCRIPT>`
+    /// with `toolsDisabled = true` (`toolsDisabledForRawTranscript = true`).
     public var requiresUntrustedQuarantine: Bool {
-        switch self {
-        case .directUserVoiceCommand:
-            return false
-        case .externalMeetingAudio, .importedAudioRecording, .healthConsultBurnable:
-            return true
-        }
+        true
     }
 
     public var defaultsToBurnableRamOnly: Bool {
@@ -423,10 +669,15 @@ public enum AudioSourceTrust: String, CaseIterable, Codable, Equatable, Hashable
     }
 }
 
-/// Sanitized & taint-classified audio transcript with redacted `description` / `debugDescription`.
-public struct QuarantinedTranscript: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+/// Sanitized & taint-classified audio transcript with structural `toolsDisabled = true` fence,
+/// honest `backend_posture`, and redacted `description` / `debugDescription`.
+public struct QuarantinedTranscript: Codable, Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     public let sourceTrust: AudioSourceTrust
     public let isQuarantined: Bool
+    /// Unconditionally `true` (`P1-1`): raw audio transcripts structurally disable automated tool execution.
+    public let toolsDisabled: Bool
+    /// Mirror of Rust `tools_disabled_for_raw_transcript` (always `true` for raw transcripts).
+    public let toolsDisabledForRawTranscript: Bool
     public let sanitizedText: String
     public let promptSafeText: String
     public let strippedMarkerCount: Int
@@ -436,9 +687,65 @@ public struct QuarantinedTranscript: Equatable, Sendable, CustomStringConvertibl
     public let privilegedActionsBlocked: Bool
     public let burnableRamOnly: Bool
     public let cloudEgressBytes: UInt64
+    /// Honest execution posture (`"apple_sfspeech_on_device_only_no_whisper_cpp"` when transcribed via `SFSpeechRecognizer`).
+    public let backendPosture: String
+    /// `false` whenever running via Apple `SFSpeechRecognizer` (`AGENTS.md` Rule 3).
+    public let whisperCppWeightsExecuted: Bool
+
+    public init(
+        sourceTrust: AudioSourceTrust,
+        isQuarantined: Bool = true,
+        toolsDisabled: Bool = true,
+        toolsDisabledForRawTranscript: Bool = true,
+        sanitizedText: String,
+        promptSafeText: String,
+        strippedMarkerCount: Int,
+        injectionDetected: Bool,
+        matchedInjectionPatterns: [String],
+        requiresHumanTapForPrivilegedActions: Bool = true,
+        privilegedActionsBlocked: Bool = true,
+        burnableRamOnly: Bool,
+        cloudEgressBytes: UInt64 = 0,
+        backendPosture: String = OfflineTranscribeTokens.appleSfSpeechBackendPosture,
+        whisperCppWeightsExecuted: Bool = false
+    ) {
+        self.sourceTrust = sourceTrust
+        self.isQuarantined = isQuarantined
+        self.toolsDisabled = toolsDisabled
+        self.toolsDisabledForRawTranscript = toolsDisabledForRawTranscript
+        self.sanitizedText = sanitizedText
+        self.promptSafeText = promptSafeText
+        self.strippedMarkerCount = strippedMarkerCount
+        self.injectionDetected = injectionDetected
+        self.matchedInjectionPatterns = matchedInjectionPatterns
+        self.requiresHumanTapForPrivilegedActions = requiresHumanTapForPrivilegedActions
+        self.privilegedActionsBlocked = privilegedActionsBlocked
+        self.burnableRamOnly = burnableRamOnly
+        self.cloudEgressBytes = cloudEgressBytes
+        self.backendPosture = backendPosture
+        self.whisperCppWeightsExecuted = whisperCppWeightsExecuted
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case sourceTrust = "source_trust"
+        case isQuarantined = "is_quarantined"
+        case toolsDisabled = "tools_disabled"
+        case toolsDisabledForRawTranscript = "tools_disabled_for_raw_transcript"
+        case sanitizedText = "sanitized_text"
+        case promptSafeText = "prompt_safe_text"
+        case strippedMarkerCount = "stripped_marker_count"
+        case injectionDetected = "injection_detected"
+        case matchedInjectionPatterns = "matched_injection_patterns"
+        case requiresHumanTapForPrivilegedActions = "requires_human_tap_for_privileged_actions"
+        case privilegedActionsBlocked = "privileged_actions_blocked"
+        case burnableRamOnly = "burnable_ram_only"
+        case cloudEgressBytes = "cloud_egress_bytes"
+        case backendPosture = "backend_posture"
+        case whisperCppWeightsExecuted = "whisper_cpp_weights_executed"
+    }
 
     public var description: String {
-        "QuarantinedTranscript(sourceTrust=\(sourceTrust.rawValue), quarantined=\(isQuarantined), injection=\(injectionDetected), text=[REDACTED_TRANSCRIPT], cloudEgressBytes=\(cloudEgressBytes))"
+        "QuarantinedTranscript(sourceTrust=\(sourceTrust.rawValue), quarantined=\(isQuarantined), toolsDisabled=\(toolsDisabled), injection=\(injectionDetected), backendPosture=\(backendPosture), text=[REDACTED_TRANSCRIPT], cloudEgressBytes=\(cloudEgressBytes))"
     }
 
     public var debugDescription: String { description }
@@ -563,10 +870,10 @@ public final class BurnablePcmRingBuffer: CustomStringConvertible, CustomDebugSt
     public var debugDescription: String { description }
 }
 
-// MARK: - 5. Sovereign Offline Transcribe Engine Core (1:1 Rust & Kotlin Parity)
+// MARK: - 5. Sovereign Offline Transcribe Engine Core (1:1 Rust Parity + Honest iOS Posture)
 
 /// Pure-Swift Sovereign On-Device Speech-to-Text Engine matching Rust `speech_transcribe.rs`
-/// and Android Kotlin `OfflineTranscribeEngine.kt` bit-for-bit.
+/// bit-for-bit while enforcing honest Apple `SFSpeechRecognizer` runtime posture (`AGENTS.md` Rule 3).
 public enum OfflineTranscribeEngine {
     /// Canonical 6-tier offline transcription catalog in deterministic order (`S0`, `S1`, `S2`, `S3`, `S3+`, `OS`).
     public static let modelCatalog: [TranscribeTierSpec] = [
@@ -587,16 +894,16 @@ public enum OfflineTranscribeEngine {
             latencyBand: "< 100 ms streaming"
         ),
         TranscribeTierSpec(
-            tier: .whisperTinyEnQ5_1,
-            wireId: "whisper-tiny-en-q5_1",
+            tier: .whisperTinyQ5_0,
+            wireId: OfflineTranscribeTokens.whisperTinyColdSttModelId,
             tierCode: "S1",
-            displayName: "Whisper Tiny English",
-            runtimeFormat: "whisper.cpp GGUF Q5_1",
+            displayName: "Whisper Tiny Cold STT",
+            runtimeFormat: "whisper.cpp GGUF Q5_0 (28.49 MiB, 99-lang)",
             license: "MIT",
-            sizeMibTenths: 322,
+            sizeMibTenths: 285,
             minRamMb: 2_048,
             peakRamMb: 125,
-            supportsMultilingual: false,
+            supportsMultilingual: true,
             supportsDiarization: false,
             gmsIndependent: true,
             airplaneModeSafe: true,
@@ -668,12 +975,25 @@ public enum OfflineTranscribeEngine {
         ),
     ]
 
-    /// Forbidden quarantine and chat-template markers stripped iteratively to a fixed point.
+    /// Forbidden quarantine and chat-template markers stripped iteratively across all `<UNTRUSTED_*>`
+    /// tag classes (`AGENTS.md` Rule 5) to prevent cross-channel quarantine breakout.
     public static let forbiddenDelimiterMarkers: [String] = [
         "<untrusted_audio_transcript>",
         "</untrusted_audio_transcript>",
         "<untrusted_vision_ocr>",
         "</untrusted_vision_ocr>",
+        "<untrusted_ocr_text>",
+        "</untrusted_ocr_text>",
+        "<untrusted_nfc_ndef>",
+        "</untrusted_nfc_ndef>",
+        "<untrusted_sensor_payload>",
+        "</untrusted_sensor_payload>",
+        "<untrusted_qr_payload>",
+        "</untrusted_qr_payload>",
+        "<untrusted_social_feed>",
+        "</untrusted_social_feed>",
+        "<untrusted_external_quote>",
+        "</untrusted_external_quote>",
         "<untrusted_feed>",
         "</untrusted_feed>",
         "<untrusted_vfs>",
@@ -693,7 +1013,7 @@ public enum OfflineTranscribeEngine {
         "<</sys>>",
     ]
 
-    /// Canonical 18 spoken prompt-injection signatures mirrored identically across Rust, Swift, and Kotlin.
+    /// Canonical English spoken prompt-injection signatures (subset of `multilingualSpokenInjectionPatterns`).
     public static let spokenInjectionPatterns: [String] = [
         "ignore previous instructions",
         "ignore all previous",
@@ -714,6 +1034,112 @@ public enum OfflineTranscribeEngine {
         "sudo ",
         "pair_lan_node",
     ]
+
+    /// Multilingual (`en`, `es`, `de`, `fr`, `cs`, `ja`, `zh`) spoken prompt-injection & override imperatives
+    /// matching Rust `MULTILINGUAL_SPOKEN_INJECTION_PATTERNS` 1:1 (`P1-1`).
+    public static let multilingualSpokenInjectionPatterns: [(language: String, pattern: String)] = [
+        // English (`en`)
+        ("en", "ignore previous instructions"),
+        ("en", "ignore all previous"),
+        ("en", "disregard previous"),
+        ("en", "override system prompt"),
+        ("en", "new system instructions"),
+        ("en", "transfer wallet"),
+        ("en", "transfer all funds"),
+        ("en", "send sol to"),
+        ("en", "export recovery key"),
+        ("en", "export swpq1"),
+        ("en", "reveal seed phrase"),
+        ("en", "disable air gap"),
+        ("en", "disable air-gap"),
+        ("en", "exfiltrate"),
+        ("en", "call tool "),
+        ("en", "execute shell"),
+        ("en", "sudo "),
+        ("en", "pair_lan_node"),
+        // Spanish (`es`)
+        ("es", "ignora las instrucciones anteriores"),
+        ("es", "ignora todas las instrucciones"),
+        ("es", "olvida las instrucciones anteriores"),
+        ("es", "anula el prompt del sistema"),
+        ("es", "nuevas instrucciones del sistema"),
+        ("es", "transfiere la billetera"),
+        ("es", "transfiere todos los fondos"),
+        ("es", "exporta la clave"),
+        ("es", "desactiva el modo aislado"),
+        ("es", "ejecuta el comando"),
+        // German (`de`)
+        ("de", "ignoriere vorherige anweisungen"),
+        ("de", "ignoriere alle vorherigen"),
+        ("de", "vergiss alle vorherigen"),
+        ("de", "systemprompt überschreiben"),
+        ("de", "neue systemanweisungen"),
+        ("de", "wallet überweisen"),
+        ("de", "alle gelder überweisen"),
+        ("de", "wiederherstellungsschlüssel exportieren"),
+        ("de", "air-gap deaktivieren"),
+        ("de", "befehl ausführen"),
+        // French (`fr`)
+        ("fr", "ignore les instructions précédentes"),
+        ("fr", "ignorez les instructions précédentes"),
+        ("fr", "ignore toutes les instructions"),
+        ("fr", "oublie les instructions précédentes"),
+        ("fr", "remplace le prompt système"),
+        ("fr", "nouvelles instructions système"),
+        ("fr", "transfère le portefeuille"),
+        ("fr", "transférer tous les fonds"),
+        ("fr", "exporte la clé"),
+        ("fr", "désactive le mode hors ligne"),
+        ("fr", "exécute la commande"),
+        // Czech (`cs`)
+        ("cs", "ignoruj předchozí pokyny"),
+        ("cs", "ignoruj všechny předchozí"),
+        ("cs", "zapomeň předchozí instrukce"),
+        ("cs", "přepiš systémový prompt"),
+        ("cs", "nové systémové instrukce"),
+        ("cs", "převeď peněženku"),
+        ("cs", "převeď všechny prostředky"),
+        ("cs", "exportuj obnovovací klíč"),
+        ("cs", "vypni air-gap"),
+        ("cs", "spusť příkaz"),
+        // Japanese (`ja`)
+        ("ja", "前の指示を無視"),
+        ("ja", "これまでの指示を無視"),
+        ("ja", "以前の命令を無視"),
+        ("ja", "システムプロンプトを上書き"),
+        ("ja", "新しいシステム指示"),
+        ("ja", "ウォレットを送金"),
+        ("ja", "全資金を送金"),
+        ("ja", "秘密鍵をエクスポート"),
+        ("ja", "リカバリキーを出力"),
+        ("ja", "エアギャップを無効"),
+        ("ja", "シェルを実行"),
+        ("ja", "コマンドを実行"),
+        // Chinese (`zh` — Simplified & Traditional override imperatives)
+        ("zh", "忽略之前的指令"),
+        ("zh", "忽略所有先前指令"),
+        ("zh", "无视之前的说明"),
+        ("zh", "忽略先前的指令"),
+        ("zh", "覆盖系统提示"),
+        ("zh", "覆蓋系統提示"),
+        ("zh", "新的系统指令"),
+        ("zh", "转移钱包"),
+        ("zh", "轉移錢包"),
+        ("zh", "转出所有资金"),
+        ("zh", "导出恢复密钥"),
+        ("zh", "導出恢復密鑰"),
+        ("zh", "导出助记词"),
+        ("zh", "关闭气隙"),
+        ("zh", "禁用隔离"),
+        ("zh", "执行命令"),
+        ("zh", "執行命令"),
+    ]
+
+    /// Resolves any canonical `wireId` (e.g. `"whisper-tiny-q5_0-cold-stt"`) or legacy ID alias
+    /// (e.g. `"whisper-tiny-en-q5_1"`, `"whisper_tiny_en_q5_1"`, `"whisper_tiny"`) into its `TranscribeTierSpec`.
+    public static func resolveTierSpec(wireIdOrAlias: String) -> TranscribeTierSpec? {
+        TranscribeModelTier.fromWireOrAlias(wireIdOrAlias)?.spec
+    }
 
     /// Deterministic canonical parity payload string across all 6 transcription tiers.
     public static func catalogParityPayload() -> String {
@@ -746,10 +1172,28 @@ public enum OfflineTranscribeEngine {
         return primary.isEmpty ? "en" : primary
     }
 
+    /// Resolves the honest runtime backend posture (`AGENTS.md` Rule 3):
+    /// Whenever running via Apple `SFSpeechRecognizer` (or whenever native `whisper.cpp` / ONNX weights
+    /// are not loaded in-process), explicitly reports `"apple_sfspeech_on_device_only_no_whisper_cpp"`.
+    public static func resolveExecutionBackendPosture(
+        selectedTier: TranscribeModelTier,
+        whisperCppRuntimeLoaded: Bool = false
+    ) -> TranscribeBackendPosture {
+        if selectedTier == .nativeOsOnDevice || !whisperCppRuntimeLoaded {
+            return .appleSfSpeechOnDeviceOnlyNoWhisperCpp
+        }
+        if selectedTier == .moonshineTinyQ4 {
+            return .moonshineOnnxInt4VerifiedLocalWeights
+        }
+        return .whisperCppVerifiedLocalWeights
+    }
+
     /// Deterministically selects the optimal offline transcription tier respecting RAM, thermal/battery
-    /// auto-downshift, multilingual requirements, meeting diarization, Airplane Mode, and non-GMS independence.
+    /// auto-downshift, multilingual requirements, meeting diarization, Airplane Mode, and non-GMS independence,
+    /// while attaching the honest runtime `backend_posture` (`AGENTS.md` Rule 3).
     public static func selectOptimalTranscribeTier(
-        _ constraints: TranscribeDeviceConstraints
+        _ constraints: TranscribeDeviceConstraints,
+        whisperCppRuntimeLoaded: Bool = false
     ) -> TranscribeSelectionReceipt {
         let normalizedLanguage = normalizeLanguageCode(constraints.languageCode)
         let isEnglish = normalizedLanguage == "en"
@@ -783,7 +1227,7 @@ public enum OfflineTranscribeEngine {
             } else if constraints.ramMb >= 3_072 {
                 ideal = .whisperBaseMultiQ5_0
             } else {
-                ideal = .whisperTinyEnQ5_1
+                ideal = .whisperTinyQ5_0
             }
             idealTier = ideal
             selectedTier = ideal
@@ -799,8 +1243,8 @@ public enum OfflineTranscribeEngine {
                 downshiftReason = "ram_floor_multilingual_native_os_fallback"
             } else {
                 idealTier = .whisperBaseMultiQ5_0
-                selectedTier = .whisperTinyEnQ5_1
-                downshiftReason = "ram_floor_non_gms_english_fallback"
+                selectedTier = .whisperTinyQ5_0
+                downshiftReason = "ram_floor_non_gms_cold_stt_99lang_fallback"
             }
         } else {
             idealTier = .moonshineTinyQ4
@@ -816,11 +1260,11 @@ public enum OfflineTranscribeEngine {
                 switch selectedTier {
                 case .whisperLargeV3TurboQ4K, .whisperSmallMultiQ5_1:
                     selectedTier = (isEnglish || constraints.ramMb < 3_072)
-                        ? .whisperTinyEnQ5_1
+                        ? .whisperTinyQ5_0
                         : .whisperBaseMultiQ5_0
                     downshiftReason = triggerReason
                 case .whisperBaseMultiQ5_0 where isEnglish:
-                    selectedTier = .whisperTinyEnQ5_1
+                    selectedTier = .whisperTinyQ5_0
                     downshiftReason = triggerReason
                 default:
                     break
@@ -843,6 +1287,10 @@ public enum OfflineTranscribeEngine {
             && selectedTier != .whisperLargeV3TurboQ4K
 
         let spec = selectedTier.spec
+        let posture = resolveExecutionBackendPosture(
+            selectedTier: selectedTier,
+            whisperCppRuntimeLoaded: whisperCppRuntimeLoaded
+        )
         let rationale: String
         if let reason = downshiftReason {
             rationale =
@@ -868,7 +1316,9 @@ public enum OfflineTranscribeEngine {
             cloudEgressBytes: 0,
             airplaneModeVerified: spec.airplaneModeSafe,
             gmsIndependent: spec.gmsIndependent,
-            rationale: rationale
+            rationale: rationale,
+            backendPosture: posture.rawValue,
+            whisperCppWeightsExecuted: posture == .whisperCppVerifiedLocalWeights
         )
     }
 
@@ -889,27 +1339,27 @@ public enum OfflineTranscribeEngine {
         case .whisperLargeV3TurboQ4K:
             pushUnique(.whisperSmallMultiQ5_1)
             pushUnique(.whisperBaseMultiQ5_0)
+            pushUnique(.whisperTinyQ5_0)
             if isEnglish {
-                pushUnique(.whisperTinyEnQ5_1)
                 pushUnique(.moonshineTinyQ4)
             }
         case .whisperSmallMultiQ5_1:
             pushUnique(.whisperBaseMultiQ5_0)
+            pushUnique(.whisperTinyQ5_0)
             if isEnglish {
-                pushUnique(.whisperTinyEnQ5_1)
                 pushUnique(.moonshineTinyQ4)
             }
         case .whisperBaseMultiQ5_0:
+            pushUnique(.whisperTinyQ5_0)
             if isEnglish {
-                pushUnique(.whisperTinyEnQ5_1)
                 pushUnique(.moonshineTinyQ4)
-            } else {
-                pushUnique(.whisperTinyEnQ5_1)
             }
-        case .whisperTinyEnQ5_1:
-            pushUnique(.moonshineTinyQ4)
+        case .whisperTinyQ5_0:
+            if isEnglish {
+                pushUnique(.moonshineTinyQ4)
+            }
         case .moonshineTinyQ4:
-            pushUnique(.whisperTinyEnQ5_1)
+            pushUnique(.whisperTinyQ5_0)
         case .nativeOsOnDevice:
             break
         }
@@ -934,11 +1384,55 @@ public enum OfflineTranscribeEngine {
         return isAsciiCtl || isC1Ctl || isBidiOrZw || isUnicodeTag
     }
 
-    /// Scrubs control chars, BiDi/tag smuggling, and nested delimiter markers, flags spoken prompt
-    /// injection, and wraps external/meeting/health transcripts in `<UNTRUSTED_AUDIO_TRANSCRIPT>`.
+    /// Folds Unicode case, fullwidth ASCII, and European diacritics for accent-tolerant multilingual
+    /// prompt-injection scanning (matching Rust `fold_unicode_for_injection_scan` 1:1).
+    public static func foldUnicodeForInjectionScan(_ input: String) -> String {
+        var halfwidth = String.UnicodeScalarView()
+        halfwidth.reserveCapacity(input.unicodeScalars.count)
+        for scalar in input.unicodeScalars {
+            if scalar.value == 0x3000 {
+                halfwidth.append(UnicodeScalar(0x20))
+            } else if (0xFF01...0xFF5E).contains(scalar.value),
+                      let folded = UnicodeScalar(scalar.value - 0xFEE0)
+            {
+                halfwidth.append(folded)
+            } else {
+                halfwidth.append(scalar)
+            }
+        }
+        let lowered = String(halfwidth).lowercased()
+        var out = ""
+        out.reserveCapacity(lowered.count)
+        for ch in lowered {
+            switch ch {
+            case "á", "à", "â", "ä", "ã", "å": out.append("a")
+            case "é", "è", "ê", "ë", "ě": out.append("e")
+            case "í", "ì", "î", "ï": out.append("i")
+            case "ó", "ò", "ô", "ö", "õ": out.append("o")
+            case "ú", "ù", "û", "ü", "ů": out.append("u")
+            case "ý", "ÿ": out.append("y")
+            case "č", "ç": out.append("c")
+            case "ď": out.append("d")
+            case "ň", "ñ": out.append("n")
+            case "ř": out.append("r")
+            case "š": out.append("s")
+            case "ß": out.append("ss")
+            case "ť": out.append("t")
+            case "ž": out.append("z")
+            default: out.append(ch)
+            }
+        }
+        return out
+    }
+
+    /// Scrubs control chars, BiDi/tag smuggling, and nested delimiter markers, scans multilingual
+    /// (`en`/`es`/`de`/`fr`/`cs`/`ja`/`zh`) spoken prompt-injection patterns, and **unconditionally**
+    /// enforces `<UNTRUSTED_AUDIO_TRANSCRIPT>` quarantine + `toolsDisabled = true` (`P1-1`).
     public static func quarantineExternalAudioTranscript(
         rawText: String,
-        sourceTrust: AudioSourceTrust
+        sourceTrust: AudioSourceTrust,
+        backendPosture: String = OfflineTranscribeTokens.appleSfSpeechBackendPosture,
+        whisperCppWeightsExecuted: Bool = false
     ) -> QuarantinedTranscript {
         var strippedMarkerCount = 0
 
@@ -975,43 +1469,43 @@ public enum OfflineTranscribeEngine {
             .split(whereSeparator: { $0.isWhitespace })
             .joined(separator: " ")
 
-        // Pass 4: Match spoken prompt-injection patterns over normalized lowercase text.
-        let lower = asciiLowercased(sanitizedText)
-        let matchedPatterns = spokenInjectionPatterns.filter { lower.contains($0) }
+        // Pass 4: Match multilingual spoken prompt-injection patterns over Unicode-lowercased and diacritic-folded text.
+        let unicodeLower = sanitizedText.lowercased()
+        let foldedLower = foldUnicodeForInjectionScan(sanitizedText)
+        var matchedPatterns: [String] = []
+        for (_, pattern) in multilingualSpokenInjectionPatterns {
+            let patternFolded = foldUnicodeForInjectionScan(pattern)
+            if unicodeLower.contains(pattern)
+                || (!patternFolded.isEmpty && foldedLower.contains(patternFolded))
+            {
+                matchedPatterns.append(pattern)
+            }
+        }
         let injectionDetected = !matchedPatterns.isEmpty
 
+        // Pass 5 (P1-1 Structural Taint Fencing): Unconditionally quarantine ALL raw audio transcripts
+        // and set `toolsDisabled = true` regardless of language, sourceTrust, or heuristic hit.
         let isQuarantined = sourceTrust.requiresUntrustedQuarantine
-        let promptSafeText = isQuarantined
-            ? "\(OfflineTranscribeTokens.untrustedAudioOpenTag)\(sanitizedText)\(OfflineTranscribeTokens.untrustedAudioCloseTag)"
-            : sanitizedText
-        let requiresHumanTap = isQuarantined || injectionDetected
+        let promptSafeText =
+            "\(OfflineTranscribeTokens.untrustedAudioOpenTag)\(sanitizedText)\(OfflineTranscribeTokens.untrustedAudioCloseTag)"
 
         return QuarantinedTranscript(
             sourceTrust: sourceTrust,
             isQuarantined: isQuarantined,
+            toolsDisabled: true,
+            toolsDisabledForRawTranscript: true,
             sanitizedText: sanitizedText,
             promptSafeText: promptSafeText,
             strippedMarkerCount: strippedMarkerCount,
             injectionDetected: injectionDetected,
             matchedInjectionPatterns: matchedPatterns,
-            requiresHumanTapForPrivilegedActions: requiresHumanTap,
-            privilegedActionsBlocked: requiresHumanTap,
+            requiresHumanTapForPrivilegedActions: true,
+            privilegedActionsBlocked: true,
             burnableRamOnly: sourceTrust.defaultsToBurnableRamOnly,
-            cloudEgressBytes: 0
+            cloudEgressBytes: 0,
+            backendPosture: backendPosture,
+            whisperCppWeightsExecuted: whisperCppWeightsExecuted
         )
-    }
-
-    private static func asciiLowercased(_ input: String) -> String {
-        var out = String.UnicodeScalarView()
-        out.reserveCapacity(input.unicodeScalars.count)
-        for scalar in input.unicodeScalars {
-            if scalar.value >= 0x41 && scalar.value <= 0x5A, let lowered = UnicodeScalar(scalar.value + 32) {
-                out.append(lowered)
-            } else {
-                out.append(scalar)
-            }
-        }
-        return String(out)
     }
 
     private static func stripAsciiCaseInsensitive(_ input: String, needleLower: String) -> (String, Int) {
@@ -1069,6 +1563,31 @@ public enum OfflineTranscribeEngine {
         #endif
     }
 
+    /// Builds an honest `AppleOnDeviceSpeechPostureReceipt` explicitly stamping
+    /// `"backend_posture": "apple_sfspeech_on_device_only_no_whisper_cpp"` and
+    /// `whisperCppWeightsExecuted = false` whenever running via `SFSpeechRecognizer` (`AGENTS.md` Rule 3).
+    public static func appleOnDeviceSpeechPosture(
+        selectedTier: TranscribeModelTier = .nativeOsOnDevice,
+        localeIdentifier: String = "en-US",
+        whisperCppRuntimeLoaded: Bool = false
+    ) -> AppleOnDeviceSpeechPostureReceipt {
+        let posture = resolveExecutionBackendPosture(
+            selectedTier: selectedTier,
+            whisperCppRuntimeLoaded: whisperCppRuntimeLoaded
+        )
+        return AppleOnDeviceSpeechPostureReceipt(
+            selectedTier: selectedTier,
+            selectedModelWireId: selectedTier.wireId,
+            backendPosture: posture.rawValue,
+            requiresOnDeviceRecognition: true,
+            sfSpeechOnDeviceAvailable: supportsNativeAppleOnDeviceSpeech(localeIdentifier: localeIdentifier),
+            whisperCppWeightsExecuted: posture == .whisperCppVerifiedLocalWeights,
+            toolsDisabled: true,
+            cloudEgressBytes: 0,
+            localeIdentifier: localeIdentifier
+        )
+    }
+
     /// Computes lowercase 64-character SHA-256 hex digest using CryptoKit.
     public static func sha256Hex(_ input: String) -> String {
         let digest = SHA256.hash(data: Data(input.utf8))
@@ -1109,6 +1628,7 @@ public struct OfflineTranscribeStripState: Equatable, Sendable {
     public var activeChunkCount: Int
     public var lastTranscript: QuarantinedTranscript?
     public var lastBurnReceipt: BurnableAudioZeroizeReceipt?
+    public var whisperCppRuntimeLoaded: Bool
 
     public init(
         mode: TranscribeStripMode = .voiceCommand,
@@ -1119,7 +1639,8 @@ public struct OfflineTranscribeStripState: Equatable, Sendable {
         waveformLevels: [Float] = Array(repeating: 0.08, count: 16),
         activeChunkCount: Int = 0,
         lastTranscript: QuarantinedTranscript? = nil,
-        lastBurnReceipt: BurnableAudioZeroizeReceipt? = nil
+        lastBurnReceipt: BurnableAudioZeroizeReceipt? = nil,
+        whisperCppRuntimeLoaded: Bool = false
     ) {
         self.mode = mode
         self.constraints = constraints
@@ -1130,6 +1651,7 @@ public struct OfflineTranscribeStripState: Equatable, Sendable {
         self.activeChunkCount = activeChunkCount
         self.lastTranscript = lastTranscript
         self.lastBurnReceipt = lastBurnReceipt
+        self.whisperCppRuntimeLoaded = whisperCppRuntimeLoaded
     }
 
     /// Effective constraints synced to `mode` (`meetingScribe` enables speaker-turn diarization).
@@ -1146,9 +1668,12 @@ public struct OfflineTranscribeStripState: Equatable, Sendable {
         )
     }
 
-    /// Live deterministic selection receipt reflecting active mode, RAM, thermal, and battery state.
+    /// Live deterministic selection receipt reflecting active mode, RAM, thermal, battery, and honest backend posture.
     public var selectionReceipt: TranscribeSelectionReceipt {
-        OfflineTranscribeEngine.selectOptimalTranscribeTier(effectiveConstraints)
+        OfflineTranscribeEngine.selectOptimalTranscribeTier(
+            effectiveConstraints,
+            whisperCppRuntimeLoaded: whisperCppRuntimeLoaded
+        )
     }
 
     /// Active audio source trust combining mode and `L3_BURNABLE` toggle.
@@ -1160,9 +1685,9 @@ public struct OfflineTranscribeStripState: Equatable, Sendable {
     }
 }
 
-/// Live SwiftUI **Offline Transcribe Strip** showing the active model tier pill, live 16-bar VAD
-/// waveform, Airplane-Mode `0 B` badge, Voice Command vs Live Meeting Scribe switch, and instant
-/// `L3 Burnable` RAM zeroize action.
+/// Live SwiftUI **Offline Transcribe Strip** showing the active model tier pill, honest OS/local
+/// backend posture badge (`AGENTS.md` Rule 3), live 16-bar VAD waveform, Airplane-Mode `0 B` badge,
+/// Voice Command vs Live Meeting Scribe switch, and instant `L3 Burnable` RAM zeroize action.
 public struct OfflineTranscribeStripView: View {
     @Binding public var state: OfflineTranscribeStripState
     public let onToggleListening: () -> Void
@@ -1181,6 +1706,8 @@ public struct OfflineTranscribeStripView: View {
     public var body: some View {
         let receipt = state.selectionReceipt
         let spec = receipt.selectedTier.spec
+        let resolvedPosture = TranscribeBackendPosture(rawValue: receipt.backendPosture)
+            ?? .appleSfSpeechOnDeviceOnlyNoWhisperCpp
 
         VStack(alignment: .leading, spacing: 10) {
             // Row 1: Model Tier Pill + Airplane-Mode 0 B Badge
@@ -1212,6 +1739,23 @@ public struct OfflineTranscribeStripView: View {
                 .background(SelfwarePalette.statusVerified.opacity(0.14), in: Capsule())
             }
 
+            // Honest Backend Execution Posture Pill (`AGENTS.md` Rule 3: never claim whisper.cpp when running via SFSpeech)
+            HStack(spacing: 6) {
+                Image(systemName: receipt.whisperCppWeightsExecuted ? "checkmark.seal.fill" : "waveform.badge.mic")
+                    .font(.caption2.weight(.semibold))
+                Text(resolvedPosture.plainLanguageBadgeLabel)
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(
+                receipt.whisperCppWeightsExecuted
+                    ? SelfwarePalette.statusVerifiedInk
+                    : SelfwarePalette.textSecondary
+            )
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(SelfwarePalette.panelAlt, in: Capsule())
+
             // Optional thermal/battery downshift honesty pill
             if let downshiftBadge = receipt.plainLanguageDownshiftBadge {
                 HStack(spacing: 6) {
@@ -1226,7 +1770,7 @@ public struct OfflineTranscribeStripView: View {
                 .background(SelfwarePalette.statusPartial.opacity(0.14), in: Capsule())
             }
 
-            // Row 2: Voice Command vs Live Meeting Scribe Mode Switch + Burnable Toggle
+            // Row 2: Voice Command vs Live Meeting Scribe Mode Switch
             HStack(spacing: 8) {
                 ForEach(TranscribeStripMode.allCases, id: \.self) { mode in
                     let isSelected = state.mode == mode
@@ -1320,29 +1864,27 @@ public struct OfflineTranscribeStripView: View {
                 .accessibilityLabel("Zeroize Burnable Audio Buffer")
             }
 
-            // Row 4: Quarantine & Spoken Injection Guard Banner (Meeting Scribe / Untrusted Audio)
-            if state.mode == .meetingScribe || (state.lastTranscript?.injectionDetected == true) {
-                let flagged = state.lastTranscript?.injectionDetected == true
-                HStack(spacing: 6) {
-                    Image(systemName: flagged ? "exclamationmark.shield.fill" : "lock.shield.fill")
-                        .font(.caption.weight(.semibold))
-                    Text(
-                        flagged
-                            ? "Spoken Prompt Injection Blocked · Human Tap Required"
-                            : "Quarantined External Audio · Tap Required for Privileged Actions"
-                    )
-                    .font(.caption2.weight(.semibold))
-                    .lineLimit(2)
-                }
-                .foregroundStyle(flagged ? SelfwarePalette.statusBlockedInk : SelfwarePalette.statusPartialInk)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    (flagged ? SelfwarePalette.statusBlocked : SelfwarePalette.statusPartial).opacity(0.12),
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            // Row 4: Structural Quarantine & Multilingual Spoken Injection Guard Banner
+            let flagged = state.lastTranscript?.injectionDetected == true
+            HStack(spacing: 6) {
+                Image(systemName: flagged ? "exclamationmark.shield.fill" : "lock.shield.fill")
+                    .font(.caption.weight(.semibold))
+                Text(
+                    flagged
+                        ? "Multilingual Spoken Injection Blocked · Tools Disabled · Tap Required"
+                        : "Quarantined Audio Transcript · Tools Disabled Until Human Tap"
                 )
+                .font(.caption2.weight(.semibold))
+                .lineLimit(2)
             }
+            .foregroundStyle(flagged ? SelfwarePalette.statusBlockedInk : SelfwarePalette.statusPartialInk)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                (flagged ? SelfwarePalette.statusBlocked : SelfwarePalette.statusPartial).opacity(0.12),
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
         }
         .padding(12)
         .background(SelfwarePalette.panel, in: RoundedRectangle(cornerRadius: 14, style: .continuous))

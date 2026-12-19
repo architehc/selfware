@@ -19,8 +19,13 @@ use futures::future::join_all;
 /// heterogeneous async checks into a single `Vec` for `join_all`.
 type CheckFut = Pin<Box<dyn std::future::Future<Output = DoctorCheck> + Send>>;
 
-/// Maximum time to wait for a single tool check.
-const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum time to wait for a single tool check (20s leaves headroom for cold
+/// `librustc_driver.so` faults under parallel 4-vCPU CI test execution).
+const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Maximum concurrent subprocess version probes spawned at once by `run_doctor`
+/// so 20+ simultaneous `fork+exec` + pipe-reader threads do not thrash 4-vCPU runners.
+const MAX_CONCURRENT_DOCTOR_PROBES: usize = 4;
 
 /// Maximum stdout/stderr bytes captured per stream for a doctor `--version` probe.
 const DOCTOR_PROBE_MAX_OUTPUT_BYTES: usize = 64 * 1024;
@@ -261,6 +266,14 @@ async fn run_container_probe_cmd(program: &str, args: &[&str]) -> Option<String>
 }
 
 async fn run_cmd_with_preserve(program: &str, args: &[&str], preserve: &[&str]) -> Option<String> {
+    static PROBE_SEMAPHORE: std::sync::OnceLock<tokio::sync::Semaphore> =
+        std::sync::OnceLock::new();
+    let _permit = PROBE_SEMAPHORE
+        .get_or_init(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_DOCTOR_PROBES))
+        .acquire()
+        .await
+        .ok()?;
+
     let dir = probe_dir()?;
     let program_owned = program.to_string();
     let args_owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
@@ -273,6 +286,12 @@ async fn run_cmd_with_preserve(program: &str, args: &[&str], preserve: &[&str]) 
         } else {
             let preserve_refs: Vec<&str> = preserve_owned.iter().map(String::as_str).collect();
             crate::safety::process_env::sanitize_std_command_env_preserve(&mut cmd, &preserve_refs);
+        }
+        if matches!(
+            program_owned.as_str(),
+            "rustc" | "cargo" | "rustfmt" | "rust-analyzer"
+        ) {
+            crate::safety::process_env::pin_std_rustup_toolchain(&mut cmd);
         }
         cmd.args(&args_owned).current_dir(dir);
         crate::tools::process_guard::std_output_bounded_in_process_group(

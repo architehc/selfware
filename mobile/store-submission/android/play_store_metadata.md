@@ -3,8 +3,9 @@
 Ready-to-paste Play Store listing copy, **Google Play Data Safety Form** exact answers, Content Rating (IARC) guidance, and Play Console Permission Justifications.
 
 > **Application ID:** `design.selfware.substrate`  
-> **ABI:** `arm64-v8a` (64-bit native Rust `libselfware_mobile.so` + C99 JNI `libselfware_mobile_jni.so`)  
-> **SDK Envelope:** `minSdk = 29` (Android 10+, with API 31+ `SpeechRecognizer.createOnDeviceSpeechRecognizer` and 16 kHz local PCM fallback on API 29–30), `targetSdk = 35` (Android 15)
+> **Release Version:** `0.9.22` (`versionCode = 922`)  
+> **ABI:** `arm64-v8a` (64-bit native Rust `libselfware_mobile.so` with `146` C99 exports + C99 JNI `libselfware_mobile_jni.so` with `146` JNI exports)  
+> **SDK Envelope:** `minSdk = 29` (Android 10+, with API 31+ guard on `SpeechRecognizer.createOnDeviceSpeechRecognizer` and 16 kHz local PCM fallback on API 29–30), `targetSdk = 35` (Android 15)
 
 ---
 
@@ -29,15 +30,15 @@ Describe a tracker, timer, checklist, budget log, or private journal using your 
 
 CREATE PERSONAL MICRO-APPS ON-DEVICE
 • Voice or Text Morphing: Tap the Voice Morph Orb and describe what you want — such as "Become a Pomodoro focus timer," "Become a private migraine tracker," or "Become an encrypted expense log."
-• 25 Pre-Compiled Native Material 3 Widgets: Every micro-app renders using native 120 Hz Jetpack Compose components (cards, KPI metrics, line and bar charts, sliders, progress bars, checklists, numeric steppers, segmented buttons, date pickers, search bars, forms, tables, timers, responsive grids, and multi-tab layouts) — with zero WebViews and zero downloaded executable scripts.
-• Safe Local Workflows & Guardrails: Micro-apps run 9 strictly local actions (append, update, delete, toggle, increment, set state, compute summary, speak locally, and export local CSV/JSON/Markdown) bounded by deterministic validation guardrails.
+• 28 Pre-Compiled Native Material 3 Widgets: Every micro-app renders using native 120 Hz Jetpack Compose components (cards, KPI metrics, line and bar charts, sliders, progress bars, checklists, numeric steppers, segmented buttons, date pickers, search bars, suggestion chips, Kanban boards, flashcard decks, forms, tables, timers, responsive grids, and multi-tab layouts) — with zero WebViews and zero downloaded executable scripts.
+• Safe Local Workflows & Guardrails: Micro-apps run 10 strictly local actions (append, update, delete, toggle, increment, set state, compute summary, speak locally, export local CSV/JSON/Markdown, and invoke approved local peripherals via InvokePeripheral) bounded by deterministic validation guardrails.
 • One-Tap Atomic Rollback: Every edit stores an immutable encrypted snapshot first so you can undo any change cleanly in one tap.
 
 PRIVACY VERIFIED AT THE OS KERNEL LEVEL
 • Air-Gap Hard Lock (On by Default): Runs in Sovereign Device Only mode, blocking outbound downloads and LAN pairing completely.
 • Live Privacy Ledger + Android TrafficStats: Inspect both the Rust egress ledger and Android's kernel-level TrafficStats UID TX/RX byte counters directly inside the app (0 B cloud egress under Air-Gap Hard Lock).
 • Android StrongBox / Hardware TEE Encryption: Every micro-app bundle, record store, and version snapshot is encrypted at rest with AES-256-GCM using a 32-byte key wrapped by Android Keystore StrongBox (with hardware TEE fallback). Cloud backup and device transfer extraction are explicitly disabled.
-• 100% On-Device Speech Recognition: Uses Android's local createOnDeviceSpeechRecognizer API (Android 12+) and fails closed rather than streaming microphone audio to cloud servers.
+• 100% On-Device Speech Recognition: Uses Android's local SpeechRecognizer.createOnDeviceSpeechRecognizer API on Android 12+ (API 31+) with a 16 kHz local PCM fallback on Android 10–11 (API 29–30), failing closed rather than streaming microphone audio to cloud servers.
 
 OPTIONAL ON-DEVICE AI MODELS
 • Works immediately offline out of the box with no model downloads required.
@@ -51,10 +52,10 @@ OPEN & HONEST
 • Personal health or wellness trackers created in Selfware are for personal logging and organization only and are not medical devices or clinical advice.
 ```
 
-### Release Notes (`<en-US>`, Max 500 characters — 467 used)
+### Release Notes (`<en-US>`, Max 500 characters — 488 used)
 ```text
-Initial release of Selfware for Android (arm64-v8a, Android 12+):
-• Speak or type to create declarative personal micro-apps with 25 native Material 3 Compose widgets
+Initial release of Selfware v0.9.22 for Android (arm64-v8a, Android 10+ / API 29+):
+• Speak or type to create declarative personal micro-apps with 28 native Material 3 Compose widgets
 • AES-256-GCM encrypted local vault backed by Android StrongBox / Hardware TEE Keystore and one-tap rollback
 • Live Sovereign Privacy Ledger with Android TrafficStats verification (0 B cloud egress under Air-Gap Hard Lock)
 • Optional SHA-256 verified on-device GGUF models + animated Phi (Φ) companion
@@ -78,7 +79,7 @@ Initial release of Selfware for Android (arm64-v8a, Android 12+):
 | **Data Collected** | **No data collected** | All voice transcripts, micro-app bundles, records, and peripheral readings remain strictly inside app-private storage (`no_backup` / files dir). |
 | **Data Shared with Third Parties** | **No data shared** | Under default `PrivacyMode.SOVEREIGN_DEVICE_ONLY` (Air-Gap Hard Lock ON), `TrafficStats.getUidTxBytes(Process.myUid()) == 0 B` (verified in `SelfwareSubstrateInstrumentedTest.kt` and `PrivacyLedgerScreen.kt`). |
 | **At-Rest Security & Backup Posture** | AES-256-GCM encrypted vault wrapped by Android Keystore **StrongBox** (TEE fallback); `allowBackup="false"`, `fullBackupContent="false"`, `data_extraction_rules.xml` excludes `root`, `file`, `database`, and `sharedpref` from both `cloud-backup` and `device-transfer`. | `StrongBoxKeystoreManager.kt`, `crates/selfware-mobile/src/vault.rs`, `data_extraction_rules.xml`. |
-| **Optional User-Initiated Downloads / LAN Sync** | Not developer data collection | `INTERNET` is disabled by default under Air-Gap Hard Lock. If the user explicitly disables Air-Gap Hard Lock to download open-weight GGUF models from Hugging Face, transfers use TLS (`usesCleartextTraffic="false"`, `network_security_config.xml`) with zero user accounts, cookies, or telemetry, and SHA-256 verification. Optional LAN pairing connects only to user-specified local RFC-1918 addresses. |
+| **Optional User-Initiated Downloads / LAN Sync** | Not developer data collection | `INTERNET` is disabled by default under Air-Gap Hard Lock. If the user explicitly disables Air-Gap Hard Lock to download open-weight GGUF models from Hugging Face, transfers use TLS (`usesCleartextTraffic="false"`, `network_security_config.xml`) with zero user accounts, cookies, or telemetry, and SHA-256 verification. Optional LAN pairing connects only to user-owned workstations over RFC-1918 / Tailscale LAN Pinned HTTPS + Ed25519 & Hardware-Attested P-256 Pairing. |
 | **Independent Security Review Badge** | **No** *(do not claim MASA unless formally audited)* | Honest status only (`AGENTS.md` Rule 3). |
 
 ---
@@ -96,7 +97,7 @@ Initial release of Selfware for Android (arm64-v8a, Android 12+):
 | **Government Apps** | **No** | — |
 | **Financial Features** | **My app doesn't provide any financial features** | Personal offline expense tracking/budgeting notebooks do not move money, offer loans, or connect to financial institutions. |
 | **Health Apps Declaration** | Select **Activity and Fitness** / **Personal Wellness Tracking** ONLY if positioning wellness templates prominently; otherwise **My app does not have any health features** *(Note: because Selfware is a general-purpose micro-app workspace where users may build personal migraine/sleep/heart-rate trackers, include the honest non-medical disclaimer in the listing and verify Play Console's current Health Apps questionnaire during upload — never claim medical diagnosis, treatment, or FDA clearance).* | Strictly personal self-logging; not a medical device. |
-| **AI-Generated Content Policy** | Declare on-device local generative AI (optional open-weight GGUF models) with deterministic structural guardrails (`validate_micro_app_bundle`, `check_safe_text`, closed 25-widget schema, zero open-ended web content publishing or sharing to other users). | All outputs stay private on the user's own device; includes one-tap Undo/Rollback and built-in deterministic validation. |
+| **AI-Generated Content Policy** | Declare on-device local generative AI (optional open-weight GGUF models) with deterministic structural guardrails (`validate_micro_app_bundle`, `check_safe_text`, closed 28-widget schema, zero open-ended web content publishing or sharing to other users). | All outputs stay private on the user's own device; includes one-tap Undo/Rollback and built-in deterministic validation. |
 
 ---
 
@@ -105,13 +106,13 @@ Initial release of Selfware for Android (arm64-v8a, Android 12+):
 Use these exact statements if Google Play Console prompts for permission justifications during App Content review:
 
 ### Currently Declared in `AndroidManifest.xml`
+*(See [`play_store_manifest_checklist.md`](play_store_manifest_checklist.md) for full `<uses-feature android:required="false" />` and manifest audit details.)*
 - **`android.permission.RECORD_AUDIO`**:
-  > Requested at runtime only when the user taps the Voice Morph button to speak a micro-app instruction. Processed 100% on-device via Android's `SpeechRecognizer.createOnDeviceSpeechRecognizer` (API 31+) and local 16 kHz PCM capture (`VoiceGuideManager.kt`). Fails closed if on-device speech recognition is unavailable; zero audio is uploaded or shared.
-- **`android.permission.INTERNET`**:
-  > Strictly idle under default Air-Gap Hard Lock (`0 B` TX verified via `TrafficStats`). Activated only when the user explicitly toggles off Air-Gap Hard Lock to (1) download SHA-256 verified open-weight GGUF models for local on-device inference, or (2) pair over local RFC-1918 LAN mTLS with a user-owned workstation. `usesCleartextTraffic="false"` is enforced app-wide.
-
-### Optional Peripheral Permissions (Only If Enabled in Release Manifest)
-*(See [`play_store_manifest_checklist.md`](play_store_manifest_checklist.md) — only declare permissions whose interactive user-facing triggers are enabled in the shipped build.)*
+  > Requested at runtime only when the user taps the Voice Morph button to speak a micro-app instruction. Processed 100% on-device via Android's `SpeechRecognizer.createOnDeviceSpeechRecognizer` (guarded on API 31+) with a 16 kHz local PCM fallback on API 29–30 (`VoiceGuideManager.kt`). Fails closed if on-device speech recognition is unavailable; zero audio is uploaded or shared.
+- **`android.permission.INTERNET` + `android.permission.ACCESS_NETWORK_STATE`**:
+  > Strictly idle under default Air-Gap Hard Lock (`0 B` TX verified via `TrafficStats`). Activated only when the user explicitly toggles off Air-Gap Hard Lock to (1) download SHA-256 verified open-weight GGUF models for local on-device inference, or (2) pair over RFC-1918 / Tailscale LAN Pinned HTTPS + Ed25519 & Hardware-Attested P-256 Pairing with a user-owned workstation. `usesCleartextTraffic="false"` is enforced app-wide; `ACCESS_NETWORK_STATE` is used solely for local air-gap / offline connectivity posture checks.
+- **`android.permission.POST_NOTIFICATIONS`**:
+  > Requested only when the user enables local on-device timer, reminder, or offline briefing alerts inside a micro-app (zero remote push servers or FCM tokens).
 - **`android.permission.VIBRATE`** *(Normal permission — no runtime prompt)*:
   > Drives local tactile haptic feedback (`AndroidPeripheralBridge.triggerHaptic`) for timers, breathing pacers, and micro-app interactions.
 - **`android.permission.BLUETOOTH_SCAN` (with `android:usesPermissionFlags="neverForLocation"`) + `android.permission.BLUETOOTH_CONNECT`**:

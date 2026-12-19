@@ -1,7 +1,9 @@
+import Compression
 import CryptoKit
 import Foundation
 import SelfwareCoreBridge
 import SwiftUI
+import UniformTypeIdentifiers
 
 // ============================================================================
 // MARK: - 1. Shared 1:1 Cross-Platform Constants & Identifiers (`ComposableStudioConstants`)
@@ -830,6 +832,72 @@ public struct ComposableComponentSpec: Identifiable, Equatable, Hashable, Sendab
     }
 }
 
+public struct ComposablePortEdge: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let fromComponentId: String
+    public let outPort: ComposablePortType
+    public let toComponentId: String
+    public let inPort: ComposablePortType
+
+    public var id: String {
+        "\(fromComponentId):\(outPort.wireId)->\(toComponentId):\(inPort.wireId)"
+    }
+
+    public var isPortCompatible: Bool {
+        outPort == inPort
+    }
+
+    public var displaySummary: String {
+        "\(fromComponentId) (\(outPort.shortLabel)) -> \(toComponentId) (\(inPort.shortLabel))"
+    }
+
+    public init(
+        fromComponentId: String,
+        outPort: ComposablePortType,
+        toComponentId: String,
+        inPort: ComposablePortType
+    ) {
+        self.fromComponentId = fromComponentId
+        self.outPort = outPort
+        self.toComponentId = toComponentId
+        self.inPort = inPort
+    }
+
+    public static func make(from fromComponentId: String, to toComponentId: String) -> ComposablePortEdge? {
+        guard let src = ComposableComponentSpec.find(fromComponentId),
+              let dst = ComposableComponentSpec.find(toComponentId)
+        else {
+            return nil
+        }
+        return ComposablePortEdge(
+            fromComponentId: src.componentId,
+            outPort: src.outPort,
+            toComponentId: dst.componentId,
+            inPort: dst.inPort
+        )
+    }
+
+    public static func edges(fromChain componentIds: [String]) -> [ComposablePortEdge] {
+        guard componentIds.count >= 2 else { return [] }
+        var built: [ComposablePortEdge] = []
+        built.reserveCapacity(componentIds.count - 1)
+        for idx in 0..<(componentIds.count - 1) {
+            let leftId = componentIds[idx]
+            let rightId = componentIds[idx + 1]
+            let outPort = ComposableComponentSpec.find(leftId)?.outPort ?? .triggerEvent
+            let inPort = ComposableComponentSpec.find(rightId)?.inPort ?? .triggerEvent
+            built.append(
+                ComposablePortEdge(
+                    fromComponentId: leftId,
+                    outPort: outPort,
+                    toComponentId: rightId,
+                    inPort: inPort
+                )
+            )
+        }
+        return built
+    }
+}
+
 public enum CompositionValidationResult: Equatable, Sendable {
     case valid(
         componentIds: [String],
@@ -952,6 +1020,944 @@ public enum ComposableChainValidator {
         ComposableStudioConstants.chartBudgetProgress,
         ComposableStudioConstants.wfTriggerGate,
     ]
+
+    public static func compatibleNextComponents(
+        after sourceComponentId: String,
+        excluding existingIds: Set<String> = []
+    ) -> [ComposableComponentSpec] {
+        guard let sourceSpec = ComposableComponentSpec.find(sourceComponentId) else {
+            return []
+        }
+        return ComposableComponentSpec.canonicalCatalog.filter { candidate in
+            candidate.componentId != sourceComponentId
+                && !existingIds.contains(candidate.componentId)
+                && candidate.inPort == sourceSpec.outPort
+        }
+    }
+
+    /// Validates an arbitrary directed port-to-port graph (`[ComposablePortEdge]`), enforcing
+    /// port type equality, `0 B` cloud egress, undo preservation, cycle-free topological order,
+    /// weak graph connectivity, taint airlock gating, and `swpoh1` L3 human confirmation.
+    public static func validateEdges(
+        _ edges: [ComposablePortEdge],
+        fallbackSingleComponentIds: [String] = [],
+        explicitHumanConfirmed: Bool = true,
+        autonomyLevel: ComposableAutonomyLevel = .l1SafeLocal,
+        incomingTainted: Bool = false
+    ) -> CompositionValidationResult {
+        if edges.isEmpty {
+            return tryComposeChain(
+                fallbackSingleComponentIds,
+                explicitHumanConfirmed: explicitHumanConfirmed,
+                autonomyLevel: autonomyLevel,
+                incomingTainted: incomingTainted
+            )
+        }
+
+        var appearanceOrder: [String] = []
+        var appearanceIndex: [String: Int] = [:]
+        func registerVertex(_ id: String) {
+            if appearanceIndex[id] == nil {
+                appearanceIndex[id] = appearanceOrder.count
+                appearanceOrder.append(id)
+            }
+        }
+
+        var adjacency: [String: [String]] = [:]
+        var undirected: [String: Set<String>] = [:]
+        var indegree: [String: Int] = [:]
+
+        for edge in edges {
+            guard let srcSpec = ComposableComponentSpec.find(edge.fromComponentId) else {
+                return .blocked(
+                    reasonCode: "unknown_component",
+                    message: "Unknown component ID '\(edge.fromComponentId)'."
+                )
+            }
+            guard let dstSpec = ComposableComponentSpec.find(edge.toComponentId) else {
+                return .blocked(
+                    reasonCode: "unknown_component",
+                    message: "Unknown component ID '\(edge.toComponentId)'."
+                )
+            }
+            guard srcSpec.egressBytes == 0 && srcSpec.preservesUndo && dstSpec.egressBytes == 0 && dstSpec.preservesUndo else {
+                return .blocked(
+                    reasonCode: "privacy_or_undo_violation",
+                    message: "Edge '\(edge.id)' violates 0 B egress or undo invariant."
+                )
+            }
+            if edge.fromComponentId == edge.toComponentId {
+                return .blocked(
+                    reasonCode: "cycle_detected",
+                    message: "Self-loop on '\(edge.fromComponentId)' is forbidden."
+                )
+            }
+            registerVertex(srcSpec.componentId)
+            registerVertex(dstSpec.componentId)
+            indegree[srcSpec.componentId, default: 0] += 0
+            indegree[dstSpec.componentId, default: 0] += 0
+
+            if edge.outPort != srcSpec.outPort || edge.inPort != dstSpec.inPort || srcSpec.outPort != dstSpec.inPort {
+                return .blocked(
+                    reasonCode: "port_type_mismatch",
+                    message: "Port mismatch: \(srcSpec.componentId) (\(srcSpec.outPort.wireId)) != \(dstSpec.componentId) (\(dstSpec.inPort.wireId))."
+                )
+            }
+
+            if !(adjacency[srcSpec.componentId]?.contains(dstSpec.componentId) ?? false) {
+                adjacency[srcSpec.componentId, default: []].append(dstSpec.componentId)
+                indegree[dstSpec.componentId, default: 0] += 1
+            }
+            undirected[srcSpec.componentId, default: []].insert(dstSpec.componentId)
+            undirected[dstSpec.componentId, default: []].insert(srcSpec.componentId)
+        }
+
+        guard appearanceOrder.count <= ComposableStudioConstants.maxChainLength else {
+            return .blocked(
+                reasonCode: "chain_too_long",
+                message: "Chain exceeds max length \(ComposableStudioConstants.maxChainLength)."
+            )
+        }
+
+        if incomingTainted && autonomyLevel != .l0ReadOnly {
+            return .blocked(
+                reasonCode: "blocked_tainted_autonomous",
+                message: "Tainted input blocked under autonomous level \(autonomyLevel.wireId)."
+            )
+        }
+
+        // Kahn deterministic topological sort (tie-broken by first appearance index)
+        var ready = appearanceOrder.filter { (indegree[$0] ?? 0) == 0 }
+        var topoOrder: [String] = []
+        var mutableIndegree = indegree
+
+        while !ready.isEmpty {
+            ready.sort { (appearanceIndex[$0] ?? 0) < (appearanceIndex[$1] ?? 0) }
+            let nextNode = ready.removeFirst()
+            topoOrder.append(nextNode)
+            for neighbor in adjacency[nextNode] ?? [] {
+                let updated = (mutableIndegree[neighbor] ?? 1) - 1
+                mutableIndegree[neighbor] = updated
+                if updated == 0 {
+                    ready.append(neighbor)
+                }
+            }
+        }
+
+        guard topoOrder.count == appearanceOrder.count else {
+            return .blocked(
+                reasonCode: "cycle_detected",
+                message: "Composed port graph contains a directed cycle."
+            )
+        }
+
+        // Verify weak connectivity so disjoint islands fail closed
+        if let seed = topoOrder.first {
+            var visited: Set<String> = [seed]
+            var queue: [String] = [seed]
+            while !queue.isEmpty {
+                let cur = queue.removeFirst()
+                for nb in undirected[cur] ?? [] where !visited.contains(nb) {
+                    visited.insert(nb)
+                    queue.append(nb)
+                }
+            }
+            if visited.count < topoOrder.count {
+                return .blocked(
+                    reasonCode: "disconnected_graph",
+                    message: "Composed port graph must form a single connected pipeline."
+                )
+            }
+        }
+
+        let orderedSpecs = topoOrder.compactMap { ComposableComponentSpec.find($0) }
+        guard let firstSpec = orderedSpecs.first, let lastSpec = orderedSpecs.last else {
+            return .blocked(reasonCode: "empty_chain", message: "No valid components in graph.")
+        }
+
+        let needsHuman = orderedSpecs.contains(where: \.requiresHumanSignoff) || autonomyLevel == .l3Confirmed
+        if needsHuman && !explicitHumanConfirmed {
+            return .blocked(
+                reasonCode: "blocked_requires_human_signoff",
+                message: "L3 / swpoh1 sign-off requires explicit human confirmation."
+            )
+        }
+
+        var domains: [ComposableDomain] = []
+        for spec in orderedSpecs where !domains.contains(spec.domain) {
+            domains.append(spec.domain)
+        }
+
+        return .valid(
+            componentIds: topoOrder,
+            inPort: firstSpec.inPort,
+            outPort: lastSpec.outPort,
+            domainsCovered: domains,
+            requiresHumanSignoff: needsHuman,
+            egressBytes: 0,
+            preservesUndo: true
+        )
+    }
+}
+
+// ============================================================================
+// MARK: - 3B. App Forge Cartridge Bundle, Deterministic `.swzip` & Local Vault (`P1-2`)
+// ============================================================================
+
+public enum ComposableAppForgeConstants {
+    public static let cartridgeSchemaVersion: String = "selfware.swapp_cartridge.v1"
+    public static let vaultFolderName: String = "SelfwareAppForge"
+    public static let swAppJsonSuffix: String = ".swapp.json"
+    public static let swZipExtension: String = "swzip"
+    public static let archiveCartridgeEntryName: String = "cartridge.swapp.json"
+    public static let archiveManifestEntryName: String = "MANIFEST.sha256"
+    public static let maxImportPayloadBytes: Int = 4 * 1024 * 1024
+
+    public static let compEdgeSourceCycleBtn: String = "comp_btn_edge_source_cycle"
+    public static let compEdgeTargetCycleBtn: String = "comp_btn_edge_target_cycle"
+    public static let compEdgeConnectBtn: String = "comp_btn_edge_connect"
+    public static let compEdgeRemoveLastBtn: String = "comp_btn_edge_remove_last"
+    public static let compEdgeClearGraphBtn: String = "comp_btn_edge_clear_graph"
+    public static let compForgeSaveBtn: String = "comp_btn_forge_save_cartridge"
+    public static let compForgeExportJsonLink: String = "comp_link_export_swapp_json"
+    public static let compForgeExportSwzipLink: String = "comp_link_export_swzip"
+    public static let compForgeImportBtn: String = "comp_btn_import_cartridge"
+    public static let compForgeVaultListCard: String = "comp_forge_vault_list"
+
+    public static func edgeDeleteTag(_ index: Int) -> String { "comp_btn_edge_delete_\(index)" }
+    public static func vaultLoadTag(_ cartridgeId: String) -> String { "comp_btn_vault_load_\(cartridgeId)" }
+    public static func vaultDeleteTag(_ cartridgeId: String) -> String { "comp_btn_vault_delete_\(cartridgeId)" }
+}
+
+public enum SelfwareAppForgeError: Error, LocalizedError, Equatable, Sendable {
+    case invalidComposition(reasonCode: String, message: String)
+    case unsupportedSchema(String)
+    case digestMismatch(expected: String, actual: String)
+    case corruptCartridgePayload(String)
+    case corruptSwZipArchive(String)
+    case cartridgeNotFound(String)
+    case backupExclusionFailed(String)
+    case ioFailure(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .invalidComposition(code, msg):
+            return "Invalid composition (\(code)): \(msg)"
+        case let .unsupportedSchema(schema):
+            return "Unsupported cartridge schema '\(schema)'."
+        case let .digestMismatch(expected, actual):
+            return "Cartridge SHA-256 mismatch (expected \(expected.prefix(12)), got \(actual.prefix(12)))."
+        case let .corruptCartridgePayload(detail):
+            return "Corrupt .swapp.json payload: \(detail)"
+        case let .corruptSwZipArchive(detail):
+            return "Corrupt .swzip archive: \(detail)"
+        case let .cartridgeNotFound(id):
+            return "Saved cartridge '\(id)' not found in local App Forge vault."
+        case let .backupExclusionFailed(path):
+            return "Failed to enforce isExcludedFromBackup=true on '\(path)'."
+        case let .ioFailure(detail):
+            return "Local App Forge I/O failure: \(detail)"
+        }
+    }
+}
+
+/// Pure-Swift deterministic `PK\x03\x04` store-mode ZIP writer and safe reader for `.swzip` bundles.
+public enum DeterministicSwZipArchiver {
+    private static let fixedDosTime: UInt16 = 0x0000
+    private static let fixedDosDate: UInt16 = 0x0021 // 1980-01-01
+    private static let utf8Flag: UInt16 = 0x0800
+
+    public static func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in data {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >>= 1
+                }
+            }
+        }
+        return crc ^ 0xFFFF_FFFF
+    }
+
+    public static func isZipMagic(_ data: Data) -> Bool {
+        data.count >= 4
+            && data[data.startIndex] == 0x50
+            && data[data.startIndex + 1] == 0x4B
+            && (
+                (data[data.startIndex + 2] == 0x03 && data[data.startIndex + 3] == 0x04)
+                || (data[data.startIndex + 2] == 0x05 && data[data.startIndex + 3] == 0x06)
+            )
+    }
+
+    public static func buildDeterministicArchive(entries: [(path: String, data: Data)]) throws -> Data {
+        let sorted = entries.sorted { $0.path < $1.path }
+        var body = Data()
+        var centralDir = Data()
+
+        for entry in sorted {
+            let trimmedPath = entry.path.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedPath.isEmpty,
+                  !trimmedPath.hasPrefix("/"),
+                  !trimmedPath.contains(".."),
+                  !trimmedPath.contains("\\")
+            else {
+                throw SelfwareAppForgeError.corruptSwZipArchive("Unsafe entry path '\(entry.path)'.")
+            }
+            let nameBytes = Data(trimmedPath.utf8)
+            let payload = entry.data
+            let crc = crc32(payload)
+            let localOffset = UInt32(body.count)
+            let size32 = UInt32(payload.count)
+            let nameLen16 = UInt16(nameBytes.count)
+
+            // Local file header (30 bytes + filename + payload)
+            body.appendLE32(0x0403_4B50)
+            body.appendLE16(20)
+            body.appendLE16(utf8Flag)
+            body.appendLE16(0) // STORE
+            body.appendLE16(fixedDosTime)
+            body.appendLE16(fixedDosDate)
+            body.appendLE32(crc)
+            body.appendLE32(size32)
+            body.appendLE32(size32)
+            body.appendLE16(nameLen16)
+            body.appendLE16(0)
+            body.append(nameBytes)
+            body.append(payload)
+
+            // Central directory file header (46 bytes + filename)
+            centralDir.appendLE32(0x0201_4B50)
+            centralDir.appendLE16(20)
+            centralDir.appendLE16(20)
+            centralDir.appendLE16(utf8Flag)
+            centralDir.appendLE16(0) // STORE
+            centralDir.appendLE16(fixedDosTime)
+            centralDir.appendLE16(fixedDosDate)
+            centralDir.appendLE32(crc)
+            centralDir.appendLE32(size32)
+            centralDir.appendLE32(size32)
+            centralDir.appendLE16(nameLen16)
+            centralDir.appendLE16(0)
+            centralDir.appendLE16(0)
+            centralDir.appendLE16(0)
+            centralDir.appendLE16(0)
+            centralDir.appendLE32(0)
+            centralDir.appendLE32(localOffset)
+            centralDir.append(nameBytes)
+        }
+
+        let cdOffset = UInt32(body.count)
+        let cdSize = UInt32(centralDir.count)
+        let count16 = UInt16(sorted.count)
+        body.append(centralDir)
+
+        // End of central directory (22 bytes)
+        body.appendLE32(0x0605_4B50)
+        body.appendLE16(0)
+        body.appendLE16(0)
+        body.appendLE16(count16)
+        body.appendLE16(count16)
+        body.appendLE32(cdSize)
+        body.appendLE32(cdOffset)
+        body.appendLE16(0)
+
+        return body
+    }
+
+    public static func extractEntries(from archiveData: Data) throws -> [String: Data] {
+        guard archiveData.count >= 22 else {
+            throw SelfwareAppForgeError.corruptSwZipArchive("Archive shorter than 22-byte EOCD header.")
+        }
+        guard archiveData.count <= ComposableAppForgeConstants.maxImportPayloadBytes else {
+            throw SelfwareAppForgeError.corruptSwZipArchive("Archive exceeds 4 MiB import limit.")
+        }
+        guard isZipMagic(archiveData) else {
+            throw SelfwareAppForgeError.corruptSwZipArchive("Missing PK ZIP magic signature.")
+        }
+
+        let bytes = [UInt8](archiveData)
+        // Locate End of Central Directory (0x06054B50) scanning backwards across max 64 KiB comment window
+        let minEocdPos = max(0, bytes.count - 22 - 65535)
+        var foundEocdOffset: Int?
+        var scan = bytes.count - 22
+        while scan >= minEocdPos {
+            if bytes.readLE32(at: scan) == 0x0605_4B50 {
+                foundEocdOffset = scan
+                break
+            }
+            scan -= 1
+        }
+        guard let eocdOffset = foundEocdOffset else {
+            throw SelfwareAppForgeError.corruptSwZipArchive("Missing End of Central Directory record.")
+        }
+
+        let entryCount = Int(bytes.readLE16(at: eocdOffset + 10))
+        let cdSize = Int(bytes.readLE32(at: eocdOffset + 12))
+        let cdOffset = Int(bytes.readLE32(at: eocdOffset + 16))
+        guard cdOffset >= 0, cdSize >= 0, cdOffset + cdSize <= eocdOffset else {
+            throw SelfwareAppForgeError.corruptSwZipArchive("Central Directory bounds out of range.")
+        }
+
+        var extracted: [String: Data] = [:]
+        var totalUncompressed = 0
+        var cursor = cdOffset
+
+        for _ in 0..<entryCount {
+            guard cursor + 46 <= cdOffset + cdSize,
+                  bytes.readLE32(at: cursor) == 0x0201_4B50
+            else {
+                throw SelfwareAppForgeError.corruptSwZipArchive("Malformed Central Directory entry header.")
+            }
+            let flags = bytes.readLE16(at: cursor + 8)
+            if (flags & 0x0001) != 0 {
+                throw SelfwareAppForgeError.corruptSwZipArchive("Encrypted ZIP entries are unsupported.")
+            }
+            let method = bytes.readLE16(at: cursor + 10)
+            let expectedCrc = bytes.readLE32(at: cursor + 16)
+            let compSize = Int(bytes.readLE32(at: cursor + 20))
+            let uncompSize = Int(bytes.readLE32(at: cursor + 24))
+            let nameLen = Int(bytes.readLE16(at: cursor + 28))
+            let extraLen = Int(bytes.readLE16(at: cursor + 30))
+            let commentLen = Int(bytes.readLE16(at: cursor + 32))
+            let localOffset = Int(bytes.readLE32(at: cursor + 42))
+
+            let nameStart = cursor + 46
+            let nextCursor = nameStart + nameLen + extraLen + commentLen
+            guard nextCursor <= cdOffset + cdSize, nameLen > 0 else {
+                throw SelfwareAppForgeError.corruptSwZipArchive("Central Directory filename bounds invalid.")
+            }
+            guard let entryName = String(bytes: bytes[nameStart..<(nameStart + nameLen)], encoding: .utf8),
+                  !entryName.contains(".."),
+                  !entryName.hasPrefix("/"),
+                  !entryName.contains("\\")
+            else {
+                throw SelfwareAppForgeError.corruptSwZipArchive("Unsafe or non-UTF8 path inside .swzip.")
+            }
+            cursor = nextCursor
+
+            if entryName.hasSuffix("/") { continue }
+            guard uncompSize >= 0,
+                  compSize >= 0,
+                  totalUncompressed + uncompSize <= ComposableAppForgeConstants.maxImportPayloadBytes
+            else {
+                throw SelfwareAppForgeError.corruptSwZipArchive("Uncompressed entry exceeds 4 MiB cap.")
+            }
+
+            guard localOffset >= 0,
+                  localOffset + 30 <= bytes.count,
+                  bytes.readLE32(at: localOffset) == 0x0403_4B50
+            else {
+                throw SelfwareAppForgeError.corruptSwZipArchive("Invalid Local File Header offset for '\(entryName)'.")
+            }
+            let localNameLen = Int(bytes.readLE16(at: localOffset + 26))
+            let localExtraLen = Int(bytes.readLE16(at: localOffset + 28))
+            let dataStart = localOffset + 30 + localNameLen + localExtraLen
+            let dataEnd = dataStart + compSize
+            guard dataStart >= 0, dataEnd <= cdOffset else {
+                throw SelfwareAppForgeError.corruptSwZipArchive("Compressed payload out of bounds for '\(entryName)'.")
+            }
+
+            let compressedSlice = Data(bytes[dataStart..<dataEnd])
+            let fileData: Data
+            if method == 0 {
+                guard compSize == uncompSize else {
+                    throw SelfwareAppForgeError.corruptSwZipArchive("STORE size mismatch for '\(entryName)'.")
+                }
+                fileData = compressedSlice
+            } else if method == 8 {
+                if uncompSize == 0 {
+                    fileData = Data()
+                } else {
+                    var outBuffer = [UInt8](repeating: 0, count: uncompSize)
+                    let decodedCount = compressedSlice.withUnsafeBytes { rawSrc -> Int in
+                        guard let srcBase = rawSrc.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                        return compression_decode_buffer(
+                            &outBuffer,
+                            uncompSize,
+                            srcBase,
+                            compSize,
+                            nil,
+                            COMPRESSION_ZLIB
+                        )
+                    }
+                    guard decodedCount == uncompSize else {
+                        throw SelfwareAppForgeError.corruptSwZipArchive("DEFLATE decode failed for '\(entryName)'.")
+                    }
+                    fileData = Data(outBuffer)
+                }
+            } else {
+                throw SelfwareAppForgeError.corruptSwZipArchive("Unsupported ZIP compression method \(method).")
+            }
+
+            let actualCrc = crc32(fileData)
+            guard actualCrc == expectedCrc else {
+                throw SelfwareAppForgeError.corruptSwZipArchive("CRC-32 mismatch on '\(entryName)'.")
+            }
+
+            totalUncompressed += uncompSize
+            extracted[entryName] = fileData
+        }
+
+        return extracted
+    }
+}
+
+private extension Data {
+    mutating func appendLE16(_ value: UInt16) {
+        var le = value.littleEndian
+        Swift.withUnsafeBytes(of: &le) { append(contentsOf: $0) }
+    }
+
+    mutating func appendLE32(_ value: UInt32) {
+        var le = value.littleEndian
+        Swift.withUnsafeBytes(of: &le) { append(contentsOf: $0) }
+    }
+}
+
+private extension Array where Element == UInt8 {
+    func readLE16(at offset: Int) -> UInt16 {
+        UInt16(self[offset]) | (UInt16(self[offset + 1]) << 8)
+    }
+
+    func readLE32(at offset: Int) -> UInt32 {
+        UInt32(self[offset])
+            | (UInt32(self[offset + 1]) << 8)
+            | (UInt32(self[offset + 2]) << 16)
+            | (UInt32(self[offset + 3]) << 24)
+    }
+}
+
+/// Deterministic compiled micro-app cartridge bundle (`.swapp.json` / `.swzip`) with SHA-256 content digest.
+public struct ComposedSwAppCartridge: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let schemaVersion: String
+    public let cartridgeId: String
+    public let title: String
+    public let editionMode: KaleidoEditionMode
+    public let componentIds: [String]
+    public let edges: [ComposablePortEdge]
+    public let inPort: ComposablePortType
+    public let outPort: ComposablePortType
+    public let domainsCovered: [ComposableDomain]
+    public let requiresHumanSignoff: Bool
+    public let cloudEgressBytes: Int64
+    public let preservesUndo: Bool
+    public let contentSha256: String
+
+    public var id: String { cartridgeId }
+    public var shortSha256: String { String(contentSha256.prefix(12)) }
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case cartridgeId = "cartridge_id"
+        case title
+        case editionMode = "edition_mode"
+        case componentIds = "component_ids"
+        case edges
+        case inPort = "in_port"
+        case outPort = "out_port"
+        case domainsCovered = "domains_covered"
+        case requiresHumanSignoff = "requires_human_signoff"
+        case cloudEgressBytes = "cloud_egress_bytes"
+        case preservesUndo = "preserves_undo"
+        case contentSha256 = "content_sha256"
+    }
+
+    public static func sanitizeSlug(_ rawTitle: String) -> String {
+        let lower = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var chars: [Character] = []
+        var prevUnderscore = false
+        for scalar in lower.unicodeScalars {
+            let isAlnum = (scalar.value >= 97 && scalar.value <= 122) || (scalar.value >= 48 && scalar.value <= 57)
+            if isAlnum {
+                chars.append(Character(scalar))
+                prevUnderscore = false
+            } else if !prevUnderscore && !chars.isEmpty {
+                chars.append("_")
+                prevUnderscore = true
+            }
+        }
+        while chars.last == "_" { chars.removeLast() }
+        let joined = String(chars.prefix(28))
+        return joined.isEmpty ? "forged_app" : joined
+    }
+
+    public static func computeCanonicalDigest(
+        schemaVersion: String,
+        title: String,
+        editionMode: KaleidoEditionMode,
+        componentIds: [String],
+        edges: [ComposablePortEdge],
+        inPort: ComposablePortType,
+        outPort: ComposablePortType,
+        domainsCovered: [ComposableDomain],
+        requiresHumanSignoff: Bool,
+        cloudEgressBytes: Int64,
+        preservesUndo: Bool
+    ) -> String {
+        var lines: [String] = [
+            "SCHEMA|\(schemaVersion)",
+            "TITLE|\(title.trimmingCharacters(in: .whitespacesAndNewlines))",
+            "EDITION|\(editionMode.wireId)",
+            "PORTS|\(inPort.wireId)->\(outPort.wireId)",
+            "DOMAINS|\(domainsCovered.map(\.wireId).joined(separator: ","))",
+            "FLAGS|signoff=\(requiresHumanSignoff ? 1 : 0)|egress=\(cloudEgressBytes)|undo=\(preservesUndo ? 1 : 0)",
+            "NODES|\(componentIds.joined(separator: ","))",
+        ]
+        for edge in edges {
+            lines.append("EDGE|\(edge.fromComponentId):\(edge.outPort.wireId)->\(edge.toComponentId):\(edge.inPort.wireId)")
+        }
+        let payload = Data(lines.joined(separator: "\n").utf8)
+        let digest = SHA256.hash(data: payload)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func compile(
+        title: String = "Forged Sovereign Micro-App",
+        edges: [ComposablePortEdge],
+        fallbackChainIds: [String] = [],
+        editionMode: KaleidoEditionMode = .archivalDay,
+        explicitHumanConfirmed: Bool = true
+    ) throws -> ComposedSwAppCartridge {
+        let resolvedEdges = edges.isEmpty && fallbackChainIds.count >= 2
+            ? ComposablePortEdge.edges(fromChain: fallbackChainIds)
+            : edges
+        let validation = ComposableChainValidator.validateEdges(
+            resolvedEdges,
+            fallbackSingleComponentIds: fallbackChainIds,
+            explicitHumanConfirmed: explicitHumanConfirmed
+        )
+        switch validation {
+        case let .valid(componentIds, inPort, outPort, domainsCovered, requiresHumanSignoff, egressBytes, preservesUndo):
+            let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "Forged Sovereign Micro-App"
+                : title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let digest = computeCanonicalDigest(
+                schemaVersion: ComposableAppForgeConstants.cartridgeSchemaVersion,
+                title: cleanTitle,
+                editionMode: editionMode,
+                componentIds: componentIds,
+                edges: resolvedEdges,
+                inPort: inPort,
+                outPort: outPort,
+                domainsCovered: domainsCovered,
+                requiresHumanSignoff: requiresHumanSignoff,
+                cloudEgressBytes: egressBytes,
+                preservesUndo: preservesUndo
+            )
+            let slug = sanitizeSlug(cleanTitle)
+            let cartridgeId = "swapp_\(slug)_\(digest.prefix(12))"
+            return ComposedSwAppCartridge(
+                schemaVersion: ComposableAppForgeConstants.cartridgeSchemaVersion,
+                cartridgeId: cartridgeId,
+                title: cleanTitle,
+                editionMode: editionMode,
+                componentIds: componentIds,
+                edges: resolvedEdges,
+                inPort: inPort,
+                outPort: outPort,
+                domainsCovered: domainsCovered,
+                requiresHumanSignoff: requiresHumanSignoff,
+                cloudEgressBytes: egressBytes,
+                preservesUndo: preservesUndo,
+                contentSha256: digest
+            )
+        case let .blocked(reasonCode, message):
+            throw SelfwareAppForgeError.invalidComposition(reasonCode: reasonCode, message: message)
+        }
+    }
+
+    public static func compile(
+        title: String = "Forged Sovereign Micro-App",
+        chainIds: [String],
+        editionMode: KaleidoEditionMode = .archivalDay,
+        explicitHumanConfirmed: Bool = true
+    ) throws -> ComposedSwAppCartridge {
+        try compile(
+            title: title,
+            edges: ComposablePortEdge.edges(fromChain: chainIds),
+            fallbackChainIds: chainIds,
+            editionMode: editionMode,
+            explicitHumanConfirmed: explicitHumanConfirmed
+        )
+    }
+
+    public func verifyIntegrity(explicitHumanConfirmed: Bool = true) throws {
+        guard schemaVersion == ComposableAppForgeConstants.cartridgeSchemaVersion else {
+            throw SelfwareAppForgeError.unsupportedSchema(schemaVersion)
+        }
+        guard cloudEgressBytes == 0 && preservesUndo else {
+            throw SelfwareAppForgeError.invalidComposition(
+                reasonCode: "privacy_or_undo_violation",
+                message: "Cartridge violates 0 B cloud egress or undo invariant."
+            )
+        }
+        let expectedDigest = Self.computeCanonicalDigest(
+            schemaVersion: schemaVersion,
+            title: title,
+            editionMode: editionMode,
+            componentIds: componentIds,
+            edges: edges,
+            inPort: inPort,
+            outPort: outPort,
+            domainsCovered: domainsCovered,
+            requiresHumanSignoff: requiresHumanSignoff,
+            cloudEgressBytes: cloudEgressBytes,
+            preservesUndo: preservesUndo
+        )
+        guard expectedDigest.caseInsensitiveCompare(contentSha256) == .orderedSame else {
+            throw SelfwareAppForgeError.digestMismatch(expected: expectedDigest, actual: contentSha256)
+        }
+        let validation = ComposableChainValidator.validateEdges(
+            edges,
+            fallbackSingleComponentIds: componentIds,
+            explicitHumanConfirmed: explicitHumanConfirmed
+        )
+        if case let .blocked(reasonCode, message) = validation {
+            throw SelfwareAppForgeError.invalidComposition(reasonCode: reasonCode, message: message)
+        }
+    }
+
+    public func encodeDeterministicJson() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(self)
+    }
+
+    public func buildDeterministicSwZipArchive() throws -> Data {
+        let jsonBytes = try encodeDeterministicJson()
+        let jsonSha = SHA256.hash(data: jsonBytes).map { String(format: "%02x", $0) }.joined()
+        let manifest = "\(jsonSha)  \(ComposableAppForgeConstants.archiveCartridgeEntryName)\n\(contentSha256)  content_digest\n"
+        return try DeterministicSwZipArchiver.buildDeterministicArchive(
+            entries: [
+                (path: ComposableAppForgeConstants.archiveCartridgeEntryName, data: jsonBytes),
+                (path: ComposableAppForgeConstants.archiveManifestEntryName, data: Data(manifest.utf8)),
+            ]
+        )
+    }
+
+    public static func decodeAndVerify(
+        from rawData: Data,
+        explicitHumanConfirmed: Bool = true
+    ) throws -> ComposedSwAppCartridge {
+        guard !rawData.isEmpty, rawData.count <= ComposableAppForgeConstants.maxImportPayloadBytes else {
+            throw SelfwareAppForgeError.corruptCartridgePayload("Payload empty or exceeds 4 MiB ceiling.")
+        }
+
+        let jsonBytes: Data
+        if DeterministicSwZipArchiver.isZipMagic(rawData) {
+            let entries = try DeterministicSwZipArchiver.extractEntries(from: rawData)
+            if let primary = entries[ComposableAppForgeConstants.archiveCartridgeEntryName] {
+                jsonBytes = primary
+            } else if let firstSwApp = entries
+                .sorted(by: { $0.key < $1.key })
+                .first(where: { $0.key.lowercased().hasSuffix(".json") })?.value
+            {
+                jsonBytes = firstSwApp
+            } else {
+                throw SelfwareAppForgeError.corruptSwZipArchive("No .swapp.json cartridge found inside .swzip archive.")
+            }
+        } else {
+            jsonBytes = rawData
+        }
+
+        let cartridge: ComposedSwAppCartridge
+        do {
+            cartridge = try JSONDecoder().decode(ComposedSwAppCartridge.self, from: jsonBytes)
+        } catch {
+            throw SelfwareAppForgeError.corruptCartridgePayload(error.localizedDescription)
+        }
+        try cartridge.verifyIntegrity(explicitHumanConfirmed: explicitHumanConfirmed)
+        return cartridge
+    }
+}
+
+/// Atomic local persistence vault for forged `ComposedSwAppCartridge` bundles under
+/// `Application Support/SelfwareAppForge/` with strict `isExcludedFromBackup = true`.
+public struct SelfwareAppForgeVault: Sendable {
+    public let directoryURL: URL
+
+    public var exportsDirectoryURL: URL {
+        directoryURL.appendingPathComponent("exports", isDirectory: true)
+    }
+
+    private var activePointerFileURL: URL {
+        directoryURL.appendingPathComponent(".last_active_cartridge_id", isDirectory: false)
+    }
+
+    public init(directoryURL: URL? = nil) {
+        if let directoryURL {
+            self.directoryURL = directoryURL.standardizedFileURL
+        } else {
+            self.directoryURL = Self.defaultDirectoryURL().standardizedFileURL
+        }
+    }
+
+    public static func defaultDirectoryURL(fileManager: FileManager = .default) -> URL {
+        let base = (try? fileManager.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )) ?? fileManager.temporaryDirectory
+        return base.appendingPathComponent(ComposableAppForgeConstants.vaultFolderName, isDirectory: true)
+    }
+
+    @discardableResult
+    public func ensureDirectoriesExcludedFromBackup() throws -> Bool {
+        let rootExcluded = try SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: directoryURL)
+        let exportsExcluded = try SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: exportsDirectoryURL)
+        guard rootExcluded && exportsExcluded else {
+            throw SelfwareAppForgeError.backupExclusionFailed(directoryURL.path)
+        }
+        return true
+    }
+
+    private static func safeFileToken(_ rawId: String) -> String {
+        let allowed = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+        let filtered = String(rawId.filter { allowed.contains($0) }.prefix(80))
+        return filtered.isEmpty ? "forged_cartridge" : filtered
+    }
+
+    private func writeAtomicallyAndExcludeBackup(_ data: Data, to destinationURL: URL) throws {
+        let parentDir = destinationURL.deletingLastPathComponent()
+        _ = try SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: parentDir)
+
+        let stagedURL = parentDir.appendingPathComponent(".\(destinationURL.lastPathComponent).\(UUID().uuidString).tmp")
+        do {
+            try data.write(to: stagedURL, options: [.atomic])
+            if FileManager.default.fileExists(atPath: destinationURL.path) {
+                _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: stagedURL)
+            } else {
+                try FileManager.default.moveItem(at: stagedURL, to: destinationURL)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: stagedURL)
+            throw SelfwareAppForgeError.ioFailure(error.localizedDescription)
+        }
+
+        do {
+            let excluded = try SelfwareKeychainVaultKey.applyAndMeasureBackupExclusion(at: destinationURL)
+            guard excluded else {
+                try? FileManager.default.removeItem(at: destinationURL)
+                throw SelfwareAppForgeError.backupExclusionFailed(destinationURL.path)
+            }
+        } catch let forgeErr as SelfwareAppForgeError {
+            throw forgeErr
+        } catch {
+            try? FileManager.default.removeItem(at: destinationURL)
+            throw SelfwareAppForgeError.backupExclusionFailed("\(destinationURL.path): \(error.localizedDescription)")
+        }
+    }
+
+    @discardableResult
+    public func saveCartridge(_ cartridge: ComposedSwAppCartridge) throws -> URL {
+        try cartridge.verifyIntegrity()
+        _ = try ensureDirectoriesExcludedFromBackup()
+
+        let jsonData = try cartridge.encodeDeterministicJson()
+        let filename = "\(Self.safeFileToken(cartridge.cartridgeId))\(ComposableAppForgeConstants.swAppJsonSuffix)"
+        let destURL = directoryURL.appendingPathComponent(filename, isDirectory: false)
+        try writeAtomicallyAndExcludeBackup(jsonData, to: destURL)
+        try writeAtomicallyAndExcludeBackup(Data(cartridge.cartridgeId.utf8), to: activePointerFileURL)
+        return destURL
+    }
+
+    public func listSavedCartridges() throws -> [ComposedSwAppCartridge] {
+        guard FileManager.default.fileExists(atPath: directoryURL.path) else {
+            return []
+        }
+        let items = try FileManager.default.contentsOfDirectory(
+            at: directoryURL,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )
+        var loaded: [ComposedSwAppCartridge] = []
+        for url in items where url.lastPathComponent.hasSuffix(ComposableAppForgeConstants.swAppJsonSuffix) {
+            if let data = try? Data(contentsOf: url),
+               let verified = try? ComposedSwAppCartridge.decodeAndVerify(from: data)
+            {
+                loaded.append(verified)
+            }
+        }
+        return loaded.sorted { $0.cartridgeId < $1.cartridgeId }
+    }
+
+    public func loadCartridge(id cartridgeId: String) throws -> ComposedSwAppCartridge {
+        let filename = "\(Self.safeFileToken(cartridgeId))\(ComposableAppForgeConstants.swAppJsonSuffix)"
+        let targetURL = directoryURL.appendingPathComponent(filename, isDirectory: false)
+        guard FileManager.default.fileExists(atPath: targetURL.path) else {
+            throw SelfwareAppForgeError.cartridgeNotFound(cartridgeId)
+        }
+        let data = try Data(contentsOf: targetURL)
+        return try ComposedSwAppCartridge.decodeAndVerify(from: data)
+    }
+
+    public func loadLastActiveCartridge() throws -> ComposedSwAppCartridge? {
+        if FileManager.default.fileExists(atPath: activePointerFileURL.path),
+           let rawId = try? String(contentsOf: activePointerFileURL, encoding: .utf8)
+               .trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawId.isEmpty,
+           let found = try? loadCartridge(id: rawId)
+        {
+            return found
+        }
+        return try listSavedCartridges().first
+    }
+
+    public func deleteCartridge(id cartridgeId: String) throws {
+        let filename = "\(Self.safeFileToken(cartridgeId))\(ComposableAppForgeConstants.swAppJsonSuffix)"
+        let targetURL = directoryURL.appendingPathComponent(filename, isDirectory: false)
+        if FileManager.default.fileExists(atPath: targetURL.path) {
+            try FileManager.default.removeItem(at: targetURL)
+        }
+    }
+
+    public func exportCartridgeJson(_ cartridge: ComposedSwAppCartridge) throws -> URL {
+        try cartridge.verifyIntegrity()
+        _ = try ensureDirectoriesExcludedFromBackup()
+        let jsonData = try cartridge.encodeDeterministicJson()
+        let exportURL = exportsDirectoryURL.appendingPathComponent(
+            "\(Self.safeFileToken(cartridge.cartridgeId))\(ComposableAppForgeConstants.swAppJsonSuffix)",
+            isDirectory: false
+        )
+        try writeAtomicallyAndExcludeBackup(jsonData, to: exportURL)
+        return exportURL
+    }
+
+    public func exportCartridgeSwZip(_ cartridge: ComposedSwAppCartridge) throws -> URL {
+        try cartridge.verifyIntegrity()
+        _ = try ensureDirectoriesExcludedFromBackup()
+        let zipData = try cartridge.buildDeterministicSwZipArchive()
+        let exportURL = exportsDirectoryURL.appendingPathComponent(
+            "\(Self.safeFileToken(cartridge.cartridgeId)).\(ComposableAppForgeConstants.swZipExtension)",
+            isDirectory: false
+        )
+        try writeAtomicallyAndExcludeBackup(zipData, to: exportURL)
+        return exportURL
+    }
+
+    public func importCartridge(from fileURL: URL, persistToVault: Bool = true) throws -> ComposedSwAppCartridge {
+        let scoped = fileURL.startAccessingSecurityScopedResource()
+        defer {
+            if scoped {
+                fileURL.stopAccessingSecurityScopedResource()
+            }
+        }
+        let rawData: Data
+        do {
+            rawData = try Data(contentsOf: fileURL)
+        } catch {
+            throw SelfwareAppForgeError.ioFailure(error.localizedDescription)
+        }
+        let cartridge = try ComposedSwAppCartridge.decodeAndVerify(from: rawData)
+        if persistToVault {
+            _ = try saveCartridge(cartridge)
+        }
+        return cartridge
+    }
 }
 
 // ============================================================================
@@ -1007,6 +2013,12 @@ public struct ComposableStudioSnapshot: Equatable, Sendable {
     public var budgetReserveCents: Int64
     public var useAlternateChartDataset: Bool
     public var composerChainIds: [String]
+    public var customEdges: [ComposablePortEdge]
+    public var draftEdgeSourceId: String
+    public var draftEdgeTargetId: String
+    public var lastForgedCartridgeId: String?
+    public var lastForgedCartridgeSha256: String?
+    public var forgeStatusMessage: String?
     public var composedRunsCount: Int
     public var cloudEgressBytes: Int64
 
@@ -1031,6 +2043,12 @@ public struct ComposableStudioSnapshot: Equatable, Sendable {
         budgetReserveCents: Int64 = 4000,
         useAlternateChartDataset: Bool = false,
         composerChainIds: [String] = ComposableChainValidator.crossDomainCanonicalPreset,
+        customEdges: [ComposablePortEdge]? = nil,
+        draftEdgeSourceId: String? = nil,
+        draftEdgeTargetId: String? = nil,
+        lastForgedCartridgeId: String? = nil,
+        lastForgedCartridgeSha256: String? = nil,
+        forgeStatusMessage: String? = nil,
         composedRunsCount: Int = 0,
         cloudEgressBytes: Int64 = ComposableStudioConstants.cloudEgressBytes
     ) {
@@ -1054,6 +2072,20 @@ public struct ComposableStudioSnapshot: Equatable, Sendable {
         self.budgetReserveCents = budgetReserveCents
         self.useAlternateChartDataset = useAlternateChartDataset
         self.composerChainIds = composerChainIds
+        let resolvedEdges = customEdges ?? ComposablePortEdge.edges(fromChain: composerChainIds)
+        self.customEdges = resolvedEdges
+        let defaultSrc = draftEdgeSourceId ?? composerChainIds.last ?? ComposableStudioConstants.wfTriggerGate
+        self.draftEdgeSourceId = defaultSrc
+        let defaultDst = draftEdgeTargetId
+            ?? ComposableChainValidator.compatibleNextComponents(
+                after: defaultSrc,
+                excluding: Set(composerChainIds)
+            ).first?.componentId
+            ?? ComposableStudioConstants.wfTaintAirlock
+        self.draftEdgeTargetId = defaultDst
+        self.lastForgedCartridgeId = lastForgedCartridgeId
+        self.lastForgedCartridgeSha256 = lastForgedCartridgeSha256
+        self.forgeStatusMessage = forgeStatusMessage
         self.composedRunsCount = composedRunsCount
         self.cloudEgressBytes = cloudEgressBytes
     }
@@ -1077,7 +2109,17 @@ public struct ComposableStudioState: Equatable, Sendable {
     public var canUndo: Bool { !undoStack.isEmpty }
     public var cloudEgressBytes: Int64 { current.cloudEgressBytes }
     public var composerValidation: CompositionValidationResult {
-        ComposableChainValidator.tryComposeChain(current.composerChainIds)
+        if !current.customEdges.isEmpty {
+            return ComposableChainValidator.validateEdges(
+                current.customEdges,
+                fallbackSingleComponentIds: current.composerChainIds
+            )
+        }
+        return ComposableChainValidator.tryComposeChain(current.composerChainIds)
+    }
+
+    public var draftPortEdge: ComposablePortEdge? {
+        ComposablePortEdge.make(from: current.draftEdgeSourceId, to: current.draftEdgeTargetId)
     }
 
     public var cadenceLabel: String {
@@ -1131,14 +2173,176 @@ public struct ComposableStudioState: Equatable, Sendable {
     public mutating func applyComposerPreset(_ ids: [String]) {
         var next = current
         next.composerChainIds = ids
+        next.customEdges = ComposablePortEdge.edges(fromChain: ids)
+        if let tail = ids.last {
+            next.draftEdgeSourceId = tail
+            if let compat = ComposableChainValidator.compatibleNextComponents(
+                after: tail,
+                excluding: Set(ids)
+            ).first {
+                next.draftEdgeTargetId = compat.componentId
+            }
+        }
+        pushSnapshot(next)
+    }
+
+    private static func orderedVertices(from edges: [ComposablePortEdge]) -> [String] {
+        if case let .valid(componentIds, _, _, _, _, _, _) = ComposableChainValidator.validateEdges(edges) {
+            return componentIds
+        }
+        var seen = Set<String>()
+        var ordered: [String] = []
+        for edge in edges {
+            if seen.insert(edge.fromComponentId).inserted {
+                ordered.append(edge.fromComponentId)
+            }
+            if seen.insert(edge.toComponentId).inserted {
+                ordered.append(edge.toComponentId)
+            }
+        }
+        return ordered
+    }
+
+    @discardableResult
+    public mutating func addCustomPortEdge(from sourceId: String, to targetId: String) -> CompositionValidationResult {
+        guard let edge = ComposablePortEdge.make(from: sourceId, to: targetId) else {
+            return .blocked(reasonCode: "unknown_component", message: "Unknown source or target component ID.")
+        }
+        var next = current
+        if !next.customEdges.contains(edge) {
+            next.customEdges.append(edge)
+        }
+        let ordered = Self.orderedVertices(from: next.customEdges)
+        next.composerChainIds = ordered
+        next.draftEdgeSourceId = targetId
+        if let nextCompat = ComposableChainValidator.compatibleNextComponents(
+            after: targetId,
+            excluding: Set(ordered)
+        ).first {
+            next.draftEdgeTargetId = nextCompat.componentId
+        }
+        next.forgeStatusMessage = "EDGE ADDED: \(edge.displaySummary)"
+        pushSnapshot(next)
+        return composerValidation
+    }
+
+    @discardableResult
+    public mutating func addDraftPortEdge() -> CompositionValidationResult {
+        addCustomPortEdge(from: current.draftEdgeSourceId, to: current.draftEdgeTargetId)
+    }
+
+    public mutating func removeCustomPortEdge(at index: Int) {
+        guard current.customEdges.indices.contains(index) else { return }
+        var next = current
+        let removed = next.customEdges.remove(at: index)
+        next.composerChainIds = next.customEdges.isEmpty ? [] : Self.orderedVertices(from: next.customEdges)
+        next.forgeStatusMessage = "EDGE REMOVED: \(removed.fromComponentId) -> \(removed.toComponentId)"
+        pushSnapshot(next)
+    }
+
+    public mutating func removeCustomPortEdge(id edgeId: String) {
+        guard let idx = current.customEdges.firstIndex(where: { $0.id == edgeId }) else { return }
+        removeCustomPortEdge(at: idx)
+    }
+
+    public mutating func removeLastCustomPortEdge() {
+        guard !current.customEdges.isEmpty else { return }
+        removeCustomPortEdge(at: current.customEdges.count - 1)
+    }
+
+    public mutating func clearComposerGraph() {
+        var next = current
+        next.customEdges = []
+        next.composerChainIds = []
+        next.draftEdgeSourceId = ComposableStudioConstants.wfTriggerGate
+        next.draftEdgeTargetId = ComposableStudioConstants.remGraceSnooze
+        next.forgeStatusMessage = "GRAPH CLEARED · SELECT PORTS TO WIRE"
+        pushSnapshot(next)
+    }
+
+    public mutating func setDraftEdgeEndpoints(from sourceId: String? = nil, to targetId: String? = nil) {
+        if let sourceId, ComposableComponentSpec.find(sourceId) != nil {
+            current.draftEdgeSourceId = sourceId
+        }
+        if let targetId, ComposableComponentSpec.find(targetId) != nil {
+            current.draftEdgeTargetId = targetId
+        }
+        current.cloudEgressBytes = 0
+    }
+
+    public mutating func cycleDraftEdgeSource() {
+        let allIds = ComposableStudioConstants.allComponentIds
+        let curIdx = allIds.firstIndex(of: current.draftEdgeSourceId) ?? 0
+        let nextSrc = allIds[(curIdx + 1) % allIds.count]
+        current.draftEdgeSourceId = nextSrc
+        if let compat = ComposableChainValidator.compatibleNextComponents(
+            after: nextSrc,
+            excluding: Set(current.composerChainIds)
+        ).first ?? ComposableChainValidator.compatibleNextComponents(after: nextSrc).first {
+            current.draftEdgeTargetId = compat.componentId
+        }
+        current.cloudEgressBytes = 0
+    }
+
+    public mutating func cycleDraftEdgeTarget() {
+        let allIds = ComposableStudioConstants.allComponentIds.filter { $0 != current.draftEdgeSourceId }
+        guard !allIds.isEmpty else { return }
+        let curIdx = allIds.firstIndex(of: current.draftEdgeTargetId) ?? -1
+        current.draftEdgeTargetId = allIds[(curIdx + 1) % allIds.count]
+        current.cloudEgressBytes = 0
+    }
+
+    public func compileCartridge(title: String = "Forged Sovereign Micro-App") throws -> ComposedSwAppCartridge {
+        try ComposedSwAppCartridge.compile(
+            title: title,
+            edges: current.customEdges,
+            fallbackChainIds: current.composerChainIds,
+            editionMode: current.editionMode
+        )
+    }
+
+    @discardableResult
+    public mutating func forgeAndPersistCartridge(
+        title: String = "Forged Sovereign Micro-App",
+        vault: SelfwareAppForgeVault = SelfwareAppForgeVault()
+    ) throws -> (cartridge: ComposedSwAppCartridge, savedURL: URL) {
+        let cartridge = try compileCartridge(title: title)
+        let savedURL = try vault.saveCartridge(cartridge)
+        var next = current
+        next.lastForgedCartridgeId = cartridge.cartridgeId
+        next.lastForgedCartridgeSha256 = cartridge.contentSha256
+        next.forgeStatusMessage = "SAVED \(cartridge.cartridgeId) · SHA256=\(cartridge.shortSha256)"
+        pushSnapshot(next)
+        return (cartridge, savedURL)
+    }
+
+    public mutating func applyCartridge(_ cartridge: ComposedSwAppCartridge) {
+        var next = current
+        next.editionMode = cartridge.editionMode
+        next.composerChainIds = cartridge.componentIds
+        next.customEdges = cartridge.edges.isEmpty
+            ? ComposablePortEdge.edges(fromChain: cartridge.componentIds)
+            : cartridge.edges
+        if let tail = cartridge.componentIds.last {
+            next.draftEdgeSourceId = tail
+            if let compat = ComposableChainValidator.compatibleNextComponents(
+                after: tail,
+                excluding: Set(cartridge.componentIds)
+            ).first {
+                next.draftEdgeTargetId = compat.componentId
+            }
+        }
+        next.lastForgedCartridgeId = cartridge.cartridgeId
+        next.lastForgedCartridgeSha256 = cartridge.contentSha256
+        next.forgeStatusMessage = "LOADED \(cartridge.cartridgeId) · SHA256=\(cartridge.shortSha256)"
         pushSnapshot(next)
     }
 
     public mutating func executeComposedChain() {
-        guard composerValidation.isValid else { return }
+        guard case let .valid(validIds, _, _, _, _, _, _) = composerValidation else { return }
         var next = current
         next.composedRunsCount += 1
-        next.exercisedComponentIds.formUnion(current.composerChainIds)
+        next.exercisedComponentIds.formUnion(validIds)
         pushSnapshot(next)
     }
 
@@ -1239,6 +2443,26 @@ public final class ComposableComponentViewModel: ObservableObject {
     public func toggleChartDataset() { state.toggleChartDataset() }
     public func applyComposerPreset(_ ids: [String]) { state.applyComposerPreset(ids) }
     public func executeComposedChain() { state.executeComposedChain() }
+    @discardableResult
+    public func addCustomPortEdge(from sourceId: String, to targetId: String) -> CompositionValidationResult {
+        state.addCustomPortEdge(from: sourceId, to: targetId)
+    }
+    public func removeCustomPortEdge(at index: Int) { state.removeCustomPortEdge(at: index) }
+    public func removeCustomPortEdge(id edgeId: String) { state.removeCustomPortEdge(id: edgeId) }
+    public func clearComposerGraph() { state.clearComposerGraph() }
+    public func compileCartridge(title: String = "Forged Sovereign Micro-App") throws -> ComposedSwAppCartridge {
+        try state.compileCartridge(title: title)
+    }
+    @discardableResult
+    public func forgeAndPersistCartridge(
+        title: String = "Forged Sovereign Micro-App",
+        vault: SelfwareAppForgeVault = SelfwareAppForgeVault()
+    ) throws -> (cartridge: ComposedSwAppCartridge, savedURL: URL) {
+        try state.forgeAndPersistCartridge(title: title, vault: vault)
+    }
+    public func applyCartridge(_ cartridge: ComposedSwAppCartridge) {
+        state.applyCartridge(cartridge)
+    }
 }
 
 // ============================================================================
@@ -1550,6 +2774,7 @@ private struct ComposableSharpStampButton: View {
     let isEnabled: Bool
     let identifier: String
     let accessibilityText: String
+    let reportHigAuditTarget: Bool
     let action: () -> Void
 
     init(
@@ -1560,6 +2785,7 @@ private struct ComposableSharpStampButton: View {
         isEnabled: Bool = true,
         identifier: String,
         accessibilityText: String,
+        reportHigAuditTarget: Bool = true,
         action: @escaping () -> Void
     ) {
         self.label = label
@@ -1569,6 +2795,7 @@ private struct ComposableSharpStampButton: View {
         self.isEnabled = isEnabled
         self.identifier = identifier
         self.accessibilityText = accessibilityText
+        self.reportHigAuditTarget = reportHigAuditTarget
         self.action = action
     }
 
@@ -1613,14 +2840,28 @@ private struct ComposableSharpStampButton: View {
         }
         .buttonStyle(.plain)
         .disabled(!isEnabled)
-        .reportHigTouchTarget(id: identifier)
+        .modifier(ComposableOptionalHigReportModifier(enabled: reportHigAuditTarget, id: identifier))
         .accessibilityIdentifier(identifier)
         .accessibilityLabel(accessibilityText)
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 }
 
+private struct ComposableOptionalHigReportModifier: ViewModifier {
+    let enabled: Bool
+    let id: String
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.reportHigTouchTarget(id: id)
+        } else {
+            content
+        }
+    }
+}
+
 private struct ComposableStampBadge: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let text: String
     let palette: ComposableStudioPalette
     var isAccent: Bool = false
@@ -1632,15 +2873,33 @@ private struct ComposableStampBadge: View {
         )
         let bg = isAccent ? palette.accentColor : palette.wellColor
         let fg = isAccent ? palette.onAccentStampColor : palette.bodyInkColor
+        let isolated = SelfwareBiDi.isolateTechnicalTokens(in: text)
 
-        Text(SelfwareBiDi.isolateTechnicalTokens(in: text))
-            .font(.caption2.monospaced().weight(.bold))
-            .foregroundStyle(fg)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(shape.fill(bg))
-            .overlay(shape.strokeBorder(palette.frameColor, lineWidth: 1))
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                Text(isolated)
+                    .font(.caption2.monospaced().weight(.bold))
+                    .foregroundStyle(fg)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    Text(isolated)
+                        .font(.caption2.monospaced().weight(.bold))
+                        .foregroundStyle(fg)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Text(isolated)
+                        .font(.caption2.monospaced().weight(.bold))
+                        .foregroundStyle(fg)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.76)
+                }
+            }
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(shape.fill(bg))
+        .overlay(shape.strokeBorder(palette.frameColor, lineWidth: 1))
     }
 }
 
@@ -1656,14 +2915,30 @@ private struct ComposableChartCanvas: View {
         let range = max(1.0, spec.maxBound - spec.minBound)
 
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Text("\(spec.kind.displayLabel.uppercased()) (\(spec.unitLabel))")
-                    .font(.caption2.monospaced().weight(.bold))
-                    .foregroundStyle(palette.bodyInkColor)
-                Spacer(minLength: 4)
-                Text("TICKS=\(points.count)/\(maxTicks) · FINITE")
-                    .font(.caption2.monospaced().weight(.bold))
-                    .foregroundStyle(palette.verifiedInkColor)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    Text("\(spec.kind.displayLabel.uppercased()) (\(spec.unitLabel))")
+                        .font(.caption2.monospaced().weight(.bold))
+                        .foregroundStyle(palette.bodyInkColor)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 4)
+                    Text("TICKS=\(points.count)/\(maxTicks) · FINITE")
+                        .font(.caption2.monospaced().weight(.bold))
+                        .foregroundStyle(palette.verifiedInkColor)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(spec.kind.displayLabel.uppercased()) (\(spec.unitLabel))")
+                        .font(.caption2.monospaced().weight(.bold))
+                        .foregroundStyle(palette.bodyInkColor)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("TICKS=\(points.count)/\(maxTicks) · FINITE")
+                        .font(.caption2.monospaced().weight(.bold))
+                        .foregroundStyle(palette.verifiedInkColor)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             Canvas { context, size in
@@ -1826,9 +3101,15 @@ public struct ComposableComponentStudioSheet: View {
     #endif
 
     @State private var state: ComposableStudioState
+    @State private var savedCartridges: [ComposedSwAppCartridge]
+    @State private var exportedJsonURL: URL?
+    @State private var exportedSwZipURL: URL?
+    @State private var isCartridgeImporterPresented: Bool = false
 
     private let scrollable: Bool
     private let syncColorScheme: Bool
+    private let forgeVault: SelfwareAppForgeVault
+    private let persistVaultOnLaunch: Bool
     private let onModeChanged: ((KaleidoEditionMode) -> Void)?
     private let onClose: (() -> Void)?
 
@@ -1837,19 +3118,44 @@ public struct ComposableComponentStudioSheet: View {
         initialTab: ComposableStudioTab = .workflows,
         scrollable: Bool = true,
         syncColorScheme: Bool = true,
+        forgeVault: SelfwareAppForgeVault? = nil,
+        autoRestoreVaultOnLaunch: Bool? = nil,
         onModeChanged: ((KaleidoEditionMode) -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
-        self._state = State(
-            initialValue: ComposableStudioState(
-                current: ComposableStudioSnapshot(
-                    editionMode: initialMode,
-                    selectedTab: initialTab
-                )
-            )
+        let resolvedVault = forgeVault ?? SelfwareAppForgeVault()
+        let shouldRestore = autoRestoreVaultOnLaunch ?? scrollable
+        var baseSnapshot = ComposableStudioSnapshot(
+            editionMode: initialMode,
+            selectedTab: initialTab
         )
+        var initialSaved: [ComposedSwAppCartridge] = []
+        var initialJsonURL: URL?
+        var initialZipURL: URL?
+
+        if shouldRestore {
+            initialSaved = (try? resolvedVault.listSavedCartridges()) ?? []
+            if let lastActive = try? resolvedVault.loadLastActiveCartridge() {
+                baseSnapshot.composerChainIds = lastActive.componentIds
+                baseSnapshot.customEdges = lastActive.edges.isEmpty
+                    ? ComposablePortEdge.edges(fromChain: lastActive.componentIds)
+                    : lastActive.edges
+                baseSnapshot.lastForgedCartridgeId = lastActive.cartridgeId
+                baseSnapshot.lastForgedCartridgeSha256 = lastActive.contentSha256
+                baseSnapshot.forgeStatusMessage = "RESTORED \(lastActive.cartridgeId) · SHA256=\(lastActive.shortSha256)"
+                initialJsonURL = try? resolvedVault.exportCartridgeJson(lastActive)
+                initialZipURL = try? resolvedVault.exportCartridgeSwZip(lastActive)
+            }
+        }
+
+        self._state = State(initialValue: ComposableStudioState(current: baseSnapshot))
+        self._savedCartridges = State(initialValue: initialSaved)
+        self._exportedJsonURL = State(initialValue: initialJsonURL)
+        self._exportedSwZipURL = State(initialValue: initialZipURL)
         self.scrollable = scrollable
         self.syncColorScheme = syncColorScheme
+        self.forgeVault = resolvedVault
+        self.persistVaultOnLaunch = shouldRestore
         self.onModeChanged = onModeChanged
         self.onClose = onClose
     }
@@ -1890,6 +3196,38 @@ public struct ComposableComponentStudioSheet: View {
         )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(ComposableStudioConstants.compStudioSheet)
+        .fileImporter(
+            isPresented: $isCartridgeImporterPresented,
+            allowedContentTypes: [.json, .zip, .data],
+            allowsMultipleSelection: false
+        ) { result in
+            handleCartridgeImportResult(result)
+        }
+    }
+
+    private var mastheadTitleBlock: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(SelfwareBiDi.isolateTechnicalTokens(
+                in: "COMPOSABLE PIPELINE · \(state.current.exercisedComponentIds.sizeLabel(of: 16)) VERIFIED · 0 B CLOUD"
+            ))
+            .font(.caption2.monospaced().weight(.bold))
+            .foregroundStyle(palette.verifiedInkColor)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier(ComposableStudioConstants.compStudioEgressBadge)
+
+            Text("Composable Component Studio")
+                .font(.system(.headline, design: .serif).weight(.bold))
+                .foregroundStyle(palette.bodyInkColor)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+
+            Text(SelfwareBiDi.isolateTechnicalTokens(
+                in: "\(state.editionMode.shortLabel) (\(palette.canvasHex)) · \(palette.contrastBadgeLabel)"
+            ))
+            .font(.caption.monospaced())
+            .foregroundStyle(palette.secondaryInkColor)
+            .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private var mastheadHeader: some View {
@@ -1899,43 +3237,38 @@ public struct ComposableComponentStudioSheet: View {
         )
 
         return VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .center, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(SelfwareBiDi.isolateTechnicalTokens(
-                            in: "COMPOSABLE PIPELINE · \(state.current.exercisedComponentIds.sizeLabel(of: 16)) VERIFIED · 0 B CLOUD"
-                        ))
-                        .font(.caption2.monospaced().weight(.bold))
-                        .foregroundStyle(palette.verifiedInkColor)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier(ComposableStudioConstants.compStudioEgressBadge)
-
-                        Text("Composable Component Studio")
-                            .font(.system(.headline, design: .serif).weight(.bold))
-                            .foregroundStyle(palette.bodyInkColor)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityAddTraits(.isHeader)
-
-                        Text(SelfwareBiDi.isolateTechnicalTokens(
-                            in: "\(state.editionMode.shortLabel) (\(palette.canvasHex)) · \(palette.contrastBadgeLabel)"
-                        ))
-                        .font(.caption.monospaced())
-                        .foregroundStyle(palette.secondaryInkColor)
-                        .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    if !isAccessibilitySize {
-                        mastheadActionButtons(stampShape: stampShape, compactLabels: false)
-                    }
-                }
-
+            Group {
                 if isAccessibilitySize {
-                    mastheadActionButtons(stampShape: stampShape, compactLabels: true)
+                    VStack(alignment: .leading, spacing: 8) {
+                        mastheadTitleBlock
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        mastheadActionButtons(stampShape: stampShape, compactLabels: true)
+                    }
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .center, spacing: 10) {
+                            mastheadTitleBlock
+                                .frame(minWidth: 230, maxWidth: .infinity, alignment: .leading)
+                            mastheadActionButtons(stampShape: stampShape, compactLabels: false)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            mastheadTitleBlock
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            mastheadActionButtons(stampShape: stampShape, compactLabels: false)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            mastheadTitleBlock
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            mastheadActionButtons(stampShape: stampShape, compactLabels: true)
+                        }
+                    }
                 }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .background(palette.plateColor)
 
             Rectangle().fill(palette.frameColor).frame(height: 1)
@@ -1987,8 +3320,11 @@ public struct ComposableComponentStudioSheet: View {
                     if !compactLabels {
                         Text(state.editionMode.isNight ? "DAY" : "NIGHT")
                             .font(.caption2.monospaced().weight(.bold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(palette.onAccentStampColor)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 8)
@@ -2019,8 +3355,11 @@ public struct ComposableComponentStudioSheet: View {
                     if !compactLabels {
                         Text("CLOSE")
                             .font(.caption2.monospaced().weight(.bold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(palette.bodyInkColor)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 8)
@@ -2157,16 +3496,51 @@ public struct ComposableComponentStudioSheet: View {
     private func componentCard(_ spec: ComposableComponentSpec) -> some View {
         let isExercised = state.current.exercisedComponentIds.contains(spec.componentId)
         let isTabletLayout = resolvedRegularSizeClass == true && !isAccessibilitySize
+        let statusLabel = isExercised ? "VERIFIED · 0 B" : "READY · 0 B"
+        let statusColor = isExercised ? palette.verifiedInkColor : palette.secondaryInkColor
+
         return ComposableDoubleIntaglioPlateCard(palette: palette) {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    Text(spec.componentId.uppercased())
-                        .font(.caption2.monospaced().weight(.bold))
-                        .foregroundStyle(palette.verifiedInkColor)
-                    Spacer(minLength: 4)
-                    Text(isExercised ? "VERIFIED · 0 B" : "READY · 0 B")
-                        .font(.caption2.monospaced().weight(.bold))
-                        .foregroundStyle(isExercised ? palette.verifiedInkColor : palette.secondaryInkColor)
+                Group {
+                    if isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(spec.componentId.uppercased())
+                                .font(.caption2.monospaced().weight(.bold))
+                                .foregroundStyle(palette.verifiedInkColor)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text(statusLabel)
+                                .font(.caption2.monospaced().weight(.bold))
+                                .foregroundStyle(statusColor)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    } else {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 6) {
+                                Text(spec.componentId.uppercased())
+                                    .font(.caption2.monospaced().weight(.bold))
+                                    .foregroundStyle(palette.verifiedInkColor)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                Spacer(minLength: 6)
+                                Text(statusLabel)
+                                    .font(.caption2.monospaced().weight(.bold))
+                                    .foregroundStyle(statusColor)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(spec.componentId.uppercased())
+                                    .font(.caption2.monospaced().weight(.bold))
+                                    .foregroundStyle(palette.verifiedInkColor)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.82)
+                                Text(statusLabel)
+                                    .font(.caption2.monospaced().weight(.bold))
+                                    .foregroundStyle(statusColor)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
                 }
 
                 Text(spec.title)
@@ -2180,7 +3554,7 @@ public struct ComposableComponentStudioSheet: View {
                     .foregroundStyle(palette.secondaryInkColor)
                     .fixedSize(horizontal: false, vertical: true)
 
-                HStack(spacing: 6) {
+                V44PillFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
                     ComposableStampBadge(text: spec.portSignature, palette: palette)
                     if spec.requiresHumanSignoff {
                         ComposableStampBadge(text: "SWPOH1 L3", palette: palette, isAccent: true)
@@ -2284,11 +3658,152 @@ public struct ComposableComponentStudioSheet: View {
                 ) {
                     state.executeComposedChain()
                 }
+
+                Rectangle().fill(palette.frameColor.opacity(0.35)).frame(height: 1)
+
+                customPortEdgeBuilderSection
             }
         }
         .reportComposablePlateFrame(id: ComposableStudioConstants.compComposerWorkbenchCard)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(ComposableStudioConstants.compComposerWorkbenchCard)
+    }
+
+    private var customPortEdgeBuilderSection: some View {
+        let srcSpec = ComposableComponentSpec.find(state.current.draftEdgeSourceId)
+        let dstSpec = ComposableComponentSpec.find(state.current.draftEdgeTargetId)
+        let portsMatch = (srcSpec != nil && dstSpec != nil && srcSpec?.outPort == dstSpec?.inPort)
+        let srcSummary = srcSpec.map { "\($0.componentId.uppercased()) (OUT: \($0.outPort.shortLabel))" } ?? state.current.draftEdgeSourceId
+        let dstSummary = dstSpec.map { "\($0.componentId.uppercased()) (IN: \($0.inPort.shortLabel))" } ?? state.current.draftEdgeTargetId
+
+        return VStack(alignment: .leading, spacing: 8) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    Text("CUSTOM PORT-TO-PORT EDGE BUILDER")
+                        .font(.caption2.monospaced().weight(.bold))
+                        .foregroundStyle(palette.bodyInkColor)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 4)
+                    ComposableStampBadge(
+                        text: portsMatch ? "PORT MATCH" : "PORT MISMATCH",
+                        palette: palette,
+                        isAccent: !portsMatch
+                    )
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("CUSTOM PORT-TO-PORT EDGE BUILDER")
+                        .font(.caption2.monospaced().weight(.bold))
+                        .foregroundStyle(palette.bodyInkColor)
+                        .fixedSize(horizontal: false, vertical: true)
+                    ComposableStampBadge(
+                        text: portsMatch ? "PORT MATCH" : "PORT MISMATCH",
+                        palette: palette,
+                        isAccent: !portsMatch
+                    )
+                }
+            }
+
+            ComposableSharpStampButton(
+                label: "From: \(srcSummary)",
+                sfSymbol: "arrow.up.right.square",
+                palette: palette,
+                isSelected: false,
+                identifier: ComposableAppForgeConstants.compEdgeSourceCycleBtn,
+                accessibilityText: "Cycle source component and output port",
+                reportHigAuditTarget: false
+            ) {
+                state.cycleDraftEdgeSource()
+            }
+
+            ComposableSharpStampButton(
+                label: "To: \(dstSummary)",
+                sfSymbol: "arrow.down.right.square",
+                palette: palette,
+                isSelected: portsMatch,
+                identifier: ComposableAppForgeConstants.compEdgeTargetCycleBtn,
+                accessibilityText: "Cycle target component and input port",
+                reportHigAuditTarget: false
+            ) {
+                state.cycleDraftEdgeTarget()
+            }
+
+            ComposableSharpStampButton(
+                label: "+ Connect Port Edge",
+                sfSymbol: "link.badge.plus",
+                palette: palette,
+                isSelected: portsMatch,
+                identifier: ComposableAppForgeConstants.compEdgeConnectBtn,
+                accessibilityText: "Connect selected output port to target input port",
+                reportHigAuditTarget: false
+            ) {
+                _ = state.addDraftPortEdge()
+            }
+
+            ComposableUniformGridLayout(columns: isAccessibilitySize ? 1 : 2, spacing: 8) {
+                ComposableSharpStampButton(
+                    label: "Delete Last Edge",
+                    sfSymbol: "minus.square",
+                    palette: palette,
+                    isSelected: false,
+                    isEnabled: !state.current.customEdges.isEmpty,
+                    identifier: ComposableAppForgeConstants.compEdgeRemoveLastBtn,
+                    accessibilityText: "Delete last port-to-port edge",
+                    reportHigAuditTarget: false
+                ) {
+                    state.removeLastCustomPortEdge()
+                }
+
+                ComposableSharpStampButton(
+                    label: "Clear Graph",
+                    sfSymbol: "trash",
+                    palette: palette,
+                    isSelected: false,
+                    isEnabled: !state.current.customEdges.isEmpty || !state.current.composerChainIds.isEmpty,
+                    identifier: ComposableAppForgeConstants.compEdgeClearGraphBtn,
+                    accessibilityText: "Clear all edges in composer graph",
+                    reportHigAuditTarget: false
+                ) {
+                    state.clearComposerGraph()
+                }
+            }
+
+            if !state.current.customEdges.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("ACTIVE EDGES (\(state.current.customEdges.count))")
+                        .font(.caption2.monospaced().weight(.bold))
+                        .foregroundStyle(palette.secondaryInkColor)
+
+                    ForEach(Array(state.current.customEdges.enumerated()), id: \.element.id) { idx, edge in
+                        HStack(spacing: 6) {
+                            Text(SelfwareBiDi.isolateTechnicalTokens(in: "\(idx + 1). \(edge.displaySummary)"))
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(edge.isPortCompatible ? palette.bodyInkColor : palette.accentColor)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                            Button {
+                                state.removeCustomPortEdge(at: idx)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(palette.bodyInkColor)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .background(palette.plateColor)
+                                    .overlay(Rectangle().strokeBorder(palette.frameColor, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier(ComposableAppForgeConstants.edgeDeleteTag(idx))
+                            .accessibilityLabel("Delete edge \(idx + 1) from \(edge.fromComponentId) to \(edge.toComponentId)")
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(palette.wellColor)
+                        .overlay(Rectangle().strokeBorder(palette.frameColor, lineWidth: 1))
+                    }
+                }
+            }
+        }
     }
 
     private var composerLivePreviewCard: some View {
@@ -2309,6 +3824,15 @@ public struct ComposableComponentStudioSheet: View {
                     .foregroundStyle(palette.verifiedInkColor)
                     .fixedSize(horizontal: false, vertical: true)
 
+                    V44PillFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                        ForEach(componentIds, id: \.self) { compId in
+                            ComposableStampBadge(
+                                text: compId.uppercased(),
+                                palette: palette
+                            )
+                        }
+                    }
+
                     Text("CHAIN: \(componentIds.joined(separator: " -> "))")
                         .font(.caption2.monospaced())
                         .foregroundStyle(palette.bodyInkColor)
@@ -2318,7 +3842,7 @@ public struct ComposableComponentStudioSheet: View {
                         .background(palette.wellColor)
                         .overlay(Rectangle().strokeBorder(palette.frameColor, lineWidth: 1))
 
-                    HStack(spacing: 6) {
+                    V44PillFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
                         ComposableStampBadge(text: "DOMAINS=\(domainsCovered.count)", palette: palette)
                         ComposableStampBadge(text: "RUNS=\(state.current.composedRunsCount)", palette: palette)
                         ComposableStampBadge(text: "UNDO=READY", palette: palette)
@@ -2339,11 +3863,222 @@ public struct ComposableComponentStudioSheet: View {
                         .background(palette.wellColor)
                         .overlay(Rectangle().strokeBorder(palette.frameColor, lineWidth: 1))
                 }
+
+                Rectangle().fill(palette.frameColor.opacity(0.35)).frame(height: 1)
+
+                appForgeVaultSection
             }
         }
         .reportComposablePlateFrame(id: ComposableStudioConstants.compComposerPreviewCard)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(ComposableStudioConstants.compComposerPreviewCard)
+    }
+
+    private var appForgeVaultSection: some View {
+        let stampShape = RoundedRectangle(
+            cornerRadius: CGFloat(ComposableStudioConstants.stampCornerRadiusPt),
+            style: .continuous
+        )
+
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("V-C. APP FORGE VAULT · .SWAPP.JSON & .SWZIP")
+                .font(.caption2.monospaced().weight(.bold))
+                .foregroundStyle(palette.verifiedInkColor)
+                .accessibilityAddTraits(.isHeader)
+
+            if let statusMsg = state.current.forgeStatusMessage {
+                Text(SelfwareBiDi.isolateTechnicalTokens(in: statusMsg))
+                    .font(.caption2.monospaced().weight(.bold))
+                    .foregroundStyle(palette.bodyInkColor)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(palette.wellColor)
+                    .overlay(Rectangle().strokeBorder(palette.frameColor, lineWidth: 1))
+            }
+
+            ComposableSharpStampButton(
+                label: "Forge & Save Cartridge to Local Vault",
+                sfSymbol: "shippingbox.and.arrow.backward.fill",
+                palette: palette,
+                isSelected: state.current.lastForgedCartridgeId != nil && state.composerValidation.isValid,
+                isEnabled: state.composerValidation.isValid,
+                identifier: ComposableAppForgeConstants.compForgeSaveBtn,
+                accessibilityText: "Compile deterministic cartridge and persist to Application Support SelfwareAppForge",
+                reportHigAuditTarget: false
+            ) {
+                forgeAndStageExports()
+            }
+
+            if let jsonURL = exportedJsonURL {
+                ShareLink(
+                    item: jsonURL,
+                    subject: Text("Selfware Forged Cartridge (.swapp.json)"),
+                    message: Text("Deterministic SHA-256 verified .swapp.json cartridge (0 B cloud egress).")
+                ) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.caption.weight(.bold))
+                            .accessibilityHidden(true)
+                        Text("Share .swapp.json")
+                            .font(.system(.callout, design: .serif).weight(.bold))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .foregroundStyle(palette.bodyInkColor)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, minHeight: 46)
+                    .background(
+                        ZStack {
+                            stampShape.fill(palette.shadowColor).offset(x: 2, y: 2)
+                            stampShape.fill(palette.plateColor)
+                        }
+                    )
+                    .overlay(stampShape.strokeBorder(palette.frameColor, lineWidth: 1))
+                    .padding(.trailing, 2)
+                    .padding(.bottom, 2)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier(ComposableAppForgeConstants.compForgeExportJsonLink)
+            }
+
+            if let zipURL = exportedSwZipURL {
+                ShareLink(
+                    item: zipURL,
+                    subject: Text("Selfware Forged Bundle (.swzip)"),
+                    message: Text("Deterministic SHA-256 verified .swzip archive (0 B cloud egress).")
+                ) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "doc.zipper")
+                            .font(.caption.weight(.bold))
+                            .accessibilityHidden(true)
+                        Text("Share .swzip Bundle")
+                            .font(.system(.callout, design: .serif).weight(.bold))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .foregroundStyle(palette.onAccentStampColor)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, minHeight: 46)
+                    .background(
+                        ZStack {
+                            stampShape.fill(palette.shadowColor).offset(x: 2, y: 2)
+                            stampShape.fill(palette.accentColor)
+                        }
+                    )
+                    .overlay(stampShape.strokeBorder(palette.frameColor, lineWidth: 1))
+                    .padding(.trailing, 2)
+                    .padding(.bottom, 2)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier(ComposableAppForgeConstants.compForgeExportSwzipLink)
+            }
+
+            ComposableSharpStampButton(
+                label: "Import .swapp.json / .swzip",
+                sfSymbol: "square.and.arrow.down",
+                palette: palette,
+                isSelected: false,
+                identifier: ComposableAppForgeConstants.compForgeImportBtn,
+                accessibilityText: "Import forged .swapp.json or .swzip cartridge file",
+                reportHigAuditTarget: false
+            ) {
+                isCartridgeImporterPresented = true
+            }
+
+            if !savedCartridges.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("SAVED VAULT CARTRIDGES (\(savedCartridges.count)) · SURVIVES RELAUNCH")
+                        .font(.caption2.monospaced().weight(.bold))
+                        .foregroundStyle(palette.secondaryInkColor)
+
+                    ForEach(savedCartridges) { item in
+                        HStack(spacing: 6) {
+                            Button {
+                                state.applyCartridge(item)
+                                exportedJsonURL = try? forgeVault.exportCartridgeJson(item)
+                                exportedSwZipURL = try? forgeVault.exportCartridgeSwZip(item)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.title)
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(palette.bodyInkColor)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Text(SelfwareBiDi.isolateTechnicalTokens(
+                                        in: "\(item.componentIds.count) NODES · SHA256=\(item.shortSha256)"
+                                    ))
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(palette.verifiedInkColor)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier(ComposableAppForgeConstants.vaultLoadTag(item.cartridgeId))
+                            .accessibilityLabel("Load forged cartridge \(item.title)")
+
+                            Button {
+                                try? forgeVault.deleteCartridge(id: item.cartridgeId)
+                                refreshSavedVaultList()
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(palette.bodyInkColor)
+                                    .frame(minWidth: 44, minHeight: 44)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier(ComposableAppForgeConstants.vaultDeleteTag(item.cartridgeId))
+                            .accessibilityLabel("Delete saved cartridge \(item.title)")
+                        }
+                        .background(palette.wellColor)
+                        .overlay(Rectangle().strokeBorder(palette.frameColor, lineWidth: 1))
+                    }
+                }
+                .accessibilityIdentifier(ComposableAppForgeConstants.compForgeVaultListCard)
+            }
+        }
+    }
+
+    private func forgeAndStageExports() {
+        do {
+            let title = "Forged \(state.current.composerChainIds.count)-Node Pipeline"
+            let (cartridge, _) = try state.forgeAndPersistCartridge(title: title, vault: forgeVault)
+            exportedJsonURL = try forgeVault.exportCartridgeJson(cartridge)
+            exportedSwZipURL = try forgeVault.exportCartridgeSwZip(cartridge)
+            refreshSavedVaultList()
+        } catch {
+            var next = state.current
+            next.forgeStatusMessage = "FORGE ERROR: \(error.localizedDescription)"
+            state.current = next
+        }
+    }
+
+    private func refreshSavedVaultList() {
+        savedCartridges = (try? forgeVault.listSavedCartridges()) ?? []
+    }
+
+    private func handleCartridgeImportResult(_ result: Result<[URL], Error>) {
+        switch result {
+        case let .success(urls):
+            guard let url = urls.first else { return }
+            do {
+                let imported = try forgeVault.importCartridge(from: url, persistToVault: true)
+                state.applyCartridge(imported)
+                exportedJsonURL = try? forgeVault.exportCartridgeJson(imported)
+                exportedSwZipURL = try? forgeVault.exportCartridgeSwZip(imported)
+                refreshSavedVaultList()
+            } catch {
+                var next = state.current
+                next.forgeStatusMessage = "IMPORT BLOCKED: \(error.localizedDescription)"
+                state.current = next
+            }
+        case let .failure(error):
+            var next = state.current
+            next.forgeStatusMessage = "IMPORT CANCELLED: \(error.localizedDescription)"
+            state.current = next
+        }
     }
 }
 

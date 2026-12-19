@@ -263,6 +263,10 @@ pub struct Axis3FunctionGemmaOutcome {
     #[serde(default)]
     pub required_prompts: Vec<FunctionGemmaPromptResult>,
     pub scout_cases: Vec<FunctionGemmaScoutCaseResult>,
+    #[serde(default)]
+    pub bound_base_url: Option<String>,
+    #[serde(default)]
+    pub non_loopback_http_requests: usize,
 }
 
 /// Structured outcome returned by [`run_axis4_functiongemma_perf`].
@@ -312,6 +316,8 @@ pub struct BootstrapBenchReport {
     pub cpu_q4_kv_savings_ratio: Option<f64>,
     pub recommendations: Vec<String>,
     pub total_elapsed_ms: u64,
+    #[serde(default)]
+    pub zero_egress_verified: bool,
     pub all_run_axes_passed: bool,
 }
 
@@ -1691,6 +1697,8 @@ fn empty_axis3_outcome(status: AxisStatus, note: String) -> Axis3FunctionGemmaOu
         prompts: Vec::new(),
         required_prompts: Vec::new(),
         scout_cases: Vec::new(),
+        bound_base_url: None,
+        non_loopback_http_requests: 0,
     }
 }
 
@@ -1792,6 +1800,13 @@ pub async fn run_axis3_functiongemma_accuracy_with_config(
     };
 
     let completions_url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let mut non_loopback_http_requests = 0usize;
+    if !crate::boot::offline_fallback::is_offline_loopback_url(&base_url) {
+        non_loopback_http_requests += 1;
+    }
+    if !crate::boot::offline_fallback::is_offline_loopback_url(&completions_url) {
+        non_loopback_http_requests += AXIS3_PROMPTS.len() * 2;
+    }
     // Pass 1: standard unconstrained ("tool_choice": "auto") routing accuracy.
     let prompts = run_axis3_prompt_pass(&client, &completions_url, &model_id, &tools, "auto").await;
     // Pass 2: constrained ("tool_choice": "required") routing accuracy.
@@ -1860,6 +1875,8 @@ pub async fn run_axis3_functiongemma_accuracy_with_config(
         prompts,
         required_prompts,
         scout_cases,
+        bound_base_url: Some(base_url),
+        non_loopback_http_requests,
     }
 }
 
@@ -2452,8 +2469,36 @@ pub async fn run_bootstrap_benchmark(config: BootstrapBenchConfig) -> BootstrapB
         && axis3.scout_passed == axis3.scout_total;
     let axis4_complete =
         axis4.status == AxisStatus::Pass && axis4.perf_matrix.iter().any(perf_row_is_measured_live);
-    let all_run_axes_passed =
-        non_simulated_axis1_ok && axis2_ok && axis3_complete && axis4_complete;
+    let offline_guard_canary_ok =
+        !crate::boot::offline_fallback::is_offline_loopback_url("https://api.openai.com/v1")
+            && !crate::boot::offline_fallback::is_offline_loopback_url(
+                "http://169.254.169.254/latest/meta-data/",
+            )
+            && !crate::boot::offline_fallback::is_offline_loopback_url(
+                "http://192.168.1.10:8080/v1",
+            )
+            && !crate::boot::offline_fallback::is_offline_loopback_url(
+                "http://127.0.0.1@evil.example/v1",
+            )
+            && crate::boot::offline_fallback::is_offline_loopback_url("http://127.0.0.1:8080/v1")
+            && crate::boot::offline_fallback::is_offline_loopback_url("http://[::1]:8080/v1");
+    let axis3_loopback_bound_ok = axis3.non_loopback_http_requests == 0
+        && (axis3.status == AxisStatus::Skipped
+            || axis3
+                .bound_base_url
+                .as_deref()
+                .is_some_and(crate::boot::offline_fallback::is_offline_loopback_url));
+    let zero_egress_verified = axis2_total > 0
+        && env_chaos
+            .iter()
+            .all(|c| !c.detail.contains("remote_egress"))
+        && offline_guard_canary_ok
+        && axis3_loopback_bound_ok;
+    let all_run_axes_passed = non_simulated_axis1_ok
+        && axis2_ok
+        && axis3_complete
+        && axis4_complete
+        && zero_egress_verified;
 
     let mut report = BootstrapBenchReport {
         host_summary,
@@ -2486,6 +2531,7 @@ pub async fn run_bootstrap_benchmark(config: BootstrapBenchConfig) -> BootstrapB
         cpu_q4_kv_savings_ratio: axis4.cpu_q4_kv_savings_ratio,
         recommendations: Vec::new(),
         total_elapsed_ms: total_started.elapsed().as_millis() as u64,
+        zero_egress_verified,
         all_run_axes_passed,
     };
 
@@ -2512,6 +2558,7 @@ pub fn ensure_bootstrap_bench_passed(report: &BootstrapBenchReport) -> anyhow::R
     let axis4_complete = report.axis4_perf_status == AxisStatus::Pass
         && report.perf_matrix.iter().any(perf_row_is_measured_live);
     if !report.all_run_axes_passed
+        || !report.zero_egress_verified
         || !non_simulated_axis1_ok
         || !axis2_ok
         || !axis3_complete
@@ -2898,6 +2945,7 @@ mod required_tool_choice_tests {
             cpu_q4_kv_savings_ratio: None,
             recommendations: Vec::new(),
             total_elapsed_ms: 10,
+            zero_egress_verified: true,
             all_run_axes_passed: true,
         };
         report.recommendations = generate_bootstrap_recommendations(&report);

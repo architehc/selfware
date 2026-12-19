@@ -4,6 +4,7 @@ import design.selfware.substrate.bridge.KvPrecision
 import design.selfware.substrate.bridge.SelfwareJsonParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -124,5 +125,16 @@ class TurboQuantAndCapabilityUnitTest {
         )
         assertFalse(setErr.ok)
         assertTrue(setErr.error!!.contains("unsupported kv precision"))
+
+        // P2 #1a: parseDeviceProbeReport MUST fail closed on {"ok":false,"error":"..."}, explicit error, or blank JSON
+        assertThrows(IllegalArgumentException::class.java) {
+            SelfwareJsonParser.parseDeviceProbeReport("   ")
+        }
+        assertThrows(IllegalStateException::class.java) {
+            SelfwareJsonParser.parseDeviceProbeReport("""{"ok":false,"error":"handle destroyed"}""")
+        }
+        assertThrows(IllegalStateException::class.java) {
+            SelfwareJsonParser.parseDeviceProbeReport("""{"error":"probe unavailable"}""")
+        }
     }
 }

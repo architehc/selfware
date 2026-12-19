@@ -1254,6 +1254,7 @@ async fn multi_slice_framing_overflow_splits_into_fitting_measured_shards_instea
 )]
 async fn multiline_single_slice_framing_overflow_splits_line_ranges_and_commits_full_coverage() {
     use crate::testing::mock_api::{MockLlmServer, MockResponse};
+    let _tok_iso = crate::token_count::IsolatedTokenizerGuard::isolate_for_test(Some("mock-model"));
 
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("pkg")).unwrap();
@@ -1373,6 +1374,7 @@ async fn multiline_single_slice_framing_overflow_splits_line_ranges_and_commits_
 )]
 async fn final_header_split_preserves_fitting_single_line_shard_without_plus_one_probe() {
     use crate::testing::mock_api::{MockLlmServer, MockResponse};
+    let _tok_iso = crate::token_count::IsolatedTokenizerGuard::isolate_for_test(Some("mock-model"));
 
     // 1. Exact tokenizer-boundary proof on `finalize_shard_prompts`:
     //    Locate a real shard count `boundary_total` where `"shard 1 of {boundary_total + 1}"`

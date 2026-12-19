@@ -8,14 +8,18 @@
 //! - Exclusive `.migration.lock` (`O_CREAT | O_EXCL | O_NOFOLLOW`), pre-mutation backups,
 //!   staged upgraders (`v1 -> v2`), invariant verification, and crash-recovery journal.
 //! - Non-destructive corruption quarantine under `<vault_root>/quarantine/` instead of silent
-//!   default overwrites for unreadable `prefs/user_prefs_v1.enc` or `triggers/rules_v1.enc`.
+//!   default overwrites for unreadable `prefs/user_prefs_v1.enc`,
+//!   `prefs/closed_loop_interaction_learning_v1.enc`, `triggers/rules_v1.enc`,
+//!   `coach/state_v1.enc`, `coach/legible_coach_state_v1.enc`, `coach/op_journals/*.enc`, or
+//!   `lan_mesh/airlock_drop_state_v1.enc`.
 //! - Crash-recoverable live key rotation ([`EncryptedVault::rotate_vault_key`]) via dual-key
 //!   journals (`rotation_journal.enc` and `rotation_journal_next.enc`) across `apps/`,
 //!   `workspaces/`, `prefs/`, `triggers/`, `identity/`, `md_workspaces/`, `assistant/threads/`,
-//!   and `vault_manifest.enc`, excluding `exports/`.
+//!   `coach/`, `lan_mesh/`, `privacy_ledger.enc`, `mesh_*.enc`, `quarantine/*.meta.enc`, and
+//!   `vault_manifest.enc`, excluding `exports/`.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,11 +32,18 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
+use crate::closed_loop_preference_engine::{
+    LearnedPreferenceState, CLOSED_LOOP_LEARNING_VAULT_AAD, CLOSED_LOOP_LEARNING_VAULT_KEY,
+    CLOSED_LOOP_LEARNING_VAULT_REL_PATH, LEARNED_PREFERENCE_STATE_SCHEMA_V1,
+};
 use crate::health_diagnostics::{
     extract_sorted_records, EncryptedTimelineStore, HealthDiagnosticsError, HEALTH_APP_ID,
     HEALTH_TIMELINE_COLLECTION, HEALTH_TIMELINE_RECORD_SCHEMA_VERSION,
+};
+use crate::invisible_forces::{
+    SmartCoachPersistedState, COACH_STATE_AAD, COACH_STATE_FILENAME, COACH_STATE_SCHEMA_VERSION,
 };
 use crate::local_triggers::{
     LocalTriggerError, LocalTriggerFileEnvelope, LocalTriggerStore, LOCAL_TRIGGERS_AAD,
@@ -53,7 +64,7 @@ use crate::vault::{
     confined_path_exists, ensure_private_dir_confined, read_dir_confined,
     read_regular_file_confined, validate_scope_id, verify_confined_path_no_symlinks,
     wipe_single_path, wipe_tree_recursive, EncryptedVault, KeyRotationReceipt, MicroAppDataStore,
-    VaultError, BUNDLE_ENVELOPE_SCHEMA_VERSION, DATA_STORE_SCHEMA_VERSION,
+    VaultError, VaultLockMode, BUNDLE_ENVELOPE_SCHEMA_VERSION, DATA_STORE_SCHEMA_VERSION,
 };
 use crate::workspace_scm::{validate_workspace_id, WORKSPACE_SCHEMA_VERSION};
 
@@ -88,6 +99,13 @@ const ROTATION_JOURNAL_NEXT_AAD: &str = "selfware-mobile:v1:rotation-journal-nex
 
 const PQ_IDENTITY_AAD: &str = "selfware-mobile:v2:pq-identity:root";
 const WS_REGISTRY_AAD: &str = "selfware-mobile:v1:ws-registry";
+const LEGIBLE_COACH_STATE_REL_PATH: &str = "coach/legible_coach_state_v1.enc";
+const LEGIBLE_COACH_STATE_AAD: &str = "selfware-mobile:v1:coach:legible_coach_state_v1";
+const LEGIBLE_COACH_STATE_SCHEMA_VERSION: u32 = 1;
+const AIRLOCK_VAULT_STATE_REL_PATH: &str = "lan_mesh/airlock_drop_state_v1.enc";
+const AIRLOCK_VAULT_STATE_AAD: &str = "selfware-mobile:v1:lan-mesh:airlock-drop-state";
+const AIRLOCK_VAULT_STATE_SCHEMA_VERSION: u32 = 1;
+const MESH_PAIRED_SESSION_AAD: &str = "selfware-mobile:v1:_mesh_session:paired_ack";
 
 const SWMV_MAGIC: &[u8; 4] = b"SWMV";
 const SWMV_VERSION: u8 = 1;
@@ -682,6 +700,30 @@ impl MigrationEngine {
             }
         }
 
+        // Probe coach/*, prefs/closed_loop_interaction_learning_v1*, and lan_mesh/* read-only.
+        for (rel_path, err) in inspect_auxiliary_quarantinable_stores(vault)?.errors {
+            match err {
+                MigrationError::DowngradeUnsupported {
+                    artifact,
+                    found_version,
+                    max_supported,
+                } => {
+                    status.downgrade_blocked = true;
+                    status.downgrade_detail = Some(format!(
+                        "{artifact} declares schema v{found_version} (max supported v{max_supported})"
+                    ));
+                    return Ok(status);
+                }
+                MigrationError::Io { .. }
+                | MigrationError::Vault(VaultError::Io { .. } | VaultError::WeakKey) => {
+                    return Err(err);
+                }
+                _ => {
+                    status.unreadable_stores.push(rel_path);
+                }
+            }
+        }
+
         // Probe installed apps read-only (including HealthTimelineRecord & snapshots).
         for app_id in discover_app_subdirs(vault)? {
             if is_ephemeral_only_app_id(&app_id) {
@@ -912,6 +954,9 @@ impl MigrationEngine {
             return Err(MigrationError::Vault(VaultError::WeakKey));
         }
         let _lock = MigrationLockGuard::acquire(vault.root_dir())?;
+        let _vault_flock = vault
+            .acquire_flock(VaultLockMode::Exclusive)
+            .map_err(MigrationError::Vault)?;
         Self::recover_interrupted_migration_locked(vault)
     }
 
@@ -1031,6 +1076,9 @@ impl MigrationEngine {
             return Err(MigrationError::Vault(VaultError::WeakKey));
         }
         let _lock = MigrationLockGuard::acquire(vault.root_dir())?;
+        let _vault_flock = vault
+            .acquire_flock(VaultLockMode::Exclusive)
+            .map_err(MigrationError::Vault)?;
         let root = vault.root_dir();
 
         // Fail closed if a key-rotation transaction was interrupted before recovery ran so
@@ -1152,6 +1200,22 @@ impl MigrationEngine {
                     }
                     pending_quarantines.push((triggers_rel_str, err));
                 }
+            }
+        }
+
+        // Pre-flight 5b: Check Smart Coach (`coach/state_v1.enc`, `coach/legible_coach_state_v1.enc`,
+        // `coach/op_journals/*.enc`), closed-loop preference learning (`prefs/closed_loop_interaction_learning_v1*`),
+        // and LAN mesh airlock state (`lan_mesh/airlock_drop_state_v1.enc`). Defer quarantine until ALL pre-flight checks pass.
+        {
+            let aux = inspect_auxiliary_quarantinable_stores(vault)?;
+            for (rel_str, sha) in aux.valid_digests {
+                before_digests.insert(rel_str, sha);
+            }
+            for (rel_str, err) in aux.errors {
+                if is_immediate_abort_migration_error(&err) {
+                    return Err(err);
+                }
+                pending_quarantines.push((rel_str, err));
             }
         }
 
@@ -1462,9 +1526,10 @@ impl From<MigrationFaultInjection> for MigrationFaultInjectionView {
 impl EncryptedVault {
     /// Crash-recoverably rotate the vault's active 32-byte AES-256-GCM key to `new_key` across
     /// all vault-key-encrypted areas (`apps/`, `workspaces/`, `prefs/`, `triggers/`, `identity/`,
-    /// `md_workspaces/`, `assistant/threads/`, `quarantine/*.meta.enc`, and `vault_manifest.enc`),
-    /// preserving every exact per-artifact AAD, skipping `exports/` and raw `quarantine/*.corrupt`
-    /// blobs, and zeroizing the previous in-memory key.
+    /// `md_workspaces/`, `assistant/threads/`, `coach/`, `lan_mesh/`, `privacy_ledger.enc`,
+    /// `mesh_*.enc`, `quarantine/*.meta.enc`, and `vault_manifest.enc`), preserving every exact
+    /// per-artifact AAD, skipping `exports/` and raw `quarantine/*.corrupt` blobs, and zeroizing
+    /// both the previous in-memory vault key and any stack copy of the old key.
     pub fn rotate_vault_key(
         &mut self,
         new_key: Zeroizing<[u8; 32]>,
@@ -1486,18 +1551,23 @@ impl EncryptedVault {
         new_key: Zeroizing<[u8; 32]>,
         fault: Option<KeyRotationFaultView>,
     ) -> Result<KeyRotationReceipt, VaultError> {
-        if self.is_key_zeroized() || new_key.iter().all(|&b| b == 0) {
+        if self.is_key_zeroized() || crate::vault::is_forbidden_weak_or_example_key(&*new_key) {
             return Err(VaultError::WeakKey);
         }
 
         let _lock = MigrationLockGuard::acquire(self.root_dir()).map_err(migration_to_vault_err)?;
+        let _vault_flock = self.acquire_flock(VaultLockMode::Exclusive)?;
 
-        let old_key = *self.vault_key_bytes();
+        let mut old_key = Zeroizing::new(*self.vault_key_bytes());
+        let disk_epoch = Self::read_on_disk_key_epoch_unlocked(self.root_dir())?;
         let current_manifest =
             MigrationEngine::load_manifest(self).map_err(migration_to_vault_err)?;
-        let prev_epoch = current_manifest.as_ref().map_or(1, |m| m.key_epoch);
+        let prev_epoch = current_manifest
+            .as_ref()
+            .map_or(disk_epoch, |m| m.key_epoch.max(disk_epoch));
 
-        if old_key == *new_key {
+        if *old_key == *new_key {
+            zeroize_stack_key_copy(&mut old_key);
             return Ok(KeyRotationReceipt {
                 rotated: false,
                 previous_key_epoch: prev_epoch,
@@ -1587,6 +1657,7 @@ impl EncryptedVault {
 
         journal.phase = MigrationStatus::Swapping;
         write_dual_rotation_journals(&root, &old_key, &new_key, &journal)?;
+        zeroize_stack_key_copy(&mut old_key);
 
         for (idx, entry) in journal.entries.iter().enumerate() {
             let staged_bytes =
@@ -1603,14 +1674,15 @@ impl EncryptedVault {
             }
         }
 
-        // Verify all live files decrypt cleanly under `new_key` before zeroizing `old_key`.
+        // Verify all live files decrypt cleanly under `new_key` before zeroizing `self.key`.
         for entry in &journal.entries {
             let live_bytes = read_regular_file_confined(&root, &root.join(&entry.rel_path))?;
             let _ = decrypt_with_raw_key(&new_key, &entry.aad, &live_bytes, &entry.rel_path)?;
         }
 
         let files_reencrypted = journal.entries.len();
-        self.replace_vault_key_after_rotation(new_key)?;
+        self.replace_vault_key_after_rotation(new_key, new_epoch)?;
+        let stack_old_key_zeroized = is_stack_key_zeroized(&old_key);
 
         cleanup_rotation_artifacts(&root, &tx_id)?;
 
@@ -1620,7 +1692,7 @@ impl EncryptedVault {
             new_key_epoch: new_epoch,
             files_reencrypted,
             area_counts,
-            old_key_zeroized: true,
+            old_key_zeroized: stack_old_key_zeroized,
             cloud_egress_bytes: 0,
         })
     }
@@ -1636,6 +1708,7 @@ impl EncryptedVault {
             return Err(VaultError::WeakKey);
         }
         let _lock = MigrationLockGuard::acquire(self.root_dir()).map_err(migration_to_vault_err)?;
+        let _vault_flock = self.acquire_flock(VaultLockMode::Exclusive)?;
         let root = self.root_dir();
         let j_old_path = root.join(ROTATION_JOURNAL_FILENAME);
         let j_new_path = root.join(ROTATION_JOURNAL_NEXT_FILENAME);
@@ -1654,8 +1727,11 @@ impl EncryptedVault {
                 ROTATION_JOURNAL_NEXT_FILENAME,
             ) {
                 Ok(plain) => {
+                    let plain = Zeroizing::new(plain);
                     let journal: KeyRotationJournal = serde_json::from_slice(&plain)?;
                     finish_forward_rotation_from_staged(root, self.vault_key_bytes(), &journal)?;
+                    Self::write_on_disk_key_epoch_unlocked(root, journal.new_key_epoch)?;
+                    self.set_opened_key_epoch(journal.new_key_epoch);
                     cleanup_rotation_artifacts(root, &journal.tx_id)?;
                     return Ok(true);
                 }
@@ -1700,11 +1776,12 @@ impl EncryptedVault {
             return Err(VaultError::WeakKey);
         }
         if let Some(new_key) = candidate_new_key {
-            if new_key.iter().all(|&b| b == 0) {
+            if crate::vault::is_forbidden_weak_or_example_key(&*new_key) {
                 return Err(VaultError::WeakKey);
             }
             let _lock =
                 MigrationLockGuard::acquire(self.root_dir()).map_err(migration_to_vault_err)?;
+            let _vault_flock = self.acquire_flock(VaultLockMode::Exclusive)?;
             let root = self.root_dir().to_path_buf();
             let j_new_path = root.join(ROTATION_JOURNAL_NEXT_FILENAME);
             if confined_path_exists(&root, &j_new_path)? {
@@ -1718,7 +1795,7 @@ impl EncryptedVault {
                     Ok(plain) => {
                         let journal: KeyRotationJournal = serde_json::from_slice(&plain)?;
                         finish_forward_rotation_from_staged(&root, &new_key, &journal)?;
-                        self.replace_vault_key_after_rotation(new_key)?;
+                        self.replace_vault_key_after_rotation(new_key, journal.new_key_epoch)?;
                         cleanup_rotation_artifacts(&root, &journal.tx_id)?;
                         return Ok(true);
                     }
@@ -1726,6 +1803,7 @@ impl EncryptedVault {
                     Err(other) => return Err(other),
                 }
             }
+            drop(_vault_flock);
             drop(_lock);
         }
         self.recover_interrupted_key_rotation()
@@ -1773,6 +1851,8 @@ enum PlannedMutationKind {
 }
 
 struct MigrationLockGuard {
+    file: File,
+    #[allow(dead_code)]
     lock_path: PathBuf,
 }
 
@@ -1781,27 +1861,69 @@ impl MigrationLockGuard {
         ensure_private_dir_confined(root_dir, root_dir)?;
         let lock_path = root_dir.join(MIGRATION_LOCK_FILENAME);
         verify_confined_path_no_symlinks(root_dir, &lock_path, true)?;
+        if let Ok(lock_meta) = fs::symlink_metadata(&lock_path) {
+            if lock_meta.file_type().is_symlink() || !lock_meta.file_type().is_file() {
+                return Err(MigrationError::Io {
+                    path: lock_path.display().to_string(),
+                    reason: "refusing symlinked or non-regular .migration.lock".to_string(),
+                });
+            }
+        }
 
         let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
+        opts.read(true).write(true).create(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
             opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
         }
-        let mut file = opts.open(&lock_path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                MigrationError::LockContended {
-                    lock_path: lock_path.display().to_string(),
-                }
-            } else {
-                MigrationError::Io {
-                    path: lock_path.display().to_string(),
-                    reason: e.to_string(),
-                }
-            }
+        let mut file = opts.open(&lock_path).map_err(|e| MigrationError::Io {
+            path: lock_path.display().to_string(),
+            reason: e.to_string(),
         })?;
+        let file_meta = file.metadata().map_err(|e| MigrationError::Io {
+            path: lock_path.display().to_string(),
+            reason: e.to_string(),
+        })?;
+        if !file_meta.file_type().is_file() {
+            return Err(MigrationError::Io {
+                path: lock_path.display().to_string(),
+                reason: "opened .migration.lock is not a regular file".to_string(),
+            });
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            loop {
+                // SAFETY: `file` owns a valid open file descriptor. `LOCK_EX | LOCK_NB` acquires
+                // a kernel-managed exclusive advisory lock that automatically releases on `SIGKILL`
+                // / Jetsam while immediately detecting live lock contention (`EWOULDBLOCK`).
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                if rc == 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                    || err.raw_os_error() == Some(libc::EAGAIN)
+                {
+                    return Err(MigrationError::LockContended {
+                        lock_path: lock_path.display().to_string(),
+                    });
+                }
+                return Err(MigrationError::Io {
+                    path: lock_path.display().to_string(),
+                    reason: format!("flock(LOCK_EX | LOCK_NB) failed: {err}"),
+                });
+            }
+        }
+
+        let _ = file.set_len(0);
         let marker = format!(
             "pid={}\nstarted_at={}\n",
             std::process::id(),
@@ -1810,13 +1932,20 @@ impl MigrationLockGuard {
         let _ = file.write_all(marker.as_bytes());
         let _ = file.flush();
         let _ = file.sync_all();
-        Ok(Self { lock_path })
+        Ok(Self { file, lock_path })
     }
 }
 
 impl Drop for MigrationLockGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.lock_path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: `self.file` remains open until `Drop` completes; keeping `.migration.lock`
+            // on disk avoids Unix `flock` + `unlink` split-inode races.
+            let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        }
+        let _ = &self.file;
     }
 }
 
@@ -2455,6 +2584,355 @@ fn health_records_lack_schema_version(plaintext: &[u8]) -> bool {
     })
 }
 
+struct AuxiliaryStoreInspection {
+    valid_digests: Vec<(String, String)>,
+    errors: Vec<(String, MigrationError)>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AirlockVaultStateSchemaProbe {
+    schema_version: u32,
+    #[allow(dead_code)]
+    nonce_counter: u64,
+    #[allow(dead_code)]
+    seen_nonces: Vec<String>,
+    #[allow(dead_code)]
+    accepted_vault_notes: BTreeMap<String, (String, String)>,
+}
+
+fn zeroize_stack_key_copy(key_copy: &mut Zeroizing<[u8; 32]>) {
+    key_copy.zeroize();
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+fn is_stack_key_zeroized(key_copy: &Zeroizing<[u8; 32]>) -> bool {
+    (0..32).all(|idx| {
+        // SAFETY: `key_copy` owns an aligned 32-byte array on the stack; `read_volatile`
+        // prevents the compiler from eliding the post-zeroization verification check.
+        unsafe { std::ptr::read_volatile(&raw const key_copy[idx]) == 0 }
+    })
+}
+
+fn inspect_auxiliary_quarantinable_stores(
+    vault: &EncryptedVault,
+) -> Result<AuxiliaryStoreInspection, MigrationError> {
+    let root = vault.root_dir();
+    let mut valid_digests = Vec::new();
+    let mut errors = Vec::new();
+
+    // 1. coach/state_v1.enc (`SmartCoachPersistedState`, B-P2-5).
+    let coach_abs = root.join(COACH_STATE_FILENAME);
+    if confined_path_exists(root, &coach_abs)? {
+        let raw = read_regular_file_confined(root, &coach_abs)?;
+        match vault.decrypt_scoped_bytes(COACH_STATE_AAD, &raw, COACH_STATE_FILENAME) {
+            Ok(plain_vec) => {
+                let plain = Zeroizing::new(plain_vec);
+                if let Err(err) = check_json_schema_version(
+                    &plain,
+                    COACH_STATE_FILENAME,
+                    COACH_STATE_SCHEMA_VERSION,
+                ) {
+                    errors.push((COACH_STATE_FILENAME.to_string(), MigrationError::from(err)));
+                } else {
+                    match serde_json::from_slice::<SmartCoachPersistedState>(&plain) {
+                        Ok(state) if state.schema_version == 0 => {
+                            errors.push((
+                                COACH_STATE_FILENAME.to_string(),
+                                MigrationError::Vault(VaultError::TamperDetected {
+                                    artifact: COACH_STATE_FILENAME.to_string(),
+                                    reason: "schema_version 0 is invalid".to_string(),
+                                }),
+                            ));
+                        }
+                        Ok(state) if state.schema_version > COACH_STATE_SCHEMA_VERSION => {
+                            errors.push((
+                                COACH_STATE_FILENAME.to_string(),
+                                MigrationError::DowngradeUnsupported {
+                                    artifact: COACH_STATE_FILENAME.to_string(),
+                                    found_version: state.schema_version,
+                                    max_supported: COACH_STATE_SCHEMA_VERSION,
+                                },
+                            ));
+                        }
+                        Ok(_) => {
+                            valid_digests
+                                .push((COACH_STATE_FILENAME.to_string(), sha256_hex_bytes(&raw)));
+                        }
+                        Err(e) => {
+                            errors.push((
+                                COACH_STATE_FILENAME.to_string(),
+                                MigrationError::Vault(VaultError::TamperDetected {
+                                    artifact: COACH_STATE_FILENAME.to_string(),
+                                    reason: format!("corrupt SmartCoachPersistedState JSON: {e}"),
+                                }),
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                let mig_err = MigrationError::from(err);
+                if is_health_inspect_fatal_error(&mig_err) {
+                    return Err(mig_err);
+                }
+                errors.push((COACH_STATE_FILENAME.to_string(), mig_err));
+            }
+        }
+    }
+
+    // 2. coach/legible_coach_state_v1.enc (`LegibleCoachState`).
+    let legible_abs = root.join(LEGIBLE_COACH_STATE_REL_PATH);
+    if confined_path_exists(root, &legible_abs)? {
+        let raw = read_regular_file_confined(root, &legible_abs)?;
+        match vault.decrypt_scoped_bytes(
+            LEGIBLE_COACH_STATE_AAD,
+            &raw,
+            LEGIBLE_COACH_STATE_REL_PATH,
+        ) {
+            Ok(plain_vec) => {
+                let plain = Zeroizing::new(plain_vec);
+                if let Err(err) = check_json_schema_version(
+                    &plain,
+                    LEGIBLE_COACH_STATE_REL_PATH,
+                    LEGIBLE_COACH_STATE_SCHEMA_VERSION,
+                ) {
+                    errors.push((
+                        LEGIBLE_COACH_STATE_REL_PATH.to_string(),
+                        MigrationError::from(err),
+                    ));
+                } else {
+                    match serde_json::from_slice::<serde_json::Value>(&plain) {
+                        Ok(serde_json::Value::Object(_)) => {
+                            valid_digests.push((
+                                LEGIBLE_COACH_STATE_REL_PATH.to_string(),
+                                sha256_hex_bytes(&raw),
+                            ));
+                        }
+                        Ok(_) => {
+                            errors.push((
+                                LEGIBLE_COACH_STATE_REL_PATH.to_string(),
+                                MigrationError::Vault(VaultError::TamperDetected {
+                                    artifact: LEGIBLE_COACH_STATE_REL_PATH.to_string(),
+                                    reason: "legible_coach_state_v1 payload must be a JSON object"
+                                        .to_string(),
+                                }),
+                            ));
+                        }
+                        Err(e) => {
+                            errors.push((
+                                LEGIBLE_COACH_STATE_REL_PATH.to_string(),
+                                MigrationError::Vault(VaultError::TamperDetected {
+                                    artifact: LEGIBLE_COACH_STATE_REL_PATH.to_string(),
+                                    reason: format!("corrupt legible_coach_state_v1 JSON: {e}"),
+                                }),
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                let mig_err = MigrationError::from(err);
+                if is_health_inspect_fatal_error(&mig_err) {
+                    return Err(mig_err);
+                }
+                errors.push((LEGIBLE_COACH_STATE_REL_PATH.to_string(), mig_err));
+            }
+        }
+    }
+
+    // 3. coach/op_journals/<rollback_token>.enc (`PreMutationJournalEntry`).
+    let op_journals_dir = root.join("coach").join("op_journals");
+    if confined_path_exists(root, &op_journals_dir)? {
+        let mut tokens = Vec::new();
+        for entry in read_dir_confined(root, &op_journals_dir)? {
+            let entry = entry.map_err(|e| MigrationError::Io {
+                path: op_journals_dir.display().to_string(),
+                reason: e.to_string(),
+            })?;
+            let Some(fname) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Some(token) = fname.strip_suffix(".enc") else {
+                continue;
+            };
+            verify_confined_path_no_symlinks(root, &entry.path(), false)?;
+            if validate_scope_id("rollback_token", token).is_ok() {
+                tokens.push(token.to_string());
+            }
+        }
+        tokens.sort();
+        for token in tokens {
+            let rel_str = format!("coach/op_journals/{token}.enc");
+            let abs = root.join(&rel_str);
+            let raw = read_regular_file_confined(root, &abs)?;
+            let aad = format!("selfware-mobile:v1:op-journal:{token}");
+            match vault.decrypt_scoped_bytes(&aad, &raw, &rel_str) {
+                Ok(plain_vec) => {
+                    let plain = Zeroizing::new(plain_vec);
+                    if let Err(err) = check_json_schema_version(&plain, &rel_str, 1) {
+                        errors.push((rel_str, MigrationError::from(err)));
+                    } else {
+                        match vault.load_pre_mutation_journal(&token) {
+                            Ok(_) => valid_digests.push((rel_str, sha256_hex_bytes(&raw))),
+                            Err(err) => {
+                                let mig_err = MigrationError::from(err);
+                                if is_health_inspect_fatal_error(&mig_err) {
+                                    return Err(mig_err);
+                                }
+                                errors.push((rel_str, mig_err));
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    let mig_err = MigrationError::from(err);
+                    if is_health_inspect_fatal_error(&mig_err) {
+                        return Err(mig_err);
+                    }
+                    errors.push((rel_str, mig_err));
+                }
+            }
+        }
+    }
+
+    // 4. prefs/closed_loop_interaction_learning_v1.enc & legacy fallback key (`LearnedPreferenceState`).
+    for rel_name in [
+        CLOSED_LOOP_LEARNING_VAULT_REL_PATH,
+        CLOSED_LOOP_LEARNING_VAULT_KEY,
+    ] {
+        let abs = root.join(rel_name);
+        if !confined_path_exists(root, &abs)? {
+            continue;
+        }
+        let raw = read_regular_file_confined(root, &abs)?;
+        match vault.decrypt_scoped_bytes(CLOSED_LOOP_LEARNING_VAULT_AAD, &raw, rel_name) {
+            Ok(plain_vec) => {
+                let plain = Zeroizing::new(plain_vec);
+                if let Err(err) =
+                    check_json_schema_version(&plain, rel_name, LEARNED_PREFERENCE_STATE_SCHEMA_V1)
+                {
+                    errors.push((rel_name.to_string(), MigrationError::from(err)));
+                } else {
+                    match serde_json::from_slice::<LearnedPreferenceState>(&plain) {
+                        Ok(state) if state.schema_version == 0 => {
+                            errors.push((
+                                rel_name.to_string(),
+                                MigrationError::Vault(VaultError::TamperDetected {
+                                    artifact: rel_name.to_string(),
+                                    reason: "schema_version 0 is invalid".to_string(),
+                                }),
+                            ));
+                        }
+                        Ok(state) if state.schema_version > LEARNED_PREFERENCE_STATE_SCHEMA_V1 => {
+                            errors.push((
+                                rel_name.to_string(),
+                                MigrationError::DowngradeUnsupported {
+                                    artifact: rel_name.to_string(),
+                                    found_version: state.schema_version,
+                                    max_supported: LEARNED_PREFERENCE_STATE_SCHEMA_V1,
+                                },
+                            ));
+                        }
+                        Ok(_) => {
+                            valid_digests.push((rel_name.to_string(), sha256_hex_bytes(&raw)));
+                        }
+                        Err(e) => {
+                            errors.push((
+                                rel_name.to_string(),
+                                MigrationError::Vault(VaultError::TamperDetected {
+                                    artifact: rel_name.to_string(),
+                                    reason: format!("corrupt LearnedPreferenceState JSON: {e}"),
+                                }),
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                let mig_err = MigrationError::from(err);
+                if is_health_inspect_fatal_error(&mig_err) {
+                    return Err(mig_err);
+                }
+                errors.push((rel_name.to_string(), mig_err));
+            }
+        }
+    }
+
+    // 5. lan_mesh/airlock_drop_state_v1.enc (`PersistedAirlockVaultState`).
+    let airlock_abs = root.join(AIRLOCK_VAULT_STATE_REL_PATH);
+    if confined_path_exists(root, &airlock_abs)? {
+        let raw = read_regular_file_confined(root, &airlock_abs)?;
+        match vault.decrypt_scoped_bytes(
+            AIRLOCK_VAULT_STATE_AAD,
+            &raw,
+            AIRLOCK_VAULT_STATE_REL_PATH,
+        ) {
+            Ok(plain_vec) => {
+                let plain = Zeroizing::new(plain_vec);
+                if let Err(err) = check_json_schema_version(
+                    &plain,
+                    AIRLOCK_VAULT_STATE_REL_PATH,
+                    AIRLOCK_VAULT_STATE_SCHEMA_VERSION,
+                ) {
+                    errors.push((
+                        AIRLOCK_VAULT_STATE_REL_PATH.to_string(),
+                        MigrationError::from(err),
+                    ));
+                } else {
+                    match serde_json::from_slice::<AirlockVaultStateSchemaProbe>(&plain) {
+                        Ok(state) if state.schema_version == 0 => {
+                            errors.push((
+                                AIRLOCK_VAULT_STATE_REL_PATH.to_string(),
+                                MigrationError::Vault(VaultError::TamperDetected {
+                                    artifact: AIRLOCK_VAULT_STATE_REL_PATH.to_string(),
+                                    reason: "schema_version 0 is invalid".to_string(),
+                                }),
+                            ));
+                        }
+                        Ok(state) if state.schema_version > AIRLOCK_VAULT_STATE_SCHEMA_VERSION => {
+                            errors.push((
+                                AIRLOCK_VAULT_STATE_REL_PATH.to_string(),
+                                MigrationError::DowngradeUnsupported {
+                                    artifact: AIRLOCK_VAULT_STATE_REL_PATH.to_string(),
+                                    found_version: state.schema_version,
+                                    max_supported: AIRLOCK_VAULT_STATE_SCHEMA_VERSION,
+                                },
+                            ));
+                        }
+                        Ok(_) => {
+                            valid_digests.push((
+                                AIRLOCK_VAULT_STATE_REL_PATH.to_string(),
+                                sha256_hex_bytes(&raw),
+                            ));
+                        }
+                        Err(e) => {
+                            errors.push((
+                                AIRLOCK_VAULT_STATE_REL_PATH.to_string(),
+                                MigrationError::Vault(VaultError::TamperDetected {
+                                    artifact: AIRLOCK_VAULT_STATE_REL_PATH.to_string(),
+                                    reason: format!("corrupt persisted airlock vault state: {e}"),
+                                }),
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                let mig_err = MigrationError::from(err);
+                if is_health_inspect_fatal_error(&mig_err) {
+                    return Err(mig_err);
+                }
+                errors.push((AIRLOCK_VAULT_STATE_REL_PATH.to_string(), mig_err));
+            }
+        }
+    }
+
+    Ok(AuxiliaryStoreInspection {
+        valid_digests,
+        errors,
+    })
+}
+
 fn inspect_and_plan_prefs_migration(
     vault: &EncryptedVault,
     rel_path: &Path,
@@ -2811,7 +3289,7 @@ fn collect_key_rotation_targets(vault: &EncryptedVault) -> Result<Vec<RotationTa
         }
     }
 
-    // 3. prefs/user_prefs_v1.enc
+    // 3. prefs/user_prefs_v1.enc + prefs/closed_loop_interaction_learning_v1(.enc)
     let prefs_path = root.join("prefs").join(USER_PREFS_FILENAME);
     if confined_path_exists(root, &prefs_path)? {
         targets.push(RotationTarget {
@@ -2819,6 +3297,19 @@ fn collect_key_rotation_targets(vault: &EncryptedVault) -> Result<Vec<RotationTa
             aad: USER_PREFS_AAD.to_string(),
             area: "prefs".to_string(),
         });
+    }
+    for rel_name in [
+        CLOSED_LOOP_LEARNING_VAULT_REL_PATH,
+        CLOSED_LOOP_LEARNING_VAULT_KEY,
+    ] {
+        let p = root.join(rel_name);
+        if confined_path_exists(root, &p)? {
+            targets.push(RotationTarget {
+                rel_path: rel_name.to_string(),
+                aad: CLOSED_LOOP_LEARNING_VAULT_AAD.to_string(),
+                area: "prefs".to_string(),
+            });
+        }
     }
 
     // 4. triggers/rules_v1.enc
@@ -2916,7 +3407,71 @@ fn collect_key_rotation_targets(vault: &EncryptedVault) -> Result<Vec<RotationTa
         }
     }
 
-    // 9. vault_manifest.enc
+    // 9. Root-level, LAN mesh & coach encrypted vault artifacts (`privacy_ledger.enc`, `mesh_*.enc`, `lan_mesh/*.enc`, `coach/*.enc`).
+    for (rel_name, aad, area) in [
+        (
+            "privacy_ledger.enc",
+            "selfware-mobile:v1:_privacy_ledger:ledger_v1",
+            "privacy_ledger",
+        ),
+        (
+            "mesh_identity.enc",
+            "selfware-mobile:v1:_mesh_identity:ed25519_seed",
+            "mesh",
+        ),
+        (
+            "mesh_biometric.enc",
+            "selfware-mobile:v1:_mesh_biometric:p256_enrollment",
+            "mesh",
+        ),
+        ("mesh_paired_session.enc", MESH_PAIRED_SESSION_AAD, "mesh"),
+        (
+            AIRLOCK_VAULT_STATE_REL_PATH,
+            AIRLOCK_VAULT_STATE_AAD,
+            "mesh",
+        ),
+        (COACH_STATE_FILENAME, COACH_STATE_AAD, "coach"),
+        (
+            LEGIBLE_COACH_STATE_REL_PATH,
+            LEGIBLE_COACH_STATE_AAD,
+            "coach",
+        ),
+    ] {
+        let p = root.join(rel_name);
+        if confined_path_exists(root, &p)? {
+            targets.push(RotationTarget {
+                rel_path: rel_name.to_string(),
+                aad: aad.to_string(),
+                area: area.to_string(),
+            });
+        }
+    }
+    let op_journals_dir = root.join("coach").join("op_journals");
+    if confined_path_exists(root, &op_journals_dir)? {
+        for entry in read_dir_confined(root, &op_journals_dir)? {
+            let entry = entry.map_err(|e| VaultError::Io {
+                path: op_journals_dir.display().to_string(),
+                reason: e.to_string(),
+            })?;
+            let Some(fname) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Some(token) = fname.strip_suffix(".enc") else {
+                continue;
+            };
+            if validate_scope_id("rollback_token", token).is_err() {
+                continue;
+            }
+            verify_confined_path_no_symlinks(root, &entry.path(), false)?;
+            targets.push(RotationTarget {
+                rel_path: format!("coach/op_journals/{fname}"),
+                aad: format!("selfware-mobile:v1:op-journal:{token}"),
+                area: "coach".to_string(),
+            });
+        }
+    }
+
+    // 10. vault_manifest.enc
     let manifest_path = root.join(VAULT_MANIFEST_FILENAME);
     if confined_path_exists(root, &manifest_path)? {
         targets.push(RotationTarget {
@@ -3395,12 +3950,23 @@ mod tests {
             )
             .unwrap();
 
-        // 1. Lock contention test.
-        fs::write(tmp.0.join(MIGRATION_LOCK_FILENAME), b"held").unwrap();
+        // 1a. Live kernel advisory `flock(LOCK_EX | LOCK_NB)` contention test:
+        //     Holding an active `MigrationLockGuard` (live fd with `LOCK_EX`) MUST fail closed with `LockContended`.
+        let active_guard = MigrationLockGuard::acquire(&tmp.0).expect("acquire live flock");
         let lock_err = MigrationEngine::migrate_vault(&vault, &MigrationOptions::default())
-            .expect_err("contended lock must fail closed");
+            .expect_err("contended active kernel flock must fail closed");
         assert!(matches!(lock_err, MigrationError::LockContended { .. }));
-        fs::remove_file(tmp.0.join(MIGRATION_LOCK_FILENAME)).unwrap();
+        drop(active_guard);
+
+        // 1b. Stale `.migration.lock` left on disk after `SIGKILL`/Jetsam (no open fd holding `LOCK_EX`)
+        //     MUST NOT permanently brick recovery or future migrations!
+        fs::write(
+            tmp.0.join(MIGRATION_LOCK_FILENAME),
+            b"pid=999999\nstale_sigkill\n",
+        )
+        .unwrap();
+        assert!(!MigrationEngine::recover_interrupted_migration(&vault)
+            .expect("stale unlocked .migration.lock after SIGKILL must not brick vault"));
 
         // 2. Crash after Staged -> recover -> migrate succeeds.
         let err_staged = MigrationEngine::migrate_vault_injecting_fault(
@@ -4383,6 +4949,367 @@ mod tests {
                 99,
                 "apps/medgemma_health_timeline/snapshots/v1.data.enc (record schema_version=99)",
             );
+        }
+    }
+
+    #[test]
+    fn coach_state_and_sibling_enc_stores_survive_key_rotation_quarantine_cleanly_and_zeroize_old_key(
+    ) {
+        use crate::closed_loop_preference_engine::LearnedPreferenceState;
+        use crate::ffi::{
+            sw_mobile_destroy, sw_mobile_free_string, sw_mobile_init,
+            sw_mobile_vault_migration_status_json,
+        };
+        use crate::invisible_forces::{
+            CoachPersistenceMode, CoachPreferences, CoachReminderStatus, InvisibleForcesError,
+            SmartCoachSession, SmartCoachTurnRequest,
+        };
+        use crate::sovereign_lan_mesh_apps::AirlockDropClipboardEngine;
+        use crate::vault::{PreMutationJournalEntry, VaultPairedMeshSession};
+        use std::ffi::{CStr, CString};
+
+        // 1. Verify stack old-key copy volatile zeroization directly (`B-P3`).
+        {
+            let mut stack_key = Zeroizing::new([0xA5u8; 32]);
+            assert!(!is_stack_key_zeroized(&stack_key));
+            zeroize_stack_key_copy(&mut stack_key);
+            assert!(
+                is_stack_key_zeroized(&stack_key),
+                "all 32 bytes of stack old_key copy must read back as 0x00 via read_volatile"
+            );
+        }
+
+        // 2. Persist `coach/state_v1.enc` + sibling encrypted stores (`coach/legible_coach_state_v1.enc`,
+        //    `coach/op_journals/rbk_op_1.enc`, `prefs/closed_loop_interaction_learning_v1.enc`,
+        //    `lan_mesh/airlock_drop_state_v1.enc`, and `mesh_paired_session.enc`), rotate the vault key,
+        //    and prove 100% state preservation under the new key + AEAD rejection under the old key (`B-P2-5`).
+        {
+            let tmp = MigrationTempDir::new("coach_and_siblings_key_rotation");
+            let old_key = EncryptedVault::generate_device_key();
+            let mut vault = EncryptedVault::open_with_zeroizing_key(&tmp.0, old_key.clone())
+                .expect("open vault");
+
+            // 2a. SmartCoachSession (`coach/state_v1.enc`) with custom prefs, multiple items, snooze, and undo history.
+            let mut coach = SmartCoachSession::load_or_new(
+                &vault,
+                CoachPersistenceMode::StandardEncryptedVault,
+            )
+            .expect("load fresh coach");
+            let custom_prefs = CoachPreferences {
+                currency: "EUR".to_string(),
+                city: "Prague".to_string(),
+                quiet_hours: Some("22:30-06:30".to_string()),
+                thermal_state: 1,
+                battery_pct: 72,
+            };
+            let turn1 = coach
+                .process_turn(
+                    &SmartCoachTurnRequest::ParseOrAdd {
+                        input_text: "tmrw 9am dentist 40bucks".to_string(),
+                        preferences: Some(custom_prefs.clone()),
+                        persistence_mode: Some(CoachPersistenceMode::StandardEncryptedVault),
+                    },
+                    Some(&vault),
+                )
+                .expect("turn 1");
+            assert!(turn1.persisted_to_vault);
+            let item1_id = turn1.items[0].item_id.clone();
+
+            let _turn2 = coach
+                .process_turn(
+                    &SmartCoachTurnRequest::ParseOrAdd {
+                        input_text: "hydrate water today".to_string(),
+                        preferences: None,
+                        persistence_mode: None,
+                    },
+                    Some(&vault),
+                )
+                .expect("turn 2");
+
+            let _turn3 = coach
+                .process_turn(
+                    &SmartCoachTurnRequest::Snooze {
+                        item_id: item1_id.clone(),
+                        preset: "1h".to_string(),
+                    },
+                    Some(&vault),
+                )
+                .expect("snooze item 1");
+            assert!(tmp.0.join(COACH_STATE_FILENAME).is_file());
+            let expected_items = coach.items().to_vec();
+            let expected_undo_depth = coach.undo_depth();
+            assert_eq!(expected_items.len(), 2);
+            assert_eq!(expected_items[0].status, CoachReminderStatus::Snoozed);
+            assert_eq!(expected_items[0].snooze_count, 1);
+            assert_eq!(expected_undo_depth, 3);
+
+            // 2b. Sibling coach, closed-loop learning, LAN airlock, and paired mesh session stores.
+            vault
+                .save_legible_coach_state_json(&json!({
+                    "schema": "legible_coach_state_v1",
+                    "next_proposal_seq": 7
+                }))
+                .expect("save legible coach state");
+            let op_journal = PreMutationJournalEntry::new(1, "voice_command", 1_700_000_123);
+            vault
+                .save_pre_mutation_journal(&op_journal)
+                .expect("save pre-mutation journal");
+
+            let mut learned = LearnedPreferenceState {
+                total_feedback_count: 14,
+                revision: 5,
+                ..Default::default()
+            };
+            learned
+                .weights_permille
+                .insert("visual_card::calm".to_string(), [450, 100, 0, -150, -300]);
+            learned
+                .save_to_vault(&vault)
+                .expect("save closed-loop preference state");
+
+            vault
+                .write_scoped_encrypted_bytes(
+                    Path::new(AIRLOCK_VAULT_STATE_REL_PATH),
+                    AIRLOCK_VAULT_STATE_AAD,
+                    &serde_json::to_vec(&json!({
+                        "schema_version": 1,
+                        "nonce_counter": 3,
+                        "seen_nonces": ["nonce-001"],
+                        "accepted_vault_notes": {
+                            "drop-001": ["mesh_inbox", "Offline sovereign mesh note"]
+                        }
+                    }))
+                    .unwrap(),
+                )
+                .expect("persist airlock state");
+
+            let paired_sess = VaultPairedMeshSession {
+                device_id: "iphone-16-pro".to_string(),
+                device_public_key_hex: "11".repeat(32),
+                desktop_endpoint: "http://192.168.1.40:7777".to_string(),
+                desktop_public_key_hex: "22".repeat(32),
+                desktop_fingerprint_hex: "33".repeat(32),
+                paired_timestamp_ms: 1_700_000_500,
+                desktop_ack_signature_hex: "44".repeat(64),
+                desktop_ack_verified: true,
+                biometric_hardware_attested: true,
+            };
+            vault
+                .save_paired_mesh_session(&paired_sess)
+                .expect("save paired mesh session");
+
+            MigrationEngine::migrate_vault(&vault, &MigrationOptions::default())
+                .expect("initial migrate_vault");
+
+            // No-op rotation with identical key must also zeroize its stack copy cleanly.
+            let noop_receipt = vault
+                .rotate_vault_key(old_key.clone())
+                .expect("noop rotate_vault_key");
+            assert!(!noop_receipt.rotated);
+            assert!(!noop_receipt.old_key_zeroized);
+
+            // Live key rotation to `new_key`.
+            let new_key = EncryptedVault::generate_device_key();
+            let receipt = vault
+                .rotate_vault_key(new_key.clone())
+                .expect("rotate_vault_key with coach & sibling stores");
+            assert!(receipt.rotated);
+            assert!(
+                receipt.old_key_zeroized,
+                "rotate_vault_key must volatile-zeroize old_key stack copy"
+            );
+            assert_eq!(receipt.area_counts.get("coach").copied(), Some(3));
+            assert_eq!(receipt.area_counts.get("prefs").copied(), Some(1));
+            assert_eq!(receipt.area_counts.get("mesh").copied(), Some(2));
+            assert_eq!(receipt.cloud_egress_bytes, 0);
+
+            // Old key must fail closed on `coach/state_v1.enc` and sibling stores.
+            let stale_vault =
+                EncryptedVault::open_with_zeroizing_key(&tmp.0, old_key).expect("open stale vault");
+            assert!(matches!(
+                SmartCoachSession::load_or_new(
+                    &stale_vault,
+                    CoachPersistenceMode::StandardEncryptedVault
+                ),
+                Err(InvisibleForcesError::Vault(
+                    VaultError::TamperDetected { .. }
+                ))
+            ));
+            assert!(matches!(
+                LearnedPreferenceState::load_from_vault_or_default(&stale_vault),
+                Err(VaultError::TamperDetected { .. })
+            ));
+
+            // Re-open fresh EncryptedVault under `new_key` and verify 100% state preservation!
+            let reopened_vault = EncryptedVault::open_with_zeroizing_key(&tmp.0, new_key)
+                .expect("reopen vault with new_key");
+            let mut reloaded_coach = SmartCoachSession::load_or_new(
+                &reopened_vault,
+                CoachPersistenceMode::StandardEncryptedVault,
+            )
+            .expect("reload coach under rotated key");
+            assert_eq!(reloaded_coach.preferences(), &custom_prefs);
+            assert_eq!(reloaded_coach.items(), expected_items.as_slice());
+            assert_eq!(reloaded_coach.undo_depth(), expected_undo_depth);
+
+            // Executing Undo after rotation + reload must also persist and restore prior Active status cleanly.
+            let undo_resp = reloaded_coach
+                .undo(None, Some(&reopened_vault))
+                .expect("undo snooze after key rotation");
+            assert_eq!(undo_resp.items[0].status, CoachReminderStatus::Active);
+            assert_eq!(undo_resp.items[0].snooze_count, 0);
+
+            let reloaded_legible: serde_json::Value = reopened_vault
+                .load_legible_coach_state_json()
+                .expect("reload legible coach")
+                .expect("legible coach present");
+            assert_eq!(reloaded_legible["next_proposal_seq"], 7);
+
+            let reloaded_journal = reopened_vault
+                .load_pre_mutation_journal("rbk_op_1")
+                .expect("reload op journal")
+                .expect("op journal present");
+            assert_eq!(reloaded_journal, op_journal);
+
+            let reloaded_learned =
+                LearnedPreferenceState::load_from_vault_or_default(&reopened_vault)
+                    .expect("reload closed-loop learning");
+            assert_eq!(reloaded_learned.total_feedback_count, 14);
+            assert_eq!(reloaded_learned.revision, 5);
+            assert_eq!(
+                reloaded_learned
+                    .weights_permille
+                    .get("visual_card::calm")
+                    .copied(),
+                Some([450, 100, 0, -150, -300])
+            );
+
+            let reloaded_airlock = AirlockDropClipboardEngine::load_from_vault(&reopened_vault)
+                .expect("reload airlock state");
+            assert_eq!(reloaded_airlock.nonce_counter(), 3);
+            assert_eq!(reloaded_airlock.seen_nonce_count(), 1);
+            assert_eq!(
+                reloaded_airlock.accepted_vault_entry("drop-001"),
+                Some(&(
+                    "mesh_inbox".to_string(),
+                    "Offline sovereign mesh note".to_string()
+                ))
+            );
+
+            let reloaded_mesh = reopened_vault
+                .load_paired_mesh_session()
+                .expect("reload paired mesh session")
+                .expect("paired mesh session present");
+            assert_eq!(reloaded_mesh, paired_sess);
+        }
+
+        // 3. Corrupted `coach/state_v1.enc` (and sibling `prefs/closed_loop_interaction_learning_v1.enc`)
+        //    quarantines cleanly without bricking `sw_mobile_init`, while future versions fail closed!
+        {
+            let tmp = MigrationTempDir::new("corrupt_coach_init_quarantine");
+            let raw_key = [0x6Bu8; 32];
+            let vault = EncryptedVault::open_with_zeroizing_key(&tmp.0, Zeroizing::new(raw_key))
+                .expect("open vault");
+            MigrationEngine::migrate_vault(&vault, &MigrationOptions::default())
+                .expect("seed v2 manifest");
+
+            let coach_abs = tmp.0.join(COACH_STATE_FILENAME);
+            fs::create_dir_all(coach_abs.parent().unwrap()).unwrap();
+            let corrupt_coach_bytes = b"SWMV\x01corrupt_coach_state_v1_payload_0123456789".to_vec();
+            fs::write(&coach_abs, &corrupt_coach_bytes).unwrap();
+
+            let learned_abs = tmp.0.join(CLOSED_LOOP_LEARNING_VAULT_REL_PATH);
+            fs::create_dir_all(learned_abs.parent().unwrap()).unwrap();
+            vault
+                .write_scoped_encrypted_bytes(
+                    Path::new(CLOSED_LOOP_LEARNING_VAULT_REL_PATH),
+                    CLOSED_LOOP_LEARNING_VAULT_AAD,
+                    br#"{"schema_version": 1, "weights_permille": "not-a-map"}"#,
+                )
+                .unwrap();
+
+            // Read-only health inspection reports both in `unreadable_stores`.
+            let pre_health = MigrationEngine::inspect_vault_health(&vault).unwrap();
+            assert!(pre_health
+                .unreadable_stores
+                .contains(&COACH_STATE_FILENAME.to_string()));
+            assert!(pre_health
+                .unreadable_stores
+                .contains(&CLOSED_LOOP_LEARNING_VAULT_REL_PATH.to_string()));
+
+            // Without quarantine opt-in, `migrate_vault` refuses to silently drop corrupt coach state.
+            assert!(MigrationEngine::migrate_vault(&vault, &MigrationOptions::default()).is_err());
+            assert!(coach_abs.exists());
+
+            // Full `sw_mobile_init` quarantines corrupt `coach/state_v1.enc` (and closed-loop prefs) without bricking!
+            let vault_c = CString::new(tmp.0.to_str().unwrap()).unwrap();
+            // SAFETY: Valid NUL-terminated vault directory path and 32-byte key buffer.
+            let handle =
+                unsafe { sw_mobile_init(vault_c.as_ptr(), raw_key.as_ptr(), raw_key.len(), 0) };
+            assert!(
+                !handle.is_null(),
+                "corrupted coach/state_v1.enc must quarantine cleanly without bricking sw_mobile_init"
+            );
+
+            // SAFETY: `handle` is valid; returned C string is freed immediately via `sw_mobile_free_string`.
+            let status_json: serde_json::Value = unsafe {
+                let ptr = sw_mobile_vault_migration_status_json(handle);
+                let text = CStr::from_ptr(ptr).to_str().unwrap().to_string();
+                sw_mobile_free_string(ptr);
+                serde_json::from_str(&text).unwrap()
+            };
+            assert_eq!(status_json["ok"], true);
+            let quarantined = status_json["quarantined_files"].as_array().unwrap();
+            let coach_q = quarantined
+                .iter()
+                .find(|q| q["original_rel_path"] == COACH_STATE_FILENAME)
+                .expect("coach/state_v1.enc must be recorded in quarantined_files");
+            let q_rel = coach_q["quarantine_rel_path"].as_str().unwrap();
+            assert_eq!(fs::read(tmp.0.join(q_rel)).unwrap(), corrupt_coach_bytes);
+            assert!(quarantined
+                .iter()
+                .any(|q| q["original_rel_path"] == CLOSED_LOOP_LEARNING_VAULT_REL_PATH));
+            assert!(!coach_abs.exists());
+
+            // SAFETY: Valid handle created above, destroyed once here.
+            unsafe { sw_mobile_destroy(handle) };
+
+            // Future `coach/state_v1.enc` (`schema_version: 99`) must fail closed with `DowngradeUnsupported` (never quarantined!).
+            let tmp_future = MigrationTempDir::new("future_coach_downgrade");
+            let v_future =
+                EncryptedVault::open_with_zeroizing_key(&tmp_future.0, Zeroizing::new(raw_key))
+                    .unwrap();
+            v_future
+                .write_scoped_encrypted_bytes(
+                    Path::new(COACH_STATE_FILENAME),
+                    COACH_STATE_AAD,
+                    &serde_json::to_vec(&json!({
+                        "schema_version": 99,
+                        "preferences": CoachPreferences::default(),
+                        "items": [],
+                        "next_item_seq": 1,
+                        "next_action_seq": 1,
+                        "undo_stack": []
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            let err = MigrationEngine::migrate_vault(
+                &v_future,
+                &MigrationOptions {
+                    quarantine_unreadable_stores: true,
+                },
+            )
+            .expect_err("future coach/state_v1.enc schema must fail closed");
+            assert!(matches!(
+                err,
+                MigrationError::DowngradeUnsupported {
+                    found_version: 99,
+                    max_supported: COACH_STATE_SCHEMA_VERSION,
+                    ..
+                }
+            ));
+            assert!(!tmp_future.0.join(QUARANTINE_DIR).exists());
         }
     }
 }

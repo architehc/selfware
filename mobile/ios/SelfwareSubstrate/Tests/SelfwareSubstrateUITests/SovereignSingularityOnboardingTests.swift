@@ -165,7 +165,17 @@ final class SovereignSingularityOnboardingTests: XCTestCase {
         XCTAssertEqual(FirstBreathOnboardingStep.allCases.reduce(0) { $0 + $1.estimatedSeconds }, 60)
 
         let base = SovereigntyMilestones()
-        var state = FirstBreathOnboardingState.initial
+        // Production default (`isPreviewSandbox == false`) refuses to advance without verifiable receipts (`P0 #3`)
+        let prodInitial = FirstBreathOnboardingState.initial
+        XCTAssertFalse(prodInitial.isPreviewSandbox)
+        let blockedAttempt = prodInitial.completingCurrentStep()
+        XCTAssertEqual(blockedAttempt.outcome(for: .sealYourBubble), .pending)
+        XCTAssertEqual(blockedAttempt.completedCount, 0)
+        XCTAssertNotNil(blockedAttempt.lastBlockedStepReason)
+        XCTAssertFalse(blockedAttempt.applying(to: base).zeroCloudBubbleSealed)
+
+        // Explicit Preview Sandbox mode (`isPreviewSandbox == true`, Rule-2 user-approved) supports 1-tap simulated walkthrough
+        var state = FirstBreathOnboardingState.previewSandboxInitial
         XCTAssertFalse(state.canUndo)
         XCTAssertEqual(state.activeStep, .sealYourBubble)
 

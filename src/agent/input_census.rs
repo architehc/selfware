@@ -862,10 +862,9 @@ fn normalize_relative_in_root(
     let rel_source = if candidate.is_absolute() {
         if let Ok(stripped) = candidate.strip_prefix(root) {
             stripped
-        } else if let Some(cr) = canon_root {
-            candidate.strip_prefix(cr).ok()?
         } else {
-            return None;
+            let cr = canon_root?;
+            candidate.strip_prefix(cr).ok()?
         }
     } else {
         candidate
@@ -971,7 +970,10 @@ fn open_exact_gate_output_in_root(
             }
             let rel = normalize_relative_in_root(root, Some(&canon_root), path)
                 .ok_or_else(|| refuse("gate output path escapes root"))?;
-            if !real_path.starts_with(&canon_root) || real_path != canon_root.join(&rel) {
+            let expected_real = canon_root.join(&rel);
+            if (!real_path.starts_with(&canon_root) || real_path != expected_real)
+                && !verify_unix_hardlink_descriptor_at_expected_path(&file, &canon_root, &rel)
+            {
                 return Err(refuse("gate output refuses intermediate symlink or escape"));
             }
         } else {
@@ -981,6 +983,64 @@ fn open_exact_gate_output_in_root(
         }
         Ok(file)
     }
+}
+
+/// On macOS APFS, `fcntl(fd, F_GETPATH)` falls back to an inode's primary parent-ID
+/// xattr when VFS namecache entries are evicted under parallel load, returning a
+/// sibling hard link's pathname when `nlink > 1`. Verify via `lstat`/`fstat` `(dev, ino)`
+/// and non-symlink ancestor checks that `canon_root.join(rel)` is a genuine non-symlink
+/// hard link to the exact opened regular-file descriptor.
+#[cfg(unix)]
+fn verify_unix_hardlink_descriptor_at_expected_path(
+    file: &std::fs::File,
+    canon_root: &Path,
+    rel: &Path,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(fd_meta) = file.metadata() else {
+        return false;
+    };
+    if !fd_meta.is_file() || fd_meta.nlink() <= 1 {
+        return false;
+    }
+    let mut anc = canon_root.to_path_buf();
+    if let Some(parent) = rel.parent() {
+        for comp in parent.components() {
+            anc.push(comp.as_os_str());
+            if path_has_private_discovery_component(&anc) {
+                return false;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&anc) else {
+                return false;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return false;
+            }
+            if std::fs::canonicalize(&anc).ok().as_deref() != Some(anc.as_path()) {
+                return false;
+            }
+        }
+    }
+    let expected = canon_root.join(rel);
+    if path_has_private_discovery_component(&expected) {
+        return false;
+    }
+    let Ok(leaf_meta) = std::fs::symlink_metadata(&expected) else {
+        return false;
+    };
+    !leaf_meta.file_type().is_symlink()
+        && leaf_meta.is_file()
+        && leaf_meta.dev() == fd_meta.dev()
+        && leaf_meta.ino() == fd_meta.ino()
+}
+
+#[cfg(not(unix))]
+fn verify_unix_hardlink_descriptor_at_expected_path(
+    _file: &std::fs::File,
+    _canon_root: &Path,
+    _rel: &Path,
+) -> bool {
+    false
 }
 
 /// Git diff paths stay on the pathname read (skipping deleted/non-regular

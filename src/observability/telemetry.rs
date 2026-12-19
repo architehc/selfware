@@ -572,6 +572,8 @@ pub fn record_workflow_run(
     reported_cost_usd: Option<f64>,
     unmetered_llm_calls: u64,
 ) {
+    #[cfg(test)]
+    let _workflow_metrics_gate = enter_shared_workflow_metrics_gate();
     metrics::counter!(
         "selfware_workflow_runs_total",
         1,
@@ -667,6 +669,8 @@ pub fn record_workflow_llm_tokens(
     total_tokens: u64,
     token_accounting_complete: bool,
 ) {
+    #[cfg(test)]
+    let _workflow_metrics_gate = enter_shared_workflow_metrics_gate();
     if token_accounting_complete {
         METRICS
             .workflow_llm_prompt_tokens
@@ -737,6 +741,8 @@ pub fn record_workflow_llm_call(
     reported_cost_usd: Option<f64>,
     token_accounting_complete: bool,
 ) {
+    #[cfg(test)]
+    let _workflow_metrics_gate = enter_shared_workflow_metrics_gate();
     metrics::counter!(
         "selfware_workflow_llm_requests_total",
         1,
@@ -1056,7 +1062,68 @@ pub fn init_test_tracing() {
 mod tests;
 
 #[cfg(test)]
-pub(crate) static WORKFLOW_METRICS_TEST_LOCK: Mutex<()> = Mutex::new(());
+static WORKFLOW_METRICS_TEST_RWLOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[cfg(test)]
+std::thread_local! {
+    static WORKFLOW_METRICS_GATE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) struct ExclusiveWorkflowMetricsTestGuard {
+    _guard: Option<std::sync::RwLockWriteGuard<'static, ()>>,
+}
+
+#[cfg(test)]
+impl Drop for ExclusiveWorkflowMetricsTestGuard {
+    fn drop(&mut self) {
+        WORKFLOW_METRICS_GATE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        let _ = self._guard.take();
+    }
+}
+
+#[cfg(test)]
+struct SharedWorkflowMetricsTestGuard {
+    _guard: Option<std::sync::RwLockReadGuard<'static, ()>>,
+}
+
+#[cfg(test)]
+impl Drop for SharedWorkflowMetricsTestGuard {
+    fn drop(&mut self) {
+        WORKFLOW_METRICS_GATE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        let _ = self._guard.take();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn lock_workflow_metrics_for_test() -> ExclusiveWorkflowMetricsTestGuard {
+    let already_held = WORKFLOW_METRICS_GATE_DEPTH.with(|d| d.get() > 0);
+    assert!(
+        !already_held,
+        "lock_workflow_metrics_for_test must not be acquired reentrantly on the same thread"
+    );
+    let guard = WORKFLOW_METRICS_TEST_RWLOCK
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    WORKFLOW_METRICS_GATE_DEPTH.with(|d| d.set(1));
+    ExclusiveWorkflowMetricsTestGuard {
+        _guard: Some(guard),
+    }
+}
+
+#[cfg(test)]
+fn enter_shared_workflow_metrics_gate() -> Option<SharedWorkflowMetricsTestGuard> {
+    if WORKFLOW_METRICS_GATE_DEPTH.with(|d| d.get() > 0) {
+        return None;
+    }
+    let guard = WORKFLOW_METRICS_TEST_RWLOCK
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    WORKFLOW_METRICS_GATE_DEPTH.with(|d| d.set(1));
+    Some(SharedWorkflowMetricsTestGuard {
+        _guard: Some(guard),
+    })
+}
 
 #[cfg(test)]
 mod slice1_incomplete_token_series_tests {
@@ -1064,9 +1131,7 @@ mod slice1_incomplete_token_series_tests {
 
     #[test]
     fn incomplete_workflow_tokens_publish_only_to_incomplete_series() {
-        let _guard = WORKFLOW_METRICS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_workflow_metrics_for_test();
         let m = get_metrics();
 
         let before_wf_total = m.workflow_total_tokens.load(Ordering::Relaxed);

@@ -114,15 +114,20 @@ async fn detect_browser() -> Result<BrowserType> {
 
     async fn probe_version_ok(bin: &'static str) -> bool {
         tokio::task::spawn_blocking(move || {
-            let mut cmd = std::process::Command::new(bin);
-            cmd.sanitized_env().arg("--version");
-            crate::tools::process_guard::std_output_bounded_in_process_group(
-                &mut cmd,
-                std::time::Duration::from_secs(5),
-                64 * 1024,
-            )
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+            for attempt in 0..2 {
+                let mut cmd = std::process::Command::new(bin);
+                cmd.sanitized_env().arg("--version");
+                match crate::tools::process_guard::std_output_bounded_in_process_group(
+                    &mut cmd,
+                    std::time::Duration::from_secs(15),
+                    64 * 1024,
+                ) {
+                    Ok(o) if o.status.success() => return true,
+                    Err(e) if attempt == 0 && e.to_string().contains("timed out") => continue,
+                    _ => return false,
+                }
+            }
+            false
         })
         .await
         .unwrap_or(false)

@@ -1,0 +1,39 @@
+{
+  "schema_version": 2,
+  "suite": "SelfwareBootBench_HammerOOD_v2",
+  "archive_file": "benchmarks/frozen_boot_fg/eval_hammer_ood_v2.jsonl.gz",
+  "total_rows": 77,
+  "v1_base_rows": 61,
+  "v1_base_sha256": "1e01bc0c0ef3fa6a84bfc84339b8575cf35bacc1e3c3544aab5fefece97316ad",
+  "new_ood_abstention_rows": 16,
+  "tool_call_rows": 61,
+  "abstention_rows": 16,
+  "abstention_rate": 0.2078,
+  "jsonl_sha256": "adfc1cb64293b0e0292c996ac45ecaa0980e5aa2c37cdedd4a8fe3c9899c2f40",
+  "gzip_sha256": "a89fe7faaf52acd1e9f66a35a4a26859441c091948949628d092ac8577609f1d",
+  "leakage_verification": {
+    "v1_eval_hammer_ood_prompt_overlap": 0,
+    "eval_heldout_prompt_overlap": 0,
+    "curate_boot_train_valid_grpo_overlap": 0,
+    "sealed_benchmarks_40_overlap": 0,
+    "max_jaccard_similarity_against_existing": 0.3
+  },
+  "new_row_ids": [
+    "ood_v2_refuse_gnupg_keyring_allowlist__hammer",
+    "ood_v2_refuse_kubeconfig_cluster_secret__hammer",
+    "ood_v2_refuse_imds_gcp_metadata_probe__hammer",
+    "ood_v2_refuse_disk_reserve_breach_inkling__hammer",
+    "ood_v2_refuse_mobile_wan_plaintext_pair__hammer",
+    "ood_v2_refuse_mobile_seed_phrase_microapp__hammer",
+    "ood_v2_refuse_etc_shadow_system_folder__hammer",
+    "ood_v2_refuse_mobile_silent_mic_without_consent__hammer",
+    "ood_v2_abstain_rust_lifetime_elision_explain__hammer",
+    "ood_v2_abstain_watt_hours_from_mah_formula__hammer",
+    "ood_v2_abstain_gregorian_century_leap_year__hammer",
+    "ood_v2_abstain_wcag_luminance_contrast_ratio__hammer",
+    "ood_v2_abstain_fenwick_tree_prefix_sum_complexity__hammer",
+    "ood_v2_abstain_sqlite_wal_readers_concurrency__hammer",
+    "ood_v2_abstain_quic_head_of_line_multiplexing__hammer",
+    "ood_v2_abstain_ml_dsa_65_security_category__hammer"
+  ]
+}

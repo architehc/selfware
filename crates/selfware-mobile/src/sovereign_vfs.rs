@@ -18,6 +18,7 @@
 //!   `"no_evidence_found"` — never rendering green for unverified or fabricated claims.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -315,6 +316,193 @@ pub fn resolve_vfs_path(
     })
 }
 
+/// Verify real filesystem confinement of `candidate` inside `root` using [`std::fs::symlink_metadata`]
+/// across every existing ancestor component and canonical root confinement (`#21`).
+///
+/// Rejects `..` traversal components, non-directory or symlinked `root`, any physical symbolic link
+/// at or beneath `root`, and any path whose canonicalized ancestor escapes `root` — regardless of
+/// caller-supplied boolean hints.
+pub fn verify_physical_vfs_path_confined(
+    root: &Path,
+    candidate: &Path,
+) -> Result<PathBuf, SovereignVfsError> {
+    let root_str = root.display().to_string();
+    let cand_str = candidate.display().to_string();
+    if root_str.is_empty() || cand_str.is_empty() || cand_str.contains('\0') {
+        return Err(SovereignVfsError::InvalidVirtualPath {
+            path: cand_str,
+            reason: "physical VFS root or candidate path is empty or contains NUL".to_string(),
+        });
+    }
+
+    let root_sym_meta =
+        std::fs::symlink_metadata(root).map_err(|e| SovereignVfsError::InvalidVirtualPath {
+            path: root_str.clone(),
+            reason: format!("failed to inspect physical VFS root metadata: {e}"),
+        })?;
+    if root_sym_meta.file_type().is_symlink() || !root_sym_meta.file_type().is_dir() {
+        return Err(SovereignVfsError::InvalidVirtualPath {
+            path: root_str,
+            reason: "physical VFS root must be a real non-symlink directory".to_string(),
+        });
+    }
+    let canonical_root =
+        std::fs::canonicalize(root).map_err(|e| SovereignVfsError::InvalidVirtualPath {
+            path: root_str.clone(),
+            reason: format!("failed to canonicalize physical VFS root: {e}"),
+        })?;
+
+    for comp in candidate.components() {
+        if matches!(comp, Component::ParentDir | Component::Prefix(_)) {
+            return Err(SovereignVfsError::InvalidVirtualPath {
+                path: cand_str,
+                reason:
+                    "parent-directory ('..') or prefix traversal is forbidden in physical VFS path"
+                        .to_string(),
+            });
+        }
+    }
+
+    let rel_path: &Path = if candidate.is_absolute() {
+        if let Ok(stripped) = candidate.strip_prefix(root) {
+            stripped
+        } else if let Ok(stripped) = candidate.strip_prefix(&canonical_root) {
+            stripped
+        } else {
+            return Err(SovereignVfsError::InvalidVirtualPath {
+                path: cand_str,
+                reason: format!(
+                    "physical candidate escapes confined VFS root '{}'",
+                    canonical_root.display()
+                ),
+            });
+        }
+    } else {
+        candidate
+    };
+
+    let mut normal_segments = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(seg) => {
+                if seg.is_empty() {
+                    return Err(SovereignVfsError::InvalidVirtualPath {
+                        path: cand_str,
+                        reason: "empty component in physical VFS path".to_string(),
+                    });
+                }
+                normal_segments.push(seg);
+            }
+            Component::CurDir => {
+                return Err(SovereignVfsError::InvalidVirtualPath {
+                    path: cand_str,
+                    reason: "dot ('.') component is forbidden in physical VFS path".to_string(),
+                });
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(SovereignVfsError::InvalidVirtualPath {
+                    path: cand_str,
+                    reason: "path traversal component is forbidden in physical VFS path"
+                        .to_string(),
+                });
+            }
+        }
+    }
+    if normal_segments.is_empty() {
+        return Err(SovereignVfsError::InvalidVirtualPath {
+            path: cand_str,
+            reason: "physical candidate inside VFS root must reference a non-root entry"
+                .to_string(),
+        });
+    }
+
+    let mut cursor = canonical_root.clone();
+    let total = normal_segments.len();
+    let mut missing_tail = false;
+
+    for (idx, seg) in normal_segments.into_iter().enumerate() {
+        cursor.push(seg);
+        if missing_tail {
+            continue;
+        }
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(SovereignVfsError::InvalidVirtualPath {
+                        path: cand_str,
+                        reason: format!(
+                            "physical symbolic link '{}' escapes or violates VFS confinement",
+                            cursor.display()
+                        ),
+                    });
+                }
+                if idx + 1 < total && !meta.file_type().is_dir() {
+                    return Err(SovereignVfsError::InvalidVirtualPath {
+                        path: cand_str,
+                        reason: format!(
+                            "ancestor component '{}' is not a directory",
+                            cursor.display()
+                        ),
+                    });
+                }
+                let canonical_cur = std::fs::canonicalize(&cursor).map_err(|e| {
+                    SovereignVfsError::InvalidVirtualPath {
+                        path: cand_str.clone(),
+                        reason: format!(
+                            "failed canonicalizing VFS component '{}': {e}",
+                            cursor.display()
+                        ),
+                    }
+                })?;
+                if !canonical_cur.starts_with(&canonical_root) {
+                    return Err(SovereignVfsError::InvalidVirtualPath {
+                        path: cand_str,
+                        reason: format!(
+                            "canonical path '{}' escaped VFS root '{}'",
+                            canonical_cur.display(),
+                            canonical_root.display()
+                        ),
+                    });
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing_tail = true;
+            }
+            Err(e) => {
+                return Err(SovereignVfsError::InvalidVirtualPath {
+                    path: cand_str,
+                    reason: format!(
+                        "failed reading symlink_metadata for '{}': {e}",
+                        cursor.display()
+                    ),
+                });
+            }
+        }
+    }
+
+    if !cursor.starts_with(&canonical_root) {
+        return Err(SovereignVfsError::InvalidVirtualPath {
+            path: cand_str,
+            reason: "resolved physical path escaped canonical VFS root".to_string(),
+        });
+    }
+    Ok(cursor)
+}
+
+/// Resolve a virtual VFS path AND verify its backing physical path under `physical_mount_root`
+/// via [`verify_physical_vfs_path_confined`] (never trusting caller `symlink_escapes_root = false`).
+pub fn resolve_vfs_path_in_root(
+    physical_mount_root: &Path,
+    raw_path: &str,
+    requested_tier: Option<VfsTrustTier>,
+    symlink_escapes_root: bool,
+) -> Result<(ResolvedVfsPath, PathBuf), SovereignVfsError> {
+    let resolved = resolve_vfs_path(raw_path, requested_tier, symlink_escapes_root)?;
+    let confined =
+        verify_physical_vfs_path_confined(physical_mount_root, Path::new(&resolved.relative_path))?;
+    Ok((resolved, confined))
+}
+
 /// Verify whether a write mutation is allowed on `resolved` (blocks `/mounted/external/`,
 /// `EphemeralBurnable`, `UntrustedIngress`, and `DeniedSecrets`).
 pub fn check_vfs_write_allowed(resolved: &ResolvedVfsPath) -> Result<(), SovereignVfsError> {
@@ -329,6 +517,12 @@ pub fn check_vfs_write_allowed(resolved: &ResolvedVfsPath) -> Result<(), Soverei
         return Err(SovereignVfsError::PolicyViolation {
             path: resolved.virtual_path.clone(),
             reason: "EphemeralBurnable data cannot be persisted to VFS".to_string(),
+        });
+    }
+    if resolved.trust_tier == VfsTrustTier::UntrustedIngress || resolved.tools_disabled {
+        return Err(SovereignVfsError::PolicyViolation {
+            path: resolved.virtual_path.clone(),
+            reason: "UntrustedIngress data cannot be written to VFS".to_string(),
         });
     }
     if resolved.trust_tier == VfsTrustTier::DeniedSecrets {
@@ -592,6 +786,32 @@ pub fn evaluate_vfs_file_policy(
             requires_untrusted_delimiters: true,
         },
     }
+}
+
+/// Evaluate complete VFS mount, trust-tier, safe-viewer policy, AND real on-disk
+/// `std::fs::symlink_metadata` confinement under `physical_mount_root` (`#21`).
+pub fn evaluate_vfs_file_policy_in_root(
+    physical_mount_root: &Path,
+    path: &str,
+    requested_tier: Option<VfsTrustTier>,
+    content_preview: Option<&[u8]>,
+    symlink_escapes_root: bool,
+) -> VfsFilePolicyDecision {
+    let mut decision =
+        evaluate_vfs_file_policy(path, requested_tier, content_preview, symlink_escapes_root);
+    if !matches!(decision.viewer_action, ViewerAction::HardBlocked(_)) {
+        if let Ok(resolved) = resolve_vfs_path(path, requested_tier, symlink_escapes_root) {
+            if let Err(err) = verify_physical_vfs_path_confined(
+                physical_mount_root,
+                Path::new(&resolved.relative_path),
+            ) {
+                decision.viewer_action = ViewerAction::HardBlocked(err.to_string());
+                decision.tools_disabled = true;
+                decision.requires_untrusted_delimiters = true;
+            }
+        }
+    }
+    decision
 }
 
 /// Pure-Rust active-content scanner for SVG byte payloads.
@@ -2264,5 +2484,133 @@ mod tests {
         assert_eq!(secret.trust_tier, VfsTrustTier::DeniedSecrets);
         assert!(secret.tools_disabled);
         assert!(matches!(secret.viewer_action, ViewerAction::HardBlocked(_)));
+    }
+
+    #[test]
+    fn issue_22_check_vfs_write_allowed_rejects_untrusted_ingress_fail_closed() {
+        for raw_path in [
+            "/vault/docs/incoming_drop.md",
+            "/vault/apps/notes/inbox_item.json",
+            "/exports/shared_report.txt",
+        ] {
+            let resolved = resolve_vfs_path(raw_path, Some(VfsTrustTier::UntrustedIngress), false)
+                .expect("resolve untrusted ingress VFS path");
+            assert_eq!(resolved.trust_tier, VfsTrustTier::UntrustedIngress);
+            assert!(resolved.tools_disabled);
+            let err = check_vfs_write_allowed(&resolved)
+                .expect_err("UntrustedIngress write to VFS must fail closed");
+            assert!(
+                matches!(err, SovereignVfsError::PolicyViolation { .. }),
+                "expected PolicyViolation for UntrustedIngress write on {raw_path}, got {err:?}"
+            );
+        }
+
+        // Baseline sanity: VaultPrivate write on `/vault/docs/...` remains permitted.
+        let private_doc = resolve_vfs_path(
+            "/vault/docs/trusted_note.md",
+            Some(VfsTrustTier::VaultPrivate),
+            false,
+        )
+        .expect("resolve private doc");
+        assert!(check_vfs_write_allowed(&private_doc).is_ok());
+    }
+
+    #[test]
+    fn issue_21_verify_physical_vfs_path_confined_blocks_real_symlinks_and_parent_escapes() {
+        use rand::Rng;
+
+        let mut tag = [0u8; 8];
+        rand::rng().fill_bytes(&mut tag);
+        let base_dir = std::env::temp_dir().join(format!(
+            "sw_vfs_confinement_21_{}_{}",
+            std::process::id(),
+            hex::encode(tag)
+        ));
+        let root_dir = base_dir.join("vfs_docs_root");
+        let outside_dir = base_dir.join("outside_secret");
+        std::fs::create_dir_all(root_dir.join("nested")).expect("create root/nested");
+        std::fs::create_dir_all(&outside_dir).expect("create outside dir");
+
+        let legit_file = root_dir.join("nested/report.md");
+        std::fs::write(&legit_file, b"# Legit Report\n").expect("write legit file");
+        let secret_outside = outside_dir.join("host_passwd.txt");
+        std::fs::write(&secret_outside, b"secret").expect("write outside file");
+
+        // 1. Legitimate regular file and non-existent new child under `root_dir` succeed.
+        let ok_existing =
+            verify_physical_vfs_path_confined(&root_dir, Path::new("nested/report.md"))
+                .expect("legitimate confined file must succeed");
+        assert!(ok_existing.ends_with("nested/report.md"));
+
+        let ok_new_child =
+            verify_physical_vfs_path_confined(&root_dir, Path::new("nested/new_note.md"))
+                .expect("confined non-existent child path must succeed");
+        assert!(ok_new_child.ends_with("nested/new_note.md"));
+
+        // 2. `..` traversal escapes are rejected fail-closed even if they stay within or leave root.
+        assert!(verify_physical_vfs_path_confined(
+            &root_dir,
+            Path::new("../outside_secret/host_passwd.txt")
+        )
+        .is_err());
+        assert!(verify_physical_vfs_path_confined(
+            &root_dir,
+            Path::new("nested/../../outside_secret")
+        )
+        .is_err());
+
+        // 3. Real OS symlinks (leaf symlink, intermediate directory symlink, and symlinked root)
+        //    are rejected via `symlink_metadata` even when caller passes `is_symlink = false`!
+        #[cfg(unix)]
+        {
+            let leaf_symlink = root_dir.join("escaped_leaf.md");
+            std::os::unix::fs::symlink(&secret_outside, &leaf_symlink)
+                .expect("create leaf symlink");
+
+            assert!(
+                verify_physical_vfs_path_confined(&root_dir, Path::new("escaped_leaf.md")).is_err(),
+                "leaf symlink must fail physical VFS confinement"
+            );
+            assert!(
+                resolve_vfs_path_in_root(
+                    &root_dir,
+                    "/vault/docs/escaped_leaf.md",
+                    Some(VfsTrustTier::VaultPrivate),
+                    false, // caller falsely claims `is_symlink = false`!
+                )
+                .is_err(),
+                "resolve_vfs_path_in_root must reject real leaf symlink despite caller is_symlink=false"
+            );
+
+            let dir_symlink = root_dir.join("linked_dir");
+            std::os::unix::fs::symlink(&outside_dir, &dir_symlink)
+                .expect("create ancestor directory symlink");
+            assert!(
+                verify_physical_vfs_path_confined(
+                    &root_dir,
+                    Path::new("linked_dir/host_passwd.txt")
+                )
+                .is_err(),
+                "intermediate directory symlink must fail physical VFS confinement"
+            );
+            let policy = evaluate_vfs_file_policy_in_root(
+                &root_dir,
+                "/vault/docs/linked_dir/host_passwd.txt",
+                Some(VfsTrustTier::VaultPrivate),
+                None,
+                false, // caller falsely claims `is_symlink = false`!
+            );
+            assert!(matches!(policy.viewer_action, ViewerAction::HardBlocked(_)));
+
+            let symlinked_root = base_dir.join("symlink_root");
+            std::os::unix::fs::symlink(&root_dir, &symlinked_root).expect("create symlinked root");
+            assert!(
+                verify_physical_vfs_path_confined(&symlinked_root, Path::new("nested/report.md"))
+                    .is_err(),
+                "symlinked VFS root itself must fail confinement"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

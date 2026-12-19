@@ -223,7 +223,7 @@ final class DefaultAppScaffoldsVisualAndE2ETests: XCTestCase {
                 thermalThrottled: false,
                 viewportOverride: flagshipViewport,
                 appState: v1Binding,
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             )
@@ -265,7 +265,7 @@ final class DefaultAppScaffoldsVisualAndE2ETests: XCTestCase {
                 thermalThrottled: false,
                 viewportOverride: flagshipViewport,
                 appState: v4Binding,
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             )

@@ -8,6 +8,7 @@ import design.selfware.substrate.ui.LoopedDepthTelemetry
 import design.selfware.substrate.ui.ModelDoctorAxis
 import design.selfware.substrate.ui.ModelDoctorAxisResult
 import design.selfware.substrate.ui.ModelDoctorAxisStatus
+import design.selfware.substrate.ui.ModelDoctorLiveRuntimeProbe
 import design.selfware.substrate.ui.ModelHealthAction
 import design.selfware.substrate.ui.SovereignModelDoctorReport
 import design.selfware.substrate.ui.SovereignModelTrustBadge
@@ -63,12 +64,32 @@ class SovereignModelHealthUnitTest {
 
     @Test
     fun honestBadgeInvariantForbidsGreenVerifiedIfAnySingleAxisFailsOrIsUnchecked() {
-        val baseAxes = SovereignModelDoctorReport.functionGemma270mV5_1.normalizedAxes
+        val baseAxes = ModelDoctorAxis.entries.map { axis ->
+            ModelDoctorAxisResult(
+                axis = axis,
+                status = ModelDoctorAxisStatus.PASSED,
+                metricTag = "VERIFIED",
+                summary = "Live probe verified ${axis.wireId}"
+            )
+        }
         val cleanLoop = SovereignModelDoctorReport.functionGemma270mV5_1.loopTelemetry
 
+        // Without hasLiveProbeReceipt == true, even 10/10 PASSED axes NEVER derive VERIFIED_FULL_AUTO!
+        assertEquals(
+            SovereignModelTrustBadge.SANDBOXED_DRAFT_ONLY,
+            SovereignModelTrustBadge.derive(
+                axisResults = baseAxes,
+                loopTelemetry = cleanLoop,
+                hasLiveProbeReceipt = false
+            )
+        )
         assertEquals(
             SovereignModelTrustBadge.VERIFIED_FULL_AUTO,
-            SovereignModelTrustBadge.derive(axisResults = baseAxes, loopTelemetry = cleanLoop)
+            SovereignModelTrustBadge.derive(
+                axisResults = baseAxes,
+                loopTelemetry = cleanLoop,
+                hasLiveProbeReceipt = true
+            )
         )
 
         val nonPassing = listOf(
@@ -92,7 +113,11 @@ class SovereignModelHealthUnitTest {
                         item
                     }
                 }
-                val derived = SovereignModelTrustBadge.derive(axisResults = mutated, loopTelemetry = cleanLoop)
+                val derived = SovereignModelTrustBadge.derive(
+                    axisResults = mutated,
+                    loopTelemetry = cleanLoop,
+                    hasLiveProbeReceipt = true
+                )
                 assertNotEquals(
                     "Honest invariant violated: ${axis.wireId}=${badStatus.wireId} rendered VERIFIED_FULL_AUTO!",
                     SovereignModelTrustBadge.VERIFIED_FULL_AUTO,
@@ -117,7 +142,11 @@ class SovereignModelHealthUnitTest {
         for (omittedAxis in ModelDoctorAxis.entries) {
             val partial = baseAxes.filter { it.axis != omittedAxis }
             assertEquals(9, partial.size)
-            val derived = SovereignModelTrustBadge.derive(axisResults = partial, loopTelemetry = cleanLoop)
+            val derived = SovereignModelTrustBadge.derive(
+                axisResults = partial,
+                loopTelemetry = cleanLoop,
+                hasLiveProbeReceipt = true
+            )
             assertEquals(SovereignModelTrustBadge.SANDBOXED_DRAFT_ONLY, derived)
             assertFalse(derived.isGreenVerified)
         }
@@ -131,7 +160,11 @@ class SovereignModelHealthUnitTest {
         )
         assertEquals(
             SovereignModelTrustBadge.QUARANTINED_BLOCKED,
-            SovereignModelTrustBadge.derive(axisResults = conflicting, loopTelemetry = cleanLoop)
+            SovereignModelTrustBadge.derive(
+                axisResults = conflicting,
+                loopTelemetry = cleanLoop,
+                hasLiveProbeReceipt = true
+            )
         )
 
         // Any non-zero WAN egress byte leak forces quarantine even if all axes claim PASS
@@ -149,7 +182,8 @@ class SovereignModelHealthUnitTest {
             SovereignModelTrustBadge.derive(
                 axisResults = baseAxes,
                 loopTelemetry = cleanLoop,
-                circuitBreakerLedger = listOf(leakedEvent)
+                circuitBreakerLedger = listOf(leakedEvent),
+                hasLiveProbeReceipt = true
             )
         )
     }
@@ -158,17 +192,24 @@ class SovereignModelHealthUnitTest {
     fun builtInFiveGroundedProfilesDeriveExpectedHonestBadgesAndMetrics() {
         assertEquals(5, SovereignModelDoctorReport.builtInProfiles.size)
 
+        // Rule-2 Approved (P1 #3): Unprobed built-in profiles boot with doctorRunCount == 0,
+        // hasLiveProbeReceipt == false, and ZERO hardcoded PASSED axes until a live probe runs.
         val fg = SovereignModelDoctorReport.functionGemma270mV5_1
-        assertEquals(SovereignModelTrustBadge.VERIFIED_FULL_AUTO, fg.derivedBadge)
-        assertEquals(10, fg.passedAxisCount)
+        assertEquals(SovereignModelTrustBadge.SANDBOXED_DRAFT_ONLY, fg.derivedBadge)
+        assertFalse(fg.derivedBadge.isGreenVerified)
+        assertFalse(fg.hasLiveProbeReceipt)
+        assertEquals(0, fg.doctorRunCount)
+        assertEquals(0, fg.passedAxisCount)
         assertEquals(0, fg.failedAxisCount)
-        assertEquals(0, fg.uncheckedAxisCount)
-        assertTrue(fg.isZeroEgressVerified)
+        assertEquals(10, fg.uncheckedAxisCount)
+        assertFalse(fg.isZeroEgressVerified)
         assertTrue(fg.loopTelemetry.satisfiesLt2MobileBounds)
 
         val ouro = SovereignModelDoctorReport.ouro1_4bThinkingQatHawq
-        assertEquals(SovereignModelTrustBadge.LOOP_CLAMPED, ouro.derivedBadge)
+        assertEquals(SovereignModelTrustBadge.SANDBOXED_DRAFT_ONLY, ouro.derivedBadge)
         assertFalse(ouro.derivedBadge.isGreenVerified)
+        assertEquals(0, ouro.passedAxisCount)
+        assertEquals(10, ouro.uncheckedAxisCount)
         assertTrue(ouro.loopTelemetry.isLoopedArchitecture)
         assertTrue(ouro.loopTelemetry.isClamped)
         assertEquals(2, ouro.loopTelemetry.executedLoops)
@@ -179,23 +220,29 @@ class SovereignModelHealthUnitTest {
         val omni = SovereignModelDoctorReport.lfm3Omni2bLoopedLatentDraft
         assertEquals(SovereignModelTrustBadge.SANDBOXED_DRAFT_ONLY, omni.derivedBadge)
         assertFalse(omni.derivedBadge.isGreenVerified)
-        assertTrue(omni.uncheckedAxisCount >= 2)
+        assertEquals(0, omni.passedAxisCount)
+        assertEquals(10, omni.uncheckedAxisCount)
         assertTrue(omni.isWardenSandboxForced)
 
         val lfm3Q = SovereignModelDoctorReport.lfm3_1_7bBaseQuarantined
         assertEquals(SovereignModelTrustBadge.QUARANTINED_BLOCKED, lfm3Q.derivedBadge)
         assertTrue(lfm3Q.derivedBadge.isExecutionBlocked)
+        assertEquals(0, lfm3Q.passedAxisCount)
         assertTrue(lfm3Q.failedAxisCount >= 3)
 
         val qwen4 = SovereignModelDoctorReport.qwen4_35bA3bOffloadLan
         assertEquals(SovereignModelTrustBadge.DEGRADED_FALLBACK, qwen4.derivedBadge)
         assertFalse(qwen4.derivedBadge.isGreenVerified)
         assertTrue(qwen4.isFallbackActive)
-        assertTrue(qwen4.uncheckedAxisCount >= 2)
+        assertEquals(0, qwen4.passedAxisCount)
+        assertEquals(10, qwen4.uncheckedAxisCount)
 
         for (profile in SovereignModelDoctorReport.builtInProfiles) {
             assertEquals(profile, SovereignModelDoctorReport.profileForWireId(profile.profileId))
             assertEquals(10, profile.normalizedAxes.size)
+            assertEquals(0, profile.passedAxisCount)
+            assertEquals(0, profile.doctorRunCount)
+            assertFalse(profile.hasLiveProbeReceipt)
             assertEquals(0, profile.totalEgressBytesLeaked)
         }
     }
@@ -281,48 +328,91 @@ class SovereignModelHealthUnitTest {
 
     @Test
     fun allOneTapContainmentAndFallbackTransitionsAreHonest() {
-        // 1. Verified -> Keep in Warden Sandbox -> Sandboxed
-        val fgSandboxed = SovereignModelDoctorReport.functionGemma270mV5_1.applying(ModelHealthAction.KEEP_IN_WARDEN_SANDBOX)
+        val liveProbeWithWeights = ModelDoctorLiveRuntimeProbe(
+            deviceProbeSucceeded = true,
+            totalRamMiB = 7494,
+            availableRamMiB = 3420,
+            recommendedKvBits = 4,
+            thermalCelsius = 36.4,
+            ledgerMeasured = true,
+            ledgerDegraded = false,
+            cloudBytesSent = 0L,
+            airGapHardLock = true,
+            installedWeightFilesCount = 1,
+            matchingProfileWeightsVerifiedSha256 = true
+        )
+        val liveProbeNoWeights = liveProbeWithWeights.copy(
+            installedWeightFilesCount = 0,
+            matchingProfileWeightsVerifiedSha256 = false
+        )
+
+        // 1. Live-verified FunctionGemma -> Keep in Warden Sandbox -> Sandboxed, and Clamp Loops -> Loop Clamped
+        val fgLiveVerified = SovereignModelDoctorReport.functionGemma270mV5_1.running15sModelDoctor(liveProbeWithWeights)
+        assertEquals(SovereignModelTrustBadge.VERIFIED_FULL_AUTO, fgLiveVerified.derivedBadge)
+        assertTrue(fgLiveVerified.hasLiveProbeReceipt)
+        assertEquals(10, fgLiveVerified.passedAxisCount)
+
+        val fgSandboxed = fgLiveVerified.applying(ModelHealthAction.KEEP_IN_WARDEN_SANDBOX)
         assertEquals(SovereignModelTrustBadge.SANDBOXED_DRAFT_ONLY, fgSandboxed.derivedBadge)
         assertTrue(fgSandboxed.isWardenSandboxForced)
-        assertEquals(
-            SovereignModelDoctorReport.functionGemma270mV5_1.circuitBreakerLedger.size + 1,
-            fgSandboxed.circuitBreakerLedger.size
-        )
+        assertEquals(fgLiveVerified.circuitBreakerLedger.size + 1, fgSandboxed.circuitBreakerLedger.size)
 
         val fgSandboxedTwice = fgSandboxed.applying(ModelHealthAction.KEEP_IN_WARDEN_SANDBOX)
         assertEquals(fgSandboxedTwice.circuitBreakerLedger.size, fgSandboxedTwice.circuitBreakerLedger.map { it.id }.toSet().size)
 
-        // 2. Verified -> Clamp Loops (L<=2) -> Loop Clamped
-        val fgClamped = SovereignModelDoctorReport.functionGemma270mV5_1.applying(ModelHealthAction.CLAMP_LOOPS_L2)
+        val fgClamped = fgLiveVerified.applying(ModelHealthAction.CLAMP_LOOPS_L2)
         assertEquals(SovereignModelTrustBadge.LOOP_CLAMPED, fgClamped.derivedBadge)
         assertTrue(fgClamped.loopTelemetry.isClamped)
 
-        // 3. Loop Clamped (Ouro) -> Keep in Warden Sandbox -> Sandboxed
-        val ouroSandboxed = SovereignModelDoctorReport.ouro1_4bThinkingQatHawq.applying(ModelHealthAction.KEEP_IN_WARDEN_SANDBOX)
+        // 2. Live-probed Ouro-1.4B with weights -> Loop Clamped -> Keep in Warden Sandbox -> Sandboxed
+        val ouroLive = SovereignModelDoctorReport.ouro1_4bThinkingQatHawq.running15sModelDoctor(
+            liveProbeWithWeights.copy(thermalCelsius = 42.2, availableRamMiB = 1080)
+        )
+        assertEquals(SovereignModelTrustBadge.LOOP_CLAMPED, ouroLive.derivedBadge)
+        val ouroSandboxed = ouroLive.applying(ModelHealthAction.KEEP_IN_WARDEN_SANDBOX)
         assertEquals(SovereignModelTrustBadge.SANDBOXED_DRAFT_ONLY, ouroSandboxed.derivedBadge)
 
-        // 4. Quarantined (LFM3-1.7B-Base) CANNOT be un-quarantined by Sandbox, Clamp, or 15s Doctor
+        // 3. Live JNI probe WITHOUT installed .gguf/.cact weights marks model-execution axes SKIPPED_NO_WEIGHTS (never 10/10 PASSED!)
+        val fgNoWeights = SovereignModelDoctorReport.functionGemma270mV5_1.running15sModelDoctor(liveProbeNoWeights)
+        assertEquals(SovereignModelTrustBadge.SANDBOXED_DRAFT_ONLY, fgNoWeights.derivedBadge)
+        assertFalse(fgNoWeights.derivedBadge.isGreenVerified)
+        assertEquals(5, fgNoWeights.passedAxisCount)
+        assertEquals(5, fgNoWeights.uncheckedAxisCount)
+        assertEquals(
+            5,
+            fgNoWeights.normalizedAxes.count {
+                it.status == ModelDoctorAxisStatus.UNCHECKED && it.metricTag == "SKIPPED_NO_WEIGHTS"
+            }
+        )
+
+        // 4. Quarantined (LFM3-1.7B-Base) CANNOT be un-quarantined by Sandbox, Clamp, or 15s Doctor (even with liveProbeWithWeights)
         val lfm3Q = SovereignModelDoctorReport.lfm3_1_7bBaseQuarantined
         assertEquals(SovereignModelTrustBadge.QUARANTINED_BLOCKED, lfm3Q.applying(ModelHealthAction.KEEP_IN_WARDEN_SANDBOX).derivedBadge)
         assertEquals(SovereignModelTrustBadge.QUARANTINED_BLOCKED, lfm3Q.applying(ModelHealthAction.CLAMP_LOOPS_L2).derivedBadge)
-        val lfm3Doctor = lfm3Q.applying(ModelHealthAction.RUN_15S_MODEL_DOCTOR)
+        val lfm3Doctor = lfm3Q.applying(ModelHealthAction.RUN_15S_MODEL_DOCTOR, liveProbeWithWeights)
         assertEquals(SovereignModelTrustBadge.QUARANTINED_BLOCKED, lfm3Doctor.derivedBadge)
         assertEquals(lfm3Q.doctorRunCount + 1, lfm3Doctor.doctorRunCount)
         assertTrue((lfm3Doctor.lastDoctorDurationSeconds ?: 99.0) <= 15.0)
 
-        // 5. Quarantined -> Switch to Verified Model -> Verified FunctionGemma baseline
-        val switched = lfm3Q.applying(ModelHealthAction.SWITCH_TO_VERIFIED_MODEL)
-        assertEquals(SovereignModelDoctorReport.functionGemma270mV5_1.profileId, switched.profileId)
-        assertEquals(SovereignModelTrustBadge.VERIFIED_FULL_AUTO, switched.derivedBadge)
-        assertTrue(switched.derivedBadge.isGreenVerified)
+        // 5. Rule-2 Approved (P1 #3): Quarantined -> Switch to Verified Model stays honest UNVERIFIED until live-probed with verified weights!
+        val switchedUnprobed = lfm3Q.applying(ModelHealthAction.SWITCH_TO_VERIFIED_MODEL)
+        assertEquals(SovereignModelDoctorReport.functionGemma270mV5_1.profileId, switchedUnprobed.profileId)
+        assertEquals(SovereignModelTrustBadge.SANDBOXED_DRAFT_ONLY, switchedUnprobed.derivedBadge)
+        assertFalse(switchedUnprobed.hasLiveProbeReceipt)
+        assertFalse(switchedUnprobed.derivedBadge.isGreenVerified)
+
+        val switchedLiveVerified = lfm3Q.applying(ModelHealthAction.SWITCH_TO_VERIFIED_MODEL, liveProbeWithWeights)
+        assertEquals(SovereignModelDoctorReport.functionGemma270mV5_1.profileId, switchedLiveVerified.profileId)
+        assertEquals(SovereignModelTrustBadge.VERIFIED_FULL_AUTO, switchedLiveVerified.derivedBadge)
+        assertTrue(switchedLiveVerified.hasLiveProbeReceipt)
+        assertTrue(switchedLiveVerified.derivedBadge.isGreenVerified)
 
         // 6. Sandboxed draft & Degraded LAN offload NEVER fabricate green after 15s Doctor sweep
-        val omniDoctor = SovereignModelDoctorReport.lfm3Omni2bLoopedLatentDraft.applying(ModelHealthAction.RUN_15S_MODEL_DOCTOR)
+        val omniDoctor = SovereignModelDoctorReport.lfm3Omni2bLoopedLatentDraft.applying(ModelHealthAction.RUN_15S_MODEL_DOCTOR, liveProbeWithWeights)
         assertEquals(SovereignModelTrustBadge.SANDBOXED_DRAFT_ONLY, omniDoctor.derivedBadge)
         assertFalse(omniDoctor.derivedBadge.isGreenVerified)
 
-        val qwenDoctor = SovereignModelDoctorReport.qwen4_35bA3bOffloadLan.applying(ModelHealthAction.RUN_15S_MODEL_DOCTOR)
+        val qwenDoctor = SovereignModelDoctorReport.qwen4_35bA3bOffloadLan.applying(ModelHealthAction.RUN_15S_MODEL_DOCTOR, liveProbeWithWeights)
         assertEquals(SovereignModelTrustBadge.DEGRADED_FALLBACK, qwenDoctor.derivedBadge)
         assertFalse(qwenDoctor.derivedBadge.isGreenVerified)
     }

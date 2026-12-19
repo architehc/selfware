@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>AppIdentifierPrefix</key>
+	<string>$(AppIdentifierPrefix)</string>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>design.selfware.substrate.heartbeat.refresh</string>
@@ -27,6 +29,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>SELFWARE_APPLE_APP_ATTEST_APP_ID</key>
+	<string>$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 	<key>NFCReaderUsageDescription</key>
 	<string>Selfware Substrate reads and writes foreground NFC NDEF tags strictly on-device for local routines and air-gapped recovery shards with 0 B cloud egress.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
@@ -37,6 +41,11 @@
 	<string>Selfware Substrate uses Face ID locally via Secure Enclave to gate sensitive encrypted micro-apps and zero-trust hardware peripheral grants.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Selfware Substrate optionally discovers and pairs with your own local Selfware desktop node over RFC-1918 LAN Ed25519 + Hardware-Attested Pairing when Private LAN Pairing is explicitly enabled (0 B cloud egress).</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Selfware Substrate acquires local offline GNSS coordinates strictly on-device when foreground location is explicitly granted, with 0 B cloud egress.</string>
 	<key>NSMicrophoneUsageDescription</key>
@@ -50,6 +59,11 @@
 		<key>UIApplicationSupportsMultipleScenes</key>
 		<false/>
 	</dict>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>fetch</string>
+		<string>processing</string>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>

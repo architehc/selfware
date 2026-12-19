@@ -23,6 +23,11 @@
 
 use std::path::Path;
 
+use aes_gcm::{
+    aead::{Aead, KeyInit, Payload},
+    Aes256Gcm, Nonce,
+};
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -30,11 +35,13 @@ use zeroize::Zeroizing;
 
 use crate::local_triggers::{LocalTriggerRule, LocalTriggerStore};
 use crate::medical_templates::{is_ephemeral_only_app_id, is_vision_mutation_locked_app_id};
-use crate::micro_app::{validate_app_id, MicroAppBundle};
+use crate::micro_app::{validate_app_id, validate_micro_app_bundle, MicroAppBundle};
 use crate::pq_identity::{
-    open_portable_backup, seal_portable_backup, verify_pq_signature, BiometricApprovalProof,
-    PqIdentityError, PqIdentityMaterial, PqPortableBackupEnvelope, PqSignatureProof,
+    open_portable_backup_with_aad, seal_portable_backup, verify_pq_signature,
+    BiometricApprovalProof, PqIdentityError, PqIdentityMaterial, PqPortableBackupEnvelope,
+    PqSignatureProof,
 };
+use crate::privacy::PrivacyMode;
 use crate::social_airlock::{
     prepare_outbound_share, OutboundShareFindingKind, OutboundShareRequest, SocialChannel,
 };
@@ -48,8 +55,38 @@ use crate::vault::{
 /// Canonical KDF identifier for passphrase/recovery-key backup key derivation (`210_000` rounds).
 pub const SWBK1_RECOVERY_KDF_ID: &str = RECOVERY_KDF_V2_ID;
 
+/// Legacy `v1` HKDF-SHA256 identifier accepted strictly for one-way migration into `pbkdf2-hmac-sha256-v2`.
+pub const SWBK1_LEGACY_KDF_V1_ID: &str = "hkdf-sha256-v1";
+
 /// Required `PBKDF2-HMAC-SHA256` iteration count for backup recovery key derivation.
 pub const SWBK1_RECOVERY_KDF_ITERATIONS: u32 = RECOVERY_PBKDF2_ITERATIONS;
+
+const SWBK1_RECOVERY_ENVELOPE_PREFIX: &str = "SWBK1";
+/// Upgraded `v2` recovery-envelope prefix (`"SWBK2"`, `P2 #10b`).
+pub const SWBK2_RECOVERY_ENVELOPE_PREFIX: &str = "SWBK2";
+/// Upgraded `swbk2` offline archive format identifier (`P2 #10b`).
+pub const SWBK2_FORMAT_TAG: &str = "swbk2";
+const SWBK1_RECOVERY_AAD_V2: &[u8] =
+    b"selfware-mobile:swbk1-recovery-envelope-v2|pbkdf2-hmac-sha256-v2|210000";
+const SWBK2_RECOVERY_AAD_V2: &[u8] =
+    b"selfware-mobile:swbk2-recovery-envelope-v2|pbkdf2-hmac-sha256-v2|210000";
+const SWBK1_RECOVERY_AAD_V1: &[u8] = b"selfware-mobile:swbk1-recovery-envelope-v1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Swbk1RecoveryEnvelopeWire {
+    #[serde(default = "default_swbk1_format_tag")]
+    format: String,
+    kdf: String,
+    #[serde(default)]
+    iterations: u32,
+    salt: String,
+    nonce: String,
+    ciphertext: String,
+}
+
+fn default_swbk1_format_tag() -> String {
+    SWBK1_FORMAT_TAG.to_string()
+}
 
 /// Derive a domain-separated 32-byte backup recovery subkey via `PBKDF2-HMAC-SHA256`
 /// (`210_000` iterations) + `HKDF-SHA256` subkey expansion, rejecting weak or public
@@ -77,6 +114,464 @@ pub fn derive_backup_recovery_key_v2(
         &prk,
         b"selfware-mobile:swbk1-recovery-subkey-v2",
     ))
+}
+
+fn derive_legacy_v1_backup_recovery_key_for_reseal(
+    legacy_secret: &[u8],
+    salt: &[u8; 16],
+) -> Result<Zeroizing<[u8; 32]>, BackupError> {
+    if legacy_secret.len() < 32 || legacy_secret.iter().all(|&b| b == 0) {
+        return Err(BackupError::InvalidRequest {
+            reason: "legacy recovery secret must be >= 32 non-zero bytes".to_string(),
+        });
+    }
+    let prk = Zeroizing::new(crate::ed25519_mesh::hmac_sha256(salt, legacy_secret));
+    Ok(hkdf_expand_sha256(
+        &prk,
+        b"selfware-mobile:swbk1-recovery-subkey-v1",
+    ))
+}
+
+fn decrypt_legacy_v1_swbk1_components_for_reseal(
+    legacy_secret: &[u8],
+    salt_hex: &str,
+    nonce_hex: &str,
+    cipher_hex: &str,
+) -> Result<Zeroizing<Vec<u8>>, BackupError> {
+    let salt_vec = hex::decode(salt_hex).map_err(|_| BackupError::VerificationFailed {
+        reason: "invalid legacy v1 SWBK1 salt hex".to_string(),
+    })?;
+    let nonce_vec = hex::decode(nonce_hex).map_err(|_| BackupError::VerificationFailed {
+        reason: "invalid legacy v1 SWBK1 nonce hex".to_string(),
+    })?;
+    let ciphertext = hex::decode(cipher_hex).map_err(|_| BackupError::VerificationFailed {
+        reason: "invalid legacy v1 SWBK1 ciphertext hex".to_string(),
+    })?;
+    if salt_vec.len() != 16 || nonce_vec.len() != 12 || ciphertext.len() < 16 {
+        return Err(BackupError::VerificationFailed {
+            reason: "corrupt legacy v1 SWBK1 envelope lengths".to_string(),
+        });
+    }
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&salt_vec);
+    let key = derive_legacy_v1_backup_recovery_key_for_reseal(legacy_secret, &salt)?;
+    let cipher = Aes256Gcm::new((&*key).into());
+    let pt = cipher
+        .decrypt(
+            Nonce::from_slice(&nonce_vec),
+            Payload {
+                msg: &ciphertext,
+                aad: SWBK1_RECOVERY_AAD_V1,
+            },
+        )
+        .map_err(|_| BackupError::VerificationFailed {
+            reason: "legacy v1 SWBK1 recovery envelope AEAD authentication failed".to_string(),
+        })?;
+    Ok(Zeroizing::new(pt))
+}
+
+/// Authenticate a legacy `SWBK1` recovery envelope (including envelopes sealed under legacy
+/// example secrets) and mandatorily reseal into a `SWBK2:` (`210,000`-round `pbkdf2-hmac-sha256-v2`)
+/// envelope under a fresh non-weak `fresh_secret` (`P1/P2 #8`).
+pub fn recover_and_reseal_legacy_swbk1_to_swbk2(
+    legacy_secret: &[u8],
+    fresh_secret: &[u8],
+    envelope_str: &str,
+) -> Result<(Zeroizing<Vec<u8>>, String), BackupError> {
+    if is_forbidden_weak_or_example_key(fresh_secret) {
+        return Err(BackupError::InvalidRequest {
+            reason: "fresh_secret must be >= 32 non-zero non-example bytes".to_string(),
+        });
+    }
+    if legacy_secret.len() < 32 || legacy_secret.iter().all(|&b| b == 0) {
+        return Err(BackupError::InvalidRequest {
+            reason: "legacy_secret must be >= 32 non-zero bytes".to_string(),
+        });
+    }
+    let trimmed = envelope_str.trim();
+    let prefix = format!("{SWBK1_RECOVERY_ENVELOPE_PREFIX}:");
+    let Some(body) = trimmed.strip_prefix(&prefix) else {
+        return Err(BackupError::VerificationFailed {
+            reason: "expected legacy SWBK1: recovery envelope prefix".to_string(),
+        });
+    };
+    let pt = if body.trim_start().starts_with('{') {
+        let env: Swbk1RecoveryEnvelopeWire =
+            serde_json::from_str(body).map_err(|e| BackupError::VerificationFailed {
+                reason: format!("malformed SWBK1 recovery envelope JSON: {e}"),
+            })?;
+        if env.kdf == SWBK1_LEGACY_KDF_V1_ID {
+            decrypt_legacy_v1_swbk1_components_for_reseal(
+                legacy_secret,
+                &env.salt,
+                &env.nonce,
+                &env.ciphertext,
+            )?
+        } else if env.kdf == SWBK1_RECOVERY_KDF_ID {
+            if env.iterations != SWBK1_RECOVERY_KDF_ITERATIONS {
+                return Err(BackupError::VerificationFailed {
+                    reason: format!(
+                        "rejected downgraded v2 SWBK1 iterations={} (expected {})",
+                        env.iterations, SWBK1_RECOVERY_KDF_ITERATIONS
+                    ),
+                });
+            }
+            let salt_vec = hex::decode(&env.salt).map_err(|_| BackupError::VerificationFailed {
+                reason: "invalid SWBK1 salt hex".to_string(),
+            })?;
+            let nonce_vec =
+                hex::decode(&env.nonce).map_err(|_| BackupError::VerificationFailed {
+                    reason: "invalid SWBK1 nonce hex".to_string(),
+                })?;
+            let ciphertext =
+                hex::decode(&env.ciphertext).map_err(|_| BackupError::VerificationFailed {
+                    reason: "invalid SWBK1 ciphertext hex".to_string(),
+                })?;
+            if salt_vec.len() != 16 || nonce_vec.len() != 12 || ciphertext.len() < 16 {
+                return Err(BackupError::VerificationFailed {
+                    reason: "corrupt SWBK1 envelope lengths".to_string(),
+                });
+            }
+            let mut domain_salt = Vec::with_capacity(48);
+            domain_salt.extend_from_slice(b"selfware-mobile:swbk1-recovery-kdf-v2:");
+            domain_salt.extend_from_slice(&salt_vec);
+            let mut prk = Zeroizing::new([0u8; 32]);
+            pbkdf2_hmac_sha256(
+                legacy_secret,
+                &domain_salt,
+                SWBK1_RECOVERY_KDF_ITERATIONS,
+                &mut *prk,
+            );
+            let key = hkdf_expand_sha256(&prk, b"selfware-mobile:swbk1-recovery-subkey-v2");
+            let cipher = Aes256Gcm::new((&*key).into());
+            let decrypted = cipher
+                .decrypt(
+                    Nonce::from_slice(&nonce_vec),
+                    Payload {
+                        msg: &ciphertext,
+                        aad: SWBK1_RECOVERY_AAD_V2,
+                    },
+                )
+                .map_err(|_| BackupError::VerificationFailed {
+                    reason: "SWBK1 recovery envelope AEAD authentication failed".to_string(),
+                })?;
+            Zeroizing::new(decrypted)
+        } else {
+            return Err(BackupError::VerificationFailed {
+                reason: format!("unsupported SWBK1 recovery KDF '{}'", env.kdf),
+            });
+        }
+    } else {
+        let mut parts = body.split(':');
+        let (Some(salt_hex), Some(nonce_hex), Some(cipher_hex), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(BackupError::VerificationFailed {
+                reason: "invalid legacy v1 SWBK1 colon-delimited framing".to_string(),
+            });
+        };
+        decrypt_legacy_v1_swbk1_components_for_reseal(
+            legacy_secret,
+            salt_hex,
+            nonce_hex,
+            cipher_hex,
+        )?
+    };
+    let resealed_swbk2 = seal_swbk2_recovery_envelope(fresh_secret, &pt)?;
+    Ok((pt, resealed_swbk2))
+}
+
+fn derive_legacy_v1_backup_recovery_key(
+    recovery_secret: &[u8],
+    salt: &[u8; 16],
+) -> Result<Zeroizing<[u8; 32]>, BackupError> {
+    if is_forbidden_weak_or_example_key(recovery_secret) {
+        return Err(BackupError::InvalidRequest {
+            reason: "recovery secret must be >= 32 non-zero non-example bytes".to_string(),
+        });
+    }
+    let prk = Zeroizing::new(crate::ed25519_mesh::hmac_sha256(salt, recovery_secret));
+    Ok(hkdf_expand_sha256(
+        &prk,
+        b"selfware-mobile:swbk1-recovery-subkey-v1",
+    ))
+}
+
+/// Seal a recovery-secret-protected `"SWBK1:<json>"` backup envelope using
+/// `"pbkdf2-hmac-sha256-v2"` (`210,000` rounds, fresh CSPRNG 16-byte salt + 12-byte nonce).
+pub fn seal_swbk1_recovery_envelope_v2(
+    recovery_secret: &[u8],
+    plaintext: &[u8],
+) -> Result<String, BackupError> {
+    let mut salt = [0u8; 16];
+    let mut nonce_bytes = [0u8; 12];
+    rand::rng().fill_bytes(&mut salt);
+    rand::rng().fill_bytes(&mut nonce_bytes);
+
+    let key = derive_backup_recovery_key_v2(recovery_secret, &salt)?;
+    let cipher = Aes256Gcm::new((&*key).into());
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad: SWBK1_RECOVERY_AAD_V2,
+            },
+        )
+        .map_err(|_| BackupError::VerificationFailed {
+            reason: "SWBK1 v2 recovery envelope AEAD sealing failed".to_string(),
+        })?;
+    let env = Swbk1RecoveryEnvelopeWire {
+        format: SWBK1_FORMAT_TAG.to_string(),
+        kdf: SWBK1_RECOVERY_KDF_ID.to_string(),
+        iterations: SWBK1_RECOVERY_KDF_ITERATIONS,
+        salt: hex::encode(salt),
+        nonce: hex::encode(nonce_bytes),
+        ciphertext: hex::encode(ciphertext),
+    };
+    let json_body = serde_json::to_string(&env)?;
+    Ok(format!("{SWBK1_RECOVERY_ENVELOPE_PREFIX}:{json_body}"))
+}
+
+/// Seal a recovery-secret-protected `"SWBK2:<json>"` backup envelope using
+/// `"pbkdf2-hmac-sha256-v2"` (`210,000` rounds, fresh CSPRNG 16-byte salt + 12-byte nonce, `P2 #10b`).
+pub fn seal_swbk2_recovery_envelope(
+    recovery_secret: &[u8],
+    plaintext: &[u8],
+) -> Result<String, BackupError> {
+    let mut salt = [0u8; 16];
+    let mut nonce_bytes = [0u8; 12];
+    rand::rng().fill_bytes(&mut salt);
+    rand::rng().fill_bytes(&mut nonce_bytes);
+
+    let key = derive_backup_recovery_key_v2(recovery_secret, &salt)?;
+    let cipher = Aes256Gcm::new((&*key).into());
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad: SWBK2_RECOVERY_AAD_V2,
+            },
+        )
+        .map_err(|_| BackupError::VerificationFailed {
+            reason: "SWBK2 v2 recovery envelope AEAD sealing failed".to_string(),
+        })?;
+    let env = Swbk1RecoveryEnvelopeWire {
+        format: SWBK2_FORMAT_TAG.to_string(),
+        kdf: SWBK1_RECOVERY_KDF_ID.to_string(),
+        iterations: SWBK1_RECOVERY_KDF_ITERATIONS,
+        salt: hex::encode(salt),
+        nonce: hex::encode(nonce_bytes),
+        ciphertext: hex::encode(ciphertext),
+    };
+    let json_body = serde_json::to_string(&env)?;
+    Ok(format!("{SWBK2_RECOVERY_ENVELOPE_PREFIX}:{json_body}"))
+}
+
+/// Open a strict `"pbkdf2-hmac-sha256-v2"` (`210,000` rounds) `"SWBK1:<json>"` or `"SWBK2:<json>"` recovery envelope,
+/// rejecting downgraded iteration counts or legacy `v1` KDFs fail-closed.
+pub fn open_swbk1_recovery_envelope_v2(
+    recovery_secret: &[u8],
+    envelope_str: &str,
+) -> Result<Zeroizing<Vec<u8>>, BackupError> {
+    if is_forbidden_weak_or_example_key(recovery_secret) {
+        return Err(BackupError::InvalidRequest {
+            reason: "recovery secret must be >= 32 non-zero non-example bytes".to_string(),
+        });
+    }
+    let trimmed = envelope_str.trim();
+    let prefix_v1 = format!("{SWBK1_RECOVERY_ENVELOPE_PREFIX}:");
+    let prefix_v2 = format!("{SWBK2_RECOVERY_ENVELOPE_PREFIX}:");
+    let (body, is_swbk2_prefix) = if let Some(rest) = trimmed.strip_prefix(&prefix_v2) {
+        (rest, true)
+    } else if let Some(rest) = trimmed.strip_prefix(&prefix_v1) {
+        (rest, false)
+    } else {
+        (trimmed, false)
+    };
+    let env: Swbk1RecoveryEnvelopeWire =
+        serde_json::from_str(body).map_err(|e| BackupError::VerificationFailed {
+            reason: format!("invalid SWBK1/SWBK2 v2 recovery envelope JSON: {e}"),
+        })?;
+    let is_swbk2 = if env.format.eq_ignore_ascii_case(SWBK2_FORMAT_TAG) {
+        true
+    } else if env.format.eq_ignore_ascii_case(SWBK1_FORMAT_TAG) && !is_swbk2_prefix {
+        false
+    } else {
+        return Err(BackupError::VerificationFailed {
+            reason: format!("invalid SWBK1/SWBK2 recovery format '{}'", env.format),
+        });
+    };
+    if env.kdf != SWBK1_RECOVERY_KDF_ID || env.iterations != SWBK1_RECOVERY_KDF_ITERATIONS {
+        return Err(BackupError::VerificationFailed {
+            reason: format!(
+                "unsupported or downgraded SWBK recovery KDF '{}' (iterations={}); expected '{}' ({})",
+                env.kdf, env.iterations, SWBK1_RECOVERY_KDF_ID, SWBK1_RECOVERY_KDF_ITERATIONS
+            ),
+        });
+    }
+    let salt_vec = hex::decode(&env.salt).map_err(|_| BackupError::VerificationFailed {
+        reason: "invalid SWBK recovery salt hex".to_string(),
+    })?;
+    let nonce_vec = hex::decode(&env.nonce).map_err(|_| BackupError::VerificationFailed {
+        reason: "invalid SWBK recovery nonce hex".to_string(),
+    })?;
+    let ciphertext = hex::decode(&env.ciphertext).map_err(|_| BackupError::VerificationFailed {
+        reason: "invalid SWBK recovery ciphertext hex".to_string(),
+    })?;
+    if salt_vec.len() != 16 || nonce_vec.len() != 12 || ciphertext.len() < 16 {
+        return Err(BackupError::VerificationFailed {
+            reason: "corrupt SWBK recovery envelope lengths".to_string(),
+        });
+    }
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&salt_vec);
+    let key = derive_backup_recovery_key_v2(recovery_secret, &salt)?;
+    let cipher = Aes256Gcm::new((&*key).into());
+    let aad = if is_swbk2 {
+        SWBK2_RECOVERY_AAD_V2
+    } else {
+        SWBK1_RECOVERY_AAD_V2
+    };
+    let pt = cipher
+        .decrypt(
+            Nonce::from_slice(&nonce_vec),
+            Payload {
+                msg: &ciphertext,
+                aad,
+            },
+        )
+        .map_err(|_| BackupError::VerificationFailed {
+            reason: "SWBK v2 recovery envelope AEAD authentication failed".to_string(),
+        })?;
+    Ok(Zeroizing::new(pt))
+}
+
+fn decrypt_legacy_v1_swbk1_components(
+    recovery_secret: &[u8],
+    salt_hex: &str,
+    nonce_hex: &str,
+    cipher_hex: &str,
+) -> Result<Zeroizing<Vec<u8>>, BackupError> {
+    let salt_vec = hex::decode(salt_hex).map_err(|_| BackupError::VerificationFailed {
+        reason: "invalid legacy v1 SWBK1 salt hex".to_string(),
+    })?;
+    let nonce_vec = hex::decode(nonce_hex).map_err(|_| BackupError::VerificationFailed {
+        reason: "invalid legacy v1 SWBK1 nonce hex".to_string(),
+    })?;
+    let ciphertext = hex::decode(cipher_hex).map_err(|_| BackupError::VerificationFailed {
+        reason: "invalid legacy v1 SWBK1 ciphertext hex".to_string(),
+    })?;
+    if salt_vec.len() != 16 || nonce_vec.len() != 12 || ciphertext.len() < 16 {
+        return Err(BackupError::VerificationFailed {
+            reason: "corrupt legacy v1 SWBK1 envelope lengths".to_string(),
+        });
+    }
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&salt_vec);
+    let key = derive_legacy_v1_backup_recovery_key(recovery_secret, &salt)?;
+    let cipher = Aes256Gcm::new((&*key).into());
+    let pt = cipher
+        .decrypt(
+            Nonce::from_slice(&nonce_vec),
+            Payload {
+                msg: &ciphertext,
+                aad: SWBK1_RECOVERY_AAD_V1,
+            },
+        )
+        .map_err(|_| BackupError::VerificationFailed {
+            reason: "legacy v1 SWBK1 recovery envelope AEAD authentication failed".to_string(),
+        })?;
+    Ok(Zeroizing::new(pt))
+}
+
+/// Open a `"SWBK1:..."` recovery backup envelope, migrating genuine legacy `v1`
+/// (`"hkdf-sha256-v1"` JSON or `"SWBK1:<salt_hex>:<nonce_hex>:<cipher_hex>"`) envelopes into a
+/// freshly re-sealed `"pbkdf2-hmac-sha256-v2"` (`210,000` rounds, fresh CSPRNG salt + nonce)
+/// envelope while failing closed on any `v2` envelope with `iterations != 210_000`.
+///
+/// Returns `(plaintext, Some(migrated_v2_envelope))` when a legacy `v1` envelope was upgraded,
+/// or `(plaintext, None)` when `envelope_str` is already a valid `210,000`-round `v2` envelope.
+pub fn migrate_legacy_swbk1_backup_to_v2(
+    recovery_secret: &[u8],
+    envelope_str: &str,
+) -> Result<(Zeroizing<Vec<u8>>, Option<String>), BackupError> {
+    if is_forbidden_weak_or_example_key(recovery_secret) {
+        return Err(BackupError::InvalidRequest {
+            reason: "recovery secret must be >= 32 non-zero non-example bytes".to_string(),
+        });
+    }
+    let trimmed = envelope_str.trim();
+    let prefix = format!("{SWBK1_RECOVERY_ENVELOPE_PREFIX}:");
+    let prefix_v2 = format!("{SWBK2_RECOVERY_ENVELOPE_PREFIX}:");
+    let (body, is_swbk2_prefix) = if let Some(rest) = trimmed.strip_prefix(&prefix_v2) {
+        (rest, true)
+    } else if let Some(rest) = trimmed.strip_prefix(&prefix) {
+        (rest, false)
+    } else {
+        (trimmed, false)
+    };
+
+    if body.trim_start().starts_with('{') {
+        let env: Swbk1RecoveryEnvelopeWire =
+            serde_json::from_str(body).map_err(|e| BackupError::VerificationFailed {
+                reason: format!("malformed SWBK1/SWBK2 recovery envelope JSON: {e}"),
+            })?;
+        let is_valid_fmt = env.format.eq_ignore_ascii_case(SWBK1_FORMAT_TAG)
+            || env.format.eq_ignore_ascii_case(SWBK2_FORMAT_TAG);
+        if !is_valid_fmt || (is_swbk2_prefix && !env.format.eq_ignore_ascii_case(SWBK2_FORMAT_TAG))
+        {
+            return Err(BackupError::VerificationFailed {
+                reason: format!("invalid SWBK1/SWBK2 recovery format '{}'", env.format),
+            });
+        }
+        if env.kdf == SWBK1_RECOVERY_KDF_ID {
+            if env.iterations != SWBK1_RECOVERY_KDF_ITERATIONS {
+                return Err(BackupError::VerificationFailed {
+                    reason: format!(
+                        "rejected downgraded v2 SWBK1 iterations={} (expected {})",
+                        env.iterations, SWBK1_RECOVERY_KDF_ITERATIONS
+                    ),
+                });
+            }
+            let pt = open_swbk1_recovery_envelope_v2(recovery_secret, trimmed)?;
+            return Ok((pt, None));
+        }
+        if env.kdf == SWBK1_LEGACY_KDF_V1_ID {
+            let pt = decrypt_legacy_v1_swbk1_components(
+                recovery_secret,
+                &env.salt,
+                &env.nonce,
+                &env.ciphertext,
+            )?;
+            let migrated = seal_swbk1_recovery_envelope_v2(recovery_secret, &pt)?;
+            return Ok((pt, Some(migrated)));
+        }
+        return Err(BackupError::VerificationFailed {
+            reason: format!(
+                "unsupported SWBK1 recovery KDF '{}' (expected '{}' or legacy '{}')",
+                env.kdf, SWBK1_RECOVERY_KDF_ID, SWBK1_LEGACY_KDF_V1_ID
+            ),
+        });
+    }
+
+    let Some(colon_body) = trimmed.strip_prefix(&prefix) else {
+        return Err(BackupError::VerificationFailed {
+            reason: "invalid SWBK1 recovery envelope prefix".to_string(),
+        });
+    };
+    let mut parts = colon_body.split(':');
+    let (Some(salt_hex), Some(nonce_hex), Some(cipher_hex), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(BackupError::VerificationFailed {
+            reason: "invalid legacy v1 SWBK1 colon-delimited framing".to_string(),
+        });
+    };
+    let pt = decrypt_legacy_v1_swbk1_components(recovery_secret, salt_hex, nonce_hex, cipher_hex)?;
+    let migrated = seal_swbk1_recovery_envelope_v2(recovery_secret, &pt)?;
+    Ok((pt, Some(migrated)))
 }
 
 /// Canonical `swbk1` offline archive format identifier.
@@ -668,12 +1163,14 @@ pub fn confirm_and_seal_swbk1_backup(
         expected_nonce,
     );
 
+    let enrolled_bio = vault.load_enrolled_hardware_biometric()?;
     proof
-        .validate_for_intent(
+        .validate_for_intent_with_enrolled_key(
             expected_nonce,
             &expected_intent_sha256,
             now_unix,
             DEFAULT_BIOMETRIC_MAX_AGE_SECS,
+            enrolled_bio.as_ref(),
         )
         .map_err(|e| BackupError::BiometricApprovalFailed {
             reason: e.to_string(),
@@ -833,6 +1330,315 @@ pub fn restore_dry_run_swbk1_backup(
     })
 }
 
+/// Receipt emitted by [`restore_swbk_recovery_backup_to_vault`] and [`restore_swbk1_backup_to_vault`] (`P2 #10b`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreBackupReceipt {
+    /// Always `true` when restoration succeeds.
+    pub ok: bool,
+    /// Micro-App IDs newly created in the encrypted vault.
+    pub created_apps: Vec<String>,
+    /// Micro-App IDs upgraded to a higher bundle version in the encrypted vault.
+    pub upgraded_apps: Vec<String>,
+    /// Micro-App IDs left untouched because an equal or newer version was already installed.
+    pub skipped_apps: Vec<String>,
+    /// Whether user preferences were restored into `<vault_root>/prefs/user_prefs_v1.enc`.
+    pub restored_preferences: bool,
+    /// Count of local trigger rules merged into `<vault_root>/triggers/rules_v1.enc`.
+    pub restored_triggers: usize,
+    /// `true` when a legacy `v1` `SWBK1` recovery envelope was migrated to `pbkdf2-hmac-sha256-v2`.
+    pub kdf_migrated_to_v2: bool,
+    /// Freshly sealed `SWBK1` `v2` (`210,000`-round `pbkdf2-hmac-sha256-v2`) envelope when migrated from legacy `v1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migrated_v2_envelope: Option<String>,
+    /// Freshly sealed `SWBK2` (`210,000`-round `pbkdf2-hmac-sha256-v2`) envelope when upgraded from `SWBK1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgraded_swbk2_envelope: Option<String>,
+    /// Always `0` (`0 B` cloud egress invariant).
+    pub cloud_egress_bytes: u64,
+}
+
+fn apply_restored_payload_to_vault(
+    vault: &EncryptedVault,
+    payload: &Swbk1BackupPayload,
+    privacy_mode: PrivacyMode,
+) -> Result<(Vec<String>, Vec<String>, Vec<String>, bool, usize), BackupError> {
+    // Pre-validate every app bundle and reject ephemeral apps BEFORE applying any vault writes.
+    for app_rec in &payload.apps {
+        if is_ephemeral_only_app_id(&app_rec.app_id) {
+            return Err(BackupError::VerificationFailed {
+                reason: format!(
+                    "archive unlawfully contained ephemeral app '{}'",
+                    app_rec.app_id
+                ),
+            });
+        }
+        validate_app_id(&app_rec.app_id).map_err(|e| BackupError::VerificationFailed {
+            reason: e.to_string(),
+        })?;
+        if let Some(ref bundle) = app_rec.bundle {
+            if bundle.id != app_rec.app_id {
+                return Err(BackupError::VerificationFailed {
+                    reason: format!(
+                        "bundle.id '{}' mismatches app_rec.app_id '{}'",
+                        bundle.id, app_rec.app_id
+                    ),
+                });
+            }
+            validate_micro_app_bundle(bundle, privacy_mode).map_err(|e| {
+                BackupError::VerificationFailed {
+                    reason: format!("restored bundle '{}' failed validation: {e}", bundle.id),
+                }
+            })?;
+        }
+    }
+
+    let installed_ids = vault.list_app_ids()?;
+    let mut created_apps = Vec::new();
+    let mut upgraded_apps = Vec::new();
+    let mut skipped_apps = Vec::new();
+
+    for app_rec in &payload.apps {
+        let Some(ref bundle) = app_rec.bundle else {
+            skipped_apps.push(app_rec.app_id.clone());
+            continue;
+        };
+        let is_installed = installed_ids.contains(&app_rec.app_id);
+        if is_installed {
+            let installed_ver = vault.load_bundle_envelope(&app_rec.app_id)?.version;
+            if bundle.version <= installed_ver {
+                skipped_apps.push(app_rec.app_id.clone());
+                continue;
+            }
+            vault.put_or_upgrade_bundle(bundle.clone(), privacy_mode)?;
+            upgraded_apps.push(app_rec.app_id.clone());
+        } else {
+            vault.save_bundle(bundle, privacy_mode)?;
+            created_apps.push(app_rec.app_id.clone());
+        }
+        if let Some(ref data) = app_rec.data {
+            let mut clean_data = data.clone();
+            clean_data.app_id = app_rec.app_id.clone();
+            vault.save_data(&app_rec.app_id, &clean_data)?;
+        }
+    }
+
+    let mut restored_preferences = false;
+    if let Some(ref prefs) = payload.preferences {
+        prefs
+            .validate_all()
+            .map_err(|e| BackupError::VerificationFailed {
+                reason: format!("invalid restored user preferences: {e}"),
+            })?;
+        let mut prefs_store = UserPreferencesStore::load_or_default(vault).map_err(|e| {
+            BackupError::VerificationFailed {
+                reason: format!("failed to load user preferences store: {e}"),
+            }
+        })?;
+        for (key, val) in [
+            ("units", prefs.units.as_str()),
+            ("currency", prefs.currency.as_str()),
+            ("locale", prefs.locale.as_str()),
+            ("theme", prefs.theme.as_str()),
+            ("quiet_hours", prefs.quiet_hours.as_str()),
+            ("thermal_policy", prefs.thermal_policy.as_str()),
+            ("default_coder_target", prefs.default_coder_target.as_str()),
+        ] {
+            prefs_store
+                .set(vault, key, val)
+                .map_err(|e| BackupError::VerificationFailed {
+                    reason: format!("failed to restore preference '{key}': {e}"),
+                })?;
+        }
+        if let Some(ref hex_acc) = prefs.accent_hex {
+            prefs_store.set(vault, "accent_hex", hex_acc).map_err(|e| {
+                BackupError::VerificationFailed {
+                    reason: format!("failed to restore preference 'accent_hex': {e}"),
+                }
+            })?;
+        }
+        restored_preferences = true;
+    }
+
+    let mut restored_triggers = 0usize;
+    if let Some(ref rules) = payload.triggers {
+        let mut trig_store = LocalTriggerStore::load_or_default(vault).map_err(|e| {
+            BackupError::VerificationFailed {
+                reason: format!("failed to load local trigger store: {e}"),
+            }
+        })?;
+        let peripherals = crate::peripherals::PeripheralPolicyEngine::new();
+        for rule in rules {
+            if !is_ephemeral_only_app_id(&rule.target_app_id)
+                && trig_store.get(&rule.trigger_id).is_none()
+                && trig_store
+                    .create_rule(vault, &peripherals, rule.clone(), payload.created_at_unix)
+                    .is_ok()
+            {
+                restored_triggers = restored_triggers.saturating_add(1);
+            }
+        }
+    }
+
+    created_apps.sort();
+    upgraded_apps.sort();
+    skipped_apps.sort();
+    Ok((
+        created_apps,
+        upgraded_apps,
+        skipped_apps,
+        restored_preferences,
+        restored_triggers,
+    ))
+}
+
+/// Live restore entrypoint for recovery-secret-protected `SWBK1` / `SWBK2` backup envelopes (`P2 #10b`).
+///
+/// Authenticates and decrypts legacy `v1` `SWBK1` (`"hkdf-sha256-v1"` JSON or
+/// `"SWBK1:<salt_hex>:<nonce_hex>:<cipher_hex>"`) or `v2` (`210,000`-round `pbkdf2-hmac-sha256-v2`)
+/// envelopes via [`migrate_legacy_swbk1_backup_to_v2`], restores validated non-ephemeral Micro-Apps,
+/// encrypted records, preferences, and local triggers into `vault`, and upgrades legacy `SWBK1`
+/// envelopes to `SWBK2` (`210,000` rounds, fresh CSPRNG salt + nonce).
+pub fn restore_swbk_recovery_backup_to_vault(
+    vault: &EncryptedVault,
+    recovery_secret: &[u8],
+    envelope_str: &str,
+    privacy_mode: PrivacyMode,
+) -> Result<RestoreBackupReceipt, BackupError> {
+    let (plaintext, migrated_v2_envelope) =
+        migrate_legacy_swbk1_backup_to_v2(recovery_secret, envelope_str)?;
+    assert_zero_root_key_leakage(&plaintext)?;
+    let payload: Swbk1BackupPayload =
+        serde_json::from_slice(&plaintext).map_err(|e| BackupError::VerificationFailed {
+            reason: format!("corrupt inner SWBK recovery backup payload JSON: {e}"),
+        })?;
+    let (created_apps, upgraded_apps, skipped_apps, restored_preferences, restored_triggers) =
+        apply_restored_payload_to_vault(vault, &payload, privacy_mode)?;
+    let trimmed = envelope_str.trim();
+    let was_swbk1 = !trimmed.starts_with(&format!("{SWBK2_RECOVERY_ENVELOPE_PREFIX}:"));
+    let upgraded_swbk2_envelope = if was_swbk1 || migrated_v2_envelope.is_some() {
+        Some(seal_swbk2_recovery_envelope(recovery_secret, &plaintext)?)
+    } else {
+        None
+    };
+    Ok(RestoreBackupReceipt {
+        ok: true,
+        created_apps,
+        upgraded_apps,
+        skipped_apps,
+        restored_preferences,
+        restored_triggers,
+        kdf_migrated_to_v2: migrated_v2_envelope.is_some(),
+        migrated_v2_envelope,
+        upgraded_swbk2_envelope,
+        cloud_egress_bytes: 0,
+    })
+}
+
+/// Live restore entrypoint for `<vault_root>/exports/<archive_id>.swbk1.json` (or `.swbk2.json` /
+/// recovery-wrapped `.swbk1.enc`) archives (`P2 #10b`).
+///
+/// When `recovery_secret` is supplied and `<vault_root>/exports/<archive_id>.swbk1.enc` (or `.swbk1.json`)
+/// holds a `SWBK1:` / `SWBK2:` recovery envelope, authenticates via [`migrate_legacy_swbk1_backup_to_v2`],
+/// upgrades legacy `SWBK1` to `<vault_root>/exports/<archive_id>.swbk2.enc`, and restores into `vault`.
+pub fn restore_swbk1_backup_to_vault(
+    vault: &EncryptedVault,
+    identity: &PqIdentityMaterial,
+    archive_id: &str,
+    recovery_secret: Option<&[u8]>,
+    privacy_mode: PrivacyMode,
+) -> Result<RestoreBackupReceipt, BackupError> {
+    validate_archive_id(archive_id)?;
+    let exports_dir = vault.root_dir().join("exports");
+    for ext in ["swbk2.enc", "swbk1.enc", "swbk2.json", "swbk1.json"] {
+        let rel_name = format!("{archive_id}.{ext}");
+        let candidate = exports_dir.join(&rel_name);
+        if !confined_path_exists(vault.root_dir(), &candidate)? {
+            continue;
+        }
+        let raw = read_regular_file_confined_capped(
+            vault.root_dir(),
+            &candidate,
+            MAX_SWBK1_BACKUP_FILE_BYTES,
+        )?;
+        let raw_trimmed = std::str::from_utf8(&raw).ok().map(str::trim).unwrap_or("");
+        if raw_trimmed.starts_with("SWBK1:") || raw_trimmed.starts_with("SWBK2:") {
+            let secret = recovery_secret.ok_or_else(|| BackupError::InvalidRequest {
+                reason: "recovery_secret is required to restore a SWBK1/SWBK2 recovery envelope"
+                    .to_string(),
+            })?;
+            let receipt =
+                restore_swbk_recovery_backup_to_vault(vault, secret, raw_trimmed, privacy_mode)?;
+            if let Some(ref swbk2) = receipt.upgraded_swbk2_envelope {
+                let upgraded_name = format!("{archive_id}.swbk2.enc");
+                vault
+                    .write_export_file_atomic_locked(Path::new(&upgraded_name), swbk2.as_bytes())?;
+                if rel_name != upgraded_name {
+                    let _ = vault.remove_export_file_atomic_locked(Path::new(&rel_name))?;
+                }
+                let stale_swbk1_enc = format!("{archive_id}.swbk1.enc");
+                if stale_swbk1_enc != upgraded_name {
+                    let _ = vault.remove_export_file_atomic_locked(Path::new(&stale_swbk1_enc))?;
+                }
+            }
+            return Ok(receipt);
+        }
+    }
+
+    let (verify_report, payload) = verify_and_decode_swbk1_internal(vault, identity, archive_id)?;
+    let (created_apps, upgraded_apps, skipped_apps, restored_preferences, restored_triggers) =
+        apply_restored_payload_to_vault(vault, &payload, privacy_mode)?;
+    let mut upgraded_swbk2_json_written = false;
+    if verify_report.format == SWBK1_FORMAT_TAG {
+        let plaintext = Zeroizing::new(serde_json::to_vec(&payload)?);
+        assert_zero_root_key_leakage(&plaintext)?;
+        let payload_sha256 = hex::encode(Sha256::digest(&*plaintext));
+        let ek_bytes = hex::decode(&identity.public().kem_public_key_hex).map_err(|_| {
+            PqIdentityError::CryptoVerificationFailed(
+                "invalid ML-KEM-768 encapsulation key hex on identity".to_string(),
+            )
+        })?;
+        let v2_envelope = seal_portable_backup(
+            &ek_bytes,
+            Some(identity),
+            &plaintext,
+            SWBK1_ENVELOPE_AAD_LABEL,
+        )?;
+        let mut v2_manifest = verify_report.manifest.clone();
+        v2_manifest.format = SWBK2_FORMAT_TAG.to_string();
+        v2_manifest.payload_sha256 = payload_sha256;
+        v2_manifest.recipient_kem_sha256 = identity.public().kem_public_key_sha256.clone();
+        let manifest_bytes = serde_json::to_vec(&v2_manifest)?;
+        let manifest_signature =
+            identity.sign_challenge(&manifest_bytes, SWBK1_MANIFEST_SIGNING_CONTEXT)?;
+        let v2_archive = Swbk1BackupFile {
+            format: SWBK2_FORMAT_TAG.to_string(),
+            manifest: v2_manifest,
+            manifest_signature,
+            envelope: v2_envelope,
+        };
+        let v2_bytes = serde_json::to_vec(&v2_archive)?;
+        if v2_bytes.len() as u64 <= MAX_SWBK1_BACKUP_FILE_BYTES {
+            let v2_name = format!("{archive_id}.swbk2.json");
+            let v1_name = format!("{archive_id}.swbk1.json");
+            vault.write_export_file_atomic_locked(Path::new(&v2_name), &v2_bytes)?;
+            let _ = vault.remove_export_file_atomic_locked(Path::new(&v1_name))?;
+            upgraded_swbk2_json_written = true;
+        }
+    }
+    Ok(RestoreBackupReceipt {
+        ok: true,
+        created_apps,
+        upgraded_apps,
+        skipped_apps,
+        restored_preferences,
+        restored_triggers,
+        kdf_migrated_to_v2: upgraded_swbk2_json_written,
+        migrated_v2_envelope: None,
+        upgraded_swbk2_envelope: None,
+        cloud_egress_bytes: 0,
+    })
+}
+
 /// Strictly read-only listing of `.swbk1.json` archives under `<vault_root>/exports/`.
 pub fn list_swbk1_backups(
     vault: &EncryptedVault,
@@ -841,8 +1647,10 @@ pub fn list_swbk1_backups(
     if !confined_path_exists(vault.root_dir(), &exports_dir)? {
         return Ok(Vec::new());
     }
+    let pinned_vault_dsa_vk = read_existing_pq_dsa_vk_hex_readonly(vault);
     let entries = read_dir_confined(vault.root_dir(), &exports_dir)?;
-    let mut out = Vec::new();
+    let mut by_archive: std::collections::BTreeMap<(String, bool), (u8, BackupArchiveSummary)> =
+        std::collections::BTreeMap::new();
     for entry in entries {
         let entry = entry.map_err(|e| VaultError::Io {
             path: exports_dir.display().to_string(),
@@ -852,9 +1660,18 @@ pub fn list_swbk1_backups(
         let Some(fname_str) = fname.to_str() else {
             continue;
         };
-        let Some(stem) = fname_str.strip_suffix(".swbk1.json") else {
-            continue;
-        };
+        let (stem, is_enc, priority): (&str, bool, u8) =
+            if let Some(s) = fname_str.strip_suffix(".swbk2.json") {
+                (s, false, 2)
+            } else if let Some(s) = fname_str.strip_suffix(".swbk1.json") {
+                (s, false, 1)
+            } else if let Some(s) = fname_str.strip_suffix(".swbk2.enc") {
+                (s, true, 2)
+            } else if let Some(s) = fname_str.strip_suffix(".swbk1.enc") {
+                (s, true, 1)
+            } else {
+                continue;
+            };
         if validate_archive_id(stem).is_err() {
             continue;
         }
@@ -865,12 +1682,50 @@ pub fn list_swbk1_backups(
             MAX_SWBK1_BACKUP_FILE_BYTES,
         )?;
         let file_bytes = raw.len() as u64;
+        if is_enc {
+            let Ok(raw_str) = std::str::from_utf8(&raw) else {
+                continue;
+            };
+            let trimmed = raw_str.trim();
+            let fmt = if trimmed.starts_with("SWBK2:") {
+                SWBK2_FORMAT_TAG.to_string()
+            } else if trimmed.starts_with("SWBK1:") {
+                SWBK1_FORMAT_TAG.to_string()
+            } else {
+                continue;
+            };
+            let summary = BackupArchiveSummary {
+                archive_id: stem.to_string(),
+                file_name: fname_str.to_string(),
+                file_bytes,
+                format: fmt,
+                cipher_suite: "PBKDF2-HMAC-SHA256+HKDF+AES-256-GCM".to_string(),
+                scope: BackupScope::All,
+                created_at_unix: 0,
+                included_app_ids: Vec::new(),
+                total_records: 0,
+                includes_clinical_apps: false,
+                manifest_signature_verified: false,
+            };
+            let key = (stem.to_string(), true);
+            if by_archive
+                .get(&key)
+                .is_none_or(|(existing_prio, _)| priority >= *existing_prio)
+            {
+                by_archive.insert(key, (priority, summary));
+            }
+            continue;
+        }
         let Ok(archive) = serde_json::from_slice::<Swbk1BackupFile>(&raw) else {
             continue;
         };
-        let sig_ok =
-            verify_manifest_signature(&archive.manifest, &archive.manifest_signature).is_ok();
-        out.push(BackupArchiveSummary {
+        let sig_ok = verify_manifest_signature(
+            &archive.manifest,
+            &archive.manifest_signature,
+            pinned_vault_dsa_vk.as_deref(),
+        )
+        .is_ok();
+        let summary = BackupArchiveSummary {
             archive_id: stem.to_string(),
             file_name: fname_str.to_string(),
             file_bytes,
@@ -882,8 +1737,16 @@ pub fn list_swbk1_backups(
             total_records: archive.manifest.total_records,
             includes_clinical_apps: archive.manifest.includes_clinical_apps,
             manifest_signature_verified: sig_ok,
-        });
+        };
+        let key = (stem.to_string(), false);
+        if by_archive
+            .get(&key)
+            .is_none_or(|(existing_prio, _)| priority >= *existing_prio)
+        {
+            by_archive.insert(key, (priority, summary));
+        }
     }
+    let mut out: Vec<BackupArchiveSummary> = by_archive.into_values().map(|(_, s)| s).collect();
     out.sort_by(|a, b| {
         b.created_at_unix
             .cmp(&a.created_at_unix)
@@ -1043,20 +1906,31 @@ fn verify_and_decode_swbk1_internal(
     archive_id: &str,
 ) -> Result<(VerifyBackupReport, Swbk1BackupPayload), BackupError> {
     validate_archive_id(archive_id)?;
-    let path = vault
+    let path_v1 = vault
         .root_dir()
         .join("exports")
         .join(format!("{archive_id}.swbk1.json"));
-    if !confined_path_exists(vault.root_dir(), &path)? {
+    let path_v2 = vault
+        .root_dir()
+        .join("exports")
+        .join(format!("{archive_id}.swbk2.json"));
+    let path = if confined_path_exists(vault.root_dir(), &path_v2)? {
+        path_v2
+    } else if confined_path_exists(vault.root_dir(), &path_v1)? {
+        path_v1
+    } else {
         return Err(BackupError::ArchiveNotFound {
             archive_id: archive_id.to_string(),
         });
-    }
+    };
     let raw =
         read_regular_file_confined_capped(vault.root_dir(), &path, MAX_SWBK1_BACKUP_FILE_BYTES)?;
     let archive: Swbk1BackupFile = serde_json::from_slice(&raw)?;
 
-    if archive.format != SWBK1_FORMAT_TAG || archive.manifest.format != SWBK1_FORMAT_TAG {
+    let valid_fmt = (archive.format == SWBK1_FORMAT_TAG
+        && archive.manifest.format == SWBK1_FORMAT_TAG)
+        || (archive.format == SWBK2_FORMAT_TAG && archive.manifest.format == SWBK2_FORMAT_TAG);
+    if !valid_fmt {
         return Err(BackupError::VerificationFailed {
             reason: format!("unsupported backup format '{}'", archive.format),
         });
@@ -1070,8 +1944,28 @@ fn verify_and_decode_swbk1_internal(
         });
     }
 
-    // 1. Verify ML-DSA-65 signature over canonical manifest JSON.
-    verify_manifest_signature(&archive.manifest, &archive.manifest_signature)?;
+    // 1. Pin ML-DSA-65 manifest verification to the expected vault/device identity!
+    if let Some(vault_dsa_vk) = read_existing_pq_dsa_vk_hex_readonly(vault) {
+        if !crate::ed25519_mesh::ct_eq(
+            vault_dsa_vk.trim().to_ascii_lowercase().as_bytes(),
+            identity
+                .public()
+                .dsa_public_key_hex
+                .trim()
+                .to_ascii_lowercase()
+                .as_bytes(),
+        ) {
+            return Err(BackupError::VerificationFailed {
+                reason: "supplied PQ identity does not match vault's persisted ML-DSA-65 identity"
+                    .to_string(),
+            });
+        }
+    }
+    verify_manifest_signature(
+        &archive.manifest,
+        &archive.manifest_signature,
+        Some(identity.public().dsa_public_key_hex.as_str()),
+    )?;
 
     // 2. Require ML-DSA-65 signature metadata on the inner envelope & matching recipient KEM digest.
     if archive.envelope.signer_verifying_key_hex.is_none()
@@ -1081,14 +1975,18 @@ fn verify_and_decode_swbk1_internal(
             reason: "swbk1 archive envelope is missing required ML-DSA-65 signature".to_string(),
         });
     }
-    if archive.envelope.recipient_kem_sha256 != archive.manifest.recipient_kem_sha256 {
+    if archive.manifest.recipient_kem_sha256 != identity.public().kem_public_key_sha256
+        || archive.envelope.recipient_kem_sha256 != archive.manifest.recipient_kem_sha256
+    {
         return Err(BackupError::VerificationFailed {
-            reason: "manifest recipient_kem_sha256 does not match envelope recipient".to_string(),
+            reason: "manifest recipient_kem_sha256 does not match pinned device ML-KEM-768 key"
+                .to_string(),
         });
     }
 
-    // 3. Verify envelope ML-DSA-65 signature + ML-KEM-768 decapsulation + AES-256-GCM tag.
-    let plaintext = open_portable_backup(identity, &archive.envelope)?;
+    // 3. Verify pinned envelope ML-DSA-65 signature + AAD + ML-KEM-768 decapsulation + AES-256-GCM tag.
+    let plaintext =
+        open_portable_backup_with_aad(identity, &archive.envelope, SWBK1_ENVELOPE_AAD_LABEL)?;
 
     // 4. Verify payload SHA-256 digest.
     let actual_payload_sha256 = hex::encode(Sha256::digest(&*plaintext));
@@ -1127,7 +2025,29 @@ fn verify_and_decode_swbk1_internal(
 fn verify_manifest_signature(
     manifest: &Swbk1BackupManifest,
     sig_proof: &PqSignatureProof,
+    expected_dsa_public_key_hex: Option<&str>,
 ) -> Result<(), BackupError> {
+    let pinned_vk_hex = expected_dsa_public_key_hex
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| BackupError::VerificationFailed {
+            reason: "manifest signature verification requires a pinned ML-DSA-65 verifying key"
+                .to_string(),
+        })?;
+    if !crate::ed25519_mesh::ct_eq(
+        sig_proof
+            .verifying_key_hex
+            .trim()
+            .to_ascii_lowercase()
+            .as_bytes(),
+        pinned_vk_hex.to_ascii_lowercase().as_bytes(),
+    ) {
+        return Err(BackupError::VerificationFailed {
+            reason:
+                "manifest verifying_key_hex does not match pinned vault/device ML-DSA-65 identity"
+                    .to_string(),
+        });
+    }
     if sig_proof.algorithm != "ML-DSA-65" {
         return Err(BackupError::VerificationFailed {
             reason: format!(
@@ -1216,6 +2136,17 @@ fn read_existing_pq_kem_sha256_readonly(vault: &EncryptedVault) -> Option<String
     }
     let (identity, _) = PqIdentityMaterial::load_or_create_in_vault(vault).ok()?;
     Some(identity.public().kem_public_key_sha256.clone())
+}
+
+/// Read existing PQ identity `ML-DSA-65` verifying key hex strictly read-only without creating
+/// `<vault_root>/identity/pq_root_v2.enc`.
+fn read_existing_pq_dsa_vk_hex_readonly(vault: &EncryptedVault) -> Option<String> {
+    let id_path = vault.root_dir().join("identity").join("pq_root_v2.enc");
+    if !confined_path_exists(vault.root_dir(), &id_path).ok()? {
+        return None;
+    }
+    let (identity, _) = PqIdentityMaterial::load_or_create_in_vault(vault).ok()?;
+    Some(identity.public().dsa_public_key_hex.clone())
 }
 
 fn read_regular_file_confined_capped(
@@ -1551,5 +2482,257 @@ mod tests {
         let verified =
             verify_swbk1_backup(&vault, &identity, "p1_6_backup_archive").expect("verify SWBK1");
         assert!(verified.valid);
+
+        // Former public harness key `[0xA7; 32]` must be rejected fail-closed!
+        assert!(matches!(
+            derive_backup_recovery_key_v2(&[0xa7u8; 32], &salt_a),
+            Err(BackupError::InvalidRequest { .. })
+        ));
+    }
+
+    #[test]
+    fn p2_9_legacy_v1_swbk1_recovery_migration_and_v2_downgrade_rejection() {
+        let secret = [0x9bu8; 32];
+        let salt_v1 = [0x21u8; 16];
+        let nonce_v1 = [0x34u8; 12];
+        let key_v1 =
+            derive_legacy_v1_backup_recovery_key(&secret, &salt_v1).expect("derive legacy v1 key");
+        let cipher_v1 = Aes256Gcm::new((&*key_v1).into());
+        let ct_v1 = cipher_v1
+            .encrypt(
+                Nonce::from_slice(&nonce_v1),
+                Payload {
+                    msg: b"legacy-swbk1-v1-archive-secret-bundle",
+                    aad: SWBK1_RECOVERY_AAD_V1,
+                },
+            )
+            .expect("encrypt legacy v1 swbk1");
+
+        // 1. Legacy `"hkdf-sha256-v1"` JSON envelope migrates cleanly to 210,000-round v2!
+        let legacy_json = format!(
+            "SWBK1:{}",
+            serde_json::json!({
+                "format": "swbk1",
+                "kdf": "hkdf-sha256-v1",
+                "iterations": 1,
+                "salt": hex::encode(salt_v1),
+                "nonce": hex::encode(nonce_v1),
+                "ciphertext": hex::encode(&ct_v1),
+            })
+        );
+        let (pt, migrated_opt) =
+            migrate_legacy_swbk1_backup_to_v2(&secret, &legacy_json).expect("migrate legacy v1");
+        assert_eq!(&*pt, b"legacy-swbk1-v1-archive-secret-bundle");
+        let migrated_v2 = migrated_opt.expect("legacy v1 must emit Some(migrated_v2_envelope)");
+        let v2_json: serde_json::Value =
+            serde_json::from_str(migrated_v2.strip_prefix("SWBK1:").unwrap())
+                .expect("parse migrated SWBK1 v2 JSON");
+        assert_eq!(v2_json["kdf"], "pbkdf2-hmac-sha256-v2");
+        assert_eq!(v2_json["iterations"], 210_000);
+        assert_ne!(v2_json["salt"].as_str().unwrap(), hex::encode(salt_v1));
+        assert_ne!(v2_json["nonce"].as_str().unwrap(), hex::encode(nonce_v1));
+
+        // Opening the migrated v2 envelope succeeds directly and reports None (already v2).
+        let opened_v2 =
+            open_swbk1_recovery_envelope_v2(&secret, &migrated_v2).expect("open migrated v2");
+        assert_eq!(&*opened_v2, b"legacy-swbk1-v1-archive-secret-bundle");
+        let (_, already_v2) =
+            migrate_legacy_swbk1_backup_to_v2(&secret, &migrated_v2).expect("v2 passthrough");
+        assert!(already_v2.is_none());
+
+        // 2. Colon-separated legacy `SWBK1:<salt>:<nonce>:<ciphertext>` also migrates to v2!
+        let legacy_colon = format!(
+            "SWBK1:{}:{}:{}",
+            hex::encode(salt_v1),
+            hex::encode(nonce_v1),
+            hex::encode(&ct_v1)
+        );
+        let (pt2, mig2) = migrate_legacy_swbk1_backup_to_v2(&secret, &legacy_colon)
+            .expect("migrate colon SWBK1 v1");
+        assert_eq!(&*pt2, b"legacy-swbk1-v1-archive-secret-bundle");
+        assert!(mig2.is_some());
+
+        // 3. Strict v2 downgrade protection: claiming `pbkdf2-hmac-sha256-v2` with `iterations: 1_000` MUST fail closed!
+        let mut downgraded_v2 = v2_json;
+        downgraded_v2["iterations"] = serde_json::json!(1_000);
+        let downgraded_wire = format!("SWBK1:{}", serde_json::to_string(&downgraded_v2).unwrap());
+        assert!(open_swbk1_recovery_envelope_v2(&secret, &downgraded_wire).is_err());
+        assert!(
+            migrate_legacy_swbk1_backup_to_v2(&secret, &downgraded_wire).is_err(),
+            "v2 envelope with iterations=1000 must fail closed"
+        );
+    }
+
+    #[test]
+    fn p2_10b_live_restore_migrates_legacy_v1_swbk1_to_swbk2_and_rejects_tamper() {
+        let src_dir = BackupTempDir::new("p2_10b_src");
+        let dst_dir = BackupTempDir::new("p2_10b_dst");
+        let src_vault = EncryptedVault::open_with_zeroizing_key(
+            &src_dir.0,
+            EncryptedVault::generate_device_key(),
+        )
+        .expect("open src vault");
+        let dst_vault = EncryptedVault::open_with_zeroizing_key(
+            &dst_dir.0,
+            EncryptedVault::generate_device_key(),
+        )
+        .expect("open dst vault");
+
+        let mut app =
+            synthesize_micro_app("Create a workout set tracker", None, TIER2_BUILDER_MODEL_ID);
+        app.id = "workout_sets_v1".to_string();
+        src_vault
+            .save_bundle(&app, PrivacyMode::SovereignDeviceOnly)
+            .expect("save bundle");
+        let mut app_data = MicroAppDataStore::new("workout_sets_v1");
+        app_data.records.insert(
+            "entries".to_string(),
+            vec![json!({"id": "s1", "exercise": "Squat", "reps": 5})],
+        );
+        src_vault
+            .save_data("workout_sets_v1", &app_data)
+            .expect("save data");
+
+        let collected =
+            collect_backup_inventory(&src_vault, BackupScope::All, None, false, 1_796_300_000)
+                .expect("collect backup inventory");
+        let payload_bytes = serde_json::to_vec(&collected.payload).expect("serialize payload");
+
+        let secret = [0x6eu8; 32];
+        let salt_v1 = [0x41u8; 16];
+        let nonce_v1 = [0x52u8; 12];
+        let key_v1 =
+            derive_legacy_v1_backup_recovery_key(&secret, &salt_v1).expect("derive legacy v1 key");
+        let cipher_v1 = Aes256Gcm::new((&*key_v1).into());
+        let ct_v1 = cipher_v1
+            .encrypt(
+                Nonce::from_slice(&nonce_v1),
+                Payload {
+                    msg: &payload_bytes,
+                    aad: SWBK1_RECOVERY_AAD_V1,
+                },
+            )
+            .expect("encrypt legacy v1 backup");
+        let legacy_swbk1 = format!(
+            "SWBK1:{}:{}:{}",
+            hex::encode(salt_v1),
+            hex::encode(nonce_v1),
+            hex::encode(&ct_v1)
+        );
+
+        // Weak key and tampered ciphertext must fail closed before any vault write.
+        assert!(restore_swbk_recovery_backup_to_vault(
+            &dst_vault,
+            &[0u8; 32],
+            &legacy_swbk1,
+            PrivacyMode::SovereignDeviceOnly
+        )
+        .is_err());
+        let mut tampered_ct = ct_v1.clone();
+        tampered_ct[0] ^= 0xff;
+        let tampered_swbk1 = format!(
+            "SWBK1:{}:{}:{}",
+            hex::encode(salt_v1),
+            hex::encode(nonce_v1),
+            hex::encode(&tampered_ct)
+        );
+        assert!(restore_swbk_recovery_backup_to_vault(
+            &dst_vault,
+            &secret,
+            &tampered_swbk1,
+            PrivacyMode::SovereignDeviceOnly
+        )
+        .is_err());
+        assert!(dst_vault.list_app_ids().expect("list apps").is_empty());
+
+        // Valid legacy v1 SWBK1 restores cleanly into dst_vault and upgrades to SWBK2!
+        let receipt = restore_swbk_recovery_backup_to_vault(
+            &dst_vault,
+            &secret,
+            &legacy_swbk1,
+            PrivacyMode::SovereignDeviceOnly,
+        )
+        .expect("restore legacy v1 SWBK1 into dst_vault");
+        assert!(receipt.ok);
+        assert!(receipt.kdf_migrated_to_v2);
+        assert_eq!(receipt.created_apps, vec!["workout_sets_v1".to_string()]);
+        let swbk2_env = receipt
+            .upgraded_swbk2_envelope
+            .expect("must emit upgraded SWBK2 envelope");
+        assert!(swbk2_env.starts_with("SWBK2:"));
+        let opened_swbk2 =
+            open_swbk1_recovery_envelope_v2(&secret, &swbk2_env).expect("open upgraded SWBK2");
+        assert_eq!(&*opened_swbk2, payload_bytes.as_slice());
+
+        let restored_data = dst_vault
+            .load_data("workout_sets_v1")
+            .expect("load restored data");
+        assert_eq!(restored_data.records["entries"].len(), 1);
+    }
+
+    #[test]
+    fn rejects_attacker_signed_swbk1_manifest_with_unpinned_mldsa65_key() {
+        let dir = BackupTempDir::new("pinned_mldsa_manifest");
+        let vault =
+            EncryptedVault::open_with_zeroizing_key(&dir.0, EncryptedVault::generate_device_key())
+                .expect("open vault");
+        let (device_id, _) =
+            PqIdentityMaterial::load_or_create_in_vault(&vault).expect("load device identity");
+        let attacker_id = PqIdentityMaterial::generate_random().expect("generate attacker");
+
+        let now_unix = 1_796_400_000u64;
+        let nonce = "nonce_pin_swbk1_0123456789abcdef";
+        let preview =
+            prepare_export_backup_preview(&vault, BackupScope::All, None, true, now_unix, nonce)
+                .expect("preview");
+        let proof = make_proof(nonce, &preview.intent_sha256, now_unix);
+        confirm_and_seal_swbk1_backup(
+            &vault,
+            &device_id,
+            BackupScope::All,
+            None,
+            true,
+            BackupDestination::LocalVaultExports,
+            "pinned_check",
+            nonce,
+            &proof,
+            now_unix,
+        )
+        .expect("seal legitimate swbk1");
+
+        // Attacker modifies manifest and re-signs it with attacker's own valid ML-DSA-65 key!
+        let archive_path = vault
+            .root_dir()
+            .join("exports")
+            .join("pinned_check.swbk1.json");
+        let mut forged: Swbk1BackupFile =
+            serde_json::from_slice(&fs::read(&archive_path).unwrap()).unwrap();
+        forged.manifest.total_records = 999;
+        let forged_manifest_bytes = serde_json::to_vec(&forged.manifest).unwrap();
+        forged.manifest_signature = attacker_id
+            .sign_challenge(&forged_manifest_bytes, SWBK1_MANIFEST_SIGNING_CONTEXT)
+            .expect("attacker sign manifest");
+        fs::write(&archive_path, serde_json::to_vec(&forged).unwrap()).unwrap();
+
+        // Unpinned / mismatched verifying_key_hex MUST be rejected across list, verify, dry-run, and restore!
+        let listed = list_swbk1_backups(&vault).expect("list backups");
+        assert_eq!(listed.len(), 1);
+        assert!(
+            !listed[0].manifest_signature_verified,
+            "attacker-signed manifest must NOT report manifest_signature_verified: true"
+        );
+        assert!(verify_swbk1_backup(&vault, &device_id, "pinned_check").is_err());
+        assert!(restore_dry_run_swbk1_backup(&vault, &device_id, "pinned_check").is_err());
+        assert!(restore_swbk1_backup_to_vault(
+            &vault,
+            &device_id,
+            "pinned_check",
+            None,
+            PrivacyMode::SovereignDeviceOnly,
+        )
+        .is_err());
+        assert!(
+            verify_manifest_signature(&forged.manifest, &forged.manifest_signature, None).is_err()
+        );
     }
 }

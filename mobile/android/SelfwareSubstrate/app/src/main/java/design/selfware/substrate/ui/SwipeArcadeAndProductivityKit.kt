@@ -1,6 +1,7 @@
 package design.selfware.substrate.ui
 
 import android.app.Activity
+import android.content.Context
 import android.content.ContextWrapper
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -57,6 +58,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -70,11 +72,14 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import design.selfware.substrate.bridge.HexColor
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
@@ -477,7 +482,8 @@ data class FoxLaneDodgeState(
     val sealsCollected: Int,
     val collisionsCount: Int,
     val isGameOver: Boolean,
-    val lastEventBanner: String
+    val lastEventBanner: String,
+    val bestScore: Int = 0
 ) {
     val formattedCombo: String
         get() = "${combo}x"
@@ -491,7 +497,7 @@ data class FoxLaneDodgeState(
         FoxDodgeAction.MOVE_RIGHT -> step(targetLane = (lane + 1).coerceIn(0, LANE_COUNT - 1), nextStance = FoxRunnerStance.RUN)
         FoxDodgeAction.JUMP -> step(targetLane = lane, nextStance = FoxRunnerStance.JUMP)
         FoxDodgeAction.DUCK -> step(targetLane = lane, nextStance = FoxRunnerStance.DUCK)
-        FoxDodgeAction.RESET -> initial(seed = seed)
+        FoxDodgeAction.RESET -> initial(seed = seed, carryBestScore = max(bestScore, score))
     }
 
     fun applySwipe(direction: SwipeCardinalDirection): FoxLaneDodgeState = when (direction) {
@@ -506,7 +512,8 @@ data class FoxLaneDodgeState(
     fun swipeRight(): FoxLaneDodgeState = apply(FoxDodgeAction.MOVE_RIGHT)
     fun jump(): FoxLaneDodgeState = apply(FoxDodgeAction.JUMP)
     fun duck(): FoxLaneDodgeState = apply(FoxDodgeAction.DUCK)
-    fun reset(newSeed: ULong = seed): FoxLaneDodgeState = initial(seed = newSeed)
+    fun reset(newSeed: ULong = seed): FoxLaneDodgeState =
+        initial(seed = newSeed, carryBestScore = max(bestScore, score))
 
     private fun step(targetLane: Int, nextStance: FoxRunnerStance): FoxLaneDodgeState {
         if (isGameOver) {
@@ -635,7 +642,8 @@ data class FoxLaneDodgeState(
             sealsCollected = nextSeals,
             collisionsCount = nextCollisions,
             isGameOver = nextGameOver,
-            lastEventBanner = eventSummary ?: "READY"
+            lastEventBanner = eventSummary ?: "READY",
+            bestScore = max(bestScore, nextScore)
         )
     }
 
@@ -687,7 +695,10 @@ data class FoxLaneDodgeState(
             return Triple(rng, id, spawned)
         }
 
-        fun initial(seed: ULong = SwipeArcadeRng.DEFAULT_DODGE_SEED): FoxLaneDodgeState {
+        fun initial(
+            seed: ULong = SwipeArcadeRng.DEFAULT_DODGE_SEED,
+            carryBestScore: Int = 0
+        ): FoxLaneDodgeState {
             // Seed deterministic opening track on rows 0..3 so frame 0 renders an immediate tactical spread
             var rng = seed
             var nextId = 1
@@ -714,7 +725,8 @@ data class FoxLaneDodgeState(
                 sealsCollected = 0,
                 collisionsCount = 0,
                 isGameOver = false,
-                lastEventBanner = "READY · LANE II MERIDIAN · SWIPE OR TAP"
+                lastEventBanner = "READY · LANE II MERIDIAN · SWIPE OR TAP",
+                bestScore = carryBestScore.coerceAtLeast(0)
             )
         }
 
@@ -1404,6 +1416,176 @@ data class SwipeArcadeStudioState(
         copy(activeTab = tab)
 }
 
+/**
+ * Local `SharedPreferences` JSON snapshot persistence for Arcade high scores (Fox Lane Dodge &
+ * Vellum 2048 Press), Vellum 2048 active board, and FSRS / Inbox Zero 4-way swipe triage state
+ * (including undo history) so user progress survives sheet dismissal (`0 B` cloud egress).
+ */
+object SwipeArcadeSnapshotStore {
+    const val PREFS_NAME: String = "selfware_swipe_arcade_studio_v1"
+    const val KEY_SNAPSHOT_JSON: String = "swipe_arcade_snapshot_json"
+    private const val SNAPSHOT_SCHEMA: String = "selfware.swipe_arcade_snapshot.v1"
+
+    fun encodeSnapshotJson(state: SwipeArcadeStudioState): String {
+        val foxBest = max(state.dodgeState.bestScore, state.dodgeState.score)
+        val vellumBest = max(state.vellum2048State.bestScore, state.vellum2048State.score)
+        val gridArr = JSONArray().apply { state.vellum2048State.grid.forEach { put(it) } }
+
+        val historyArr = JSONArray().apply {
+            state.triageState.undoHistory.takeLast(32).forEach { h ->
+                put(
+                    JSONObject()
+                        .put("previous_index", h.previousIndex)
+                        .put("previous_done", h.previousDoneCount)
+                        .put("previous_snoozed", h.previousSnoozedCount)
+                        .put("previous_pinned", h.previousPinnedCount)
+                        .put("previous_draft_count", h.previousDraftGeneratedCount)
+                        .put("previous_draft_card_id", h.previousDraftCardId ?: "")
+                        .put("previous_banner", h.previousBanner)
+                        .put("disposition", h.disposition.wireId)
+                )
+            }
+        }
+
+        val triageObj = JSONObject()
+            .put("active_index", state.triageState.activeIndex)
+            .put("done_count", state.triageState.doneCount)
+            .put("snoozed_count", state.triageState.snoozedCount)
+            .put("pinned_count", state.triageState.pinnedCount)
+            .put("draft_generated_count", state.triageState.draftGeneratedCount)
+            .put("active_draft_for_card_id", state.triageState.activeDraftForCardId ?: "")
+            .put("status_banner", state.triageState.statusBanner)
+            .put("undo_history", historyArr)
+
+        val vellumObj = JSONObject()
+            .put("grid", gridArr)
+            .put("score", state.vellum2048State.score)
+            .put("best_score", vellumBest)
+            .put("move_count", state.vellum2048State.moveCount)
+            .put("undo_count", state.vellum2048State.undoCount)
+            .put("rng_state_hex", state.vellum2048State.rngState.toString(16))
+
+        return JSONObject()
+            .put("schema", SNAPSHOT_SCHEMA)
+            .put("fox_dodge_best_score", foxBest)
+            .put("vellum_2048", vellumObj)
+            .put("fsrs_inbox_triage", triageObj)
+            .put("cloud_egress_bytes", 0L)
+            .toString()
+    }
+
+    fun decodeSnapshotJson(
+        rawJson: String,
+        baseState: SwipeArcadeStudioState = SwipeArcadeStudioState()
+    ): SwipeArcadeStudioState = runCatching {
+        val root = JSONObject(rawJson)
+        val foxBest = root.optInt("fox_dodge_best_score", 0).coerceAtLeast(0)
+        val restoredDodge = baseState.dodgeState.copy(
+            bestScore = max(baseState.dodgeState.bestScore, foxBest)
+        )
+
+        val restoredVellum = root.optJSONObject("vellum_2048")?.let { vObj ->
+            val best = vObj.optInt("best_score", 0).coerceAtLeast(0)
+            val gridArr = vObj.optJSONArray("grid")
+            val parsedGrid = buildList {
+                if (gridArr != null) {
+                    for (i in 0 until gridArr.length()) {
+                        add(gridArr.optInt(i, 0).coerceAtLeast(0))
+                    }
+                }
+            }
+            if (parsedGrid.size == Vellum2048State.BOARD_CELL_COUNT && parsedGrid.any { it > 0 }) {
+                val rng = vObj.optString("rng_state_hex")
+                    .takeIf { it.isNotBlank() }
+                    ?.toULongOrNull(16)
+                    ?: baseState.vellum2048State.rngState
+                val score = vObj.optInt("score", 0).coerceAtLeast(0)
+                baseState.vellum2048State.copy(
+                    rngState = rng,
+                    grid = parsedGrid,
+                    score = score,
+                    bestScore = max(best, score),
+                    moveCount = vObj.optInt("move_count", 0).coerceAtLeast(0),
+                    undoCount = vObj.optInt("undo_count", 0).coerceAtLeast(0)
+                )
+            } else {
+                baseState.vellum2048State.copy(bestScore = best)
+            }
+        } ?: baseState.vellum2048State
+
+        val restoredTriage = root.optJSONObject("fsrs_inbox_triage")?.let { tObj ->
+            val deck = baseState.triageState.deck
+            val activeIndex = tObj.optInt("active_index", 0).coerceIn(0, deck.size)
+            val draftCardId = tObj.optString("active_draft_for_card_id").trim().takeIf { it.isNotEmpty() }
+            val historyArr = tObj.optJSONArray("undo_history")
+            val history = buildList {
+                if (historyArr != null) {
+                    for (i in 0 until historyArr.length()) {
+                        val hObj = historyArr.optJSONObject(i) ?: continue
+                        val dispWire = hObj.optString("disposition")
+                        val disp = TriageSwipeDisposition.entries.firstOrNull { it.wireId == dispWire }
+                            ?: continue
+                        add(
+                            InboxTriageHistoryEntry(
+                                previousIndex = hObj.optInt("previous_index", 0).coerceIn(0, deck.size),
+                                previousDoneCount = hObj.optInt("previous_done", 0).coerceAtLeast(0),
+                                previousSnoozedCount = hObj.optInt("previous_snoozed", 0).coerceAtLeast(0),
+                                previousPinnedCount = hObj.optInt("previous_pinned", 0).coerceAtLeast(0),
+                                previousDraftGeneratedCount = hObj.optInt("previous_draft_count", 0).coerceAtLeast(0),
+                                previousDraftCardId = hObj.optString("previous_draft_card_id").trim().takeIf { it.isNotEmpty() },
+                                previousBanner = hObj.optString("previous_banner", baseState.triageState.statusBanner),
+                                disposition = disp
+                            )
+                        )
+                    }
+                }
+            }
+            baseState.triageState.copy(
+                activeIndex = activeIndex,
+                doneCount = tObj.optInt("done_count", 0).coerceAtLeast(0),
+                snoozedCount = tObj.optInt("snoozed_count", 0).coerceAtLeast(0),
+                pinnedCount = tObj.optInt("pinned_count", 0).coerceAtLeast(0),
+                draftGeneratedCount = tObj.optInt("draft_generated_count", 0).coerceAtLeast(0),
+                activeDraftForCardId = draftCardId,
+                undoHistory = history,
+                statusBanner = tObj.optString("status_banner", baseState.triageState.statusBanner)
+            )
+        } ?: baseState.triageState
+
+        baseState.copy(
+            dodgeState = restoredDodge,
+            vellum2048State = restoredVellum,
+            triageState = restoredTriage
+        )
+    }.getOrDefault(baseState)
+
+    fun load(
+        context: Context,
+        initialMode: KaleidoEditionMode,
+        initialTab: SwipeArcadeTab
+    ): SwipeArcadeStudioState {
+        val base = SwipeArcadeStudioState(
+            editionMode = initialMode,
+            activeTab = initialTab
+        )
+        val raw = runCatching {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_SNAPSHOT_JSON, null)
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: return base
+        return decodeSnapshotJson(raw, baseState = base)
+    }
+
+    fun save(context: Context, state: SwipeArcadeStudioState) {
+        runCatching {
+            val encoded = encodeSnapshotJson(state)
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_SNAPSHOT_JSON, encoded)
+                .apply()
+        }
+    }
+}
+
 // MARK: - 9. Sharp-Edge Compose Visual Primitives (0-2dp Miter, 1dp Border, 2dp Hard Shadow)
 
 private val ArcadeMonoStyle = TextStyle(
@@ -1499,6 +1681,9 @@ private fun SwipeArcadeBadgeChip(
         fontSize = 10.sp,
         fontWeight = FontWeight.Bold,
         color = highlightColor,
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Ellipsis,
         modifier = Modifier
             .background(palette.bgWell, shape)
             .border(BorderStroke(1.dp, palette.frameBorder), shape)
@@ -1537,13 +1722,19 @@ fun SwipeArcadeProductivityStudioSheet(
     onClose: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     var studioState by remember(initialMode, initialTab) {
         mutableStateOf(
-            SwipeArcadeStudioState(
-                editionMode = initialMode,
-                activeTab = initialTab
+            SwipeArcadeSnapshotStore.load(
+                context = context,
+                initialMode = initialMode,
+                initialTab = initialTab
             )
         )
+    }
+    fun commitStudioState(next: SwipeArcadeStudioState) {
+        studioState = next
+        SwipeArcadeSnapshotStore.save(context, next)
     }
     val palette = studioState.palette
     val density = LocalDensity.current
@@ -1621,7 +1812,7 @@ fun SwipeArcadeProductivityStudioSheet(
                                 palette = palette,
                                 isTwoColumnSpread = isTwoColumnSpread,
                                 isLargeFontScale = isLargeFontScale,
-                                onUpdate = { next -> studioState = studioState.copy(dodgeState = next) }
+                                onUpdate = { next -> commitStudioState(studioState.copy(dodgeState = next)) }
                             )
                         }
 
@@ -1631,7 +1822,7 @@ fun SwipeArcadeProductivityStudioSheet(
                                 palette = palette,
                                 isTwoColumnSpread = isTwoColumnSpread,
                                 isLargeFontScale = isLargeFontScale,
-                                onUpdate = { next -> studioState = studioState.copy(vellum2048State = next) }
+                                onUpdate = { next -> commitStudioState(studioState.copy(vellum2048State = next)) }
                             )
                         }
 
@@ -1641,7 +1832,7 @@ fun SwipeArcadeProductivityStudioSheet(
                                 palette = palette,
                                 isTwoColumnSpread = isTwoColumnSpread,
                                 isLargeFontScale = isLargeFontScale,
-                                onUpdate = { next -> studioState = studioState.copy(triageState = next) }
+                                onUpdate = { next -> commitStudioState(studioState.copy(triageState = next)) }
                             )
                         }
 
@@ -1857,10 +2048,10 @@ private fun FoxLaneDodgeFolioSection(
     val trackCard: @Composable () -> Unit = {
         KaleidoFolioPlateCard(tokens = palette.tokens) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                FlowRow(
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = "FOX LANE DODGE · 3-LANE HOROLOGICAL TRACK",
@@ -1868,14 +2059,19 @@ private fun FoxLaneDodgeFolioSection(
                         fontWeight = FontWeight.Bold,
                         fontSize = 11.sp,
                         color = palette.tokens.accentInkColor,
-                        modifier = Modifier.semantics { heading() }
+                        modifier = Modifier
+                            .weight(1f)
+                            .semantics { heading() }
                     )
                     Text(
-                        text = "SCORE ${state.score} · ${state.formattedCombo}",
+                        text = "SCORE ${state.score} · BEST ${state.bestScore} · ${state.formattedCombo}",
                         style = ArcadeMonoStyle,
                         fontWeight = FontWeight.Bold,
                         fontSize = 11.sp,
-                        color = palette.tokens.verifiedInkColor
+                        color = palette.tokens.verifiedInkColor,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
@@ -2242,10 +2438,10 @@ private fun Vellum2048FolioSection(
     val boardCard: @Composable () -> Unit = {
         KaleidoFolioPlateCard(tokens = palette.tokens) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                FlowRow(
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = "VELLUM 2048 PRESS · 4×4 LETTERPRESS GRID",
@@ -2253,14 +2449,19 @@ private fun Vellum2048FolioSection(
                         fontWeight = FontWeight.Bold,
                         fontSize = 11.sp,
                         color = palette.tokens.accentInkColor,
-                        modifier = Modifier.semantics { heading() }
+                        modifier = Modifier
+                            .weight(1f)
+                            .semantics { heading() }
                     )
                     Text(
                         text = "SCORE ${state.score} · BEST ${state.bestScore}",
                         style = ArcadeMonoStyle,
                         fontWeight = FontWeight.Bold,
                         fontSize = 11.sp,
-                        color = palette.tokens.verifiedInkColor
+                        color = palette.tokens.verifiedInkColor,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
@@ -2547,10 +2748,10 @@ private fun InboxZeroTriageFolioSection(
                 .testTag(SwipeArcadeConstants.TAG_TRIAGE_ACTIVE_CARD)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                FlowRow(
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = "INBOX ZERO 4-WAY SWIPE TRIAGE & FSRS DECK",
@@ -2558,14 +2759,19 @@ private fun InboxZeroTriageFolioSection(
                         fontWeight = FontWeight.Bold,
                         fontSize = 11.sp,
                         color = palette.tokens.accentInkColor,
-                        modifier = Modifier.semantics { heading() }
+                        modifier = Modifier
+                            .weight(1f)
+                            .semantics { heading() }
                     )
                     Text(
                         text = "QUEUE ${state.remainingCount}/${state.deck.size} · 0 B EGRESS",
                         style = ArcadeMonoStyle,
                         fontWeight = FontWeight.Bold,
                         fontSize = 11.sp,
-                        color = palette.tokens.verifiedInkColor
+                        color = palette.tokens.verifiedInkColor,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
@@ -2830,7 +3036,7 @@ private fun Famous8AppCatalogFolioCard(
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Row(
@@ -2951,24 +3157,28 @@ private fun FamousAppEntryBox(
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        FlowRow(
+        Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
                 text = "${spec.ordinalPlate} · ${spec.domain.label}",
                 style = ArcadeMonoStyle,
                 fontWeight = FontWeight.Bold,
                 fontSize = 10.sp,
-                color = palette.tokens.accentInkColor
+                color = palette.tokens.accentInkColor,
+                modifier = Modifier.weight(1f)
             )
             Text(
                 text = if (interactive != null) "PLAYABLE LIVE ►" else "0 B EGRESS",
                 style = ArcadeMonoStyle,
                 fontWeight = FontWeight.Bold,
                 fontSize = 10.sp,
-                color = palette.tokens.verifiedInkColor
+                color = palette.tokens.verifiedInkColor,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
             )
         }
         Text(

@@ -140,29 +140,31 @@ class DesignSystemAccessibilityTest {
     @Test
     fun sovereignLanEndpointGuardRejectsPublicAndSpoofedHosts() {
         val allowed = listOf(
-            "http://127.0.0.1:7777",
-            "http://localhost:7777",
-            "http://192.168.1.42:7777",
-            "http://10.0.0.12:8080",
-            "http://172.16.5.4:8080",
-            "http://100.88.12.4:7777",
+            "https://127.0.0.1:7777",
+            "https://localhost:7777",
+            "https://192.168.1.42:7777",
+            "https://10.0.0.12:8080",
+            "https://172.16.5.4:8080",
+            "https://100.88.12.4:7777",
             "https://mac-studio.local:7777"
         )
         for (raw in allowed) {
-            assertTrue("Expected sovereign LAN endpoint to be allowed: $raw", isSovereignLanEndpoint(raw))
+            assertTrue("Expected sovereign HTTPS LAN endpoint to be allowed: $raw", isSovereignLanEndpoint(raw))
         }
 
         val blocked = listOf(
+            "http://127.0.0.1:7777",
+            "http://192.168.1.42:7777",
             "https://example.com/api/mesh/approvals",
-            "http://8.8.8.8:7777",
-            "http://10.1.2.3.attacker.com:7777",
-            "http://192.168.1.1.evil.com:7777",
-            "http://100.100.100.200:80",
-            "http://user:pass@192.168.1.42:7777",
+            "https://8.8.8.8:7777",
+            "https://10.1.2.3.attacker.com:7777",
+            "https://192.168.1.1.evil.com:7777",
+            "https://100.100.100.200:80",
+            "https://user:pass@192.168.1.42:7777",
             "file:///etc/passwd"
         )
         for (raw in blocked) {
-            assertFalse("Expected non-LAN / spoofed endpoint to be blocked: $raw", isSovereignLanEndpoint(raw))
+            assertFalse("Expected cleartext HTTP / non-LAN / spoofed endpoint to be blocked: $raw", isSovereignLanEndpoint(raw))
         }
     }
 
@@ -229,7 +231,7 @@ class DesignSystemAccessibilityTest {
         coordinator.pollApprovals(
             airGapHardLock = false,
             isPaired = true,
-            pairedEndpoint = "http://192.168.1.42:7777",
+            pairedEndpoint = "https://192.168.1.42:7777",
             onPollLiveApprovals = {
                 livePollCalls += 1
                 Result.success(emptyList())
@@ -325,13 +327,15 @@ class DesignSystemAccessibilityTest {
                 }
 
                 req.path == "/api/mesh/approvals" && req.method == "GET" -> {
-                    observedPollHeaders[MeshSignedPollHeaders.HEADER_DEVICE] =
-                        req.headers[MeshSignedPollHeaders.HEADER_DEVICE].orEmpty()
-                    observedPollHeaders[MeshSignedPollHeaders.HEADER_TIMESTAMP] =
-                        req.headers[MeshSignedPollHeaders.HEADER_TIMESTAMP].orEmpty()
+                    val reqDevice = req.headers[MeshSignedPollHeaders.HEADER_DEVICE].orEmpty()
+                    val reqTsStr = req.headers[MeshSignedPollHeaders.HEADER_TIMESTAMP].orEmpty()
+                    observedPollHeaders[MeshSignedPollHeaders.HEADER_DEVICE] = reqDevice
+                    observedPollHeaders[MeshSignedPollHeaders.HEADER_TIMESTAMP] = reqTsStr
                     observedPollHeaders[MeshSignedPollHeaders.HEADER_SIGNATURE] =
                         req.headers[MeshSignedPollHeaders.HEADER_SIGNATURE].orEmpty()
 
+                    val expiresAtMs = 1_700_000_300_000L
+                    val polledAtMs = 1_700_000_050_000L
                     val cardObj = JSONObject().apply {
                         put("approval_id", approvalId)
                         put("tool_name", "file_edit")
@@ -341,11 +345,31 @@ class DesignSystemAccessibilityTest {
                         put("payload_sha256", payloadSha)
                         put("biometric_challenge_nonce", challengeNonce)
                         put("created_at_ms", 1_700_000_000_000L)
-                        put("expires_at_ms", 1_700_000_300_000L)
+                        put("expires_at_ms", expiresAtMs)
                     }
+                    val digestLine = "$approvalId:${payloadSha.lowercase()}:${challengeNonce.lowercase()}:$expiresAtMs"
+                    val approvalsDigest = MeshWireValidator.sha256Hex(digestLine.toByteArray(StandardCharsets.UTF_8))
+                    val pollAckTranscript = MeshWireValidator.buildPollAckTranscript(
+                        deviceId = reqDevice,
+                        requestTsMs = reqTsStr.toLongOrNull() ?: polledAtMs,
+                        polledAtUnixMs = polledAtMs,
+                        count = 1,
+                        approvalsDigestSha256Lower = approvalsDigest
+                    )
+                    val pollSigHex = MeshWireValidator.encodeHex(
+                        Signature.getInstance("Ed25519").apply {
+                            initSign(desktopEdKp.private)
+                            update(pollAckTranscript.toByteArray(StandardCharsets.UTF_8))
+                        }.sign()
+                    )
                     val resp = JSONObject().apply {
                         put("approvals", JSONArray().put(cardObj))
                         put("count", 1)
+                        put("polled_at_unix_ms", polledAtMs)
+                        put("approvals_digest_sha256", approvalsDigest)
+                        put("desktop_public_key_hex", desktopPkHex)
+                        put("desktop_fingerprint_hex", desktopFpHex)
+                        put("desktop_signature_hex", pollSigHex)
                         put("cloud_bytes_sent", 0)
                     }.toString().toByteArray(StandardCharsets.UTF_8)
                     MiniHttpReply(statusCode = 200, body = resp)
@@ -353,10 +377,11 @@ class DesignSystemAccessibilityTest {
 
                 req.path == "/api/mesh/approvals/$approvalId/decide" && req.method == "POST" -> {
                     val reqBody = JSONObject(req.bodyUtf8)
+                    val reqDeviceId = reqBody.getString("device_id")
                     val sigDerHex = reqBody.getString("biometric_p256_sig_der_hex")
                     val ts = reqBody.getLong("timestamp_ms")
                     val expectedTranscript = MeshWireValidator.buildBiometricAssertionTranscript(
-                        deviceId = reqBody.getString("device_id"),
+                        deviceId = reqDeviceId,
                         approvalId = approvalId,
                         biometricChallengeNonce = reqBody.getString("biometric_challenge_nonce"),
                         payloadSha256 = reqBody.getString("payload_sha256"),
@@ -370,6 +395,30 @@ class DesignSystemAccessibilityTest {
                     }
                     val sigValid = verifier.verify(MeshWireValidator.decodeHexOrNull(sigDerHex)!!)
                     assertTrue("Server must receive valid EC P-256 SHA256withECDSA signature", sigValid)
+                    val decidedAtMs = 1_700_000_050_000L
+
+                    fun signDecideAck(hwAttested: Boolean): String {
+                        val decideAckTranscript = MeshWireValidator.buildDecideAckTranscript(
+                            approvalId = approvalId,
+                            deviceId = reqDeviceId,
+                            decision = "once",
+                            permissionAnswer = "once",
+                            payloadSha256 = payloadSha,
+                            toctouMode = "workspace_files",
+                            toctouVerified = true,
+                            workspaceToctouVerified = true,
+                            closureToctouVerified = false,
+                            idempotentReplay = false,
+                            hardwareAttestationVerified = hwAttested,
+                            decidedAtUnixMs = decidedAtMs
+                        )
+                        return MeshWireValidator.encodeHex(
+                            Signature.getInstance("Ed25519").apply {
+                                initSign(desktopEdKp.private)
+                                update(decideAckTranscript.toByteArray(StandardCharsets.UTF_8))
+                            }.sign()
+                        )
+                    }
 
                     when (decideMode.get()) {
                         0 -> {
@@ -381,11 +430,21 @@ class DesignSystemAccessibilityTest {
                                 put("status", "decided")
                                 put("approval_id", approvalId)
                                 put("decision", "once")
+                                put("permission_answer", "once")
                                 put("payload_sha256", payloadSha)
                                 put("biometric_key_signature_valid", true)
                                 put("hardware_attestation_verified", false)
                                 put("biometric_verified", false)
+                                put("toctou_mode", "workspace_files")
                                 put("toctou_verified", true)
+                                put("workspace_toctou_verified", true)
+                                put("closure_toctou_verified", false)
+                                put("idempotent_replay", false)
+                                put("decided_by_device_id", deviceId)
+                                put("decided_at_unix_ms", decidedAtMs)
+                                put("desktop_public_key_hex", desktopPkHex)
+                                put("desktop_fingerprint_hex", desktopFpHex)
+                                put("desktop_signature_hex", signDecideAck(hwAttested = false))
                                 put("cloud_bytes_sent", 0)
                             }.toString().toByteArray()
                             MiniHttpReply(statusCode = 200, body = unattestedAck)
@@ -395,11 +454,21 @@ class DesignSystemAccessibilityTest {
                                 put("status", "decided")
                                 put("approval_id", approvalId)
                                 put("decision", "once")
+                                put("permission_answer", "once")
                                 put("payload_sha256", payloadSha)
                                 put("biometric_key_signature_valid", true)
                                 put("hardware_attestation_verified", true)
                                 put("biometric_verified", true)
+                                put("toctou_mode", "workspace_files")
                                 put("toctou_verified", true)
+                                put("workspace_toctou_verified", true)
+                                put("closure_toctou_verified", false)
+                                put("idempotent_replay", false)
+                                put("decided_by_device_id", deviceId)
+                                put("decided_at_unix_ms", decidedAtMs)
+                                put("desktop_public_key_hex", desktopPkHex)
+                                put("desktop_fingerprint_hex", desktopFpHex)
+                                put("desktop_signature_hex", signDecideAck(hwAttested = true))
                                 put("cloud_bytes_sent", 0)
                             }.toString().toByteArray()
                             MiniHttpReply(statusCode = 200, body = okAck)
@@ -411,7 +480,7 @@ class DesignSystemAccessibilityTest {
             }
         }
         val port = server.port
-        val baseEndpoint = "http://127.0.0.1:$port"
+        val baseEndpoint = "https://127.0.0.1:$port"
 
         try {
             val fakeBridge = FakeTestMeshCoreBridge(
@@ -497,7 +566,7 @@ class DesignSystemAccessibilityTest {
                 clockMs = { 1_700_000_050_000L }
             )
 
-            val pairingUri = "selfware://mesh/pair?v=1&ep=http%3A%2F%2F127.0.0.1%3A$port&pk=$desktopPkHex&sec=${"11".repeat(32)}&fp=${desktopFpHex.take(32)}"
+            val pairingUri = "selfware://mesh/pair?v=1&ep=https%3A%2F%2F127.0.0.1%3A$port&pk=$desktopPkHex&sec=${"11".repeat(32)}&fp=${desktopFpHex.take(32)}&tls_cert_sha256=${server.tlsCertSha256Hex}"
             val pairedSession = meshClient.pairWithDesktop(pairingUri = pairingUri, deviceId = deviceId)
             assertEquals(baseEndpoint, pairedSession.endpoint)
             assertTrue(recordedOutcomes.any { it.desktopSignatureHex.isNullOrBlank().not() })
@@ -632,7 +701,7 @@ class DesignSystemAccessibilityTest {
         val port = server.port
         try {
             val bridge = FakeTestMeshCoreBridge(
-                endpoint = "http://127.0.0.1:$port",
+                endpoint = "https://127.0.0.1:$port",
                 desktopPkHex = desktopPkHex,
                 desktopFpHex = desktopFpHex,
                 devicePkHex = "d".repeat(64),
@@ -669,7 +738,7 @@ class DesignSystemAccessibilityTest {
                 ): HardwareBiometricSignedAssertion? = null
             }
             val client = DeviceMeshHubClient(bridge, net, bioProvider)
-            val uri = "selfware://mesh/pair?v=1&ep=http%3A%2F%2F127.0.0.1%3A$port&pk=$desktopPkHex&sec=${"22".repeat(32)}&fp=${desktopFpHex.take(32)}"
+            val uri = "selfware://mesh/pair?v=1&ep=https%3A%2F%2F127.0.0.1%3A$port&pk=$desktopPkHex&sec=${"22".repeat(32)}&fp=${desktopFpHex.take(32)}&tls_cert_sha256=${server.tlsCertSha256Hex}"
             val err = runCatching { client.pairWithDesktop(uri, "android-selfware-forged") }.exceptionOrNull()
             assertTrue("Forged desktop pairing signature must fail closed", err != null)
             assertNull("Failed pairing must never commit activePairedSession", client.activePairedSession)
@@ -683,7 +752,7 @@ class DesignSystemAccessibilityTest {
         val outcomes = Collections.synchronizedList(mutableListOf<NetworkSocketOutcome>())
         val cancelCalls = AtomicInteger(0)
         val bridge = FakeTestMeshCoreBridge(
-            endpoint = "http://127.0.0.1:7777",
+            endpoint = "https://127.0.0.1:7777",
             desktopPkHex = "a".repeat(64),
             desktopFpHex = "b".repeat(64),
             devicePkHex = "c".repeat(64),
@@ -704,7 +773,7 @@ class DesignSystemAccessibilityTest {
 
         val dnsErr = runCatching {
             rebindingNet.performMeshRequest(
-                url = "http://workstation.local:7777/api/mesh/approvals",
+                url = "https://workstation.local:7777/api/mesh/approvals",
                 method = "GET",
                 purpose = "test_dns_rebinding"
             )
@@ -754,18 +823,20 @@ class DesignSystemAccessibilityTest {
 
             val redirectErr = runCatching {
                 liveNet.performMeshRequest(
-                    url = "http://127.0.0.1:$port/api/mesh/redirect",
+                    url = "https://127.0.0.1:$port/api/mesh/redirect",
                     method = "GET",
-                    purpose = "test_redirect_block"
+                    purpose = "test_redirect_block",
+                    lanTlsPin = server.lanTlsPin
                 )
             }.exceptionOrNull()
             assertTrue("302 redirect must be blocked fail-closed", redirectErr is AirGapNetworkException.RedirectBlocked)
 
             val oversizeErr = runCatching {
                 liveNet.performMeshRequest(
-                    url = "http://127.0.0.1:$port/api/mesh/oversized",
+                    url = "https://127.0.0.1:$port/api/mesh/oversized",
                     method = "GET",
-                    purpose = "test_oversize_block"
+                    purpose = "test_oversize_block",
+                    lanTlsPin = server.lanTlsPin
                 )
             }.exceptionOrNull()
             assertTrue(">1 MiB response must be rejected", oversizeErr is AirGapNetworkException.ResponseTooLarge)
@@ -773,9 +844,10 @@ class DesignSystemAccessibilityTest {
             supervisorScope {
                 val inFlightDeferred = async(Dispatchers.IO) {
                     liveNet.performMeshRequest(
-                        url = "http://127.0.0.1:$port/api/mesh/slow",
+                        url = "https://127.0.0.1:$port/api/mesh/slow",
                         method = "GET",
-                        purpose = "test_slow_cancel"
+                        purpose = "test_slow_cancel",
+                        lanTlsPin = server.lanTlsPin
                     )
                 }
                 assertTrue("Slow mesh request should be active", slowRequestEntered.await(3, TimeUnit.SECONDS))
@@ -970,6 +1042,8 @@ class DesignSystemAccessibilityTest {
             SelfwareCoreJni.buildWidgetActionJson(
                 appId = "sprint_board",
                 actionId = "move_task",
+                expectedVersion = 2,
+                opGeneration = 5L,
                 inputs = mapOf("url" to "http://169.254.169.254/latest/meta-data")
             )
         }
@@ -1169,16 +1243,13 @@ class DesignSystemAccessibilityTest {
             keyProvenance: StrongBoxKeystoreManager.KeyProvenance?,
             p256PublicKeyX963Hex: String?,
             p256PublicKeyDerHex: String?,
-            p256SignatureDerHex: String?,
-            attestationChainDerBase64: List<String>,
-            ed25519BiometricPubkeyHex: String?,
-            ed25519AssertionSigHex: String?
+            p256SignatureDerHex: String?
         ): MeshApprovalDecisionBundle {
             if (keyProvenance != null) {
                 StrongBoxKeystoreManager.requireHardwareApprovalProvenance(
                     provenance = keyProvenance,
                     userAuthEnforcedByHardware = true,
-                    attestationChainSize = attestationChainDerBase64.size
+                    attestationChainSize = 2
                 )
             }
             val body = JSONObject().apply {
@@ -1227,9 +1298,17 @@ class DesignSystemAccessibilityTest {
     )
 
     private class MiniLoopbackHttpServer(
+        val tlsBundle: TestAndroidKeyAttestationChainBuilder.SelfSignedLanTlsBundle =
+            TestAndroidKeyAttestationChainBuilder.buildSelfSignedLanTlsBundle(),
         private val handler: (MiniHttpReq) -> MiniHttpReply
     ) : Closeable {
-        private val serverSocket = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"))
+        val tlsCertSha256Hex: String = tlsBundle.certSha256Hex
+        val lanTlsPin = tlsBundle.lanTlsPin
+        private val serverSocket = tlsBundle.serverSslContext.serverSocketFactory.createServerSocket(
+            0,
+            32,
+            InetAddress.getByName("127.0.0.1")
+        )
         private val pool = Executors.newCachedThreadPool()
         private val running = AtomicBoolean(true)
         val port: Int = serverSocket.localPort
@@ -1239,9 +1318,10 @@ class DesignSystemAccessibilityTest {
                 while (running.get() && !serverSocket.isClosed) {
                     val client = runCatching { serverSocket.accept() }.getOrNull() ?: break
                     pool.submit {
-                        client.use { sock ->
-                            sock.soTimeout = 5_000
-                            val ins = sock.getInputStream()
+                        runCatching {
+                            client.use { sock ->
+                                sock.soTimeout = 5_000
+                                val ins = sock.getInputStream()
                             val reqLine = readAsciiLine(ins) ?: return@use
                             val parts = reqLine.split(' ')
                             if (parts.size < 2) return@use
@@ -1291,7 +1371,8 @@ class DesignSystemAccessibilityTest {
                             if (reply.body.isNotEmpty()) {
                                 out.write(reply.body)
                             }
-                            out.flush()
+                                out.flush()
+                            }
                         }
                     }
                 }

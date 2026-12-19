@@ -11,5 +11,8 @@
         <string>NDEF</string>
         <string>TAG</string>
     </array>
+    <!-- Enforces production Apple App Attest hardware environment on signed Release / App Store builds (§4.2.7b). -->
+    <key>com.apple.developer.devicecheck.appattest-environment</key>
+    <string>production</string>
 </dict>
 </plist>

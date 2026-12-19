@@ -1,5 +1,9 @@
 package design.selfware.substrate.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -32,7 +36,9 @@ import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material.icons.filled.Sensors
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -52,12 +58,14 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
@@ -73,7 +81,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.net.HttpURLConnection
 import java.net.URI
+import java.net.URL
 import java.util.Locale
 
 // ============================================================================
@@ -98,7 +113,11 @@ object EndpointEnablementConstants {
     const val OPENROUTER_STRONGBOX_REFUSAL = "REFUSED[openrouter_strongbox_keystore_required]"
     const val OPENROUTER_L3_REDACTION_REFUSAL = "REFUSED[openrouter_l3_pii_redaction_required]"
     const val SPAWNER_NON_LOOPBACK_REFUSAL = "REFUSED[ee3_non_loopback_bind_blocked]"
+    const val SPAWNER_ANDROID_MLX_UNSUPPORTED_REFUSAL = "REFUSED[mlx_lan_mac_peer_only]"
     const val VAULT_L3_CLOUD_ROUTE_REFUSAL = "REFUSED[ee5_vault_l3_cloud_forbidden]"
+    const val SANDBOX_PREVIEW_POSTURE_BADGE = "PREVIEW SANDBOX · SIMULATED"
+    const val EXPORTED_TOML_RELATIVE_PATH = "endpoints/selfware.toml"
+    const val TOML_SNAPSHOTS_RELATIVE_DIR = "endpoints/snapshots"
 
     const val STRONGBOX_KEY_REF = "keystore://strongbox/selfware_openrouter_zdr_v1"
     const val ZDR_DATA_COLLECTION_POLICY = "deny"
@@ -173,7 +192,8 @@ data class DiscoveredEndpointEntry(
     val latencyMs: Int,
     val keyOriginScope: String,
     val reachableInCurrentMode: Boolean,
-    val statusNote: String
+    val statusNote: String,
+    val liveProbed: Boolean = false
 ) {
     val contextBadgeLabel: String
         get() = "${contextLength / 1024}K ctx"
@@ -182,7 +202,17 @@ data class DiscoveredEndpointEntry(
         get() = if (supportsFunctionCalling) "fn_call=true" else "fn_call=false"
 
     val latencyLabel: String
-        get() = if (reachableInCurrentMode) "${latencyMs} ms" else "BLOCKED (0 B)"
+        get() = when {
+            !reachableInCurrentMode -> "BLOCKED (0 B)"
+            !liveProbed -> "${EndpointEnablementConstants.SANDBOX_PREVIEW_POSTURE_BADGE} (unprobed · est. ~${latencyMs} ms)"
+            else -> "${latencyMs} ms (measured)"
+        }
+
+    fun effectiveHonestLevel(airGapHardLock: Boolean, zdrUnlocked: Boolean): HonestStatusLevel = when {
+        !reachableInCurrentMode -> HonestStatusLevel.BLOCKED
+        !liveProbed -> HonestStatusLevel.PARTIAL
+        else -> privacyTier.honestLevel(airGapHardLock, zdrUnlocked)
+    }
 }
 
 // ============================================================================
@@ -193,37 +223,49 @@ enum class LocalStackRuntime(
     val wireId: String,
     val displayName: String,
     val defaultPort: Int,
-    val engineSummary: String
+    val engineSummary: String,
+    val isAndroidLocalSpawner: Boolean = true,
+    val platformScopeBadge: String = "Android Local"
 ) {
     IN_PROCESS_RUST(
         wireId = "in_process_rust",
         displayName = "In-Process Rust",
         defaultPort = 8787,
-        engineSummary = "Zero-IPC embedded Rust Candle/GGUF runner"
+        engineSummary = "Zero-IPC embedded Rust Candle/GGUF runner",
+        isAndroidLocalSpawner = true,
+        platformScopeBadge = "Android Local"
     ),
     LLAMA_SERVER(
         wireId = "llama_server",
-        displayName = "llama-server",
+        displayName = "llama.cpp Vulkan / OpenCL",
         defaultPort = 8080,
-        engineSummary = "Local C++/SIMD llama.cpp HTTP loopback server"
+        engineSummary = "Android-native C++/SIMD llama.cpp Vulkan / OpenCL HTTP loopback server",
+        isAndroidLocalSpawner = true,
+        platformScopeBadge = "Android GPU"
     ),
     MLX_SERVER(
         wireId = "mlx_server",
-        displayName = "MLX Server",
+        displayName = "MLX Server (LAN Mac Peer Only)",
         defaultPort = 8080,
-        engineSummary = "Unified-memory MLX tensor server bridge"
+        engineSummary = "Apple Silicon unified-memory MLX peer (LAN Mac Peer Only — not a local Android spawner)",
+        isAndroidLocalSpawner = false,
+        platformScopeBadge = "LAN Mac Peer Only"
     ),
     OLLAMA(
         wireId = "ollama",
         displayName = "Ollama",
         defaultPort = 11434,
-        engineSummary = "Local daemon model runner (:11434)"
+        engineSummary = "Local daemon model runner (:11434)",
+        isAndroidLocalSpawner = true,
+        platformScopeBadge = "Android Local"
     ),
     STRATA(
         wireId = "strata",
         displayName = "Strata",
         defaultPort = 8790,
-        engineSummary = "Tiered MoE PLE streaming local runtime"
+        engineSummary = "Tiered MoE PLE streaming local runtime",
+        isAndroidLocalSpawner = true,
+        platformScopeBadge = "Android Local"
     );
 }
 
@@ -273,7 +315,9 @@ enum class QuantizedCheckpointProfile(
 
 enum class LocalStackHealthStatus(val wireId: String, val badgeLabel: String) {
     STOPPED("stopped", "STOPPED · IDLE"),
-    HEALTH_READY("ready", "/health READY"),
+    PLAN_READY("plan_ready", "PLAN READY · UNPROBED"),
+    UNSUPPORTED_ON_ANDROID_SANDBOX("unsupported_on_android_sandbox", "UNSUPPORTED ON ANDROID SANDBOX"),
+    HEALTH_READY("ready", "READY · /health 200 OK"),
     REFUSED_GUARD("refused_guard", "REFUSED · GUARD");
 }
 
@@ -319,7 +363,8 @@ data class TomlConfigSnapshot(
     val undoReceiptId: String,
     val tomlPreview: String,
     val roleBindings: List<WorkloadRoleBinding>,
-    val statusBadgeLabel: String
+    val statusBadgeLabel: String,
+    val persistedSnapshotPath: String? = null
 )
 
 // ============================================================================
@@ -362,22 +407,41 @@ data class MultimodelMixLayerRow(
 
 @Immutable
 data class EndpointEnablementStudioState(
+    val isPreviewSandbox: Boolean = false,
     val airGapHardLock: Boolean = true,
     val activeDomainLoraBadge: String = EndpointEnablementConstants.ACTIVE_DOMAIN_LORA_BADGE,
-    val scanCount: Int = 1,
+    val scanCount: Int = if (isPreviewSandbox) 1 else 0,
     val endpoints: List<DiscoveredEndpointEntry> = EndpointEnablementEvaluator.buildEndpointCatalog(
         airGapHardLock = true,
         openRouterUnlocked = false,
         spawnedRuntime = null,
-        spawnedCheckpoint = null
+        spawnedCheckpoint = null,
+        isPreviewSandbox = isPreviewSandbox
     ),
     val selectedRuntime: LocalStackRuntime = LocalStackRuntime.IN_PROCESS_RUST,
     val selectedCheckpoint: QuantizedCheckpointProfile = QuantizedCheckpointProfile.NANBEIGE_3B_QAT_HAWQ,
     val ramBudgetMiB: Int = EndpointEnablementConstants.DEFAULT_DEVICE_RAM_BUDGET_MIB,
     val stackBindHost: String = EndpointEnablementConstants.STRICT_LOOPBACK_HOST,
-    val kvQuantLockLabel: String = EndpointEnablementConstants.KV_CACHE_QUANT_LOCK_LABEL,
-    val stackHealthStatus: LocalStackHealthStatus = LocalStackHealthStatus.STOPPED,
-    val stackSummary: String = "Idle · Ready to spawn on 127.0.0.1:8787 with 4-bit TurboQuant/GSQ KV lock (0 B cloud)",
+    val measuredKvPrecisionLabel: String? = null,
+    val lastHealthHttpStatusCode: Int? = null,
+    val zeroEgressLedgerMeasured: Boolean = false,
+    val openRouterKeyProvisioned: Boolean = false,
+    val openRouterLiveProbed: Boolean = false,
+    val kvQuantLockLabel: String = if (isPreviewSandbox) {
+        EndpointEnablementConstants.KV_CACHE_QUANT_LOCK_LABEL
+    } else {
+        EndpointEnablementEvaluator.deriveKvQuantLockLabel(measuredKvPrecisionLabel)
+    },
+    val stackHealthStatus: LocalStackHealthStatus = if (isPreviewSandbox) {
+        LocalStackHealthStatus.STOPPED
+    } else {
+        LocalStackHealthStatus.PLAN_READY
+    },
+    val stackSummary: String = if (isPreviewSandbox) {
+        "PREVIEW SANDBOX · SIMULATED · Ready to simulate on 127.0.0.1:8787 with 4-bit TurboQuant/GSQ KV lock (0 B cloud)"
+    } else {
+        "plan_ready · Unmeasured — requires real loopback /health HTTP 200 probe + persisted selfware.toml receipt (0 B cloud)"
+    },
     val hybridConsentGranted: Boolean = false,
     val zdrDataCollectionDeny: Boolean = true,
     val strongBoxKeystoreSealed: Boolean = true,
@@ -400,8 +464,19 @@ data class EndpointEnablementStudioState(
     ),
     val configUndoStack: List<TomlConfigSnapshot> = emptyList(),
     val lastUndoReceiptId: String? = null,
-    val routingStatusBadgeLabel: String = "AUTO-PROFILED · 0 SECRETS",
-    val routingSummary: String = "Zero-plaintext-secret selfware.toml preview ready · EE5 Vault L3 pinned local",
+    val routingStatusBadgeLabel: String = if (isPreviewSandbox) {
+        "PREVIEW SANDBOX · SIMULATED"
+    } else {
+        "PLAN READY · UNMEASURED"
+    },
+    val routingSummary: String = if (isPreviewSandbox) {
+        "PREVIEW SANDBOX · SIMULATED · Zero-plaintext-secret selfware.toml preview ready · EE5 Vault L3 pinned local"
+    } else {
+        "plan_ready · Unpersisted selfware.toml plan (0 secrets) — persist on Dispatchers.IO before live registration"
+    },
+    val lastExportedTomlPath: String? = null,
+    val persistedTomlConfigPath: String? = null,
+    val tomlExportCount: Int = 0,
     val failoverChain: List<String> = EndpointEnablementEvaluator.deriveFourHopFailoverChain(
         airGapHardLock = true,
         openRouterUnlocked = false,
@@ -431,7 +506,18 @@ data class EndpointEnablementStudioState(
         }
 
     val postureHonestLevel: HonestStatusLevel
-        get() = if (airGapHardLock) HonestStatusLevel.VERIFIED else HonestStatusLevel.PARTIAL
+        get() = if (airGapHardLock && (isPreviewSandbox || zeroEgressLedgerMeasured) && cloudEgressBytes == 0L) {
+            HonestStatusLevel.VERIFIED
+        } else {
+            HonestStatusLevel.PARTIAL
+        }
+
+    val kvFourBitLocked: Boolean
+        get() = if (isPreviewSandbox) {
+            true
+        } else {
+            EndpointEnablementEvaluator.isMeasuredFourBitKvLock(measuredKvPrecisionLabel)
+        }
 
     val ramAdmissionFraction: Float
         get() = (selectedCheckpoint.residentRamMiB.toFloat() / ramBudgetMiB.coerceAtLeast(512).toFloat())
@@ -442,6 +528,12 @@ data class EndpointEnablementStudioState(
 
     val undoDepth: Int
         get() = configUndoStack.size
+
+    companion object {
+        /** Explicitly isolated simulated demonstration sandbox (`Pass-2 P0 #3`, Rule-2 Approved). */
+        fun previewSandbox(): EndpointEnablementStudioState =
+            EndpointEnablementStudioState(isPreviewSandbox = true)
+    }
 }
 
 object EndpointEnablementEvaluator {
@@ -537,16 +629,50 @@ object EndpointEnablementEvaluator {
     fun containsPlaintextSecret(toml: String): Boolean =
         plaintextSecretPattern.containsMatchIn(toml)
 
+    fun isMeasuredFourBitKvLock(rawPrecision: String?): Boolean {
+        val norm = rawPrecision?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() } ?: return false
+        if (norm.contains("unmeasured") || norm.contains("unverified") || norm == "auto" ||
+            norm.contains("f16") || norm.contains("f32") || norm.contains("q8_0") || norm.contains("8-bit") || norm.contains("16-bit")
+        ) {
+            return false
+        }
+        return norm.contains("q4_0") ||
+            norm.contains("gsq") ||
+            norm.contains("rotated_q4") ||
+            norm.contains("q4k2v") ||
+            norm.contains("turboquant") ||
+            norm.contains("k3v2") ||
+            norm.contains("tq32") ||
+            norm.contains("q2_0") ||
+            norm.contains("4-bit") ||
+            norm.contains("3.5-bit") ||
+            norm.contains("2.25-bit")
+    }
+
+    fun deriveKvQuantLockLabel(measuredKvPrecisionLabel: String?): String {
+        val trimmed = measuredKvPrecisionLabel?.trim()?.takeIf { it.isNotEmpty() } ?: return "Unverified KV"
+        return if (isMeasuredFourBitKvLock(trimmed)) {
+            "${EndpointEnablementConstants.KV_CACHE_QUANT_LOCK_LABEL} ($trimmed)"
+        } else if (trimmed.equals("Unverified KV", ignoreCase = true) || trimmed.equals("Unmeasured", ignoreCase = true)) {
+            "Unverified KV"
+        } else {
+            "KV $trimmed (Not 4-bit Locked)"
+        }
+    }
+
     fun buildEndpointCatalog(
         airGapHardLock: Boolean,
         openRouterUnlocked: Boolean,
         spawnedRuntime: LocalStackRuntime?,
-        spawnedCheckpoint: QuantizedCheckpointProfile?
+        spawnedCheckpoint: QuantizedCheckpointProfile?,
+        isPreviewSandbox: Boolean = false,
+        liveLoopbackVerifiedPort: Int? = null,
+        openRouterLiveReachable: Boolean = false
     ): List<DiscoveredEndpointEntry> {
         val rustActive = spawnedRuntime == LocalStackRuntime.IN_PROCESS_RUST
         val ollamaActive = spawnedRuntime == LocalStackRuntime.OLLAMA
-        val llamaOrMlxActive = spawnedRuntime == LocalStackRuntime.LLAMA_SERVER ||
-            spawnedRuntime == LocalStackRuntime.MLX_SERVER
+        val llamaActive = spawnedRuntime == LocalStackRuntime.LLAMA_SERVER
+        val prefix = if (isPreviewSandbox) EndpointEnablementConstants.SANDBOX_PREVIEW_POSTURE_BADGE else "UNMEASURED · PLAN READY"
 
         return listOf(
             DiscoveredEndpointEntry(
@@ -556,10 +682,17 @@ object EndpointEnablementEvaluator {
                 privacyTier = EndpointPrivacyTier.LOCAL_LOOPBACK,
                 contextLength = spawnedCheckpoint?.takeIf { rustActive }?.contextTokens ?: 32_768,
                 supportsFunctionCalling = true,
-                latencyMs = 2,
+                latencyMs = if (isPreviewSandbox) 2 else 0,
                 keyOriginScope = "EE1 origin=http://127.0.0.1:8787 (loopback-ephemeral)",
-                reachableInCurrentMode = true,
-                statusNote = if (rustActive) "SPAWNED · ${spawnedCheckpoint?.displayName}" else "Embedded Tier-0 Ready"
+                reachableInCurrentMode = isPreviewSandbox || liveLoopbackVerifiedPort == 8787,
+                statusNote = if (liveLoopbackVerifiedPort == 8787) {
+                    "LIVE PROBED /health HTTP 200 · ${spawnedCheckpoint?.displayName ?: "Embedded Tier-0"}"
+                } else if (rustActive && isPreviewSandbox) {
+                    "${EndpointEnablementConstants.SANDBOX_PREVIEW_POSTURE_BADGE} · Staged ${spawnedCheckpoint?.displayName}"
+                } else {
+                    "$prefix · Embedded Tier-0 Slot"
+                },
+                liveProbed = liveLoopbackVerifiedPort == 8787
             ),
             DiscoveredEndpointEntry(
                 wireId = "ollama_11434",
@@ -568,10 +701,17 @@ object EndpointEnablementEvaluator {
                 privacyTier = EndpointPrivacyTier.LOCAL_LOOPBACK,
                 contextLength = spawnedCheckpoint?.takeIf { ollamaActive }?.contextTokens ?: 65_536,
                 supportsFunctionCalling = true,
-                latencyMs = 6,
+                latencyMs = if (isPreviewSandbox) 6 else 0,
                 keyOriginScope = "EE1 origin=http://127.0.0.1:11434 (isolated-local)",
-                reachableInCurrentMode = true,
-                statusNote = if (ollamaActive) "SPAWNED · ${spawnedCheckpoint?.displayName}" else "Loopback Daemon Probed"
+                reachableInCurrentMode = isPreviewSandbox || liveLoopbackVerifiedPort == 11434,
+                statusNote = if (liveLoopbackVerifiedPort == 11434) {
+                    "LIVE PROBED /health HTTP 200 · ${spawnedCheckpoint?.displayName ?: "Ollama"}"
+                } else if (ollamaActive && isPreviewSandbox) {
+                    "${EndpointEnablementConstants.SANDBOX_PREVIEW_POSTURE_BADGE} · Staged ${spawnedCheckpoint?.displayName}"
+                } else {
+                    "$prefix · Loopback Daemon Slot"
+                },
+                liveProbed = liveLoopbackVerifiedPort == 11434
             ),
             DiscoveredEndpointEntry(
                 wireId = "lm_studio_1234",
@@ -580,22 +720,30 @@ object EndpointEnablementEvaluator {
                 privacyTier = EndpointPrivacyTier.LOCAL_LOOPBACK,
                 contextLength = 32_768,
                 supportsFunctionCalling = true,
-                latencyMs = 8,
+                latencyMs = if (isPreviewSandbox) 8 else 0,
                 keyOriginScope = "EE1 origin=http://127.0.0.1:1234 (isolated-local)",
-                reachableInCurrentMode = true,
-                statusNote = "OpenAI-Compat Loopback"
+                reachableInCurrentMode = isPreviewSandbox || liveLoopbackVerifiedPort == 1234,
+                statusNote = "$prefix · OpenAI-Compat Loopback",
+                liveProbed = liveLoopbackVerifiedPort == 1234
             ),
             DiscoveredEndpointEntry(
                 wireId = "llama_mlx_8080",
-                displayName = "llama-server / MLX (:8080)",
+                displayName = "llama.cpp Vulkan / OpenCL · llama-server / MLX (:8080)",
                 endpointUrl = "http://127.0.0.1:8080/v1",
                 privacyTier = EndpointPrivacyTier.LOCAL_LOOPBACK,
-                contextLength = spawnedCheckpoint?.takeIf { llamaOrMlxActive }?.contextTokens ?: 131_072,
+                contextLength = spawnedCheckpoint?.takeIf { llamaActive }?.contextTokens ?: 131_072,
                 supportsFunctionCalling = true,
-                latencyMs = 4,
+                latencyMs = if (isPreviewSandbox) 4 else 0,
                 keyOriginScope = "EE1 origin=http://127.0.0.1:8080 (isolated-local)",
-                reachableInCurrentMode = true,
-                statusNote = if (llamaOrMlxActive) "SPAWNED · ${spawnedCheckpoint?.displayName}" else "4-bit GSQ Loopback Slot"
+                reachableInCurrentMode = isPreviewSandbox || liveLoopbackVerifiedPort == 8080,
+                statusNote = if (liveLoopbackVerifiedPort == 8080) {
+                    "LIVE PROBED /health HTTP 200 · ${spawnedCheckpoint?.displayName ?: "llama.cpp"}"
+                } else if (llamaActive && isPreviewSandbox) {
+                    "${EndpointEnablementConstants.SANDBOX_PREVIEW_POSTURE_BADGE} · Staged ${spawnedCheckpoint?.displayName} on llama.cpp Vulkan / OpenCL"
+                } else {
+                    "$prefix · Android GPU: llama.cpp Vulkan / OpenCL · MLX Server: LAN Mac Peer Only"
+                },
+                liveProbed = liveLoopbackVerifiedPort == 8080
             ),
             DiscoveredEndpointEntry(
                 wireId = "lan_vllm_sglang_mtls",
@@ -604,10 +752,11 @@ object EndpointEnablementEvaluator {
                 privacyTier = EndpointPrivacyTier.LAN_RFC1918_MTLS,
                 contextLength = 131_072,
                 supportsFunctionCalling = true,
-                latencyMs = 14,
+                latencyMs = if (isPreviewSandbox) 14 else 0,
                 keyOriginScope = "EE1 origin=https://192.168.10.42:8443 (mTLS-spiffe-pinned)",
-                reachableInCurrentMode = true,
-                statusNote = "Paired RFC1918 LAN · 0 B WAN"
+                reachableInCurrentMode = isPreviewSandbox,
+                statusNote = "$prefix · Paired RFC1918 LAN (vLLM / SGLang / MLX Mac Peer) · 0 B WAN",
+                liveProbed = false
             ),
             DiscoveredEndpointEntry(
                 wireId = "openrouter_zdr_cloud",
@@ -616,16 +765,19 @@ object EndpointEnablementEvaluator {
                 privacyTier = EndpointPrivacyTier.CLOUD_ZDR_AIRLOCK,
                 contextLength = 200_000,
                 supportsFunctionCalling = true,
-                latencyMs = if (!airGapHardLock && openRouterUnlocked) 138 else 0,
+                latencyMs = if (isPreviewSandbox && !airGapHardLock && openRouterUnlocked) 138 else 0,
                 keyOriginScope = "EE1 origin=https://openrouter.ai:443 (StrongBox-only; never local/LAN)",
-                reachableInCurrentMode = !airGapHardLock && openRouterUnlocked,
+                reachableInCurrentMode = !airGapHardLock && openRouterUnlocked && (isPreviewSandbox || openRouterLiveReachable),
                 statusNote = if (airGapHardLock) {
                     EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL
+                } else if (openRouterUnlocked && (isPreviewSandbox || openRouterLiveReachable)) {
+                    "$prefix · ZDR Consented · data_collection=\"deny\" · L3 Redacted"
                 } else if (openRouterUnlocked) {
-                    "ZDR Consented · data_collection=\"deny\" · L3 Redacted"
+                    "UNPROBED · ZDR Policy Staged (Requires Provisioned StrongBox Key + Live ZDR Probe)"
                 } else {
                     "Awaiting ZDR Airlock Verification"
-                }
+                },
+                liveProbed = !isPreviewSandbox && !airGapHardLock && openRouterUnlocked && openRouterLiveReachable
             )
         )
     }
@@ -641,7 +793,8 @@ object EndpointEnablementEvaluator {
             airGapHardLock = current.airGapHardLock,
             openRouterUnlocked = current.openRouterUnlocked,
             spawnedRuntime = activeRuntime,
-            spawnedCheckpoint = activeCheckpoint
+            spawnedCheckpoint = activeCheckpoint,
+            isPreviewSandbox = current.isPreviewSandbox
         )
         return current.copy(
             scanCount = current.scanCount + 1,
@@ -708,7 +861,9 @@ object EndpointEnablementEvaluator {
         runtime: LocalStackRuntime
     ): EndpointEnablementStudioState {
         val stackReady = current.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY
-        val summary = if (stackReady) {
+        val summary = if (!runtime.isAndroidLocalSpawner) {
+            "${runtime.displayName} · LAN Mac Peer Only (cannot spawn locally on Android; use llama.cpp Vulkan / OpenCL)"
+        } else if (stackReady) {
             "Runtime staged: ${runtime.displayName} (127.0.0.1:${runtime.defaultPort}) · Tap Spawn Local Stack to rebind"
         } else {
             "Selected ${runtime.displayName} (127.0.0.1:${runtime.defaultPort}) · ${runtime.engineSummary}"
@@ -768,10 +923,43 @@ object EndpointEnablementEvaluator {
         )
     }
 
+    /** Real loopback-only `/health` HTTP status probe (`127.0.0.1` strictly, zero WAN egress). */
+    fun probeLoopbackHealthStatusCode(host: String, port: Int, timeoutMs: Int = 600): Int {
+        if (!validateSpawnerLoopbackBind(host) || port !in 1..65535) return -1
+        return runCatching {
+            val conn = (URL("http://127.0.0.1:$port/health").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = false
+                useCaches = false
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+            }
+            try {
+                conn.responseCode
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrDefault(-1)
+    }
+
+    /** Real loopback-only `/health` exact HTTP `200` probe (`127.0.0.1` strictly, zero WAN egress). */
+    fun probeLoopbackHealthHttp200(host: String, port: Int, timeoutMs: Int = 600): Boolean =
+        probeLoopbackHealthStatusCode(host, port, timeoutMs) == 200
+
     fun spawnLocalStack(
         current: EndpointEnablementStudioState,
-        requestedBindHost: String = current.stackBindHost
+        requestedBindHost: String = current.stackBindHost,
+        loopbackHealthProbe: ((String, Int) -> Boolean)? = null,
+        persistedConfigReceiptPath: String? = current.persistedTomlConfigPath,
+        loopbackHealthStatusProbe: ((String, Int) -> Int)? = null
     ): EndpointEnablementStudioState {
+        if (!current.selectedRuntime.isAndroidLocalSpawner) {
+            return current.copy(
+                stackHealthStatus = LocalStackHealthStatus.REFUSED_GUARD,
+                stackSummary = "${EndpointEnablementConstants.SPAWNER_ANDROID_MLX_UNSUPPORTED_REFUSAL} · MLX Server is LAN Mac Peer Only; select llama.cpp Vulkan / OpenCL for Android-native GPU loopback (0 B cloud)",
+                cloudEgressBytes = 0L
+            )
+        }
         if (!validateSpawnerLoopbackBind(requestedBindHost)) {
             return current.copy(
                 stackHealthStatus = LocalStackHealthStatus.REFUSED_GUARD,
@@ -788,16 +976,133 @@ object EndpointEnablementEvaluator {
         }
         val port = current.selectedRuntime.defaultPort
         val pleNote = if (current.selectedCheckpoint.usesPleStreaming) " · PLE Expert Stream" else ""
+
+        // Pass-2 P0 #3: Production (`!isPreviewSandbox`) NEVER fabricates instant `/health READY`
+        // without a real loopback `/health` HTTP 200 probe + verified persisted config file receipt!
+        if (!current.isPreviewSandbox) {
+            val httpStatusCode = when {
+                loopbackHealthStatusProbe != null -> runCatching {
+                    loopbackHealthStatusProbe(EndpointEnablementConstants.STRICT_LOOPBACK_HOST, port)
+                }.getOrDefault(-1)
+                loopbackHealthProbe != null -> if (runCatching {
+                        loopbackHealthProbe(EndpointEnablementConstants.STRICT_LOOPBACK_HOST, port)
+                    }.getOrDefault(false)
+                ) {
+                    200
+                } else {
+                    -1
+                }
+                else -> probeLoopbackHealthStatusCode(EndpointEnablementConstants.STRICT_LOOPBACK_HOST, port)
+            }
+            val probeHealthy = httpStatusCode == 200
+            val hasPersistedConfig = !persistedConfigReceiptPath.isNullOrBlank() &&
+                runCatching {
+                    val f = File(persistedConfigReceiptPath)
+                    f.isFile && f.length() > 0L
+                }.getOrDefault(false)
+
+            if (!probeHealthy) {
+                val isExternalDaemon = current.selectedRuntime != LocalStackRuntime.IN_PROCESS_RUST
+                val truthfulStatus = if (isExternalDaemon && httpStatusCode < 0) {
+                    LocalStackHealthStatus.UNSUPPORTED_ON_ANDROID_SANDBOX
+                } else {
+                    LocalStackHealthStatus.PLAN_READY
+                }
+                val statusDetail = if (httpStatusCode > 0) "HTTP $httpStatusCode (!= 200)" else "unreachable"
+                val truthfulSummary = if (truthfulStatus == LocalStackHealthStatus.UNSUPPORTED_ON_ANDROID_SANDBOX) {
+                    "unsupported_on_android_sandbox · Android app sandbox cannot spawn external '${current.selectedRuntime.wireId}' binary on 127.0.0.1:$port without a live loopback /health listener (0 B cloud)"
+                } else {
+                    "plan_ready · Loopback http://127.0.0.1:$port/health probe returned $statusDetail (requires exact HTTP 200); refusing fabricated /health READY (0 B cloud)"
+                }
+                return current.copy(
+                    stackBindHost = EndpointEnablementConstants.STRICT_LOOPBACK_HOST,
+                    lastHealthHttpStatusCode = httpStatusCode.takeIf { it > 0 },
+                    stackHealthStatus = truthfulStatus,
+                    stackSummary = truthfulSummary,
+                    roleBindings = deriveRoleBindings(
+                        airGapHardLock = current.airGapHardLock,
+                        openRouterUnlocked = current.openRouterUnlocked,
+                        selectedRuntime = current.selectedRuntime,
+                        selectedCheckpoint = current.selectedCheckpoint,
+                        stackReady = false
+                    ),
+                    cloudEgressBytes = 0L
+                )
+            }
+
+            if (!hasPersistedConfig) {
+                return current.copy(
+                    stackBindHost = EndpointEnablementConstants.STRICT_LOOPBACK_HOST,
+                    lastHealthHttpStatusCode = 200,
+                    stackHealthStatus = LocalStackHealthStatus.PLAN_READY,
+                    stackSummary = "plan_ready · Loopback 127.0.0.1:$port /health responded HTTP 200, but persisted selfware.toml receipt is missing — register persisted profile first (0 B cloud)",
+                    roleBindings = deriveRoleBindings(
+                        airGapHardLock = current.airGapHardLock,
+                        openRouterUnlocked = current.openRouterUnlocked,
+                        selectedRuntime = current.selectedRuntime,
+                        selectedCheckpoint = current.selectedCheckpoint,
+                        stackReady = false
+                    ),
+                    cloudEgressBytes = 0L
+                )
+            }
+
+            val derivedKvLabel = deriveKvQuantLockLabel(current.measuredKvPrecisionLabel)
+            val kvSummaryNote = if (isMeasuredFourBitKvLock(current.measuredKvPrecisionLabel)) {
+                "$derivedKvLabel LOCKED"
+            } else {
+                "Unverified KV (target: ${EndpointEnablementConstants.KV_CACHE_QUANT_LOCK_LABEL})"
+            }
+            val liveEndpoints = buildEndpointCatalog(
+                airGapHardLock = current.airGapHardLock,
+                openRouterUnlocked = current.openRouterUnlocked,
+                spawnedRuntime = current.selectedRuntime,
+                spawnedCheckpoint = current.selectedCheckpoint,
+                isPreviewSandbox = false,
+                liveLoopbackVerifiedPort = port,
+                openRouterLiveReachable = current.openRouterKeyProvisioned && current.openRouterLiveProbed
+            )
+            return current.copy(
+                stackBindHost = EndpointEnablementConstants.STRICT_LOOPBACK_HOST,
+                lastHealthHttpStatusCode = 200,
+                kvQuantLockLabel = derivedKvLabel,
+                stackHealthStatus = LocalStackHealthStatus.HEALTH_READY,
+                stackSummary = "READY · /health 200 OK (/health READY · VERIFIED HTTP 200 + PERSISTED CONFIG) on 127.0.0.1:$port · ${current.selectedRuntime.displayName} + ${current.selectedCheckpoint.displayName} (${current.selectedCheckpoint.residentRamMiB} MiB$pleNote · $kvSummaryNote · 0 B cloud)",
+                endpoints = liveEndpoints,
+                roleBindings = deriveRoleBindings(
+                    airGapHardLock = current.airGapHardLock,
+                    openRouterUnlocked = current.openRouterUnlocked,
+                    selectedRuntime = current.selectedRuntime,
+                    selectedCheckpoint = current.selectedCheckpoint,
+                    stackReady = true
+                ),
+                tomlPreview = renderZeroSecretToml(
+                    selectedRuntime = current.selectedRuntime,
+                    selectedCheckpoint = current.selectedCheckpoint,
+                    openRouterUnlocked = current.openRouterUnlocked
+                ),
+                failoverChain = deriveFourHopFailoverChain(
+                    airGapHardLock = current.airGapHardLock,
+                    openRouterUnlocked = current.openRouterUnlocked,
+                    selectedRuntime = current.selectedRuntime,
+                    selectedCheckpoint = current.selectedCheckpoint
+                ),
+                cloudEgressBytes = 0L
+            )
+        }
+
+        // Isolated Preview Sandbox simulation (`current.isPreviewSandbox == true`)
         val updatedEndpoints = buildEndpointCatalog(
             airGapHardLock = current.airGapHardLock,
             openRouterUnlocked = current.openRouterUnlocked,
             spawnedRuntime = current.selectedRuntime,
-            spawnedCheckpoint = current.selectedCheckpoint
+            spawnedCheckpoint = current.selectedCheckpoint,
+            isPreviewSandbox = true
         )
         return current.copy(
             stackBindHost = EndpointEnablementConstants.STRICT_LOOPBACK_HOST,
             stackHealthStatus = LocalStackHealthStatus.HEALTH_READY,
-            stackSummary = "/health READY on 127.0.0.1:$port · ${current.selectedRuntime.displayName} + ${current.selectedCheckpoint.displayName} (${current.selectedCheckpoint.residentRamMiB} MiB$pleNote · ${current.kvQuantLockLabel} · 0 B cloud)",
+            stackSummary = "${EndpointEnablementConstants.SANDBOX_PREVIEW_POSTURE_BADGE} · /health READY on 127.0.0.1:$port · ${current.selectedRuntime.displayName} + ${current.selectedCheckpoint.displayName} (${current.selectedCheckpoint.residentRamMiB} MiB$pleNote · ${current.kvQuantLockLabel} · 0 B cloud)",
             endpoints = updatedEndpoints,
             roleBindings = deriveRoleBindings(
                 airGapHardLock = current.airGapHardLock,
@@ -924,17 +1229,27 @@ object EndpointEnablementEvaluator {
                 cloudEgressBytes = 0L
             )
         }
-        val stackReady = current.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY
+        val stackReady = current.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY &&
+            (current.isPreviewSandbox || current.lastHealthHttpStatusCode == 200)
+        val liveOrReachable = current.isPreviewSandbox || (current.openRouterKeyProvisioned && current.openRouterLiveProbed)
+        val orSummary = if (liveOrReachable) {
+            "ZDR Smart Broker UNLOCKED · ${verifiedZdrCatalog.size} verified tool-capable models · data_collection=\"deny\" · StrongBox sealed (0 B plaintext key on disk)"
+        } else {
+            "ZDR Policy Staged (UNPROBED — requires provisioned StrongBox key + live ZDR probe before live reachability) · ${verifiedZdrCatalog.size} verified tool-capable models · data_collection=\"deny\" (0 B plaintext key on disk)"
+        }
         return current.copy(
             openRouterUnlocked = true,
             openRouterRefusalCode = null,
             openRouterCatalog = verifiedZdrCatalog,
-            openRouterSummary = "ZDR Smart Broker UNLOCKED · ${verifiedZdrCatalog.size} verified tool-capable models · data_collection=\"deny\" · StrongBox sealed (0 B plaintext key on disk)",
+            openRouterSummary = orSummary,
             endpoints = buildEndpointCatalog(
                 airGapHardLock = false,
                 openRouterUnlocked = true,
                 spawnedRuntime = current.selectedRuntime.takeIf { stackReady },
-                spawnedCheckpoint = current.selectedCheckpoint.takeIf { stackReady }
+                spawnedCheckpoint = current.selectedCheckpoint.takeIf { stackReady },
+                isPreviewSandbox = current.isPreviewSandbox,
+                liveLoopbackVerifiedPort = current.selectedRuntime.defaultPort.takeIf { stackReady && !current.isPreviewSandbox },
+                openRouterLiveReachable = liveOrReachable
             ),
             roleBindings = deriveRoleBindings(
                 airGapHardLock = false,
@@ -1078,14 +1393,82 @@ object EndpointEnablementEvaluator {
     }
 
     /**
-     * `EE4` Atomic `selfware.toml` registration with `swcfg_undo_*` rollback snapshot.
+     * `EE4` Atomic `selfware.toml` registration with `swcfg_undo_*` rollback snapshot (`Pass-2 P0 #3`).
+     *
+     * In production (`!current.isPreviewSandbox`), requires writing and verifying an actual persisted
+     * `selfware.toml` + rollback snapshot file under [baseFilesDir] before reporting `"REGISTERED"`.
      */
-    fun registerTomlProfile(current: EndpointEnablementStudioState): EndpointEnablementStudioState {
+    fun registerTomlProfile(
+        current: EndpointEnablementStudioState,
+        baseFilesDir: File? = null
+    ): EndpointEnablementStudioState {
         check(!containsPlaintextSecret(current.tomlPreview)) {
             "Invariant violation: plaintext secret detected in selfware.toml preview"
         }
         val nextIndex = current.configUndoStack.size + 1
         val receiptId = String.format(Locale.US, "swcfg_undo_%04d", nextIndex)
+
+        if (!current.isPreviewSandbox) {
+            if (baseFilesDir == null) {
+                return current.copy(
+                    routingStatusBadgeLabel = "PLAN READY · UNPERSISTED",
+                    routingSummary = "plan_ready · Production registration requires persisted file write + snapshot verification on Dispatchers.IO (0 B cloud)",
+                    cloudEgressBytes = 0L
+                )
+            }
+            val configFile = File(baseFilesDir, EndpointEnablementConstants.EXPORTED_TOML_RELATIVE_PATH)
+            val snapshotsDir = File(baseFilesDir, EndpointEnablementConstants.TOML_SNAPSHOTS_RELATIVE_DIR)
+            configFile.parentFile?.mkdirs()
+            snapshotsDir.mkdirs()
+
+            val priorContentToSnapshot = if (configFile.isFile && configFile.length() > 0L) {
+                configFile.readText(Charsets.UTF_8).trimEnd()
+            } else {
+                current.tomlPreview
+            }
+            check(!containsPlaintextSecret(priorContentToSnapshot)) {
+                "Invariant violation: plaintext secret detected in rollback snapshot"
+            }
+
+            val snapshotFile = File(snapshotsDir, "$receiptId.toml")
+            val snapshotBytes = (priorContentToSnapshot + "\n").toByteArray(Charsets.UTF_8)
+            snapshotFile.writeBytes(snapshotBytes)
+            check(snapshotFile.isFile && snapshotFile.readBytes().contentEquals(snapshotBytes)) {
+                "Failed to verify persisted rollback snapshot ${snapshotFile.absolutePath}"
+            }
+
+            val nextBytes = (current.tomlPreview + "\n").toByteArray(Charsets.UTF_8)
+            val tmpConfig = File(configFile.parentFile, "${configFile.name}.tmp")
+            tmpConfig.writeBytes(nextBytes)
+            if (!tmpConfig.renameTo(configFile)) {
+                configFile.writeBytes(nextBytes)
+                tmpConfig.delete()
+            }
+            check(configFile.isFile && configFile.readBytes().contentEquals(nextBytes)) {
+                "Failed to verify persisted selfware.toml at ${configFile.absolutePath}"
+            }
+
+            val snapshot = TomlConfigSnapshot(
+                undoReceiptId = receiptId,
+                tomlPreview = priorContentToSnapshot,
+                roleBindings = current.roleBindings,
+                statusBadgeLabel = current.routingStatusBadgeLabel,
+                persistedSnapshotPath = snapshotFile.absolutePath
+            )
+            val nextStack = (current.configUndoStack + snapshot)
+                .takeLast(EndpointEnablementConstants.MAX_CONFIG_UNDO_DEPTH)
+            return current.copy(
+                configUndoStack = nextStack,
+                lastUndoReceiptId = receiptId,
+                persistedTomlConfigPath = configFile.absolutePath,
+                lastExportedTomlPath = configFile.absolutePath,
+                routingStatusBadgeLabel = "REGISTERED · $receiptId",
+                routingSummary = "Persisted & verified selfware.toml (${nextBytes.size} B) + rollback snapshot $receiptId (${snapshotFile.name}) · 0 B cloud",
+                cloudEgressBytes = 0L
+            )
+        }
+
+        // Isolated Preview Sandbox simulation (`current.isPreviewSandbox == true`)
         val snapshot = TomlConfigSnapshot(
             undoReceiptId = receiptId,
             tomlPreview = current.tomlPreview,
@@ -1097,8 +1480,42 @@ object EndpointEnablementEvaluator {
         return current.copy(
             configUndoStack = nextStack,
             lastUndoReceiptId = receiptId,
-            routingStatusBadgeLabel = "REGISTERED · $receiptId",
-            routingSummary = "Registered [models.*] into selfware.toml (0 plaintext secrets) · Rollback token $receiptId armed",
+            routingStatusBadgeLabel = "${EndpointEnablementConstants.SANDBOX_PREVIEW_POSTURE_BADGE} · REGISTERED · $receiptId",
+            routingSummary = "${EndpointEnablementConstants.SANDBOX_PREVIEW_POSTURE_BADGE} · Simulated [models.*] registration · Rollback token $receiptId armed",
+            cloudEgressBytes = 0L
+        )
+    }
+
+    /** Off-main-thread (`Dispatchers.IO`) persisted `selfware.toml` + rollback snapshot writer/verifier (`Pass-2 P0 #3`). */
+    suspend fun registerTomlProfilePersistedIo(
+        current: EndpointEnablementStudioState,
+        baseFilesDir: File,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    ): EndpointEnablementStudioState = withContext(ioDispatcher) {
+        registerTomlProfile(current = current, baseFilesDir = baseFilesDir)
+    }
+
+    /**
+     * Exports the zero-plaintext-secret `selfware.toml` profile to `<filesDir>/endpoints/selfware.toml`.
+     * Fails closed if any plaintext API key or bearer secret pattern is detected.
+     */
+    fun exportZeroSecretTomlToFilesDir(
+        current: EndpointEnablementStudioState,
+        baseFilesDir: File
+    ): EndpointEnablementStudioState {
+        check(!containsPlaintextSecret(current.tomlPreview)) {
+            "Invariant violation: plaintext secret detected in selfware.toml export"
+        }
+        val targetFile = File(baseFilesDir, EndpointEnablementConstants.EXPORTED_TOML_RELATIVE_PATH)
+        targetFile.parentFile?.mkdirs()
+        val payloadBytes = (current.tomlPreview + "\n").toByteArray(Charsets.UTF_8)
+        targetFile.writeBytes(payloadBytes)
+        val nextExportCount = current.tomlExportCount + 1
+        return current.copy(
+            lastExportedTomlPath = targetFile.absolutePath,
+            tomlExportCount = nextExportCount,
+            routingStatusBadgeLabel = "EXPORTED · 0 SECRETS",
+            routingSummary = "Exported zero-secret selfware.toml (${payloadBytes.size} B) to ${targetFile.absolutePath} · 0 B cloud",
             cloudEgressBytes = 0L
         )
     }
@@ -1106,7 +1523,10 @@ object EndpointEnablementEvaluator {
     /**
      * `EE4` 1-tap `swcfg_undo_*` atomic rollback.
      */
-    fun undoLastTomlRegistration(current: EndpointEnablementStudioState): EndpointEnablementStudioState {
+    fun undoLastTomlRegistration(
+        current: EndpointEnablementStudioState,
+        baseFilesDir: File? = null
+    ): EndpointEnablementStudioState {
         if (current.configUndoStack.isEmpty()) {
             return current.copy(
                 routingSummary = "Nothing to roll back (swcfg_undo stack=0) · 0 B cloud egress"
@@ -1114,13 +1534,26 @@ object EndpointEnablementEvaluator {
         }
         val lastSnapshot = current.configUndoStack.last()
         val remaining = current.configUndoStack.dropLast(1)
+        if (!current.isPreviewSandbox && baseFilesDir != null) {
+            val configFile = File(baseFilesDir, EndpointEnablementConstants.EXPORTED_TOML_RELATIVE_PATH)
+            configFile.parentFile?.mkdirs()
+            val restoredText = lastSnapshot.persistedSnapshotPath
+                ?.let { File(it) }
+                ?.takeIf { it.isFile }
+                ?.readText(Charsets.UTF_8)
+                ?.trimEnd()
+                ?: lastSnapshot.tomlPreview
+            val restoredBytes = (restoredText + "\n").toByteArray(Charsets.UTF_8)
+            configFile.writeBytes(restoredBytes)
+        }
+        val prefix = if (current.isPreviewSandbox) "${EndpointEnablementConstants.SANDBOX_PREVIEW_POSTURE_BADGE} · " else ""
         return current.copy(
             tomlPreview = lastSnapshot.tomlPreview,
             roleBindings = lastSnapshot.roleBindings,
             configUndoStack = remaining,
             lastUndoReceiptId = lastSnapshot.undoReceiptId,
-            routingStatusBadgeLabel = "ROLLED BACK · ${lastSnapshot.undoReceiptId}",
-            routingSummary = "Rolled back selfware.toml via ${lastSnapshot.undoReceiptId} (remaining undo=${remaining.size}, 0 B cloud)",
+            routingStatusBadgeLabel = "${prefix}ROLLED BACK · ${lastSnapshot.undoReceiptId}",
+            routingSummary = "${prefix}Rolled back selfware.toml via ${lastSnapshot.undoReceiptId} (remaining undo=${remaining.size}, 0 B cloud)",
             cloudEgressBytes = 0L
         )
     }
@@ -1365,12 +1798,89 @@ fun EndpointEnablementStudioScreen(
     modifier: Modifier = Modifier
 ) {
     var state by remember(initialState) { mutableStateOf(initialState) }
+    val context = LocalContext.current
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
 
     fun commit(next: EndpointEnablementStudioState) {
         state = next
         onStateChanged?.invoke(next)
+    }
+
+    fun launchSpawnLocalStackIo() {
+        val snap = state
+        if (snap.isPreviewSandbox) {
+            commit(EndpointEnablementEvaluator.spawnLocalStack(snap))
+            return
+        }
+        scope.launch {
+            val next = withContext(Dispatchers.IO) {
+                EndpointEnablementEvaluator.spawnLocalStack(snap)
+            }
+            commit(next)
+        }
+    }
+
+    fun launchRegisterTomlIo() {
+        val snap = state
+        if (snap.isPreviewSandbox) {
+            commit(EndpointEnablementEvaluator.registerTomlProfile(snap))
+            return
+        }
+        scope.launch {
+            val next = EndpointEnablementEvaluator.registerTomlProfilePersistedIo(
+                current = snap,
+                baseFilesDir = context.filesDir,
+                ioDispatcher = Dispatchers.IO
+            )
+            commit(next)
+        }
+    }
+
+    fun launchUndoTomlIo() {
+        val snap = state
+        if (snap.isPreviewSandbox) {
+            commit(EndpointEnablementEvaluator.undoLastTomlRegistration(snap))
+            return
+        }
+        scope.launch {
+            val next = withContext(Dispatchers.IO) {
+                EndpointEnablementEvaluator.undoLastTomlRegistration(snap, context.filesDir)
+            }
+            commit(next)
+        }
+    }
+
+    fun exportAndCopyZeroSecretToml() {
+        val exported = EndpointEnablementEvaluator.exportZeroSecretTomlToFilesDir(state, context.filesDir)
+        runCatching {
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            clipboard?.setPrimaryClip(
+                ClipData.newPlainText("selfware.toml (0 secrets)", exported.tomlPreview)
+            )
+        }
+        commit(
+            exported.copy(
+                routingSummary = "${exported.routingSummary} · Copied to clipboard"
+            )
+        )
+    }
+
+    fun shareZeroSecretToml() {
+        val exported = EndpointEnablementEvaluator.exportZeroSecretTomlToFilesDir(state, context.filesDir)
+        commit(exported)
+        runCatching {
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "selfware.toml (Zero-Secret Profile)")
+                putExtra(Intent.EXTRA_TEXT, exported.tomlPreview)
+            }
+            val chooser = Intent.createChooser(sendIntent, "Share Zero-Secret selfware.toml").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(chooser)
+        }
     }
 
     Surface(
@@ -1430,7 +1940,7 @@ fun EndpointEnablementStudioScreen(
                                 onSelectCheckpoint = { commit(EndpointEnablementEvaluator.selectCheckpoint(state, it)) },
                                 onSpawnStack = {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    commit(EndpointEnablementEvaluator.spawnLocalStack(state))
+                                    launchSpawnLocalStackIo()
                                 },
                                 onStopStack = {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -1488,11 +1998,19 @@ fun EndpointEnablementStudioScreen(
                                 state = state,
                                 onRegisterToml = {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    commit(EndpointEnablementEvaluator.registerTomlProfile(state))
+                                    launchRegisterTomlIo()
                                 },
                                 onUndoToml = {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    commit(EndpointEnablementEvaluator.undoLastTomlRegistration(state))
+                                    launchUndoTomlIo()
+                                },
+                                onExportCopyToml = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    exportAndCopyZeroSecretToml()
+                                },
+                                onShareToml = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    shareZeroSecretToml()
                                 },
                                 modifier = Modifier.weight(1f)
                             )
@@ -1518,7 +2036,7 @@ fun EndpointEnablementStudioScreen(
                             onSelectCheckpoint = { commit(EndpointEnablementEvaluator.selectCheckpoint(state, it)) },
                             onSpawnStack = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                commit(EndpointEnablementEvaluator.spawnLocalStack(state))
+                                launchSpawnLocalStackIo()
                             },
                             onStopStack = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -1568,11 +2086,19 @@ fun EndpointEnablementStudioScreen(
                             state = state,
                             onRegisterToml = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                commit(EndpointEnablementEvaluator.registerTomlProfile(state))
+                                launchRegisterTomlIo()
                             },
                             onUndoToml = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                commit(EndpointEnablementEvaluator.undoLastTomlRegistration(state))
+                                launchUndoTomlIo()
+                            },
+                            onExportCopyToml = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                exportAndCopyZeroSecretToml()
+                            },
+                            onShareToml = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                shareZeroSecretToml()
                             }
                         )
                         LocalMultimodelMixVerifierCard(
@@ -1718,6 +2244,7 @@ private fun EndpointRadarCard(
     modifier: Modifier = Modifier
 ) {
     val localReachableCount = state.endpoints.count { it.reachableInCurrentMode }
+    val allLiveProbed = state.endpoints.any { it.liveProbed }
     Card(
         colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
         border = BorderStroke(1.dp, SelfwareColors.Hairline),
@@ -1750,8 +2277,13 @@ private fun EndpointRadarCard(
                         .semantics { heading() }
                 )
                 HonestStatusBadge(
-                    label = "$localReachableCount/${state.endpoints.size} ACTIVE",
-                    level = HonestStatusLevel.VERIFIED
+                    label = if (allLiveProbed) {
+                        "$localReachableCount/${state.endpoints.size} PROBED"
+                    } else {
+                        "${EndpointEnablementConstants.SANDBOX_PREVIEW_POSTURE_BADGE} · $localReachableCount/${state.endpoints.size}"
+                    },
+                    level = if (allLiveProbed) HonestStatusLevel.VERIFIED else HonestStatusLevel.PARTIAL,
+                    maxLines = 1
                 )
             }
 
@@ -1762,7 +2294,7 @@ private fun EndpointRadarCard(
             )
 
             Text(
-                text = ltrToken("Radar sweep #${state.scanCount} · Loopback + RFC1918 mTLS + Airlock probe (${ZERO_BYTES_NBSP} ambient WAN)"),
+                text = ltrToken("Radar sweep #${state.scanCount} · ${EndpointEnablementConstants.SANDBOX_PREVIEW_POSTURE_BADGE} (unprobed catalog · ${ZERO_BYTES_NBSP} ambient WAN)"),
                 style = MaterialTheme.typography.bodySmall,
                 color = SelfwareColors.TextSecondary,
                 modifier = Modifier.testTag("enablement_radar_summary_text")
@@ -1834,9 +2366,16 @@ private fun EndpointRadarRow(
             )
             HonestStatusBadge(
                 label = entry.privacyTier.badgeLabel,
-                level = entry.privacyTier.honestLevel(airGapHardLock, zdrUnlocked),
+                level = entry.effectiveHonestLevel(airGapHardLock, zdrUnlocked),
                 maxLines = 1
             )
+            if (entry.reachableInCurrentMode && !entry.liveProbed) {
+                HonestStatusBadge(
+                    label = EndpointEnablementConstants.SANDBOX_PREVIEW_POSTURE_BADGE,
+                    level = HonestStatusLevel.PARTIAL,
+                    maxLines = 1
+                )
+            }
         }
         Text(
             text = ltrToken("${entry.contextBadgeLabel} (${entry.contextLength}) · ${entry.functionCallingLabel} · ${entry.latencyLabel}"),
@@ -1863,10 +2402,21 @@ private fun LocalInferenceSpawnerCard(
     onStopStack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val healthLevel = when (state.stackHealthStatus) {
-        LocalStackHealthStatus.HEALTH_READY -> HonestStatusLevel.VERIFIED
-        LocalStackHealthStatus.STOPPED -> HonestStatusLevel.INFO
-        LocalStackHealthStatus.REFUSED_GUARD -> HonestStatusLevel.BLOCKED
+    val hasVerifiedHttp200 = state.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY &&
+        (state.isPreviewSandbox || state.lastHealthHttpStatusCode == 200)
+    val healthLevel = when {
+        hasVerifiedHttp200 -> HonestStatusLevel.VERIFIED
+        state.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY ||
+            state.stackHealthStatus == LocalStackHealthStatus.PLAN_READY ||
+            state.stackHealthStatus == LocalStackHealthStatus.UNSUPPORTED_ON_ANDROID_SANDBOX -> HonestStatusLevel.PARTIAL
+        state.stackHealthStatus == LocalStackHealthStatus.STOPPED -> HonestStatusLevel.INFO
+        state.stackHealthStatus == LocalStackHealthStatus.REFUSED_GUARD -> HonestStatusLevel.BLOCKED
+        else -> HonestStatusLevel.PARTIAL
+    }
+    val healthBadgeText = if (state.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY && !hasVerifiedHttp200) {
+        "UNVERIFIED /health"
+    } else {
+        state.stackHealthStatus.badgeLabel
     }
     val stopBorderColor = SelfwareColors.StatusNeutral
 
@@ -1902,7 +2452,7 @@ private fun LocalInferenceSpawnerCard(
                         .semantics { heading() }
                 )
                 HonestStatusBadge(
-                    label = state.stackHealthStatus.badgeLabel,
+                    label = healthBadgeText,
                     level = healthLevel,
                     modifier = Modifier.testTag("enablement_spawner_health_badge")
                 )
@@ -1919,8 +2469,21 @@ private fun LocalInferenceSpawnerCard(
                     modifier = Modifier.testTag("enablement_ee3_loopback_badge")
                 )
                 HonestStatusBadge(
-                    label = "${state.kvQuantLockLabel} LOCKED",
-                    level = HonestStatusLevel.INFO
+                    label = if (state.kvFourBitLocked) "${state.kvQuantLockLabel} LOCKED" else state.kvQuantLockLabel,
+                    level = if (state.kvFourBitLocked) HonestStatusLevel.VERIFIED else HonestStatusLevel.PARTIAL
+                )
+                HonestStatusBadge(
+                    label = if (state.selectedRuntime.isAndroidLocalSpawner) {
+                        "Android GPU: llama.cpp Vulkan / OpenCL"
+                    } else {
+                        "MLX Server: LAN Mac Peer Only"
+                    },
+                    level = if (state.selectedRuntime.isAndroidLocalSpawner) {
+                        HonestStatusLevel.INFO
+                    } else {
+                        HonestStatusLevel.PARTIAL
+                    },
+                    maxLines = 1
                 )
             }
 
@@ -2336,6 +2899,8 @@ private fun WorkloadRoutingAndTomlCard(
     state: EndpointEnablementStudioState,
     onRegisterToml: () -> Unit,
     onUndoToml: () -> Unit,
+    onExportCopyToml: () -> Unit = {},
+    onShareToml: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val undoBorderColor = if (state.undoDepth > 0) {
@@ -2550,6 +3115,70 @@ private fun WorkloadRoutingAndTomlCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+                OutlinedButton(
+                    onClick = onExportCopyToml,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.2.dp, SelfwareColors.Accent),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = SelfwareColors.PanelAlt,
+                        contentColor = SelfwareColors.TextPrimary
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .widthIn(min = 48.dp)
+                        .testTag("enablement_export_toml_btn")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.SaveAlt,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.size(4.dp))
+                    Text(
+                        text = "Export & Copy TOML",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                OutlinedButton(
+                    onClick = onShareToml,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.2.dp, SelfwareColors.Hairline),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = SelfwareColors.PanelAlt,
+                        contentColor = SelfwareColors.TextPrimary
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .widthIn(min = 48.dp)
+                        .testTag("enablement_share_toml_btn")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Share,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.size(4.dp))
+                    Text(
+                        text = "Share TOML",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            state.lastExportedTomlPath?.let { exportedPath ->
+                Text(
+                    text = ltrToken("Saved zero-secret file: $exportedPath (exports=${state.tomlExportCount})"),
+                    color = HonestStatusLevel.VERIFIED.textColor(),
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.testTag("enablement_exported_toml_path_text")
+                )
             }
         }
     }

@@ -5214,7 +5214,22 @@ mod window_overflow_and_packing_tests {
         let rebound_resp = server.router().oneshot(rebound_req).await.unwrap();
         assert_eq!(rebound_resp.status(), StatusCode::FORBIDDEN);
 
-        // 4. Valid LAN peer can pair against /api/mesh/pair with LAN Host header.
+        // 4. Valid LAN peer can pair against /api/mesh/pair with LAN Host header and nested hardware attestation.
+        let hw_root_sk = [0x62u8; 32];
+        let hw_root_pk =
+            device_mesh::p256_public_key_uncompressed(&hw_root_sk).expect("hw_root_pk");
+        server
+            .mesh_hub()
+            .register_trusted_attestation_root_p256("seeker_lan_root", &hw_root_pk)
+            .expect("register trusted attestation root");
+        let hw_bio_sk = [0x63u8; 32];
+        let hw_env = device_mesh::test_fixture_android_x509_attestation_envelope(
+            "seeker-lan-1",
+            "strongbox",
+            &hw_root_sk,
+            &hw_bio_sk,
+        );
+
         let bootstrap = server
             .mesh_hub()
             .bootstrap_for_endpoint("http://192.168.1.5:7777");
@@ -5230,6 +5245,13 @@ mod window_overflow_and_packing_tests {
             device_mesh::build_pair_transcript("seeker-lan-1", &dev_pk_hex, &totp, ts_ms);
         let mac = device_mesh::hmac_sha256(bootstrap.shared_secret(), transcript.as_bytes());
         let sig = device_mesh::ed25519_sign(&dev_seed, transcript.as_bytes());
+        let bind_tx = device_mesh::build_biometric_key_bind_transcript(
+            "seeker-lan-1",
+            &dev_pk_hex,
+            &hw_env.biometric_pubkey_hex,
+            ts_ms,
+        );
+        let bind_sig = device_mesh::ed25519_sign(&dev_seed, bind_tx.as_bytes());
         let pair_payload = json!({
             "device_id": "seeker-lan-1",
             "device_name": "Solana Seeker",
@@ -5239,6 +5261,8 @@ mod window_overflow_and_packing_tests {
             "timestamp_ms": ts_ms,
             "hmac_hex": hex::encode(mac),
             "device_signature_hex": hex::encode(sig),
+            "biometric_key_bind_sig_hex": hex::encode(bind_sig),
+            "biometric_hardware_attestation": hw_env,
         });
         let mut pair_req = Request::builder()
             .method("POST")

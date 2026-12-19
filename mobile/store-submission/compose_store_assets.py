@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """
-Selfware Store Asset Composer (Apple App Store & Google Play).
+Selfware Store Asset Composer v0.9.22 (Apple App Store & Google Play).
+
+Aligned with Selfware Mobile Substrate v0.9.22:
+  - 28 pre-compiled native UiNodeKind widgets (including Grid, SuggestionChips,
+    KanbanBoard, and FlashcardDeck)
+  - 10 strictly local SWL actions (including InvokePeripheral)
 
 Frames raw iOS Simulator / Android Emulator / physical device screenshots into
 store-compliant, opaque RGB (zero-alpha) PNG marketing assets at exact store
@@ -24,7 +29,7 @@ Examples:
     --output-dir /tmp/selfware-store-assets \
     --badge "0 B CLOUD EGRESS · ON-DEVICE" \
     --headline "Speak to Become Any App" \
-    --subheadline "25 native widgets · AES-256 local vault · Instant rollback"
+    --subheadline "28 native widgets · AES-256 local vault · Instant rollback"
 
   # Batch-compose from a JSON slide manifest
   python3 compose_store_assets.py --manifest slides.json --output-dir ./out
@@ -56,6 +61,10 @@ try:
     HAS_PIL = True
 except ImportError:
     HAS_PIL = False
+
+RELEASE_VERSION = "0.9.22"
+NATIVE_WIDGET_COUNT = 28
+LOCAL_SWL_ACTION_COUNT = 10
 
 # Architectural Light + Dark ("Less Phi") + Cool Steel-Cobalt + Emerald palette
 # Mirrors mobile/ios/.../SelfwareTheme.swift & mobile/android/.../SelfwareTheme.kt
@@ -153,9 +162,9 @@ DEFAULT_SLIDES: Tuple[SlideSpec, ...] = (
     SlideSpec(
         slug="02_native_widgets",
         input_path=None,
-        badge="RESPONSIVE GRID · 25 WIDGETS",
+        badge="RESPONSIVE GRID · 28 WIDGETS",
         headline="Real Native UI. Zero WebViews.",
-        subheadline="Adaptive grids, charts, sliders, and checklists across phone & tablet.",
+        subheadline="Adaptive grids, Kanban boards, flashcard decks, charts, and chips.",
         accent_hex="#2563EB",
         badge_color_hex="#2563EB",
         theme="light",
@@ -522,7 +531,7 @@ def _create_synthetic_demo_screen(slide: SlideSpec, width: int = 1170, height: i
     y += 304
     card_w = (width - pad * 2 - 32) // 2
     for idx, (lbl, val, color) in enumerate(
-        [("CLOUD BYTES", "0 B", pal["verified"]), ("WIDGETS", "25", accent)]
+        [("CLOUD BYTES", "0 B", pal["verified"]), ("WIDGETS", "28", accent)]
     ):
         x0 = pad + idx * (card_w + 32)
         draw.rounded_rectangle(
@@ -739,7 +748,7 @@ def compose_feature_graphic_pil(
 
     # Three honest telemetry pills
     pills = [
-        ("25 NATIVE WIDGETS", pal["accent"]),
+        ("28 NATIVE WIDGETS", pal["accent"]),
         ("AES-256 VAULT", pal["accent_alt"]),
         ("0 B CLOUD EGRESS", pal["verified"]),
     ]
@@ -787,7 +796,7 @@ def load_manifest_slides(manifest_path: Path) -> List[SlideSpec]:
                 badge=str(item.get("badge", "0 B CLOUD EGRESS · ON-DEVICE")),
                 headline=str(item.get("headline", "Speak to Become Any App")),
                 subheadline=str(
-                    item.get("subheadline", "25 native widgets · AES-256 local vault · Instant rollback")
+                    item.get("subheadline", "28 native widgets · AES-256 local vault · Instant rollback")
                 ),
                 accent_hex=str(item.get("accent_hex", default_accent)),
                 badge_color_hex=str(item.get("badge_color_hex", default_badge)),
@@ -951,7 +960,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--subheadline",
         type=str,
-        default="25 native widgets · AES-256 local vault · Instant rollback",
+        default="28 native widgets · AES-256 local vault · Instant rollback",
     )
     parser.add_argument("--accent", type=str, default="#60A5FA", help="Hex accent color (#RRGGBB)")
     parser.add_argument(

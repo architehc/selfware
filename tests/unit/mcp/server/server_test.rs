@@ -1086,7 +1086,7 @@ async fn test_concurrent_handle_request_via_shared_handle() {
 #[tokio::test]
 async fn test_resources_read_config_redacts_secrets() {
     let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("selfware.toml");
+    let config_path = dir.path().join("mcp-redaction-test.toml");
     std::fs::write(
         &config_path,
         r#"
@@ -2144,7 +2144,7 @@ async fn test_resources_read_blocks_denied_paths() {
 #[tokio::test]
 async fn test_resources_read_config_redacts_headers_and_uppercase_secrets() {
     let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("selfware.toml");
+    let config_path = dir.path().join("mcp-headers-redaction-test.toml");
     std::fs::write(
         &config_path,
         r#"

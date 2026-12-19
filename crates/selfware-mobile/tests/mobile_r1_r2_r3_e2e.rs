@@ -2002,11 +2002,23 @@ fn e09_r3_burnable_zero_disk_non_shadowing_and_zeroization_triggers() {
             .collect()
     };
 
-    // (d2) Background (1) burns burnable, preserves enc_1.
+    // (d2) Background (1) burns burnable, preserves enc_1, and blocks background assistant turns (P1 #4).
     spawn_burnable("burn_bg");
     assert!(active_ids().contains(&"burn_bg".to_string()));
     assert_eq!(unsafe { sw_mobile_on_lifecycle_event(handle, 1) }, 0);
     assert_eq!(active_ids(), vec!["enc_1".to_string()]);
+    let bg_blocked_req = cstr(
+        &json!({
+            "thread_id": "burn_bg_blocked",
+            "mode": "burnable",
+            "prompt": "must fail closed while backgrounded"
+        })
+        .to_string(),
+    );
+    let bg_blocked =
+        take_ffi_json(unsafe { sw_mobile_assistant_turn_json(handle, bg_blocked_req.as_ptr()) });
+    assert_eq!(bg_blocked["ok"], false);
+    assert_eq!(unsafe { sw_mobile_on_lifecycle_event(handle, 0) }, 0);
 
     // (d3) MemoryWarning (2) burns burnable, preserves enc_1.
     spawn_burnable("burn_mem");

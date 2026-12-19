@@ -99,6 +99,7 @@ import design.selfware.substrate.bridge.HealthWipeResult
 import design.selfware.substrate.bridge.MultimodalAttachmentValidator
 import design.selfware.substrate.bridge.SelfwareSubstrateClient
 import design.selfware.substrate.bridge.UrgentEscalation
+import design.selfware.substrate.bridge.VerifiedPanicWipeBiometricAuth
 import design.selfware.substrate.bridge.WavHeaderParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -129,9 +130,13 @@ fun HealthDiagnosticsScreen(
     onRequestReinitAfterWipe: () -> SelfwareSubstrateClient? = { client },
     onSyncWipePendingState: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
-    trimResetTrigger: Int = 0
+    trimResetTrigger: Int = 0,
+    biometricGateOverride: BiometricGateAuthenticating? = null
 ) {
     val context = LocalContext.current
+    val biometricGate = remember(context, biometricGateOverride) {
+        biometricGateOverride ?: AndroidBiometricGateManager(context)
+    }
     val scope = rememberCoroutineScope()
     val uid = remember { Process.myUid() }
 
@@ -199,8 +204,8 @@ fun HealthDiagnosticsScreen(
     LaunchedEffect(trimResetTrigger) {
         if (trimResetTrigger > 0) {
             if (persistenceMode == HealthPersistenceMode.EPHEMERAL_BURN) {
-                runCatching { client?.burnEphemeralHealth() }
-                runCatching { client?.burnConfidantSession(burnNow = true) }
+                runCatching { client?.burnEphemeralHealthNonBlocking() }
+                runCatching { client?.burnConfidantSessionNonBlocking(burnNow = true) }
             }
             latestInteraction = null
             failedUrgentEscalation = null
@@ -217,8 +222,8 @@ fun HealthDiagnosticsScreen(
     DisposableEffect(lifecycleOwner, client, persistenceMode) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP && persistenceMode == HealthPersistenceMode.EPHEMERAL_BURN) {
-                runCatching { client?.burnEphemeralHealth() }
-                runCatching { client?.burnConfidantSession(burnNow = true) }
+                runCatching { client?.burnEphemeralHealthNonBlocking() }
+                runCatching { client?.burnConfidantSessionNonBlocking(burnNow = true) }
                 latestInteraction = null
                 failedUrgentEscalation = null
                 promptText = ""
@@ -233,8 +238,8 @@ fun HealthDiagnosticsScreen(
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             if (persistenceMode == HealthPersistenceMode.EPHEMERAL_BURN) {
-                runCatching { client?.burnEphemeralHealth() }
-                runCatching { client?.burnConfidantSession(burnNow = true) }
+                runCatching { client?.burnEphemeralHealthNonBlocking() }
+                runCatching { client?.burnConfidantSessionNonBlocking(burnNow = true) }
             }
             calcResult = null
         }
@@ -1171,6 +1176,10 @@ fun HealthDiagnosticsScreen(
                         }
 
                         latestWipe?.let { w ->
+                            val wipeVerifiedComplete = w.ok &&
+                                w.keyZeroized &&
+                                w.kvZeroized &&
+                                (!w.requiresPlatformKeyDelete || w.platformKeyDeleted)
                             val keyNeedsReprovision = wipePendingReinit || (client?.vaultWipedPendingReinit == true)
                             Column(
                                 modifier = Modifier
@@ -1181,11 +1190,19 @@ fun HealthDiagnosticsScreen(
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Text(
-                                    text = "Cryptographic Wipe Complete · files_wiped=${w.filesWiped} · key_zeroized=${w.keyZeroized} · kv_zeroized=${w.kvZeroized} · strongbox_deleted=${w.platformKeyDeleted}",
+                                    text = if (wipeVerifiedComplete) {
+                                        "Cryptographic Wipe Complete · files_wiped=${w.filesWiped} · key_zeroized=${w.keyZeroized} · kv_zeroized=${w.kvZeroized} · strongbox_deleted=${w.platformKeyDeleted}"
+                                    } else {
+                                        "Cryptographic Wipe Incomplete · files_wiped=${w.filesWiped} · key_zeroized=${w.keyZeroized} · kv_zeroized=${w.kvZeroized} · strongbox_deleted=${w.platformKeyDeleted}"
+                                    },
                                     fontFamily = FontFamily.Monospace,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = HonestStatusLevel.VERIFIED.textColor()
+                                    color = if (wipeVerifiedComplete) {
+                                        HonestStatusLevel.VERIFIED.textColor()
+                                    } else {
+                                        HonestStatusLevel.BLOCKED.textColor()
+                                    }
                                 )
                                 Text(
                                     text = w.offlinePqKeyNotice,
@@ -1605,42 +1622,83 @@ fun HealthDiagnosticsScreen(
                         val activeClient = client ?: return@Button
                         errorMessage = null
                         isBusy = true
-                        scope.launch(Dispatchers.IO) {
-                            val wipeRes = runCatching { activeClient.wipeAllHealthRecords() }
-                            withContext(Dispatchers.Main) {
-                                isBusy = false
-                                refreshUidTx()
-                                wipeRes.onSuccess { w ->
-                                    if (w.ok) {
-                                        latestWipe = w
-                                        latestInteraction = null
-                                        failedUrgentEscalation = null
-                                        latestBurn = null
-                                        latestOverview = null
-                                        calcResult = null
-                                        timelineRecords = emptyList()
-                                        promptText = ""
-                                        attachedImageName = null
-                                        attachedAudioName = null
-                                        attachedAudioSampleRateHz = null
-                                        attachedAudioDurationMs = null
-                                        skippedAll = false
-                                        selectedAgeGroup = null
-                                        selectedPhysio = null
-                                        selectedGoals = emptySet()
-                                        selectedUrgency = null
-                                        selectedBaseline = emptySet()
-                                        recoveryKeyHex = ""
-                                        snapshotPayload = ""
-                                        latestExport = null
-                                        latestRestore = null
-                                        persistenceMode = HealthPersistenceMode.EPHEMERAL_BURN
-                                        statusBanner = "Cryptographic Panic-Wipe complete (0 B cloud egress)."
-                                        onWipeCompleted()
+                        scope.launch {
+                            // AN-4: Require hardware biometric authentication via BiometricGateManager before panic-wipe!
+                            val nonceBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
+                            val nonceHex = nonceBytes.joinToString("") { "%02x".format(it) }
+                            val gateRes = biometricGate.authenticate(
+                                nonce = "panic_wipe_$nonceHex",
+                                intentSummary = "cryptographic_panic_wipe_health_and_vault_key",
+                                title = "Confirm Cryptographic Panic-Wipe",
+                                subtitle = "Authenticate with hardware biometrics to wipe encrypted vault & StrongBox keys"
+                            )
+                            when (gateRes) {
+                                is BiometricGateResult.Cancelled -> {
+                                    isBusy = false
+                                    errorMessage = gateRes.reason
+                                    return@launch
+                                }
+                                is BiometricGateResult.Failed -> {
+                                    isBusy = false
+                                    errorMessage = "Panic-wipe blocked: ${gateRes.message}"
+                                    return@launch
+                                }
+                                is BiometricGateResult.Approved -> {
+                                    val posture = gateRes.proof.hsmPosture.lowercase(Locale.US)
+                                    val effectivePosture = if (posture == "unmeasured" && android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S) {
+                                        "trusted_environment"
                                     } else {
-                                        errorMessage = w.error ?: "Panic-wipe failed."
+                                        posture
                                     }
-                                }.onFailure { errorMessage = it.message }
+                                    val verifiedAuth = VerifiedPanicWipeBiometricAuth(
+                                        challengeSha256Hex = gateRes.proof.intentSha256,
+                                        signatureHex = gateRes.proof.attestationPayload,
+                                        keyPosture = effectivePosture
+                                    )
+                                    val wipeRes = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            activeClient.wipeAllHealthRecordsAuthenticated(verifiedAuth)
+                                        }
+                                    }
+                                    isBusy = false
+                                    refreshUidTx()
+                                    wipeRes.onSuccess { w ->
+                                        val wipeVerifiedComplete = w.ok &&
+                                            w.keyZeroized &&
+                                            w.kvZeroized &&
+                                            (!w.requiresPlatformKeyDelete || w.platformKeyDeleted)
+                                        if (wipeVerifiedComplete) {
+                                            latestWipe = w
+                                            latestInteraction = null
+                                            failedUrgentEscalation = null
+                                            latestBurn = null
+                                            latestOverview = null
+                                            calcResult = null
+                                            timelineRecords = emptyList()
+                                            promptText = ""
+                                            attachedImageName = null
+                                            attachedAudioName = null
+                                            attachedAudioSampleRateHz = null
+                                            attachedAudioDurationMs = null
+                                            skippedAll = false
+                                            selectedAgeGroup = null
+                                            selectedPhysio = null
+                                            selectedGoals = emptySet()
+                                            selectedUrgency = null
+                                            selectedBaseline = emptySet()
+                                            recoveryKeyHex = ""
+                                            snapshotPayload = ""
+                                            latestExport = null
+                                            latestRestore = null
+                                            persistenceMode = HealthPersistenceMode.EPHEMERAL_BURN
+                                            statusBanner = "Cryptographic Panic-Wipe complete (hardware biometric verified · 0 B cloud egress)."
+                                            onWipeCompleted()
+                                        } else {
+                                            latestWipe = w
+                                            errorMessage = w.error ?: "Panic-wipe incomplete: hardware keystore erasure not confirmed."
+                                        }
+                                    }.onFailure { errorMessage = it.message }
+                                }
                             }
                         }
                     },

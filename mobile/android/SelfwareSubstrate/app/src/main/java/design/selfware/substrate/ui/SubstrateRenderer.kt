@@ -1,6 +1,7 @@
 package design.selfware.substrate.ui
 
 import android.app.DatePickerDialog
+import android.app.TimePickerDialog
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
@@ -57,6 +58,7 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Widgets
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -83,6 +85,8 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TimePicker
+import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -215,6 +219,169 @@ typealias SubstrateActionDispatcher = (
     searchQuery: String?,
     activeTab: String?
 ) -> Unit
+
+typealias SubstrateWidgetActionDispatcher = (
+    actionId: String,
+    widgetKind: String?,
+    inputs: Map<String, Any?>,
+    searchQuery: String?,
+    activeTab: String?
+) -> Unit
+
+/**
+ * Builds canonical FSRS-5 review inputs for `FlashcardDeck` (`P2 #9` & `P2 #10c`):
+ * - Passes `"widget_kind" = "FlashcardDeck"` and forwards `stability_field`, `difficulty_field`,
+ *   `due_field`, `reps_field`, `lapses_field`.
+ * - Reads `current_day` from `record`, `appState`, or `renderedStateValues` before falling back to
+ *   `nowUnixMs / 86_400_000L` (never hardcoding day `0` when `appState` tracks day).
+ * - Leaves `prev_stability_days` / `stability_days` and `prev_difficulty` / `difficulty`
+ *   `null`/omitted on brand-new unreviewed cards (`reps == 0 && stability == null`) so Rust FSRS-5
+ *   runs genuine first-review parameterization instead of treating a new card as an already-reviewed card.
+ */
+fun buildCanonicalFsrs5ReviewInputs(
+    cardId: String,
+    grade: Int,
+    record: Map<String, Any?> = emptyMap(),
+    stabilityField: String = "stability_days",
+    difficultyField: String = "difficulty",
+    nowUnixMs: Long = System.currentTimeMillis(),
+    appState: Map<String, String> = emptyMap(),
+    renderedStateValues: Map<String, Any?> = emptyMap(),
+    dueField: String = "due_day",
+    repsField: String = "reps",
+    lapsesField: String = "lapses"
+): Map<String, Any?> {
+    val clampedGrade = grade.coerceIn(1, 4)
+    val epochDayNow = (nowUnixMs.coerceAtLeast(0L) / 86_400_000L)
+    val priorReviewDay = parseFsrsLong(
+        record["reviewed_at_day"] ?: record["last_review_day"] ?: record["last_reviewed_day"]
+    )?.takeIf { it >= 0L }
+
+    val stateCurrentDay = parseFsrsLong(
+        appState["current_day"] ?: appState["day"] ?: appState["study_day"]
+    )?.takeIf { it >= 0L }
+        ?: parseFsrsLong(
+            renderedStateValues["current_day"] ?: renderedStateValues["day"] ?: renderedStateValues["study_day"]
+        )?.takeIf { it >= 0L }
+    val recordCurrentDay = parseFsrsLong(record["current_day"])?.takeIf { it >= 0L }
+    val currentDay = stateCurrentDay
+        ?: when {
+            recordCurrentDay == null -> epochDayNow
+            priorReviewDay != null && recordCurrentDay <= priorReviewDay && epochDayNow > recordCurrentDay -> epochDayNow
+            else -> recordCurrentDay
+        }
+
+    val rawReps = parseFsrsLong(
+        record[repsField] ?: record["reps"] ?: record["prev_reps"] ?: record["review_count"]
+    )?.coerceAtLeast(0L) ?: 0L
+    val lapses = parseFsrsLong(
+        record[lapsesField] ?: record["lapses"] ?: record["prev_lapses"]
+    )?.coerceAtLeast(0L) ?: 0L
+
+    val rawStability = parseFsrsDouble(
+        record[stabilityField] ?: record["stability_days"] ?: record["prev_stability_days"] ?: record["stability"]
+    )?.takeIf { it.isFinite() && it > 0.0 }
+    val rawDifficulty = parseFsrsDouble(
+        record[difficultyField] ?: record["difficulty"] ?: record["prev_difficulty"]
+    )?.takeIf { it.isFinite() && it in 1.0..10.0 }
+
+    val hasValidPrevFsrsPair = rawReps >= 1L && rawStability != null && rawDifficulty != null
+    val effectiveReps = if (hasValidPrevFsrsPair) rawReps else 0L
+    val explicitElapsedDays = parseFsrsDouble(record["elapsed_days"])
+        ?.takeIf { it.isFinite() && it >= 0.0 }
+
+    return linkedMapOf<String, Any?>().apply {
+        put("id", cardId)
+        put("widget_kind", "FlashcardDeck")
+        put("fsrs_grade", clampedGrade)
+        put("grade", clampedGrade)
+        put("reps", effectiveReps)
+        put("prev_reps", effectiveReps)
+        put("lapses", lapses)
+        put("prev_lapses", lapses)
+        put("current_day", currentDay)
+        put("reviewed_at_day", currentDay)
+        put("stability_field", stabilityField)
+        put("difficulty_field", difficultyField)
+        put("due_field", dueField)
+        put("reps_field", repsField)
+        put("lapses_field", lapsesField)
+        if (hasValidPrevFsrsPair) {
+            put("stability_days", rawStability!!)
+            put("prev_stability_days", rawStability)
+            put("difficulty", rawDifficulty!!)
+            put("prev_difficulty", rawDifficulty)
+            val resolvedPriorDay = priorReviewDay ?: currentDay
+            // Ignore stale record["elapsed_days"] == 0.0 when prior review day is known (`P1/P2 #8`).
+            val elapsedDays = when {
+                priorReviewDay != null && (explicitElapsedDays == null || explicitElapsedDays == 0.0) ->
+                    (currentDay - priorReviewDay).coerceAtLeast(0L).toDouble()
+                explicitElapsedDays != null -> explicitElapsedDays
+                else -> (currentDay - resolvedPriorDay).coerceAtLeast(0L).toDouble()
+            }
+            if (priorReviewDay != null) {
+                put("prior_review_day", priorReviewDay)
+            }
+            put("last_review_day", resolvedPriorDay)
+            put("elapsed_days", elapsedDays)
+        } else {
+            if (priorReviewDay != null) {
+                put("prior_review_day", priorReviewDay)
+                put("last_review_day", priorReviewDay)
+                val elapsedDays = if (explicitElapsedDays != null && explicitElapsedDays > 0.0) {
+                    explicitElapsedDays
+                } else {
+                    (currentDay - priorReviewDay).coerceAtLeast(0L).toDouble()
+                }
+                put("elapsed_days", elapsedDays)
+            } else if (explicitElapsedDays != null && explicitElapsedDays > 0.0) {
+                put("elapsed_days", explicitElapsedDays)
+            }
+        }
+    }
+}
+
+private fun parseFsrsDouble(raw: Any?): Double? = when (raw) {
+    is Number -> raw.toDouble()
+    is String -> raw.trim().toDoubleOrNull()
+    else -> null
+}
+
+private fun parseFsrsLong(raw: Any?): Long? = when (raw) {
+    is Number -> raw.toLong()
+    is String -> raw.trim().toLongOrNull() ?: raw.trim().toDoubleOrNull()?.toLong()
+    else -> null
+}
+
+/** Formats `(hour, minute)` in 24-hour canonical `"HH:mm"` notation (`P2 #9`). */
+fun formatTimeHhMm(hour: Int, minute: Int): String {
+    val cleanHour = ((hour % 24) + 24) % 24
+    val cleanMinute = ((minute % 60) + 60) % 60
+    return String.format(Locale.US, "%02d:%02d", cleanHour, cleanMinute)
+}
+
+/** Parses `"HH:mm"` or ISO `"yyyy-MM-dd'T'HH:mm"` into `(hour, minute)`, falling back to `fallbackDate`. */
+fun parseTimeHhMm(raw: String?, fallbackDate: Date = Date()): Pair<Int, Int> {
+    val candidate = raw?.trim().orEmpty()
+    val timeSlice = candidate.substringAfter('T', candidate).substringBefore('Z').trim()
+    val parts = timeSlice.split(':')
+    if (parts.size >= 2) {
+        val h = parts[0].trim().toIntOrNull()
+        val m = parts[1].trim().take(2).toIntOrNull()
+        if (h != null && m != null && h in 0..23 && m in 0..59) {
+            return h to m
+        }
+    }
+    val cal = Calendar.getInstance().apply { time = fallbackDate }
+    return cal.get(Calendar.HOUR_OF_DAY) to cal.get(Calendar.MINUTE)
+}
+
+/** Shifts an `"HH:mm"` value by [deltaMinutes] modulo 24 hours, returning canonical `"HH:mm"`. */
+fun shiftTimeHhMmMinutes(raw: String?, deltaMinutes: Int, fallbackDate: Date = Date()): String {
+    val (h, m) = parseTimeHhMm(raw, fallbackDate)
+    val total = (((h * 60 + m + deltaMinutes) % 1440) + 1440) % 1440
+    return formatTimeHhMm(total / 60, total % 60)
+}
 
 /**
  * Monotonic operation fence token `(opGeneration, appId, expectedVersion)` preventing out-of-order
@@ -396,6 +563,7 @@ private data class RendererDispatchFenceSession(
     val controller: SubstrateDispatchFenceController,
     val appId: String,
     val expectedVersion: Long,
+    val opGeneration: Long,
     val onFencedDispatch: ((
         token: SubstrateOperationFenceToken,
         actionId: String,
@@ -406,7 +574,18 @@ private data class RendererDispatchFenceSession(
     val onReportDispatchError: (String?) -> Unit
 )
 
+typealias SubstratePreparedWidgetActionDispatcher = (
+    actionId: String,
+    widgetKind: String?,
+    inputs: Map<String, Any?>,
+    searchQuery: String?,
+    activeTab: String?,
+    preparedDispatch: PreparedOptimisticWidgetDispatch?,
+    reconciler: WidgetOptimisticStateReconciler?
+) -> Unit
+
 private val LocalSubstrateDispatchFence = compositionLocalOf<RendererDispatchFenceSession?> { null }
+private val LocalPreparedWidgetActionDispatcher = compositionLocalOf<SubstratePreparedWidgetActionDispatcher?> { null }
 
 data class FlashcardViewSnapshot(
     val currentIndex: Int = 0,
@@ -428,10 +607,14 @@ data class PreparedOptimisticWidgetDispatch(
  * fenced `dispatchAction` completions (`P1 #7`).
  */
 class WidgetOptimisticStateReconciler(
-    initialAppId: String = "micro_app",
-    initialVersion: Int = 1,
-    initialOpGeneration: Long = 1L
+    initialAppId: String,
+    initialVersion: Int,
+    initialOpGeneration: Long
 ) {
+    init {
+        require(initialVersion >= 1) { "WidgetOptimisticStateReconciler initialVersion must be >= 1 (got $initialVersion)" }
+        require(initialOpGeneration >= 1L) { "WidgetOptimisticStateReconciler initialOpGeneration must be >= 1 (got $initialOpGeneration)" }
+    }
     var appId: String = initialAppId
         private set
     var expectedVersion: Int = initialVersion.coerceAtLeast(1)
@@ -440,7 +623,12 @@ class WidgetOptimisticStateReconciler(
         private set
 
     private val nextToken = AtomicLong(1L)
+    private val clientOperationSeq = AtomicLong(1L)
     private val pendingRollbacks = LinkedHashMap<Long, Pair<WidgetOperationFence, () -> Unit>>()
+
+    /** Client-local monotonic UI action sequence (`1, 2, 3...`), kept strictly separate from authoritative core [opGeneration] (`Pass-2 P0 #2`). */
+    val latestClientOpId: Long
+        get() = (clientOperationSeq.get() - 1L).coerceAtLeast(0L)
 
     private val kanbanStatusByNode = mutableStateMapOf<String, MutableMap<String, String>>()
     private val kanbanAddedByNode = mutableStateMapOf<String, MutableList<Map<String, Any?>>>()
@@ -509,10 +697,12 @@ class WidgetOptimisticStateReconciler(
         activeTab: String?,
         rollback: () -> Unit
     ): PreparedOptimisticWidgetDispatch {
+        val clientOpId = clientOperationSeq.getAndIncrement()
         val fence = WidgetOperationFence(
             opGeneration = opGeneration,
             appId = appId,
-            expectedVersion = expectedVersion
+            expectedVersion = expectedVersion,
+            clientOpId = clientOpId
         )
         val canonicalJson = SelfwareCoreJni.buildWidgetActionJson(
             appId = fence.appId,
@@ -522,7 +712,8 @@ class WidgetOptimisticStateReconciler(
             widgetKind = widgetKind,
             inputs = inputs,
             searchQuery = searchQuery,
-            activeTab = activeTab
+            activeTab = activeTab,
+            clientOpId = clientOpId
         )
         val token = nextToken.getAndIncrement()
         pendingRollbacks[token] = fence to rollback
@@ -548,7 +739,7 @@ class WidgetOptimisticStateReconciler(
         val statusMap = kanbanStatusOverrides(nodeId)
         val hadOverride = statusMap.containsKey(cardId)
         val priorOverride = statusMap[cardId]
-        val inputs = mapOf("id" to cardId, statusField to nextLane)
+        val inputs = mapOf("id" to cardId, "status_field" to statusField, statusField to nextLane)
         val prepared = registerDispatch(
             actionId = actionId,
             widgetKind = "KanbanBoard",
@@ -772,13 +963,30 @@ class WidgetOptimisticStateReconciler(
         deckSize: Int,
         actionId: String,
         searchQuery: String? = null,
-        activeTab: String? = null
+        activeTab: String? = null,
+        record: Map<String, Any?> = emptyMap(),
+        stabilityField: String = "stability_days",
+        difficultyField: String = "difficulty",
+        nowUnixMs: Long = System.currentTimeMillis(),
+        appState: Map<String, String> = emptyMap(),
+        renderedStateValues: Map<String, Any?> = emptyMap(),
+        dueField: String = "due_day",
+        repsField: String = "reps",
+        lapsesField: String = "lapses"
     ): PreparedOptimisticWidgetDispatch {
         val prior = flashcardSnapshot(nodeId)
-        val inputs = mapOf(
-            "id" to cardId,
-            "fsrs_grade" to grade,
-            "grade" to grade
+        val inputs = buildCanonicalFsrs5ReviewInputs(
+            cardId = cardId,
+            grade = grade,
+            record = record,
+            stabilityField = stabilityField,
+            difficultyField = difficultyField,
+            nowUnixMs = nowUnixMs,
+            appState = appState,
+            renderedStateValues = renderedStateValues,
+            dueField = dueField,
+            repsField = repsField,
+            lapsesField = lapsesField
         )
         val prepared = registerDispatch(
             actionId = actionId,
@@ -833,8 +1041,10 @@ class WidgetOptimisticStateReconciler(
         return entries.size
     }
 
-    fun acknowledgeServerStateSync() {
-        pendingRollbacks.clear()
+    fun clearCommittedOverridesIfIdle(): Boolean {
+        if (pendingRollbacks.isNotEmpty()) {
+            return false
+        }
         kanbanStatusByNode.values.forEach { it.clear() }
         kanbanAddedByNode.values.forEach { it.clear() }
         checklistOverridesByNode.values.forEach { it.clear() }
@@ -842,6 +1052,12 @@ class WidgetOptimisticStateReconciler(
         sliderOverridesByKey.clear()
         toggleOverridesByKey.clear()
         segmentedOverridesByKey.clear()
+        return true
+    }
+
+    fun acknowledgeServerStateSync() {
+        // Never wipe in-flight pendingRollbacks tokens when concurrent widget actions are still in flight (`P1 #6`).
+        clearCommittedOverridesIfIdle()
     }
 }
 
@@ -1090,7 +1306,7 @@ fun SubstrateRenderer(
     viewportMetrics: ViewportMetrics = LocalViewportMetrics.current,
     jepaReport: JepaPredictionReport? = null,
     onJepaSuggestionSelected: ((JepaNextStepSuggestion) -> Unit)? = null,
-    opGeneration: Long = 1L,
+    opGeneration: Long = design.selfware.substrate.bridge.SelfwareSubstrateClient.activeLiveClientOrNull()?.currentRuntimeOpGeneration ?: 1L,
     rollbackSignal: Int = 0,
     optimisticReconciler: WidgetOptimisticStateReconciler? = null,
     fenceController: SubstrateDispatchFenceController? = null,
@@ -1100,23 +1316,27 @@ fun SubstrateRenderer(
         inputs: Map<String, Any?>,
         searchQuery: String?,
         activeTab: String?
-    ) -> Result<ActionDispatchResult>)? = null
+    ) -> Result<ActionDispatchResult>)? = null,
+    onDispatchWidgetAction: SubstrateWidgetActionDispatcher? = null,
+    onDispatchPreparedWidgetAction: SubstratePreparedWidgetActionDispatcher? = null
 ) {
     val view = LocalView.current
     val effectiveState = renderedState ?: bundle.renderedState
-    val effectiveVersionLong = (effectiveState?.version ?: bundle.version).toLong()
+    val effectiveVersionInt = (effectiveState?.version ?: bundle.version).coerceAtLeast(1)
+    val effectiveVersionLong = effectiveVersionInt.toLong()
     val effectiveFence = fenceController ?: remember(bundle.appId) {
         SubstrateDispatchFenceController(bundle.appId, effectiveVersionLong)
     }
     LaunchedEffect(bundle.appId, effectiveVersionLong) {
         effectiveFence.updateActiveContext(bundle.appId, effectiveVersionLong)
     }
-    var lastDispatchErrorBanner by remember(bundle.appId, bundle.version) { mutableStateOf<String?>(null) }
-    val fenceSession = remember(effectiveFence, bundle.appId, effectiveVersionLong, onFencedDispatchAction) {
+    var lastDispatchErrorBanner by remember(bundle.appId, effectiveVersionInt) { mutableStateOf<String?>(null) }
+    val fenceSession = remember(effectiveFence, bundle.appId, effectiveVersionLong, opGeneration, onFencedDispatchAction) {
         RendererDispatchFenceSession(
             controller = effectiveFence,
             appId = bundle.appId,
             expectedVersion = effectiveVersionLong,
+            opGeneration = opGeneration,
             onFencedDispatch = onFencedDispatchAction,
             onReportDispatchError = { msg -> lastDispatchErrorBanner = msg }
         )
@@ -1125,11 +1345,11 @@ fun SubstrateRenderer(
     val reconciler = optimisticReconciler ?: remember(bundle.appId) {
         WidgetOptimisticStateReconciler(
             initialAppId = bundle.appId,
-            initialVersion = bundle.version,
+            initialVersion = effectiveVersionInt,
             initialOpGeneration = opGeneration
         )
     }
-    reconciler.syncFence(bundle.appId, bundle.version, opGeneration)
+    reconciler.syncFence(bundle.appId, effectiveVersionInt, opGeneration)
     LaunchedEffect(rollbackSignal) {
         if (rollbackSignal > 0) {
             reconciler.rollbackAllPending()
@@ -1139,9 +1359,7 @@ fun SubstrateRenderer(
     LaunchedEffect(effectiveState) {
         if (effectiveState != null && effectiveState !== lastSeenRenderedState) {
             lastSeenRenderedState = effectiveState
-            if (reconciler.pendingCount > 0) {
-                reconciler.acknowledgeServerStateSync()
-            }
+            reconciler.clearCommittedOverridesIfIdle()
         }
     }
 
@@ -1338,7 +1556,8 @@ fun SubstrateRenderer(
             val canSplitRoot = bundle.ui.kind == UiNodeKind.VStack || bundle.ui.kind == UiNodeKind.HStack
             CompositionLocalProvider(
                 LocalSearchFilterFields provides searchFilterFields,
-                LocalSubstrateDispatchFence provides fenceSession
+                LocalSubstrateDispatchFence provides fenceSession,
+                LocalPreparedWidgetActionDispatcher provides onDispatchPreparedWidgetAction
             ) {
                 if (splitRatio != null && canSplitRoot && bundle.ui.children.size >= 2) {
                     Row(
@@ -1365,7 +1584,8 @@ fun SubstrateRenderer(
                                 reduceMotion = reduceMotion,
                                 thermalThrottled = thermalThrottled,
                                 viewportMetrics = viewportMetrics,
-                                optimisticReconciler = reconciler
+                                optimisticReconciler = reconciler,
+                                onDispatchWidgetAction = onDispatchWidgetAction
                             )
                         }
                         Column(
@@ -1389,7 +1609,8 @@ fun SubstrateRenderer(
                                     reduceMotion = reduceMotion,
                                     thermalThrottled = thermalThrottled,
                                     viewportMetrics = viewportMetrics,
-                                    optimisticReconciler = reconciler
+                                    optimisticReconciler = reconciler,
+                                    onDispatchWidgetAction = onDispatchWidgetAction
                                 )
                             }
                         }
@@ -1411,7 +1632,8 @@ fun SubstrateRenderer(
                         reduceMotion = reduceMotion,
                         thermalThrottled = thermalThrottled,
                         viewportMetrics = viewportMetrics,
-                        optimisticReconciler = reconciler
+                        optimisticReconciler = reconciler,
+                        onDispatchWidgetAction = onDispatchWidgetAction
                     )
                 }
             }
@@ -1437,7 +1659,9 @@ fun UiNodeRenderer(
     reduceMotion: Boolean = false,
     thermalThrottled: Boolean = false,
     viewportMetrics: ViewportMetrics = LocalViewportMetrics.current,
-    optimisticReconciler: WidgetOptimisticStateReconciler? = null
+    optimisticReconciler: WidgetOptimisticStateReconciler? = null,
+    onDispatchWidgetAction: SubstrateWidgetActionDispatcher? = null,
+    onDispatchPreparedWidgetAction: SubstratePreparedWidgetActionDispatcher? = LocalPreparedWidgetActionDispatcher.current
 ) {
     if (depth > MAX_RENDER_DEPTH) {
         HonestStatusBadge("MAX TREE DEPTH EXCEEDED", HonestStatusLevel.BLOCKED)
@@ -1460,24 +1684,47 @@ fun UiNodeRenderer(
         previousStateValue: String? = null,
         optimisticChecklistItemId: String? = null,
         previousChecklistChecked: Boolean? = null,
-        onLocalRollback: ((String?) -> Unit)? = null
+        onLocalRollback: ((String?) -> Unit)? = null,
+        preparedDispatch: PreparedOptimisticWidgetDispatch? = null
     ) {
         val currentQuery = searchQueryOverride ?: searchQueries.values.firstOrNull { it.isNotEmpty() }
         val currentTab = activeTabOverride ?: activeTabs.values.firstOrNull() ?: renderedState?.activeTabId
-        // Deterministically validate & construct canonical ActionDispatchRequest JSON (`P1 #7`).
+        // Deterministically validate & construct canonical ActionDispatchRequest JSON (`P1 #7` & `P2 #10c`),
+        // requiring real expectedVersion and live opGeneration (no `?: 1` or `?: 1L` defaults).
+        val resolvedAppId = preparedDispatch?.fence?.appId ?: optimisticReconciler?.appId ?: fenceSession?.appId
+            ?: error("UiNodeRenderer dispatch requires an active appId from optimisticReconciler or fenceSession")
+        val resolvedExpectedVersion = preparedDispatch?.fence?.expectedVersion ?: optimisticReconciler?.expectedVersion ?: fenceSession?.expectedVersion?.toInt()
+            ?: error("UiNodeRenderer dispatch requires real expectedVersion from optimisticReconciler or fenceSession")
+        val resolvedOpGeneration = preparedDispatch?.fence?.opGeneration ?: optimisticReconciler?.opGeneration ?: fenceSession?.opGeneration
+            ?: error("UiNodeRenderer dispatch requires live opGeneration from optimisticReconciler or fenceSession")
         SelfwareCoreJni.buildWidgetActionJson(
-            appId = optimisticReconciler?.appId ?: fenceSession?.appId ?: "micro_app",
+            appId = resolvedAppId,
             actionId = actionId,
-            expectedVersion = optimisticReconciler?.expectedVersion ?: fenceSession?.expectedVersion?.toInt() ?: 1,
-            opGeneration = optimisticReconciler?.opGeneration ?: 1L,
+            expectedVersion = resolvedExpectedVersion,
+            opGeneration = resolvedOpGeneration,
             widgetKind = widgetKind,
             inputs = inputs,
             searchQuery = currentQuery,
-            activeTab = currentTab
+            activeTab = currentTab,
+            clientOpId = preparedDispatch?.fence?.clientOpId
         )
         val session = fenceSession
         if (session == null) {
-            onDispatchAction(actionId, inputs, currentQuery, currentTab)
+            if (onDispatchPreparedWidgetAction != null) {
+                onDispatchPreparedWidgetAction(
+                    actionId,
+                    widgetKind,
+                    inputs,
+                    currentQuery,
+                    currentTab,
+                    preparedDispatch,
+                    optimisticReconciler
+                )
+            } else if (onDispatchWidgetAction != null) {
+                onDispatchWidgetAction(actionId, widgetKind, inputs, currentQuery, currentTab)
+            } else {
+                onDispatchAction(actionId, inputs, currentQuery, currentTab)
+            }
             return
         }
         val token = session.controller.beginFencedOperation(
@@ -1510,14 +1757,47 @@ fun UiNodeRenderer(
                             onLocalRollback?.invoke(null)
                         }
                     )
-                    optimisticReconciler?.rollbackAllPending()
+                    if (preparedDispatch != null) {
+                        optimisticReconciler?.reconcileCompletion(
+                            dispatchToken = preparedDispatch.dispatchToken,
+                            dispatchSucceeded = false,
+                            completedOpGeneration = resolvedOpGeneration,
+                            completedAppId = resolvedAppId,
+                            completedVersion = resolvedExpectedVersion
+                        )
+                    } else {
+                        optimisticReconciler?.rollbackAllPending()
+                    }
                     session.onReportDispatchError(failedMsg)
                 } else {
                     session.controller.tryCommitCompletion(token, res.getOrNull()?.renderedState)
+                    if (preparedDispatch != null) {
+                        optimisticReconciler?.reconcileCompletion(
+                            dispatchToken = preparedDispatch.dispatchToken,
+                            dispatchSucceeded = true,
+                            completedOpGeneration = resolvedOpGeneration,
+                            completedAppId = resolvedAppId,
+                            completedVersion = resolvedExpectedVersion
+                        )
+                    }
                     session.onReportDispatchError(null)
                 }
             } else {
-                onDispatchAction(actionId, inputs, currentQuery, currentTab)
+                if (onDispatchPreparedWidgetAction != null) {
+                    onDispatchPreparedWidgetAction(
+                        actionId,
+                        widgetKind,
+                        inputs,
+                        currentQuery,
+                        currentTab,
+                        preparedDispatch,
+                        optimisticReconciler
+                    )
+                } else if (onDispatchWidgetAction != null) {
+                    onDispatchWidgetAction(actionId, widgetKind, inputs, currentQuery, currentTab)
+                } else {
+                    onDispatchAction(actionId, inputs, currentQuery, currentTab)
+                }
                 session.controller.tryCommitCompletion(token, null)
                 session.onReportDispatchError(null)
             }
@@ -1532,7 +1812,17 @@ fun UiNodeRenderer(
                     onLocalRollback?.invoke(null)
                 }
             )
-            optimisticReconciler?.rollbackAllPending()
+            if (preparedDispatch != null) {
+                optimisticReconciler?.reconcileCompletion(
+                    dispatchToken = preparedDispatch.dispatchToken,
+                    dispatchSucceeded = false,
+                    completedOpGeneration = resolvedOpGeneration,
+                    completedAppId = resolvedAppId,
+                    completedVersion = resolvedExpectedVersion
+                )
+            } else {
+                optimisticReconciler?.rollbackAllPending()
+            }
             session.onReportDispatchError(err.message ?: err.javaClass.simpleName)
         }
     }
@@ -1560,7 +1850,8 @@ fun UiNodeRenderer(
                             reduceMotion = reduceMotion,
                             thermalThrottled = thermalThrottled,
                             viewportMetrics = viewportMetrics,
-                            optimisticReconciler = optimisticReconciler
+                            optimisticReconciler = optimisticReconciler,
+                            onDispatchWidgetAction = onDispatchWidgetAction
                         )
                     }
                 }
@@ -1590,7 +1881,8 @@ fun UiNodeRenderer(
                                 reduceMotion = reduceMotion,
                                 thermalThrottled = thermalThrottled,
                                 viewportMetrics = viewportMetrics,
-                                optimisticReconciler = optimisticReconciler
+                                optimisticReconciler = optimisticReconciler,
+                                onDispatchWidgetAction = onDispatchWidgetAction
                             )
                         }
                     }
@@ -1610,7 +1902,8 @@ fun UiNodeRenderer(
                                     reduceMotion = reduceMotion,
                                     thermalThrottled = thermalThrottled,
                                     viewportMetrics = viewportMetrics,
-                                    optimisticReconciler = optimisticReconciler
+                                    optimisticReconciler = optimisticReconciler,
+                                    onDispatchWidgetAction = onDispatchWidgetAction
                                 )
                             }
                         }
@@ -1676,7 +1969,8 @@ fun UiNodeRenderer(
                                         reduceMotion = reduceMotion,
                                         thermalThrottled = thermalThrottled,
                                         viewportMetrics = viewportMetrics,
-                                        optimisticReconciler = optimisticReconciler
+                                        optimisticReconciler = optimisticReconciler,
+                                        onDispatchWidgetAction = onDispatchWidgetAction
                                     )
                                 }
                             }
@@ -1697,11 +1991,22 @@ fun UiNodeRenderer(
                 thermalThrottled = thermalThrottled,
                 modifier = Modifier.fillMaxWidth()
             ) {
+                val cardAction = node.action?.takeIf { it.isNotEmpty() && node.children.isEmpty() }
                 Card(
                     colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
                     border = BorderStroke(1.dp, SelfwareColors.Hairline),
                     shape = RoundedCornerShape(12.dp),
-                    modifier = widgetModifier.fillMaxWidth()
+                    modifier = widgetModifier
+                        .fillMaxWidth()
+                        .let { base ->
+                            if (cardAction != null) {
+                                base.clickable {
+                                    dispatchWithContext(cardAction, typedInputsMap(appState), widgetKind = "Card")
+                                }
+                            } else {
+                                base
+                            }
+                        }
                 ) {
                     Column(
                         modifier = Modifier.padding(14.dp),
@@ -1731,7 +2036,8 @@ fun UiNodeRenderer(
                                 reduceMotion = reduceMotion,
                                 thermalThrottled = thermalThrottled,
                                 viewportMetrics = viewportMetrics,
-                                optimisticReconciler = optimisticReconciler
+                                optimisticReconciler = optimisticReconciler,
+                                onDispatchWidgetAction = onDispatchWidgetAction
                             )
                         }
                     }
@@ -1902,10 +2208,26 @@ fun UiNodeRenderer(
                             modifier = Modifier.padding(12.dp)
                         )
                     } else {
+                        val rowAction = node.action?.takeIf { it.isNotEmpty() }
                         items.forEachIndexed { idx, item ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .let { base ->
+                                        if (rowAction != null) {
+                                            base
+                                                .m3TouchTarget()
+                                                .clickable {
+                                                    dispatchWithContext(
+                                                        rowAction,
+                                                        mapOf("id" to item.id, "title" to item.title),
+                                                        widgetKind = "List"
+                                                    )
+                                                }
+                                        } else {
+                                            base
+                                        }
+                                    }
                                     .padding(horizontal = 12.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -2022,7 +2344,8 @@ fun UiNodeRenderer(
                                 reduceMotion = reduceMotion,
                                 thermalThrottled = thermalThrottled,
                                 viewportMetrics = viewportMetrics,
-                                optimisticReconciler = optimisticReconciler
+                                optimisticReconciler = optimisticReconciler,
+                                onDispatchWidgetAction = onDispatchWidgetAction
                             )
                         }
                         node.action?.takeIf { it.isNotEmpty() }?.let { action ->
@@ -2030,7 +2353,7 @@ fun UiNodeRenderer(
                             Button(
                                 onClick = {
                                     SelfwareHaptics.tap(view)
-                                    dispatchWithContext(action, typedInputsMap(appState))
+                                    dispatchWithContext(action, typedInputsMap(appState), widgetKind = "Form")
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = accentColor),
                                 modifier = Modifier
@@ -2055,11 +2378,34 @@ fun UiNodeRenderer(
                 null
             }
             val isMultiline = node.multiline == true
+            val standaloneAction = node.action?.takeIf { it.isNotEmpty() && !isMultiline }
             OutlinedTextField(
                 value = currentValue,
                 onValueChange = { onStateChanged(key, it) },
                 label = { Text(node.title ?: node.placeholder ?: "Input") },
                 placeholder = placeholderSlot,
+                keyboardOptions = if (standaloneAction != null) {
+                    KeyboardOptions(imeAction = ImeAction.Done)
+                } else {
+                    KeyboardOptions.Default
+                },
+                keyboardActions = if (standaloneAction != null) {
+                    KeyboardActions(
+                        onDone = {
+                            val inputs = typedInputsMap(appState).toMutableMap()
+                            inputs[key] = currentValue
+                            dispatchWithContext(
+                                actionId = standaloneAction,
+                                inputs = inputs,
+                                widgetKind = "TextInput",
+                                optimisticStateKey = key,
+                                previousStateValue = currentValue
+                            )
+                        }
+                    )
+                } else {
+                    KeyboardActions.Default
+                },
                 modifier = widgetModifier.fillMaxWidth(),
                 singleLine = !isMultiline,
                 minLines = if (isMultiline) 3 else 1,
@@ -2094,7 +2440,7 @@ fun UiNodeRenderer(
                         onStateChanged(key, if (next) "true" else "false")
                         node.action?.takeIf { it.isNotEmpty() }?.let { act ->
                             val baseInputs = typedInputsMap(appState)
-                            optimisticReconciler?.stageToggleChange(
+                            val prepared = optimisticReconciler?.stageToggleChange(
                                 stateKey = key,
                                 previousChecked = prev,
                                 nextChecked = next,
@@ -2109,7 +2455,8 @@ fun UiNodeRenderer(
                                 inputs = inputs,
                                 widgetKind = "Toggle",
                                 optimisticStateKey = key,
-                                previousStateValue = prevRaw
+                                previousStateValue = prevRaw,
+                                preparedDispatch = prepared
                             )
                         }
                     },
@@ -2307,7 +2654,8 @@ fun UiNodeRenderer(
                         reduceMotion = reduceMotion,
                         thermalThrottled = thermalThrottled,
                         viewportMetrics = viewportMetrics,
-                        optimisticReconciler = optimisticReconciler
+                        optimisticReconciler = optimisticReconciler,
+                        onDispatchWidgetAction = onDispatchWidgetAction
                     )
                 }
             }
@@ -2380,7 +2728,7 @@ fun UiNodeRenderer(
                             val committedStr = formatCompactDouble(sliderValue.toDouble())
                             preDragCommittedValue = committedStr
                             val baseInputs = typedInputsMap(appState)
-                            optimisticReconciler?.stageSliderCommit(
+                            val prepared = optimisticReconciler?.stageSliderCommit(
                                 stateKey = key,
                                 previousValue = committedFrom,
                                 nextValue = sliderValue,
@@ -2400,7 +2748,8 @@ fun UiNodeRenderer(
                                     val fallbackFloat = restored?.toFloatOrNull()?.coerceIn(minVal, maxVal) ?: rawInit.coerceIn(minVal, maxVal)
                                     sliderValue = fallbackFloat
                                     preDragCommittedValue = formatCompactDouble(fallbackFloat.toDouble())
-                                }
+                                },
+                                preparedDispatch = prepared
                             )
                         }
                     },
@@ -2506,7 +2855,7 @@ fun UiNodeRenderer(
                     val checkedKey = node.checkedField ?: "checked"
                     val currentQuery = searchQueries.values.firstOrNull { it.isNotEmpty() }
                     val currentTab = activeTabs.values.firstOrNull() ?: renderedState?.activeTabId
-                    optimisticReconciler?.stageChecklistToggle(
+                    val prepared = optimisticReconciler?.stageChecklistToggle(
                         nodeId = node.id,
                         itemId = itemId,
                         previousChecked = prevChecked,
@@ -2515,7 +2864,10 @@ fun UiNodeRenderer(
                         actionId = actionId,
                         searchQuery = currentQuery,
                         activeTab = currentTab
-                    ) ?: run { checklistOverrides[itemId] = nextChecked }
+                    ) ?: run {
+                        checklistOverrides[itemId] = nextChecked
+                        null
+                    }
                     dispatchWithContext(
                         actionId = actionId,
                         inputs = mapOf(
@@ -2526,7 +2878,8 @@ fun UiNodeRenderer(
                         widgetKind = "Checklist",
                         optimisticChecklistItemId = itemId,
                         previousChecklistChecked = prevChecked,
-                        onLocalRollback = { checklistOverrides[itemId] = prevChecked }
+                        onLocalRollback = { checklistOverrides[itemId] = prevChecked },
+                        preparedDispatch = prepared
                     )
                 },
                 onAdd = { text ->
@@ -2535,7 +2888,7 @@ fun UiNodeRenderer(
                     val checkedKey = node.checkedField ?: "checked"
                     val currentQuery = searchQueries.values.firstOrNull { it.isNotEmpty() }
                     val currentTab = activeTabs.values.firstOrNull() ?: renderedState?.activeTabId
-                    optimisticReconciler?.stageChecklistQuickAdd(
+                    val prepared = optimisticReconciler?.stageChecklistQuickAdd(
                         nodeId = node.id,
                         label = text,
                         labelField = labelKey,
@@ -2550,7 +2903,8 @@ fun UiNodeRenderer(
                             labelKey to text,
                             checkedKey to false
                         ),
-                        widgetKind = "Checklist"
+                        widgetKind = "Checklist",
+                        preparedDispatch = prepared
                     )
                 }
             )
@@ -2564,11 +2918,24 @@ fun UiNodeRenderer(
             val currentText = appState[key] ?: renderedState?.stringStateValues?.get(key) ?: node.value.orEmpty()
 
             fun nudge(delta: Double) {
+                val prevText = currentText
                 val base = currentText.toDoubleOrNull() ?: (optMin ?: 0.0)
                 var next = base + delta
                 if (optMin != null) next = max(next, optMin)
                 if (optMax != null) next = min(next, optMax)
-                onStateChanged(key, formatCompactDouble(next))
+                val formattedNext = formatCompactDouble(next)
+                onStateChanged(key, formattedNext)
+                node.action?.takeIf { it.isNotEmpty() }?.let { act ->
+                    val inputs = typedInputsMap(appState).toMutableMap()
+                    inputs[key] = next
+                    dispatchWithContext(
+                        actionId = act,
+                        inputs = inputs,
+                        widgetKind = "NumberInput",
+                        optimisticStateKey = key,
+                        previousStateValue = prevText
+                    )
+                }
             }
 
             Column(
@@ -2634,7 +3001,7 @@ fun UiNodeRenderer(
                 onStateChanged(key, option)
                 node.action?.takeIf { it.isNotEmpty() }?.let { actionId ->
                     val baseInputs = typedInputsMap(appState)
-                    optimisticReconciler?.stageSegmentedSelection(
+                    val prepared = optimisticReconciler?.stageSegmentedSelection(
                         stateKey = key,
                         previousOption = prevSelected,
                         nextOption = option,
@@ -2649,7 +3016,8 @@ fun UiNodeRenderer(
                         inputs = inputs,
                         widgetKind = "SegmentedControl",
                         optimisticStateKey = key,
-                        previousStateValue = prevSelected
+                        previousStateValue = prevSelected,
+                        preparedDispatch = prepared
                     )
                 }
             }
@@ -2761,88 +3129,255 @@ fun UiNodeRenderer(
         UiNodeKind.DatePicker -> {
             val context = LocalContext.current
             val key = node.stateKey ?: node.id
-            val includeTime = node.includeTime ?: false
-            val currentIso = appState[key]
-                ?: renderedState?.stringStateValues?.get(key)
-                ?: formatIsoDate(Date(), includeTime)
+            if (node.timeOnly) {
+                val rawTime = appState[key]
+                    ?: renderedState?.stringStateValues?.get(key)
+                    ?: node.value
+                val (curHour, curMinute) = parseTimeHhMm(rawTime)
+                val currentHhMm = formatTimeHhMm(curHour, curMinute)
+                var showMaterialTimeModal by remember(node.id) { mutableStateOf(false) }
 
-            Column(
-                modifier = widgetModifier
-                    .fillMaxWidth()
-                    .background(SelfwareColors.PanelAlt, RoundedCornerShape(10.dp))
-                    .border(BorderStroke(1.dp, SelfwareColors.Hairline), RoundedCornerShape(10.dp))
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = node.title ?: "Date",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = SelfwareColors.TextSecondary,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = currentIso,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 13.sp,
-                            color = SelfwareColors.TextPrimary
+                fun commitTimeHhMm(nextHhMm: String) {
+                    val prevHhMm = currentHhMm
+                    onStateChanged(key, nextHhMm)
+                    node.action?.takeIf { it.isNotEmpty() }?.let { act ->
+                        val inputs = typedInputsMap(appState).toMutableMap()
+                        inputs[key] = nextHhMm
+                        dispatchWithContext(
+                            actionId = act,
+                            inputs = inputs,
+                            widgetKind = "TimePicker",
+                            optimisticStateKey = key,
+                            previousStateValue = prevHhMm
                         )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        TextButton(
-                            onClick = {
-                                val prevIso = currentIso
-                                val nowStr = formatIsoDate(Date(), includeTime)
-                                onStateChanged(key, nowStr)
-                                node.action?.takeIf { it.isNotEmpty() }?.let { act ->
-                                    val inputs = typedInputsMap(appState).toMutableMap()
-                                    inputs[key] = nowStr
-                                    dispatchWithContext(
-                                        actionId = act,
-                                        inputs = inputs,
-                                        optimisticStateKey = key,
-                                        previousStateValue = prevIso
-                                    )
-                                }
-                            },
-                            modifier = Modifier.m3TouchTarget()
-                        ) {
-                            Text("Now", color = accentColor, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                }
+
+                if (showMaterialTimeModal) {
+                    val pickerState = rememberTimePickerState(
+                        initialHour = curHour,
+                        initialMinute = curMinute,
+                        is24Hour = true
+                    )
+                    AlertDialog(
+                        onDismissRequest = { showMaterialTimeModal = false },
+                        title = {
+                            Text(
+                                text = node.title ?: "Select Time",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                        },
+                        text = {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("time_picker_dialog_${node.id}"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                TimePicker(state = pickerState)
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    val picked = formatTimeHhMm(pickerState.hour, pickerState.minute)
+                                    showMaterialTimeModal = false
+                                    commitTimeHhMm(picked)
+                                },
+                                modifier = Modifier
+                                    .m3TouchTarget()
+                                    .testTag("time_picker_confirm_${node.id}")
+                            ) {
+                                Text("Confirm", color = accentColor, fontWeight = FontWeight.SemiBold)
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(
+                                onClick = { showMaterialTimeModal = false },
+                                modifier = Modifier.m3TouchTarget()
+                            ) {
+                                Text("Cancel", color = SelfwareColors.TextSecondary)
+                            }
                         }
-                        IconButton(
-                            onClick = {
-                                val cal = Calendar.getInstance()
-                                DatePickerDialog(
-                                    context,
-                                    { _, y, m, d ->
-                                        val prevIso = currentIso
-                                        cal.set(y, m, d)
-                                        val picked = formatIsoDate(cal.time, includeTime)
-                                        onStateChanged(key, picked)
-                                        node.action?.takeIf { it.isNotEmpty() }?.let { act ->
-                                            val inputs = typedInputsMap(appState).toMutableMap()
-                                            inputs[key] = picked
-                                            dispatchWithContext(
-                                                actionId = act,
-                                                inputs = inputs,
-                                                optimisticStateKey = key,
-                                                previousStateValue = prevIso
-                                            )
-                                        }
-                                    },
-                                    cal.get(Calendar.YEAR),
-                                    cal.get(Calendar.MONTH),
-                                    cal.get(Calendar.DAY_OF_MONTH)
-                                ).show()
-                            },
-                            modifier = Modifier.m3TouchTarget()
+                    )
+                }
+
+                Column(
+                    modifier = widgetModifier
+                        .fillMaxWidth()
+                        .background(SelfwareColors.PanelAlt, RoundedCornerShape(10.dp))
+                        .border(BorderStroke(1.dp, SelfwareColors.Hairline), RoundedCornerShape(10.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { showMaterialTimeModal = true }
+                                .testTag("time_picker_value_${node.id}")
                         ) {
-                            Icon(Icons.Default.CalendarToday, contentDescription = "Pick date", tint = accentColor)
+                            Text(
+                                text = node.title ?: "Time",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SelfwareColors.TextSecondary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = currentHhMm,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                color = SelfwareColors.TextPrimary
+                            )
+                        }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    commitTimeHhMm(shiftTimeHhMmMinutes(currentHhMm, -15))
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                modifier = Modifier
+                                    .m3TouchTarget()
+                                    .testTag("time_picker_minus15_${node.id}")
+                            ) {
+                                Text("-15m", color = SelfwareColors.TextSecondary, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                            }
+                            TextButton(
+                                onClick = {
+                                    commitTimeHhMm(shiftTimeHhMmMinutes(currentHhMm, 15))
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                modifier = Modifier
+                                    .m3TouchTarget()
+                                    .testTag("time_picker_plus15_${node.id}")
+                            ) {
+                                Text("+15m", color = accentColor, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                            }
+                            TextButton(
+                                onClick = {
+                                    val cal = Calendar.getInstance()
+                                    commitTimeHhMm(
+                                        formatTimeHhMm(cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE))
+                                    )
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                modifier = Modifier
+                                    .m3TouchTarget()
+                                    .testTag("time_picker_now_${node.id}")
+                            ) {
+                                Text("Now", color = accentColor, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                            }
+                            IconButton(
+                                onClick = { showMaterialTimeModal = true },
+                                modifier = Modifier
+                                    .m3TouchTarget()
+                                    .testTag("time_picker_open_${node.id}")
+                            ) {
+                                Icon(Icons.Default.Timer, contentDescription = "Pick time", tint = accentColor)
+                            }
+                        }
+                    }
+                }
+            } else {
+                val includeTime = node.includeTime ?: false
+                val currentIso = appState[key]
+                    ?: renderedState?.stringStateValues?.get(key)
+                    ?: node.value?.takeIf { it.isNotBlank() }
+                    ?: formatIsoDate(Date(), includeTime)
+
+                fun commitDateIso(pickedIso: String) {
+                    val prevIso = currentIso
+                    onStateChanged(key, pickedIso)
+                    node.action?.takeIf { it.isNotEmpty() }?.let { act ->
+                        val inputs = typedInputsMap(appState).toMutableMap()
+                        inputs[key] = pickedIso
+                        dispatchWithContext(
+                            actionId = act,
+                            inputs = inputs,
+                            widgetKind = "DatePicker",
+                            optimisticStateKey = key,
+                            previousStateValue = prevIso
+                        )
+                    }
+                }
+
+                Column(
+                    modifier = widgetModifier
+                        .fillMaxWidth()
+                        .background(SelfwareColors.PanelAlt, RoundedCornerShape(10.dp))
+                        .border(BorderStroke(1.dp, SelfwareColors.Hairline), RoundedCornerShape(10.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = node.title ?: "Date",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SelfwareColors.TextSecondary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = currentIso,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 13.sp,
+                                color = SelfwareColors.TextPrimary
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            TextButton(
+                                onClick = {
+                                    commitDateIso(formatIsoDate(Date(), includeTime))
+                                },
+                                modifier = Modifier.m3TouchTarget()
+                            ) {
+                                Text("Now", color = accentColor, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                            }
+                            IconButton(
+                                onClick = {
+                                    val cal = Calendar.getInstance()
+                                    val (initH, initM) = parseTimeHhMm(currentIso)
+                                    DatePickerDialog(
+                                        context,
+                                        { _, y, m, d ->
+                                            cal.set(y, m, d, initH, initM, 0)
+                                            if (includeTime) {
+                                                TimePickerDialog(
+                                                    context,
+                                                    { _, pickedH, pickedM ->
+                                                        cal.set(Calendar.HOUR_OF_DAY, pickedH)
+                                                        cal.set(Calendar.MINUTE, pickedM)
+                                                        commitDateIso(formatIsoDate(cal.time, true))
+                                                    },
+                                                    initH,
+                                                    initM,
+                                                    true
+                                                ).show()
+                                            } else {
+                                                commitDateIso(formatIsoDate(cal.time, false))
+                                            }
+                                        },
+                                        cal.get(Calendar.YEAR),
+                                        cal.get(Calendar.MONTH),
+                                        cal.get(Calendar.DAY_OF_MONTH)
+                                    ).show()
+                                },
+                                modifier = Modifier.m3TouchTarget()
+                            ) {
+                                Icon(Icons.Default.CalendarToday, contentDescription = "Pick date", tint = accentColor)
+                            }
                         }
                     }
                 }
@@ -3104,7 +3639,7 @@ fun UiNodeRenderer(
                                                                 val moveAction = node.moveActionId ?: node.action ?: "move_card"
                                                                 val currentQuery = searchQueries.values.firstOrNull { it.isNotEmpty() }
                                                                 val currentTab = activeTabs.values.firstOrNull() ?: renderedState?.activeTabId
-                                                                if (optimisticReconciler != null) {
+                                                                val prepared = if (optimisticReconciler != null) {
                                                                     optimisticReconciler.stageKanbanMove(
                                                                         nodeId = node.id,
                                                                         cardId = recId,
@@ -3117,11 +3652,13 @@ fun UiNodeRenderer(
                                                                     )
                                                                 } else {
                                                                     localStatusOverrides[recId] = prevLane
+                                                                    null
                                                                 }
                                                                 dispatchWithContext(
                                                                     moveAction,
-                                                                    mapOf("id" to recId, statusField to prevLane),
-                                                                    widgetKind = "KanbanBoard"
+                                                                    mapOf("id" to recId, "status_field" to statusField, statusField to prevLane),
+                                                                    widgetKind = "KanbanBoard",
+                                                                    preparedDispatch = prepared
                                                                 )
                                                             },
                                                             modifier = Modifier.m3TouchTarget()
@@ -3134,7 +3671,7 @@ fun UiNodeRenderer(
                                                             val moveAction = node.moveActionId ?: node.action ?: "move_card"
                                                             val currentQuery = searchQueries.values.firstOrNull { it.isNotEmpty() }
                                                             val currentTab = activeTabs.values.firstOrNull() ?: renderedState?.activeTabId
-                                                            if (optimisticReconciler != null) {
+                                                            val prepared = if (optimisticReconciler != null) {
                                                                 optimisticReconciler.stageKanbanMove(
                                                                     nodeId = node.id,
                                                                     cardId = recId,
@@ -3147,11 +3684,13 @@ fun UiNodeRenderer(
                                                                 )
                                                             } else {
                                                                 localStatusOverrides[recId] = nextLane
+                                                                null
                                                             }
                                                             dispatchWithContext(
                                                                 moveAction,
-                                                                mapOf("id" to recId, statusField to nextLane),
-                                                                widgetKind = "KanbanBoard"
+                                                                mapOf("id" to recId, "status_field" to statusField, statusField to nextLane),
+                                                                widgetKind = "KanbanBoard",
+                                                                preparedDispatch = prepared
                                                             )
                                                         },
                                                         modifier = Modifier
@@ -3197,7 +3736,7 @@ fun UiNodeRenderer(
                                     keyboardController?.hide()
                                     val currentQuery = searchQueries.values.firstOrNull { it.isNotEmpty() }
                                     val currentTab = activeTabs.values.firstOrNull() ?: renderedState?.activeTabId
-                                    if (optimisticReconciler != null) {
+                                    val prepared = if (optimisticReconciler != null) {
                                         optimisticReconciler.stageKanbanQuickAdd(
                                             nodeId = node.id,
                                             title = trimmed,
@@ -3217,6 +3756,7 @@ fun UiNodeRenderer(
                                                 statusField to lanes.first()
                                             )
                                         )
+                                        null
                                     }
                                     dispatchWithContext(
                                         node.addActionId,
@@ -3224,7 +3764,8 @@ fun UiNodeRenderer(
                                             titleField to trimmed,
                                             statusField to lanes.first()
                                         ),
-                                        widgetKind = "KanbanBoard"
+                                        widgetKind = "KanbanBoard",
+                                        preparedDispatch = prepared
                                     )
                                 }
                             },
@@ -3246,6 +3787,8 @@ fun UiNodeRenderer(
             val stabilityField = node.stabilityField ?: "stability_days"
             val difficultyField = node.difficultyField ?: "difficulty"
             val dueField = node.dueField ?: "due_day"
+            val repsField = node.repsField ?: "reps"
+            val lapsesField = node.lapsesField ?: "lapses"
             val remoteRecords = filteredCollectionRecords(node, renderedState, searchQueries, searchFilterFields)
             val records = if (remoteRecords.isNotEmpty()) {
                 remoteRecords
@@ -3304,8 +3847,11 @@ fun UiNodeRenderer(
                     val recId = rec["id"]?.toString() ?: "card-$cardIdx"
                     val frontText = (rec[frontField] ?: rec["front"] ?: rec["title"] ?: "Front").toString()
                     val backText = (rec[backField] ?: rec["back"] ?: "Back").toString()
-                    val stabilityText = formatFsrsNumber(rec[stabilityField] ?: rec["stability_days"], "1.0")
-                    val difficultyText = formatFsrsNumber(rec[difficultyField] ?: rec["difficulty"], "5.0")
+                    val cardReps = parseFsrsLong(rec[repsField] ?: rec["reps"] ?: rec["prev_reps"]) ?: 0L
+                    val rawCardStability = parseFsrsDouble(rec[stabilityField] ?: rec["stability_days"])?.takeIf { it > 0.0 }
+                    val isNewCard = (cardReps == 0L && rawCardStability == null)
+                    val stabilityText = if (isNewCard) "new" else formatFsrsNumber(rec[stabilityField] ?: rec["stability_days"], "1.0")
+                    val difficultyText = if (isNewCard) "new" else formatFsrsNumber(rec[difficultyField] ?: rec["difficulty"], "5.0")
                     val dueText = (rec[dueField] ?: rec["due_day"] ?: "today").toString()
 
                     Card(
@@ -3389,7 +3935,19 @@ fun UiNodeRenderer(
                                     val reviewAction = node.reviewActionId ?: node.action ?: "review_card"
                                     val currentQuery = searchQueries.values.firstOrNull { it.isNotEmpty() }
                                     val currentTab = activeTabs.values.firstOrNull() ?: renderedState?.activeTabId
-                                    if (optimisticReconciler != null) {
+                                    val reviewInputs = buildCanonicalFsrs5ReviewInputs(
+                                        cardId = recId,
+                                        grade = grade,
+                                        record = rec,
+                                        stabilityField = stabilityField,
+                                        difficultyField = difficultyField,
+                                        appState = appState,
+                                        renderedStateValues = renderedState?.stateValues.orEmpty(),
+                                        dueField = dueField,
+                                        repsField = repsField,
+                                        lapsesField = lapsesField
+                                    )
+                                    val prepared = if (optimisticReconciler != null) {
                                         optimisticReconciler.stageFlashcardReview(
                                             nodeId = node.id,
                                             cardId = recId,
@@ -3398,7 +3956,15 @@ fun UiNodeRenderer(
                                             deckSize = records.size,
                                             actionId = reviewAction,
                                             searchQuery = currentQuery,
-                                            activeTab = currentTab
+                                            activeTab = currentTab,
+                                            record = rec,
+                                            stabilityField = stabilityField,
+                                            difficultyField = difficultyField,
+                                            appState = appState,
+                                            renderedStateValues = renderedState?.stateValues.orEmpty(),
+                                            dueField = dueField,
+                                            repsField = repsField,
+                                            lapsesField = lapsesField
                                         )
                                     } else {
                                         localLastGradeText = "$label ($grade)"
@@ -3406,15 +3972,13 @@ fun UiNodeRenderer(
                                         if (records.size > 1) {
                                             localCurrentIndex = (cardIdx + 1) % records.size
                                         }
+                                        null
                                     }
                                     dispatchWithContext(
                                         reviewAction,
-                                        mapOf(
-                                            "id" to recId,
-                                            "fsrs_grade" to grade,
-                                            "grade" to grade
-                                        ),
-                                        widgetKind = "FlashcardDeck"
+                                        reviewInputs,
+                                        widgetKind = "FlashcardDeck",
+                                        preparedDispatch = prepared
                                     )
                                 },
                                 border = BorderStroke(1.dp, nodeAccent.copy(alpha = 0.55f)),
@@ -3444,13 +4008,18 @@ fun UiNodeRenderer(
 // MARK: - Live State & Collection Resolution Helpers
 
 private fun widgetAccessibilityModifier(node: UiNode): Modifier {
-    val tag = "widget_${node.kind.wireName}_${node.id}"
+    val wireKind = if (node.kind == UiNodeKind.DatePicker && node.timeOnly) {
+        "TimePicker"
+    } else {
+        node.kind.wireName
+    }
+    val tag = "widget_${wireKind}_${node.id}"
     val label = node.title?.takeIf { it.isNotBlank() }
         ?: node.text?.takeIf { it.isNotBlank() }
         ?: node.placeholder?.takeIf { it.isNotBlank() }
         ?: node.prompt?.takeIf { it.isNotBlank() }
         ?: node.id
-    val desc = "${node.kind.wireName}: $label"
+    val desc = "${wireKind}: $label"
     return Modifier
         .testTag(tag)
         .semantics { contentDescription = desc }

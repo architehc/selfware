@@ -15,21 +15,35 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -128,6 +142,17 @@ internal fun resolveAuthoritativeLanByteAccounting(
             accountingSource = "fail_closed_blocked"
         )
     }
+    if (ledger.ledgerDegraded || socketTelemetry.ledgerDegraded) {
+        return AuthoritativeLanByteAccounting(
+            lanTxBytes = maxOf(ledger.lanBytesSent.coerceAtLeast(0L), socketTelemetry.lanTxBytes.coerceAtLeast(0L)),
+            lanRxBytes = maxOf(ledger.lanBytesReceived.coerceAtLeast(0L), socketTelemetry.lanRxBytes.coerceAtLeast(0L)),
+            modelDownloadRxBytes = socketTelemetry.modelDownloadRxBytes.coerceAtLeast(0L),
+            measured = false,
+            failClosedBlocked = false,
+            txAccountingBasis = NetworkSocketOutcome.TX_ACCOUNTING_BASIS_ESTIMATED_HEADERS_MEASURED_BODY,
+            accountingSource = "ledger_degraded"
+        )
+    }
     if (ledgerMeasured && hasCoreBridgeBound) {
         return AuthoritativeLanByteAccounting(
             lanTxBytes = ledger.lanBytesSent.coerceAtLeast(0L),
@@ -219,7 +244,8 @@ internal fun resolvePrivacyLedgerBadge(
     sovereignLanPairingEnabled: Boolean,
     uidTxBytes: Long,
     ledgerMeasured: Boolean = true,
-    decodeState: PrivacyDecodeState? = null
+    decodeState: PrivacyDecodeState? = null,
+    ledgerDegraded: Boolean = ledger.ledgerDegraded
 ): AirGapBadgeState {
     if (decodeState is PrivacyDecodeState.UnknownBlocked) {
         return AirGapBadgeState(decodeState.badgeLabel, HonestStatusLevel.BLOCKED)
@@ -232,6 +258,8 @@ internal fun resolvePrivacyLedgerBadge(
             AirGapBadgeState("UNEXPECTED EGRESS", HonestStatusLevel.BLOCKED)
         airGapHardLock && uidTxBytes > 0L ->
             AirGapBadgeState("OS EGRESS OBSERVED", HonestStatusLevel.BLOCKED)
+        effectiveLedger.ledgerDegraded || ledgerDegraded ->
+            AirGapBadgeState("LEDGER DEGRADED", HonestStatusLevel.PARTIAL)
         airGapHardLock && effectiveLedger.lanBytesSent == 0L && (!ledgerMeasured || uidTxBytes < 0L) ->
             AirGapBadgeState("AIR-GAP UNMEASURED", HonestStatusLevel.PARTIAL)
         airGapHardLock && effectiveLedger.lanBytesSent == 0L && ledgerMeasured && uidTxBytes == 0L ->
@@ -666,6 +694,183 @@ internal fun resolveVaultCipherBadge(
 }
 
 /**
+ * Pure-Kotlin helper guaranteeing a strictly opaque (`alpha == 1.0f`) modal sheet canvas background
+ * extending behind `WindowInsets.navigationBars` so underlying Voice Morph chips never bleed through (`P1-6`).
+ */
+fun resolveOpaqueModalCanvasColor(canvasColor: Color = SelfwareColors.Canvas): Color =
+    canvasColor.copy(alpha = 1f)
+
+/**
+ * Full-screen edge-to-edge modal overlay wrapper for [PrivacyLedgerScreen] (`P1-6`).
+ * Fills `fillMaxSize()` with an opaque theme canvas extending behind `WindowInsets.navigationBars`
+ * while applying top status-bar/cutout insets and bottom `navigationBarsPadding()` strictly INSIDE
+ * the opaque [Surface] so underlying chips never bleed through on gesture-bar devices (e.g. Pixel 9 Pro).
+ */
+@Composable
+fun PrivacyLedgerModalOverlay(
+    visible: Boolean,
+    ledger: PrivacyLedger,
+    airGapHardLock: Boolean,
+    sovereignLanPairingEnabled: Boolean,
+    strongBoxBacked: Boolean,
+    onRefresh: () -> Unit,
+    onPrivacyModeChanged: (PrivacyMode) -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+    viseme: PhiViseme = PhiViseme.REST,
+    deviceConditions: DeviceConditionSnapshot? = null,
+    onRefreshConditions: (() -> Unit)? = null,
+    onTriggerBiometric: (() -> Unit)? = null,
+    selectedPersona: PersonaId = SelfwarePersonaFallback.DEFAULT_PERSONA,
+    personaProfiles: List<PersonaProfile> = SelfwarePersonaFallback.profiles,
+    personaCopy: PersonaCopyOutput? = null,
+    onSelectPersona: ((PersonaId) -> Unit)? = null,
+    selectedAppId: String? = null,
+    availableAppIds: List<String> = emptyList(),
+    onSelectAppId: ((String?) -> Unit)? = null,
+    interfaceToggles: List<InterfaceToggleEntry> = emptyList(),
+    devicePromptPreview: DevicePromptPreview? = null,
+    solanaCapabilities: List<AndroidPeripheralBridge.SolanaMobileCapabilityEntry> = emptyList(),
+    onSetInterfaceEnabled: ((appId: String?, interfaceId: String, enabled: Boolean) -> Unit)? = null,
+    onGrantInterface: ((appId: String, interfaceId: String) -> Unit)? = null,
+    onRevokeInterface: ((appId: String, interfaceId: String) -> Unit)? = null,
+    onRevokeAllKillSwitch: (() -> Unit)? = null,
+    onRefreshCapabilitiesAndPrompt: (() -> Unit)? = null,
+    onReenableAllGlobal: (() -> Unit)? = null,
+    onOpenPqWallet: (() -> Unit)? = null,
+    ledgerMeasured: Boolean = true,
+    rawLedgerJson: String? = null,
+    ledgerDecodeState: PrivacyDecodeState? = null,
+    keystoreSecurityLevel: KeystoreSecurityLevel? = null,
+    keystoreProvenance: StrongBoxKeystoreManager.KeyProvenance? = null,
+    vaultCipherAttested: String? = null,
+    networkController: AirGapNetworkController = AirGapNetworkController.shared,
+    transferPolicyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global
+) {
+    if (!visible) return
+    val opaqueCanvas = resolveOpaqueModalCanvasColor(SelfwareColors.Canvas)
+    val liveUidTx = remember(airGapHardLock, ledger) {
+        TrafficStats.getUidTxBytes(Process.myUid())
+    }
+    val activeTransfers = transferPolicyController.activeCount
+    val honestAirGapZero =
+        airGapHardLock &&
+            !ledger.ledgerDegraded &&
+            !networkController.isLedgerDegraded &&
+            ledger.cloudBytesSent == 0L &&
+            liveUidTx >= 0L &&
+            activeTransfers == 0
+
+    Surface(
+        color = opaqueCanvas,
+        contentColor = SelfwareColors.TextPrimary,
+        modifier = modifier
+            .fillMaxSize()
+            .background(opaqueCanvas)
+            .testTag("sheet_hardened_privacy_ledger")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(opaqueCanvas)
+                .windowInsetsPadding(
+                    WindowInsets.systemBars
+                        .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                        .union(WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                )
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = SelfwareMetrics.ScreenPadding, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "SOVEREIGN PRIVACY & AIR-GAP",
+                        style = SelfwareTypography.SectionLabel,
+                        color = SelfwareColors.TextPrimary
+                    )
+                    Text(
+                        text = if (honestAirGapZero) {
+                            "AIR-GAP 0 B OK · active_transfers=$activeTransfers"
+                        } else if (liveUidTx < 0L) {
+                            "TrafficStats UNSUPPORTED · active_transfers=$activeTransfers"
+                        } else {
+                            "LAN/UNLOCKED · active_transfers=$activeTransfers"
+                        },
+                        style = SelfwareTypography.MonoCode,
+                        color = if (honestAirGapZero) {
+                            HonestStatusLevel.VERIFIED.textColor()
+                        } else {
+                            SelfwareColors.TextSecondary
+                        },
+                        modifier = Modifier.testTag("hardened_privacy_quiescence_header")
+                    )
+                }
+                IconButton(
+                    onClick = onClose,
+                    modifier = Modifier
+                        .m3TouchTarget()
+                        .testTag("hardened_privacy_close_btn")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Close Sovereign Privacy Ledger",
+                        tint = SelfwareColors.TextPrimary
+                    )
+                }
+            }
+            HorizontalDivider(color = SelfwareColors.Hairline)
+            PrivacyLedgerScreen(
+                ledger = ledger,
+                airGapHardLock = airGapHardLock,
+                sovereignLanPairingEnabled = sovereignLanPairingEnabled,
+                strongBoxBacked = strongBoxBacked,
+                onRefresh = onRefresh,
+                onPrivacyModeChanged = onPrivacyModeChanged,
+                viseme = viseme,
+                deviceConditions = deviceConditions,
+                onRefreshConditions = onRefreshConditions,
+                onTriggerBiometric = onTriggerBiometric,
+                selectedPersona = selectedPersona,
+                personaProfiles = personaProfiles,
+                personaCopy = personaCopy,
+                onSelectPersona = onSelectPersona,
+                selectedAppId = selectedAppId,
+                availableAppIds = availableAppIds,
+                onSelectAppId = onSelectAppId,
+                interfaceToggles = interfaceToggles,
+                devicePromptPreview = devicePromptPreview,
+                solanaCapabilities = solanaCapabilities,
+                onSetInterfaceEnabled = onSetInterfaceEnabled,
+                onGrantInterface = onGrantInterface,
+                onRevokeInterface = onRevokeInterface,
+                onRevokeAllKillSwitch = onRevokeAllKillSwitch,
+                onRefreshCapabilitiesAndPrompt = onRefreshCapabilitiesAndPrompt,
+                onReenableAllGlobal = onReenableAllGlobal,
+                onOpenPqWallet = onOpenPqWallet,
+                ledgerMeasured = ledgerMeasured,
+                rawLedgerJson = rawLedgerJson,
+                ledgerDecodeState = ledgerDecodeState,
+                keystoreSecurityLevel = keystoreSecurityLevel,
+                keystoreProvenance = keystoreProvenance,
+                vaultCipherAttested = vaultCipherAttested,
+                networkController = networkController,
+                transferPolicyController = transferPolicyController,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            )
+        }
+    }
+}
+
+/**
  * Live Android Privacy Ledger combining:
  * 1. Rust `sw_mobile_privacy_ledger_json` accounting (`cloudBytesSent`, `lanBytesSent`, SHA-256 models, `RotatedQ4_0` KV)
  *    with fail-closed schema validation via [StrictPrivacySnapshotParser] (`P1 #8`) & `UNKNOWN_BLOCKED` decoding
@@ -744,12 +949,10 @@ fun PrivacyLedgerScreen(
             if (receipt.cancelledCount > 0) {
                 lastQuiescenceReceipt = receipt
             }
-        } else {
+        } else if (sovereignLanPairingEnabled) {
+            // Pass-2 P0 #4: Enabling LAN pairing unlocks ONLY private LAN transfers — NEVER public WAN model downloads!
             networkController.unlockPrivateLanWindow()
-            transferPolicyController.setAirGapMode(
-                hardLock = false,
-                allowDownloadsOrLan = true
-            )
+            transferPolicyController.unlockPrivateLanOnly()
         }
     }
 
@@ -769,7 +972,8 @@ fun PrivacyLedgerScreen(
         sovereignLanPairingEnabled = sovereignLanPairingEnabled,
         uidTxBytes = effectiveUidTxBytes,
         ledgerMeasured = ledgerMeasured,
-        decodeState = effectiveDecodeState
+        decodeState = effectiveDecodeState,
+        ledgerDegraded = effectiveLedger.ledgerDegraded || socketTelemetry.ledgerDegraded
     )
     val badgeLabel = badgeState.label
     val badgeLevel = badgeState.level
@@ -787,16 +991,28 @@ fun PrivacyLedgerScreen(
         )
     }
 
-    Column(
+    val opaqueCanvas = resolveOpaqueModalCanvasColor(SelfwareColors.Canvas)
+
+    Surface(
+        color = opaqueCanvas,
+        contentColor = SelfwareColors.TextPrimary,
         modifier = modifier
+            .fillMaxSize()
+            .background(opaqueCanvas)
             .semantics { testTagsAsResourceId = true }
-            .testTag("privacy_ledger_screen")
-            .imePadding()
-            .verticalScroll(rememberScrollState())
-            .padding(SelfwareMetrics.ScreenPadding),
-        verticalArrangement = Arrangement.spacedBy(SelfwareMetrics.SectionSpacing)
     ) {
-        // 0. Privacy Shield Phi Header
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(opaqueCanvas)
+                .testTag("privacy_ledger_screen")
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(SelfwareMetrics.ScreenPadding),
+            verticalArrangement = Arrangement.spacedBy(SelfwareMetrics.SectionSpacing)
+        ) {
+            // 0. Privacy Shield Phi Header
         LedgerCard {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1564,6 +1780,7 @@ fun PrivacyLedgerScreen(
                     }
                 }
             }
+        }
         }
     }
 }

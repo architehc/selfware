@@ -3067,7 +3067,12 @@ impl Agent {
         let mutation_sequence = self.mutation_sequence;
         let batch_snapshot = tool_calls.clone();
         let has_native_ids = batch_snapshot.iter().any(|(_, _, id)| id.is_some());
-        let result = self.execute_tool_batch_inner_boxed(tool_calls).await;
+        let ws_root = self.tools.workspace_root().clone();
+        let result = crate::tools::workspace_root::scope(
+            ws_root,
+            self.execute_tool_batch_inner_boxed(tool_calls),
+        )
+        .await;
         let exit_reason = match &result {
             Err(e) => e.to_string(),
             Ok(()) if self.is_cancelled() => "cancelled before completion".to_string(),
@@ -3525,6 +3530,8 @@ impl Agent {
             start_time: std::time::Instant,
             activation_schema: Option<Value>,
             yolo_auto_approved: bool,
+            mesh_execution_guard:
+                Option<crate::evolve::server::device_mesh::MeshExecutionBaselineGuard>,
         }
 
         let mut validated: Vec<ValidatedTool> = Vec::with_capacity(tool_calls.len());
@@ -3835,7 +3842,7 @@ impl Agent {
             // silently exempt from the YOLO gate entirely -- e.g. a file_read of a
             // YOLO-protected path would be Block-ed in the sequential path but ran
             // unchecked here just because it happened to land in a >=2-tool batch.
-            let (approved, yolo_auto_approved) = self
+            let (approved, yolo_auto_approved, mesh_execution_guard) = self
                 .confirm_tool_execution_with_audit(&name, &args_str, &call_id, use_native_fc, true)
                 .await?;
             if !approved {
@@ -3889,6 +3896,7 @@ impl Agent {
                 start_time,
                 activation_schema,
                 yolo_auto_approved,
+                mesh_execution_guard,
             });
         }
 
@@ -3954,6 +3962,7 @@ impl Agent {
                     let tool_ref = self.tools.get(&tool_name);
                     let cancel = batch_cancel.clone();
                     let root = self.tools.workspace_root().clone();
+                    let mesh_guard = vt.mesh_execution_guard.clone();
                     let mesh_hub = self.device_mesh_hub.clone();
 
                     futures.push(async move {
@@ -3981,31 +3990,39 @@ impl Agent {
                             Some(lease) => Some(lease.acquire_workspace_lock().await),
                             None => None,
                         };
-                        if let Some(ref lease) = armed_mesh_lease {
-                            if let Err(toctou_err) =
-                                lease.verify_before_execution(&tool_name, &tool_args, &ws_root_path)
-                            {
-                                let msg = format!(
-                                    "Blocked by Device Mesh execution-time TOCTOU revalidation for '{}': {}",
-                                    tool_name, toctou_err
-                                );
-                                let summary = crate::output::semantic_summary(
-                                    &tool_name,
-                                    &tool_args,
-                                    Some(&msg),
+                        let pre_exec_toctou_err = armed_mesh_lease
+                            .as_ref()
+                            .and_then(|lease| {
+                                lease
+                                    .verify_before_execution(&tool_name, &tool_args, &ws_root_path)
+                                    .err()
+                            })
+                            .or_else(|| {
+                                mesh_guard
+                                    .as_ref()
+                                    .and_then(|guard| guard.revalidate_before_execution().err())
+                            });
+                        if let Some(toctou_err) = pre_exec_toctou_err {
+                            let msg = format!(
+                                "Blocked by Device Mesh execution-time TOCTOU revalidation for '{}': {}",
+                                tool_name, toctou_err
+                            );
+                            let summary = crate::output::semantic_summary(
+                                &tool_name,
+                                &tool_args,
+                                Some(&msg),
+                                false,
+                                0,
+                            );
+                            return (
+                                idx,
+                                (
                                     false,
-                                    0,
-                                );
-                                return (
-                                    idx,
-                                    (
-                                        false,
-                                        msg,
-                                        summary,
-                                        StructuralToolStage::PreExecutionBlocked,
-                                    ),
-                                );
-                            }
+                                    msg,
+                                    summary,
+                                    StructuralToolStage::PreExecutionBlocked,
+                                ),
+                            );
                         }
                         let start = std::time::Instant::now();
                         let execution = run_tool_bounded(
@@ -4129,7 +4146,18 @@ impl Agent {
 
             // Remediate post-execution PathValidator blocks serially OUTSIDE FuturesUnordered.
             for (idx, (success, result_str, summary, stage)) in &mut results {
-                if *success {
+                if *success || matches!(stage, StructuralToolStage::PreExecutionBlocked) {
+                    if !*success {
+                        let vt = &validated[*idx];
+                        if vt.mesh_execution_guard.is_some() {
+                            self.record_failed_tool_attempt(
+                                &vt.name,
+                                &vt.args_str,
+                                "mesh_toctou_execution_blocked",
+                                result_str,
+                            );
+                        }
+                    }
                     continue;
                 }
                 let vt = &validated[*idx];
@@ -4155,8 +4183,10 @@ impl Agent {
         // Post-process all results
         for (idx, (success, result_str, summary, stage)) in results {
             let vt = &validated[idx];
-            if let Err(error) = self.best_snapshot.after_mutation(&snapshot_paths[idx]) {
-                warn!(%error, "Could not record parallel post-mutation state for rollback");
+            if !matches!(stage, StructuralToolStage::PreExecutionBlocked) {
+                if let Err(error) = self.best_snapshot.after_mutation(&snapshot_paths[idx]) {
+                    warn!(%error, "Could not record parallel post-mutation state for rollback");
+                }
             }
 
             let pre_call_verification = self.snapshot_pre_call_verification();
@@ -4776,7 +4806,7 @@ impl Agent {
             return Ok(());
         }
 
-        let (approved, yolo_auto_approved) = self
+        let (approved, yolo_auto_approved, mesh_execution_guard) = self
             .confirm_tool_execution_with_audit(&name, &args_str, &call_id, use_native_fc, true)
             .await?;
         if !approved {
@@ -4830,6 +4860,7 @@ impl Agent {
                     .as_ref()
                     .map(|g| g.scoped_safety()),
                 true,
+                mesh_execution_guard.as_ref(),
             )
             .await;
         drop(pending_single_file_guard);
@@ -5571,7 +5602,7 @@ impl Agent {
     ) -> Result<bool> {
         self.confirm_tool_execution_with_audit(name, args_str, call_id, use_native_fc, false)
             .await
-            .map(|(approved, _)| approved)
+            .map(|(approved, _, _)| approved)
     }
 
     async fn confirm_tool_execution_with_audit(
@@ -5581,7 +5612,11 @@ impl Agent {
         call_id: &str,
         use_native_fc: bool,
         reserve_in_flight: bool,
-    ) -> Result<(bool, bool)> {
+    ) -> Result<(
+        bool,
+        bool,
+        Option<crate::evolve::server::device_mesh::MeshExecutionBaselineGuard>,
+    )> {
         let mut yolo_auto_approved = false;
         // In Yolo/Daemon mode `needs_confirmation()` below always says "no
         // need to ask" -- but the YoloManager still enforces a hard floor:
@@ -5620,7 +5655,7 @@ impl Agent {
                         use_native_fc,
                         &format!("Blocked by YOLO safety gate: {}", reason),
                     );
-                    return Ok((false, false));
+                    return Ok((false, false, None));
                 }
                 YoloDecision::RequireConfirmation(reason) => {
                     self.ensure_workspace_remote_approval_bridges();
@@ -5652,12 +5687,12 @@ impl Agent {
                                 reason
                             ),
                         );
-                        return Ok((false, false));
+                        return Ok((false, false, None));
                     }
                     // An operator is present (CLI or TUI): fall through to
                     // the normal interactive prompt below instead of the
                     // usual YOLO auto-approve.
-                    let confirmed = self
+                    let (confirmed, mesh_guard) = self
                         .prompt_tool_confirmation(
                             name,
                             args_str,
@@ -5666,7 +5701,7 @@ impl Agent {
                             Some(&reason),
                         )
                         .await?;
-                    return Ok((confirmed, false));
+                    return Ok((confirmed, false, mesh_guard));
                 }
             }
         }
@@ -5691,7 +5726,7 @@ impl Agent {
             let args_value: serde_json::Value =
                 serde_json::from_str(args_str).unwrap_or(serde_json::Value::Null);
             if self.headless_auto_edit_auto_approve(name, &args_value) == Some(true) {
-                return Ok((true, false));
+                return Ok((true, false, None));
             }
         }
 
@@ -5733,13 +5768,13 @@ impl Agent {
             if yolo_auto_approved && reserve_in_flight {
                 self.yolo_manager.reserve_operation();
             }
-            return Ok((true, yolo_auto_approved));
+            return Ok((true, yolo_auto_approved, None));
         }
         if headless && self.headless_normal_auto_approve(name, &args_for_policy()) == Some(true) {
             if yolo_auto_approved && reserve_in_flight {
                 self.yolo_manager.reserve_operation();
             }
-            return Ok((true, yolo_auto_approved));
+            return Ok((true, yolo_auto_approved, None));
         }
         // Headless Normal / AutoEdit: a READ refused only because a
         // recursive reader's root holds a denied/sensitive path (`grep -r x
@@ -5751,7 +5786,7 @@ impl Agent {
                 serde_json::from_str(args_str).unwrap_or(serde_json::Value::Null);
             if let Some(msg) = self.headless_recursive_read_refusal(name, &args_value) {
                 self.push_tool_skip_message(name, call_id, use_native_fc, &msg);
-                return Ok((false, false));
+                return Ok((false, false, None));
             }
         }
 
@@ -5805,13 +5840,13 @@ impl Agent {
             if yolo_auto_approved && reserve_in_flight {
                 self.yolo_manager.reserve_operation();
             }
-            return Ok((true, yolo_auto_approved));
+            return Ok((true, yolo_auto_approved, None));
         }
 
-        let confirmed = self
+        let (confirmed, mesh_guard) = self
             .prompt_tool_confirmation(name, args_str, call_id, use_native_fc, None)
             .await?;
-        Ok((confirmed, false))
+        Ok((confirmed, false, mesh_guard))
     }
 
     /// Interactive (CLI or TUI) confirmation prompt for a single tool call.
@@ -5834,7 +5869,10 @@ impl Agent {
         call_id: &str,
         use_native_fc: bool,
         reason: Option<&str>,
-    ) -> Result<bool> {
+    ) -> Result<(
+        bool,
+        Option<crate::evolve::server::device_mesh::MeshExecutionBaselineGuard>,
+    )> {
         // Readable, bounded view of the call (diff for edits, `key: value`
         // otherwise) instead of the raw escaped JSON cut at ~240 chars.
         let existing = crate::safety::confirm_view::file_write_target(name, args_str)
@@ -5876,7 +5914,7 @@ impl Agent {
                 };
                 self.record_failed_tool_attempt(name, args_str, "unattended_denied", &denial);
                 self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
-                return Ok(false);
+                return Ok((false, None));
             }
             return Err(crate::errors::AgentError::ConfirmationRequired {
                 tool_name: name.to_string(),
@@ -5907,7 +5945,7 @@ impl Agent {
                         &denial,
                     );
                     self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
-                    return Ok(false);
+                    return Ok((false, None));
                 }
             };
             let summary_text = match (reason, body.first()) {
@@ -5945,7 +5983,7 @@ impl Agent {
                         &denial,
                     );
                     self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
-                    return Ok(false);
+                    return Ok((false, None));
                 }
             }
         } else {
@@ -5981,7 +6019,10 @@ impl Agent {
                         .map(crate::safety::confirm_view::FullDiffView::new),
                 },
             });
-            let (answer, settled_via_mesh) = if let Some(mut staged) = staged_mesh_approval.take() {
+            let (answer, settled_via_mesh, mesh_guard_opt) = if let Some(mut staged) =
+                staged_mesh_approval.take()
+            {
+                let mesh_guard = staged.execution_guard();
                 let cancel_tok = self.cancel_token();
                 let confirm_timeout = self.confirmation_timeout;
                 enum TuiOrMesh {
@@ -5995,7 +6036,7 @@ impl Agent {
                 match raced {
                     TuiOrMesh::Tui(ans) => {
                         staged.cancel();
-                        (ans, false)
+                        (ans, false, None)
                     }
                     TuiOrMesh::Mesh(StagedApprovalWaitOutcome::Decided { answer, .. }) => {
                         if matches!(answer, PermissionAnswer::Once) {
@@ -6003,7 +6044,7 @@ impl Agent {
                         }
                         self.emit_event(AgentEvent::PermissionDismissed);
                         self.drain_stale_tui_permission_responses();
-                        (answer, true)
+                        (answer, true, Some(mesh_guard))
                     }
                     TuiOrMesh::Mesh(
                         StagedApprovalWaitOutcome::TimedOut | StagedApprovalWaitOutcome::Cancelled,
@@ -6011,9 +6052,9 @@ impl Agent {
                         if self.is_cancelled() || confirm_timeout.is_some() {
                             self.emit_event(AgentEvent::PermissionDismissed);
                             self.drain_stale_tui_permission_responses();
-                            (PermissionAnswer::Deny, true)
+                            (PermissionAnswer::Deny, true, None)
                         } else {
-                            (self.await_tui_permission_response().await, false)
+                            (self.await_tui_permission_response().await, false, None)
                         }
                     }
                 }
@@ -6029,15 +6070,15 @@ impl Agent {
                     } => None,
                 };
                 match raced {
-                    Some(ans) => (ans, false),
+                    Some(ans) => (ans, false, None),
                     None => {
                         self.emit_event(AgentEvent::PermissionDismissed);
                         self.drain_stale_tui_permission_responses();
-                        (PermissionAnswer::Deny, false)
+                        (PermissionAnswer::Deny, false, None)
                     }
                 }
             } else {
-                (self.await_tui_permission_response().await, false)
+                (self.await_tui_permission_response().await, false, None)
             };
 
             let decision = if settled_via_mesh {
@@ -6055,7 +6096,14 @@ impl Agent {
                 }
             };
             if self.apply_confirm_decision(name, decision, standing_answers, shell_rule) {
-                return Ok(true);
+                return Ok((
+                    true,
+                    if settled_via_mesh {
+                        mesh_guard_opt
+                    } else {
+                        None
+                    },
+                ));
             }
             let denial = if settled_via_mesh {
                 "Tool execution denied via Device Mesh biometric approval"
@@ -6064,7 +6112,7 @@ impl Agent {
             };
             self.record_failed_tool_attempt(name, args_str, "operator_denied", denial);
             self.push_tool_skip_message(name, call_id, use_native_fc, denial);
-            return Ok(false);
+            return Ok((false, None));
         }
 
         if !self.is_interactive() || self.is_unattended_autonomous() {
@@ -6072,6 +6120,7 @@ impl Agent {
                 use crate::evolve::server::device_mesh::StagedApprovalWaitOutcome;
                 use crate::safety::confirm_view::PermissionAnswer;
 
+                let mesh_guard = staged.execution_guard();
                 let cancel_tok = self.cancel_token();
                 let confirm_timeout = self.confirmation_timeout;
                 match staged
@@ -6089,18 +6138,18 @@ impl Agent {
                             shell_rule,
                         ) {
                             staged.arm_execution_lease_for_dispatch();
-                            return Ok(true);
+                            return Ok((true, Some(mesh_guard)));
                         }
                         let denial = "Tool execution denied via Device Mesh biometric approval";
                         self.record_failed_tool_attempt(name, args_str, "operator_denied", denial);
                         self.push_tool_skip_message(name, call_id, use_native_fc, denial);
-                        return Ok(false);
+                        return Ok((false, None));
                     }
                     StagedApprovalWaitOutcome::Decided { .. } => {
                         let denial = "Tool execution denied via Device Mesh biometric approval";
                         self.record_failed_tool_attempt(name, args_str, "operator_denied", denial);
                         self.push_tool_skip_message(name, call_id, use_native_fc, denial);
-                        return Ok(false);
+                        return Ok((false, None));
                     }
                     StagedApprovalWaitOutcome::TimedOut | StagedApprovalWaitOutcome::Cancelled => {
                         if self.supervised_background || self.subagent_depth > 0 {
@@ -6114,7 +6163,7 @@ impl Agent {
                                 &denial,
                             );
                             self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
-                            return Ok(false);
+                            return Ok((false, None));
                         }
                         return Err(crate::errors::AgentError::ConfirmationRequired {
                             tool_name: name.to_string(),
@@ -6159,12 +6208,12 @@ impl Agent {
                             shell_rule,
                         )
                     {
-                        return Ok(true);
+                        return Ok((true, None));
                     }
                     let denial = "Tool execution denied via Web Panel approval broker";
                     self.record_failed_tool_attempt(name, args_str, "operator_denied", denial);
                     self.push_tool_skip_message(name, call_id, use_native_fc, denial);
-                    return Ok(false);
+                    return Ok((false, None));
                 }
             }
 
@@ -6180,7 +6229,7 @@ impl Agent {
                 };
                 self.record_failed_tool_attempt(name, args_str, "unattended_denied", &denial);
                 self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
-                return Ok(false);
+                return Ok((false, None));
             }
 
             // Fail closed with the TYPED confirmation error, not an untyped
@@ -6245,7 +6294,10 @@ impl Agent {
         );
         enum CliOrMeshPromptOutcome {
             Cli(std::io::Result<Option<String>>),
-            Mesh(crate::safety::confirm_view::PermissionAnswer),
+            Mesh(
+                crate::safety::confirm_view::PermissionAnswer,
+                crate::evolve::server::device_mesh::MeshExecutionBaselineGuard,
+            ),
         }
         // `v` pages the full diff and asks the same question again — it is
         // never an answer (see `confirm_step`).
@@ -6289,13 +6341,14 @@ impl Agent {
                         break CliOrMeshPromptOutcome::Cli(response);
                     }
                     StepRace::Mesh(StagedApprovalWaitOutcome::Decided { answer, .. }) => {
+                        let guard = staged.execution_guard();
                         if let Some(s) = staged_mesh_approval.take() {
                             if matches!(answer, crate::safety::confirm_view::PermissionAnswer::Once)
                             {
                                 s.arm_execution_lease_for_dispatch();
                             }
                         }
-                        break CliOrMeshPromptOutcome::Mesh(answer);
+                        break CliOrMeshPromptOutcome::Mesh(answer, guard);
                     }
                     StepRace::Mesh(
                         StagedApprovalWaitOutcome::TimedOut | StagedApprovalWaitOutcome::Cancelled,
@@ -6326,7 +6379,10 @@ impl Agent {
             }
         };
         let response = match prompt_outcome {
-            CliOrMeshPromptOutcome::Mesh(crate::safety::confirm_view::PermissionAnswer::Once) => {
+            CliOrMeshPromptOutcome::Mesh(
+                crate::safety::confirm_view::PermissionAnswer::Once,
+                mesh_guard,
+            ) => {
                 if self.apply_confirm_decision(
                     name,
                     ConfirmDecision::ExecuteOnce,
@@ -6337,20 +6393,20 @@ impl Agent {
                         "\n   {}",
                         "Approved once via Device Mesh biometric verification.".bright_green()
                     );
-                    return Ok(true);
+                    return Ok((true, Some(mesh_guard)));
                 }
                 let skip_msg = "Tool execution denied via Device Mesh biometric approval";
                 self.record_failed_tool_attempt(name, args_str, "operator_denied", skip_msg);
                 cli_println!("\n{} {}", "⏭️".bright_yellow(), skip_msg);
                 self.push_tool_skip_message(name, call_id, use_native_fc, skip_msg);
-                return Ok(false);
+                return Ok((false, None));
             }
-            CliOrMeshPromptOutcome::Mesh(_) => {
+            CliOrMeshPromptOutcome::Mesh(_, _) => {
                 let skip_msg = "Tool execution denied via Device Mesh biometric approval";
                 self.record_failed_tool_attempt(name, args_str, "operator_denied", skip_msg);
                 cli_println!("\n{} {}", "⏭️".bright_yellow(), skip_msg);
                 self.push_tool_skip_message(name, call_id, use_native_fc, skip_msg);
-                return Ok(false);
+                return Ok((false, None));
             }
             CliOrMeshPromptOutcome::Cli(resp) => resp,
         };
@@ -6369,7 +6425,7 @@ impl Agent {
             cli_println!("\n{} {}", "⏭️".bright_yellow(), skip_msg);
             self.record_failed_tool_attempt(name, args_str, "confirmation_timeout", &skip_msg);
             self.push_tool_skip_message(name, call_id, use_native_fc, &skip_msg);
-            return Ok(false);
+            return Ok((false, None));
         }
         let response = response.map(|line| line.unwrap_or_default());
         if let Ok(response) = response {
@@ -6380,7 +6436,7 @@ impl Agent {
                     ConfirmStep::ShowFullDiff => ConfirmDecision::Skip,
                 };
             if self.apply_confirm_decision(name, decision, standing_answers, shell_rule) {
-                return Ok(true);
+                return Ok((true, None));
             }
         }
 
@@ -6388,7 +6444,7 @@ impl Agent {
         self.record_failed_tool_attempt(name, args_str, "operator_denied", skip_msg);
         cli_println!("{} {}", "⏭️".bright_yellow(), skip_msg);
         self.push_tool_skip_message(name, call_id, use_native_fc, skip_msg);
-        Ok(false)
+        Ok((false, None))
     }
 
     /// Lazily resolve the live workspace [`crate::evolve::server::device_mesh::DeviceMeshHub`]
@@ -7161,6 +7217,7 @@ impl Agent {
                 deferred_session_log,
                 guard_opt.as_ref().map(|g| g.scoped_safety()),
                 false,
+                None,
             )
             .await;
         drop(guard_opt);
@@ -7428,7 +7485,7 @@ impl Agent {
         start_time: std::time::Instant,
     ) -> Result<(bool, String, String)> {
         self.execute_single_tool_with_completion(
-            name, args_str, args, start_time, true, None, None, true,
+            name, args_str, args, start_time, true, None, None, true, None,
         )
         .await
         .map(|(ok, res, sum, _stage)| (ok, res, sum))
@@ -7445,6 +7502,9 @@ impl Agent {
         mut deferred_session_log: Option<&mut Option<(String, bool)>>,
         safety_override: Option<&crate::config::SafetyConfig>,
         count_total_tool_call: bool,
+        mesh_execution_guard: Option<
+            &crate::evolve::server::device_mesh::MeshExecutionBaselineGuard,
+        >,
     ) -> Result<(bool, String, String, StructuralToolStage)> {
         // Track every logical dispatched tool call for FailureMode classification (without
         // double-counting when a post-execution PathValidator block is retried under R4).
@@ -7613,17 +7673,23 @@ impl Agent {
                         emit_completion_and_learning,
                         deferred_session_log,
                         safety_override,
+                        mesh_execution_guard,
                     )
                     .await;
-                if let Err(error) = self.best_snapshot.after_mutation(&written_paths) {
-                    warn!(%error, "Could not record post-mutation state for rollback");
-                }
-                for p in written_paths.iter().chain(owned_before_tool.iter()) {
-                    if let Ok(text) = crate::tools::file::read_to_string_capped(
-                        p,
-                        crate::tools::file::MAX_READ_SIZE,
-                    ) {
-                        crate::tools::file::record_file_snapshot(&p.to_string_lossy(), &text);
+                if matches!(
+                    &result,
+                    Ok((_, _, _, stage)) if !matches!(stage, StructuralToolStage::PreExecutionBlocked)
+                ) {
+                    if let Err(error) = self.best_snapshot.after_mutation(&written_paths) {
+                        warn!(%error, "Could not record post-mutation state for rollback");
+                    }
+                    for p in written_paths.iter().chain(owned_before_tool.iter()) {
+                        if let Ok(text) = crate::tools::file::read_to_string_capped(
+                            p,
+                            crate::tools::file::MAX_READ_SIZE,
+                        ) {
+                            crate::tools::file::record_file_snapshot(&p.to_string_lossy(), &text);
+                        }
                     }
                 }
                 result
@@ -7685,8 +7751,11 @@ impl Agent {
         args: &Value,
         start_time: std::time::Instant,
         record_learning: bool,
-        deferred_session_log: Option<&mut Option<(String, bool)>>,
+        mut deferred_session_log: Option<&mut Option<(String, bool)>>,
         safety_override: Option<&crate::config::SafetyConfig>,
+        mesh_execution_guard: Option<
+            &crate::evolve::server::device_mesh::MeshExecutionBaselineGuard,
+        >,
     ) -> Result<(bool, String, String, StructuralToolStage)> {
         // Intercept context management tools — they operate on agent state,
         // not the filesystem, so they bypass the normal tool registry.
@@ -7943,56 +8012,6 @@ impl Agent {
             None
         };
 
-        // P1 #7a: When executing an action approved via Device Mesh (`PermissionAnswer::Once`),
-        // acquire the exclusive per-workspace approval commit-to-dispatch lock and re-verify
-        // the live `O_NOFOLLOW` target/workspace baseline immediately before execution!
-        let ws_root_for_lease = self.tools.workspace_root().path();
-        let armed_mesh_lease = self.device_mesh_hub.as_ref().and_then(|hub| {
-            hub.take_armed_execution_lease_for_call(name, args, &ws_root_for_lease)
-        });
-        let _mesh_ws_lease_guard = match armed_mesh_lease.as_ref() {
-            Some(lease) => Some(lease.acquire_workspace_lock().await),
-            None => None,
-        };
-        if let Some(ref lease) = armed_mesh_lease {
-            if let Err(toctou_err) = lease.verify_before_execution(name, args, &ws_root_for_lease) {
-                let elapsed_ms = start_time.elapsed().as_millis() as u64;
-                let err_msg = format!(
-                    "Blocked by Device Mesh execution-time TOCTOU revalidation for '{}': {}",
-                    name, toctou_err
-                );
-                let summary =
-                    crate::output::semantic_summary(name, args, Some(&err_msg), false, elapsed_ms);
-                self.log_tool_call_with_deferred_session(
-                    name,
-                    args_str,
-                    &err_msg,
-                    false,
-                    start_time,
-                    false,
-                    deferred_session_log,
-                );
-                self.cognitive_state
-                    .episodic_memory
-                    .what_failed(name, &err_msg);
-                if record_learning {
-                    self.self_improvement.record_tool(
-                        name,
-                        self.learning_context(),
-                        Outcome::Failure,
-                        elapsed_ms,
-                        Some(err_msg.clone()),
-                    );
-                }
-                return Ok((
-                    false,
-                    err_msg,
-                    summary,
-                    StructuralToolStage::PreExecutionBlocked,
-                ));
-            }
-        }
-
         // Acquire concurrency governor permit before executing the tool.
         // The permit is held for the duration of execution and released on drop.
         let _tool_permit = self
@@ -8011,6 +8030,71 @@ impl Agent {
         };
 
         let timeout_secs = self.config.agent.step_timeout_secs.max(1);
+
+        // P1 #7a + P0 #2d: Immediately prior to `tool.execute(...)`, acquire the exclusive
+        // per-workspace approval commit-to-dispatch lock and re-verify BOTH the armed execution
+        // lease AND `MeshExecutionBaselineGuard` (`O_NOFOLLOW` target/workspace baseline +
+        // live attestation root/serial non-revocation)!
+        let ws_root_for_lease = self.tools.workspace_root().path();
+        let armed_mesh_lease = self.device_mesh_hub.as_ref().and_then(|hub| {
+            hub.take_armed_execution_lease_for_call(name, args, &ws_root_for_lease)
+        });
+        let _mesh_ws_lease_guard = match armed_mesh_lease.as_ref() {
+            Some(lease) => Some(lease.acquire_workspace_lock().await),
+            None => None,
+        };
+        let pre_exec_toctou_err = armed_mesh_lease
+            .as_ref()
+            .and_then(|lease| {
+                lease
+                    .verify_before_execution(name, args, &ws_root_for_lease)
+                    .err()
+            })
+            .or_else(|| {
+                mesh_execution_guard.and_then(|guard| guard.revalidate_before_execution().err())
+            });
+        if let Some(toctou_err) = pre_exec_toctou_err {
+            let elapsed_ms = start_time.elapsed().as_millis() as u64;
+            let err_msg = format!(
+                "Blocked by Device Mesh execution-time TOCTOU revalidation for '{}': {}",
+                name, toctou_err
+            );
+            let summary =
+                crate::output::semantic_summary(name, args, Some(&err_msg), false, elapsed_ms);
+            self.record_failed_tool_attempt(
+                name,
+                args_str,
+                "mesh_toctou_execution_blocked",
+                &err_msg,
+            );
+            self.log_tool_call_with_deferred_session(
+                name,
+                args_str,
+                &err_msg,
+                false,
+                start_time,
+                false,
+                deferred_session_log.as_deref_mut(),
+            );
+            self.cognitive_state
+                .episodic_memory
+                .what_failed(name, &err_msg);
+            if record_learning {
+                self.self_improvement.record_tool(
+                    name,
+                    self.learning_context(),
+                    Outcome::Failure,
+                    elapsed_ms,
+                    Some(err_msg.clone()),
+                );
+            }
+            return Ok((
+                false,
+                err_msg,
+                summary,
+                StructuralToolStage::PreExecutionBlocked,
+            ));
+        }
 
         // For tools that spawn an OS subprocess, emit structured progress events
         // around the spawn so live observers (StderrProgressEmitter, trace recording)
@@ -10829,13 +10913,13 @@ mod taint_airlock_dispatch_tests {
     ) {
         use crate::evolve::server::device_mesh::{
             build_approval_decision_transcript, build_biometric_assertion_transcript,
-            build_biometric_key_bind_transcript, build_hardware_biometric_attestation_transcript,
-            build_pair_transcript, build_poll_approvals_transcript, ed25519_public_key,
-            ed25519_sign, hmac_sha256, p256_encode_der_signature, p256_public_key_uncompressed,
-            p256_sign_sha256_rfc6979, standalone_router, totp_6digit, DeviceMeshHub,
-            HardwareBiometricAttestationEnvelope, PairDeviceRequest,
-            BIOMETRIC_ALG_P256_ECDSA_SHA256, DEFAULT_TOTP_STEP_SECS, HEADER_MESH_DEVICE,
-            HEADER_MESH_SIGNATURE, HEADER_MESH_TIMESTAMP, MAX_MESH_BODY_BYTES,
+            build_biometric_key_bind_transcript, build_pair_transcript,
+            build_poll_approvals_transcript, ed25519_public_key, ed25519_sign, hmac_sha256,
+            p256_encode_der_signature, p256_public_key_uncompressed, p256_sign_sha256_rfc6979,
+            standalone_router, test_fixture_ios_app_attest_assertion_b64,
+            test_fixture_ios_app_attest_setup_and_envelope, totp_6digit, DeviceMeshHub,
+            PairDeviceRequest, DEFAULT_TOTP_STEP_SECS, HEADER_MESH_DEVICE, HEADER_MESH_SIGNATURE,
+            HEADER_MESH_TIMESTAMP, MAX_MESH_BODY_BYTES,
         };
         use axum::{body::Body, extract::ConnectInfo, http::StatusCode};
         use std::net::SocketAddr;
@@ -10898,10 +10982,10 @@ mod taint_airlock_dispatch_tests {
             desktop_seed,
             pairing_secret,
         ));
-        let root_sk = [0x63u8; 32];
-        let root_pk = p256_public_key_uncompressed(&root_sk).expect("root pk");
-        hub.register_trusted_attestation_root_p256("e2e_agent_root", &root_pk)
-            .expect("register root");
+        let apple_root_sk = [0x63u8; 48];
+        let apple_inter_sk = [0x66u8; 48];
+        let app_id = "A1B2C3D4E5.design.selfware.substrate";
+        let cred_sk = [0x67u8; 32];
 
         let app = standalone_router(std::sync::Arc::clone(&hub));
         let peer: SocketAddr = "192.168.1.77:53100".parse().expect("peer");
@@ -10912,18 +10996,20 @@ mod taint_airlock_dispatch_tests {
         let bio_pk = p256_public_key_uncompressed(&bio_sk).expect("bio pk");
         let bio_pk_hex = hex::encode(bio_pk);
 
-        // Pair hardware-attested biometric phone via real HTTP `/api/mesh/pair`.
+        let ios_attest_env = test_fixture_ios_app_attest_setup_and_envelope(
+            &hub,
+            "agent-phone-01",
+            app_id,
+            &apple_root_sk,
+            &apple_inter_sk,
+            &cred_sk,
+            &bio_sk,
+        );
+
+        // Pair hardware-attested iOS App Attest phone via real HTTP `/api/mesh/pair`.
         let pair_ts = now_ms();
         let totp = totp_6digit(&pairing_secret, pair_ts, DEFAULT_TOTP_STEP_SECS);
         let pair_tx = build_pair_transcript("agent-phone-01", &dev_pk_hex, &totp, pair_ts);
-        let attest_tx = build_hardware_biometric_attestation_transcript(
-            "agent-phone-01",
-            "ios",
-            &bio_pk_hex,
-            true,
-        );
-        let attest_sig =
-            p256_sign_sha256_rfc6979(&root_sk, attest_tx.as_bytes()).expect("attest sig");
         let bind_tx = build_biometric_key_bind_transcript(
             "agent-phone-01",
             &dev_pk_hex,
@@ -10939,21 +11025,11 @@ mod taint_airlock_dispatch_tests {
             timestamp_ms: pair_ts,
             hmac_hex: hex::encode(hmac_sha256(&pairing_secret, pair_tx.as_bytes())),
             device_signature_hex: hex::encode(ed25519_sign(&dev_seed, pair_tx.as_bytes())),
-            biometric_pubkey_hex: Some(bio_pk_hex.clone()),
-            biometric_key_algorithm: Some(BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string()),
             biometric_key_bind_sig_hex: Some(hex::encode(ed25519_sign(
                 &dev_seed,
                 bind_tx.as_bytes(),
             ))),
-            biometric_hardware_attestation: Some(HardwareBiometricAttestationEnvelope {
-                algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
-                biometric_pubkey_hex: bio_pk_hex.clone(),
-                attestation_root_pubkey_hex: hex::encode(root_pk),
-                attestation_cert_signature_hex: hex::encode(p256_encode_der_signature(&attest_sig)),
-                key_provenance: "secure_enclave".to_string(),
-                hardware_backed: true,
-                ..Default::default()
-            }),
+            biometric_hardware_attestation: Some(ios_attest_env),
         };
         let (p_st, p_body) = mesh_http(
             app.clone(),
@@ -10980,7 +11056,7 @@ mod taint_airlock_dispatch_tests {
         .await
         .expect("Agent::new")
         .with_device_mesh_hub(std::sync::Arc::clone(&hub))
-        .with_confirmation_timeout(std::time::Duration::from_millis(650));
+        .with_confirmation_timeout(std::time::Duration::from_secs(3));
         agent.set_test_workspace_root(ws_canon.clone());
         assert!(agent.has_active_device_mesh_approver());
 
@@ -10988,6 +11064,7 @@ mod taint_airlock_dispatch_tests {
         let seen_card_ids = std::sync::Arc::new(std::sync::Mutex::new(
             std::collections::HashSet::<String>::new(),
         ));
+        let next_app_attest_sc = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1));
 
         // Helper simulating the paired phone polling `/api/mesh/approvals`, optionally mutating
         // a workspace file to trigger TOCTOU, and posting `/api/mesh/approvals/:id/decide`.
@@ -10998,6 +11075,7 @@ mod taint_airlock_dispatch_tests {
              tamper: Option<(std::path::PathBuf, &'static str)>| {
                 let bio_pk_hex_cl = bio_pk_hex.clone();
                 let seen_cl = std::sync::Arc::clone(&seen_card_ids);
+                let sc_cl = std::sync::Arc::clone(&next_app_attest_sc);
                 tokio::spawn(async move {
                     let poll_start = std::time::Instant::now();
                     let card = loop {
@@ -11080,6 +11158,10 @@ mod taint_airlock_dispatch_tests {
                     let bio_raw =
                         p256_sign_sha256_rfc6979(&bio_sk, bio_tx.as_bytes()).expect("bio sign");
                     let bio_der_hex = hex::encode(p256_encode_der_signature(&bio_raw));
+                    let sign_count = sc_cl.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let app_attest_assertion_b64 = test_fixture_ios_app_attest_assertion_b64(
+                        &cred_sk, app_id, sign_count, &bio_tx,
+                    );
 
                     mesh_http(
                         app_cl,
@@ -11097,6 +11179,7 @@ mod taint_airlock_dispatch_tests {
                             "biometric_pubkey_hex": bio_pk_hex_cl,
                             "biometric_challenge_nonce": nonce,
                             "biometric_assertion_sig_hex": bio_der_hex,
+                            "app_attest_assertion_b64": app_attest_assertion_b64,
                         })),
                     )
                     .await
@@ -11112,7 +11195,7 @@ mod taint_airlock_dispatch_tests {
         std::fs::write(&m2, "beta = 2\n").unwrap();
 
         let mobile_1a = spawn_mobile_decision(app.clone(), "once", 3_000, None);
-        crate::tools::workspace_root::scope(
+        let batch_1a = crate::tools::workspace_root::scope(
             ws_root_handle.clone(),
             agent.execute_tool_batch(vec![(
                 "file_multi_edit".to_string(),
@@ -11126,10 +11209,10 @@ mod taint_airlock_dispatch_tests {
                 Some("call_me_ok".to_string()),
             )]),
         )
-        .await
-        .expect("file_multi_edit approved via mesh");
+        .await;
         let (st_1a, body_1a) = mobile_1a.await.unwrap();
         assert_eq!(st_1a, StatusCode::OK, "{body_1a}");
+        batch_1a.expect("file_multi_edit approved via mesh");
         assert_eq!(body_1a["toctou_verified"], true);
         assert!(body_1a["server_commit_timestamp_ms"].as_u64().unwrap() > 0);
         assert_eq!(
@@ -11534,5 +11617,415 @@ mod taint_airlock_dispatch_tests {
         assert!(!Agent::payload_or_envelope_contains_inline_image(
             &benign_wrapped
         ));
+    }
+
+    #[tokio::test]
+    async fn p0_2d_e2e_post_approval_toctou_file_drift_blocks_tool_execution_before_mutating_bytes()
+    {
+        use crate::evolve::server::device_mesh::{
+            build_approval_decision_transcript, build_biometric_assertion_transcript,
+            build_biometric_key_bind_transcript, build_pair_transcript,
+            build_poll_approvals_transcript, ed25519_public_key, ed25519_sign, hmac_sha256,
+            p256_encode_der_signature, p256_public_key_uncompressed, p256_sign_sha256_rfc6979,
+            standalone_router, test_fixture_android_x509_attestation_envelope, totp_6digit,
+            DeviceMeshHub, PairDeviceRequest, DEFAULT_TOTP_STEP_SECS, HEADER_MESH_DEVICE,
+            HEADER_MESH_SIGNATURE, HEADER_MESH_TIMESTAMP, MAX_MESH_BODY_BYTES,
+        };
+        use axum::{body::Body, extract::ConnectInfo, http::StatusCode};
+        use std::net::SocketAddr;
+        use tower::ServiceExt;
+
+        async fn mesh_http(
+            app: axum::Router,
+            method: &str,
+            uri: &str,
+            peer: SocketAddr,
+            headers: &[(&str, String)],
+            body: Option<serde_json::Value>,
+        ) -> (StatusCode, serde_json::Value) {
+            let mut builder = axum::http::Request::builder().method(method).uri(uri);
+            for (k, v) in headers {
+                builder = builder.header(*k, v.as_str());
+            }
+            if body.is_some() {
+                builder = builder.header("content-type", "application/json");
+            }
+            let raw = body
+                .map(|v| Body::from(serde_json::to_vec(&v).expect("json")))
+                .unwrap_or_else(Body::empty);
+            let mut req = builder.body(raw).expect("req");
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let resp = app.oneshot(req).await.expect("oneshot");
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), MAX_MESH_BODY_BYTES)
+                .await
+                .expect("body");
+            let val: serde_json::Value =
+                serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::json!({}));
+            (status, val)
+        }
+
+        fn now_ms() -> u64 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64
+        }
+
+        let ws = tempfile::tempdir().expect("ws");
+        let ws_canon = std::fs::canonicalize(ws.path()).expect("canon ws");
+
+        let desktop_seed = [0x91u8; 32];
+        let pairing_secret = [0x92u8; 32];
+        let hub = std::sync::Arc::new(DeviceMeshHub::with_keys(
+            &ws_canon,
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+            desktop_seed,
+            pairing_secret,
+        ));
+        let root_sk = [0x93u8; 32];
+        let root_pk = p256_public_key_uncompressed(&root_sk).expect("root pk");
+        hub.register_trusted_attestation_root_p256("p0_2d_e2e_root", &root_pk)
+            .expect("register root");
+
+        let app = standalone_router(std::sync::Arc::clone(&hub));
+        let peer: SocketAddr = "192.168.1.79:53199".parse().expect("peer");
+        let dev_seed = [0x94u8; 32];
+        let dev_pk = ed25519_public_key(&dev_seed);
+        let dev_pk_hex = hex::encode(dev_pk);
+        let bio_sk = [0x95u8; 32];
+        let bio_pk = p256_public_key_uncompressed(&bio_sk).expect("bio pk");
+        let bio_pk_hex = hex::encode(bio_pk);
+
+        let pair_ts = now_ms();
+        let totp = totp_6digit(&pairing_secret, pair_ts, DEFAULT_TOTP_STEP_SECS);
+        let pair_tx = build_pair_transcript("p0-2d-phone", &dev_pk_hex, &totp, pair_ts);
+        let android_env = test_fixture_android_x509_attestation_envelope(
+            "p0-2d-phone",
+            "strongbox",
+            &root_sk,
+            &bio_sk,
+        );
+        let bind_tx =
+            build_biometric_key_bind_transcript("p0-2d-phone", &dev_pk_hex, &bio_pk_hex, pair_ts);
+        let pair_req = PairDeviceRequest {
+            device_id: "p0-2d-phone".to_string(),
+            device_name: "Solana Seeker".to_string(),
+            platform: "android".to_string(),
+            device_public_key_hex: dev_pk_hex,
+            totp_code: totp,
+            timestamp_ms: pair_ts,
+            hmac_hex: hex::encode(hmac_sha256(&pairing_secret, pair_tx.as_bytes())),
+            device_signature_hex: hex::encode(ed25519_sign(&dev_seed, pair_tx.as_bytes())),
+            biometric_key_bind_sig_hex: Some(hex::encode(ed25519_sign(
+                &dev_seed,
+                bind_tx.as_bytes(),
+            ))),
+            biometric_hardware_attestation: Some(android_env),
+        };
+        let (p_st, p_body) = mesh_http(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            peer,
+            &[],
+            Some(serde_json::to_value(&pair_req).unwrap()),
+        )
+        .await;
+        assert_eq!(p_st, StatusCode::OK, "{p_body}");
+        let device_paired_at_ms = hub.list_paired_devices()[0].paired_at_ms;
+
+        let mut cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        cfg.safety.allowed_paths = vec![format!("{}/**", ws_canon.display())];
+        cfg.safety.require_confirmation =
+            vec!["file_edit".to_string(), "mcp_local_spy".to_string()];
+        cfg.execution_mode = crate::config::ExecutionMode::Normal;
+        cfg.agent.native_function_calling = true;
+
+        let ws_root_handle = crate::tools::workspace_root::WorkspaceRoot::fixed(ws_canon.clone());
+        let mut agent =
+            crate::tools::workspace_root::scope(ws_root_handle.clone(), Agent::new(cfg))
+                .await
+                .expect("Agent::new")
+                .with_device_mesh_hub(std::sync::Arc::clone(&hub))
+                .with_confirmation_timeout(std::time::Duration::from_secs(3));
+        agent.set_test_workspace_root(ws_canon.clone());
+        // Isolate tool concurrency permit to this test agent instance.
+        agent.governor = crate::concurrency::ConcurrencyGovernor::shared(2, 1, 2);
+
+        let seen_ids = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::<
+            String,
+        >::new()));
+        let poll_and_approve_once = move |app_cl: axum::Router,
+                                          seen_cl: std::sync::Arc<
+            std::sync::Mutex<std::collections::HashSet<String>>,
+        >,
+                                          bio_pk_cl: String| async move {
+            let start = std::time::Instant::now();
+            let card = loop {
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(4),
+                    "timed out waiting for staged mesh approval card"
+                );
+                let poll_ts = now_ms();
+                let poll_sig = ed25519_sign(
+                    &dev_seed,
+                    build_poll_approvals_transcript("p0-2d-phone", poll_ts).as_bytes(),
+                );
+                let (st, body) = mesh_http(
+                    app_cl.clone(),
+                    "GET",
+                    "/api/mesh/approvals",
+                    peer,
+                    &[
+                        (HEADER_MESH_DEVICE, "p0-2d-phone".to_string()),
+                        (HEADER_MESH_TIMESTAMP, poll_ts.to_string()),
+                        (HEADER_MESH_SIGNATURE, hex::encode(poll_sig)),
+                    ],
+                    None,
+                )
+                .await;
+                assert_eq!(st, StatusCode::OK, "{body}");
+                let picked = body["approvals"].as_array().and_then(|arr| {
+                    let mut seen = seen_cl.lock().unwrap();
+                    arr.iter()
+                        .find(|c| {
+                            c["approval_id"]
+                                .as_str()
+                                .is_some_and(|id| seen.insert(id.to_string()))
+                        })
+                        .cloned()
+                });
+                if let Some(found) = picked {
+                    break found;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            };
+            let approval_id = card["approval_id"].as_str().unwrap().to_string();
+            let payload_sha = card["payload_sha256"].as_str().unwrap().to_string();
+            let nonce = card["biometric_challenge_nonce"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let client_ts = now_ms().max(device_paired_at_ms);
+            let transport_sig = ed25519_sign(
+                &dev_seed,
+                build_approval_decision_transcript(
+                    &approval_id,
+                    &payload_sha,
+                    "once",
+                    client_ts,
+                    "face_id",
+                )
+                .as_bytes(),
+            );
+            let bio_tx = build_biometric_assertion_transcript(
+                "p0-2d-phone",
+                &approval_id,
+                &nonce,
+                &payload_sha,
+                "once",
+                client_ts,
+                "face_id",
+            );
+            let bio_raw = p256_sign_sha256_rfc6979(&bio_sk, bio_tx.as_bytes()).expect("bio sign");
+            let bio_der_hex = hex::encode(p256_encode_der_signature(&bio_raw));
+            let (st, body) = mesh_http(
+                app_cl,
+                "POST",
+                &format!("/api/mesh/approvals/{approval_id}/decide"),
+                peer,
+                &[],
+                Some(serde_json::json!({
+                    "device_id": "p0-2d-phone",
+                    "payload_sha256": payload_sha,
+                    "decision": "once",
+                    "timestamp_ms": client_ts,
+                    "biometric_modality": "face_id",
+                    "signature_hex": hex::encode(transport_sig),
+                    "biometric_pubkey_hex": bio_pk_cl,
+                    "biometric_challenge_nonce": nonce,
+                    "biometric_assertion_sig_hex": bio_der_hex,
+                })),
+            )
+            .await;
+            (approval_id, st, body)
+        };
+
+        // =========================================================================
+        // Part 1: Sequential `file_edit` — `decide_approval_handler` commits `Approved` (`200 OK`)
+        //         and the waiter resolves; THEN `target_late.rs` is mutated on disk right before
+        //         `tool.execute(...)` runs! Notice `old_str` ("pub fn val() -> i32 { 1 }") is
+        //         intentionally preserved in the tampered file so `file_edit` WOULD have succeeded
+        //         and written `42` if `MeshExecutionBaselineGuard` had not blocked it!
+        // =========================================================================
+        let target_late = ws_canon.join("target_late.rs");
+        std::fs::write(&target_late, "pub fn val() -> i32 { 1 }\n").unwrap();
+
+        let held_permit = agent
+            .governor
+            .acquire_tool()
+            .await
+            .expect("hold tool permit");
+        let app_1 = app.clone();
+        let seen_1 = std::sync::Arc::clone(&seen_ids);
+        let bio_1 = bio_pk_hex.clone();
+        let target_late_cl = target_late.clone();
+        let gov_for_wait = std::sync::Arc::clone(&agent.governor);
+        let mobile_1 = tokio::spawn(async move {
+            let (_appr_id, st, body) = poll_and_approve_once(app_1, seen_1, bio_1).await;
+            assert_eq!(st, StatusCode::OK, "{body}");
+            assert_eq!(body["permission_answer"], "once");
+            assert_eq!(body["toctou_verified"], true);
+
+            // Wait until the agent task has woken from `wait_for_resolution` and is parked
+            // inside `execute_single_tool_inner` right above `tool.execute(...)`!
+            tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+            let _ = gov_for_wait.stats();
+
+            // External file drift AFTER `/decide` committed `Approved` and BEFORE `tool.execute(...)`!
+            std::fs::write(
+                &target_late_cl,
+                "pub fn val() -> i32 { 1 }\n// external post-approve drift\n",
+            )
+            .expect("mutate target_late after approval commit");
+
+            // Release permit so `execute_single_tool_inner` proceeds to `guard.revalidate_before_execution()`.
+            drop(held_permit);
+            (st, body)
+        });
+
+        let blocks_before_1 = hub.telemetry().toctou_blocks;
+        crate::tools::workspace_root::scope(
+            ws_root_handle.clone(),
+            agent.execute_tool_batch(vec![(
+                "file_edit".to_string(),
+                serde_json::json!({
+                    "path": "target_late.rs",
+                    "old_str": "pub fn val() -> i32 { 1 }",
+                    "new_str": "pub fn val() -> i32 { 42 }"
+                })
+                .to_string(),
+                Some("call_post_approve_toctou_1".to_string()),
+            )]),
+        )
+        .await
+        .expect("batch completes with synthetic tool error for blocked tool");
+        let (st_1, _body_1) = mobile_1.await.unwrap();
+        assert_eq!(st_1, StatusCode::OK);
+        assert_eq!(
+            std::fs::read_to_string(&target_late).unwrap(),
+            "pub fn val() -> i32 { 1 }\n// external post-approve drift\n",
+            "0 bytes may be mutated by file_edit when post-approval TOCTOU drift occurs!"
+        );
+        assert!(
+            hub.telemetry().toctou_blocks > blocks_before_1,
+            "MeshExecutionBaselineGuard must record a toctou_block"
+        );
+        let last_msg = agent
+            .messages
+            .last()
+            .expect("synthetic error tool message recorded");
+        assert!(
+            last_msg
+                .content
+                .text()
+                .contains("Blocked by Device Mesh execution-time TOCTOU revalidation"),
+            "expected execution-time TOCTOU guard denial in tool message, got: {}",
+            last_msg.content.text()
+        );
+
+        // =========================================================================
+        // Part 2: Parallel `>= 2`-tool batch (`execute_parallel_tools`) — post-approval payload
+        //         drift on slot_1 AFTER `/decide` commits `Approved` (`200 OK`) and BEFORE
+        //         `FuturesUnordered` calls `tool.execute(...)` blocks slot_1 (`0` invocations)
+        //         while slot_2 executes cleanly!
+        // =========================================================================
+        struct RecordingParallelSpyTool {
+            ran: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl crate::tools::Tool for RecordingParallelSpyTool {
+            fn name(&self) -> &str {
+                "mcp_local_spy"
+            }
+            fn description(&self) -> &str {
+                "parallel-safe spy tool for execution-time TOCTOU batch test"
+            }
+            fn schema(&self) -> serde_json::Value {
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "slot": { "type": "string" }
+                    },
+                    "required": ["path", "slot"]
+                })
+            }
+            async fn execute(&self, args: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+                let slot = args["slot"].as_str().unwrap_or_default().to_string();
+                self.ran.lock().unwrap().push(slot.clone());
+                Ok(serde_json::json!({ "ok": true, "slot": slot }))
+            }
+            fn metadata(&self) -> crate::safety::ToolMetadata {
+                crate::safety::ToolMetadata::read_only()
+            }
+        }
+
+        let spy_ran = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        agent.tools.register_critical(RecordingParallelSpyTool {
+            ran: std::sync::Arc::clone(&spy_ran),
+        });
+
+        let app_2 = app.clone();
+        let seen_2 = std::sync::Arc::clone(&seen_ids);
+        let bio_2 = bio_pk_hex.clone();
+        let hub_2 = std::sync::Arc::clone(&hub);
+        let mobile_2 = tokio::spawn(async move {
+            // Approve slot_1 (`200 OK`, waiter resolves!).
+            let (appr_id_1, st_a, body_a) =
+                poll_and_approve_once(app_2.clone(), std::sync::Arc::clone(&seen_2), bio_2.clone())
+                    .await;
+            assert_eq!(st_a, StatusCode::OK, "{body_a}");
+
+            // While `execute_parallel_tools` is staging/waiting on slot_2 (AFTER slot_1 committed
+            // `Approved` and BEFORE `FuturesUnordered` executes either tool!), mark slot_1 drifted!
+            hub_2.mark_target_payload_mutated(&appr_id_1, b"post-approve-parallel-drift");
+
+            // Approve slot_2 (`200 OK`).
+            let (_appr_id_2, st_b, body_b) = poll_and_approve_once(app_2, seen_2, bio_2).await;
+            assert_eq!(st_b, StatusCode::OK, "{body_b}");
+        });
+
+        let blocks_before_2 = hub.telemetry().toctou_blocks;
+        crate::tools::workspace_root::scope(
+            ws_root_handle,
+            agent.execute_tool_batch(vec![
+                (
+                    "mcp_local_spy".to_string(),
+                    serde_json::json!({ "path": "slot1.txt", "slot": "slot_1" }).to_string(),
+                    Some("call_par_1".to_string()),
+                ),
+                (
+                    "mcp_local_spy".to_string(),
+                    serde_json::json!({ "path": "slot2.txt", "slot": "slot_2" }).to_string(),
+                    Some("call_par_2".to_string()),
+                ),
+            ]),
+        )
+        .await
+        .expect("parallel batch completes");
+        mobile_2.await.unwrap();
+
+        assert_eq!(
+            spy_ran.lock().unwrap().as_slice(),
+            &["slot_2".to_string()],
+            "drifted slot_1 must NEVER call tool.execute(...) in execute_parallel_tools"
+        );
+        assert!(
+            hub.telemetry().toctou_blocks > blocks_before_2,
+            "parallel MeshExecutionBaselineGuard must record a toctou_block"
+        );
     }
 }

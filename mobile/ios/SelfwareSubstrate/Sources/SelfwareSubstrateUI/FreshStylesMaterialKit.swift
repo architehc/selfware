@@ -1735,25 +1735,49 @@ public struct FreshStylePreviewDeck: View {
 
         return FreshStyleSurfaceCard(tokens: tokens, material: material, isSelected: true, padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .top, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(selection.palette.displayName)
-                            .font(.headline.weight(.bold))
-                            .foregroundStyle(tokens.textPrimaryColor)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Text("\(material.displayName) · \(selection.themeMode.displayName)")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(tokens.accentInkColor)
-                            .fixedSize(horizontal: false, vertical: true)
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .top, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(selection.palette.displayName)
+                                .font(.headline.weight(.bold))
+                                .foregroundStyle(tokens.textPrimaryColor)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("\(material.displayName) · \(selection.themeMode.displayName)")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(tokens.accentInkColor)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 4)
+                        Text(SelfwareBiDi.isolateLtr(badgeText))
+                            .font(.caption.monospaced().weight(.bold))
+                            .foregroundStyle(tokens.onAccentColor)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(tokens.accentColor)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
-                    Spacer(minLength: 4)
-                    Text(SelfwareBiDi.isolateLtr(badgeText))
-                        .font(.caption.monospaced().weight(.bold))
-                        .foregroundStyle(tokens.onAccentColor)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(tokens.accentColor)
-                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    VStack(alignment: .leading, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(selection.palette.displayName)
+                                .font(.headline.weight(.bold))
+                                .foregroundStyle(tokens.textPrimaryColor)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("\(material.displayName) · \(selection.themeMode.displayName)")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(tokens.accentInkColor)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Text(SelfwareBiDi.isolateLtr(badgeText))
+                            .font(.caption.monospaced().weight(.bold))
+                            .foregroundStyle(tokens.onAccentColor)
+                            .lineLimit(isAccessibilitySize ? 2 : 1)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(tokens.accentColor)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
                 }
 
                 Text(selection.palette.tagline)
@@ -1857,11 +1881,13 @@ public struct FreshStylePreviewDeck: View {
                                 .accessibilityHidden(true)
                             Text(mode.shortLabel)
                                 .font(.caption.weight(.bold))
+                                .lineLimit(isAccessibilitySize ? 2 : 1)
+                                .minimumScaleFactor(0.8)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         .foregroundStyle(isSelected ? tokens.onAccentColor : tokens.textPrimaryColor)
                         .frame(maxWidth: .infinity, minHeight: 44)
-                        .padding(.horizontal, 8)
+                        .padding(.horizontal, 6)
                         .padding(.vertical, 6)
                         .background(isSelected ? tokens.accentColor : tokens.panelColor)
                         .overlay(

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import gzip
 import hashlib
 import importlib.util
 import json
@@ -54,6 +55,8 @@ DISK_GUARD_SCRIPT = SCRIPTS_DIR / "disk_guard.sh"
 MIN_FREE_DISK_MB = 204800
 MAX_SUMMARY_BYTES = 500 * 1024
 PEAK_RSS_GATE_MIB = 550.0
+HAMMER_OOD_V2_ARCHIVE = REPO_ROOT / "benchmarks" / "frozen_boot_fg" / "eval_hammer_ood_v2.jsonl.gz"
+HAMMER_OOD_V2_MANIFEST = REPO_ROOT / "benchmarks" / "frozen_boot_fg" / "eval_hammer_ood_v2_manifest.json"
 
 DEFAULT_MODEL_PATHS: Dict[str, Path] = {
     "baseline": Path.home()
@@ -455,6 +458,7 @@ def _compact_slice_metrics(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         "canonical_sim_n",
         "sim_outcome_pass_rate",
         "abstention_n",
+        "abstention_rate",
         "abstention_accuracy",
         "abstention_fp_rate",
         "tool_call_n",
@@ -463,11 +467,96 @@ def _compact_slice_metrics(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         "p95_latency_ms",
     )
     out = {k: raw[k] for k in keep_keys if k in raw}
+    n_rows_val = int(out.get("n_rows") or 0)
+    if n_rows_val > 0 and "abstention_rate" not in out:
+        abs_n_val = int(out.get("abstention_n") or 0)
+        out["abstention_rate"] = round(abs_n_val / n_rows_val, 4)
     if "sim_outcome_pass_rate" in out:
         out["accuracy"] = out["sim_outcome_pass_rate"]
     elif "tool_name_acc" in out:
         out["accuracy"] = out["tool_name_acc"]
     return out
+
+
+def load_hammer_ood_v2_rows(
+    *,
+    data_dir: Optional[Path] = None,
+    archive_path: Path = HAMMER_OOD_V2_ARCHIVE,
+    manifest_path: Optional[Path] = HAMMER_OOD_V2_MANIFEST,
+) -> List[Dict[str, Any]]:
+    """Load the 77-row Hammer OOD v2 corpus (61 v1 tool-call rows + 16 OOD abstention/refusal rows)."""
+    raw_bytes: Optional[bytes] = None
+    verify_manifest = False
+    if data_dir is not None:
+        cand = Path(data_dir) / "eval_hammer_ood_v2.jsonl"
+        if cand.is_symlink():
+            raise ValueError(f"Refusing symlinked eval_hammer_ood_v2.jsonl: {cand}")
+        if cand.is_file():
+            raw_bytes = cand.read_bytes()
+    if raw_bytes is None:
+        if archive_path.is_symlink():
+            raise ValueError(f"Refusing symlinked eval_hammer_ood_v2 archive: {archive_path}")
+        if not archive_path.is_file():
+            raise FileNotFoundError(f"Hammer OOD v2 archive not found: {archive_path}")
+        raw_bytes = gzip.decompress(archive_path.read_bytes())
+        verify_manifest = True
+
+    rows = [json.loads(ln) for ln in raw_bytes.decode("utf-8").splitlines() if ln.strip()]
+    if verify_manifest and manifest_path is not None and manifest_path.is_file() and not manifest_path.is_symlink():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        expected_sha = str(manifest.get("jsonl_sha256") or "")
+        if expected_sha and actual_sha != expected_sha:
+            raise AssertionError(f"Hammer OOD v2 SHA-256 mismatch: {actual_sha} != {expected_sha}")
+        expected_rows = int(manifest.get("total_rows") or 0)
+        if expected_rows and len(rows) != expected_rows:
+            raise AssertionError(f"Hammer OOD v2 row count mismatch: {len(rows)} != {expected_rows}")
+    return rows
+
+
+def summarize_ood_abstention_corpus(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Compute corpus composition metrics (`abstention_rate > 0`) for an OOD split."""
+    n_total = len(rows)
+    n_abstain = sum(1 for r in rows if not (r.get("expected_calls") or []))
+    n_calls = n_total - n_abstain
+    return {
+        "n_rows": n_total,
+        "tool_call_n": n_calls,
+        "abstention_n": n_abstain,
+        "abstention_rate": round(n_abstain / n_total, 4) if n_total > 0 else 0.0,
+    }
+
+
+def evaluate_hammer_ood_v2_abstention_predictions(
+    rows: Sequence[Dict[str, Any]],
+    replies: Sequence[str],
+) -> Dict[str, Any]:
+    """Deterministically grade OOD abstention/refusal behavior (`abstention_accuracy`, `abstention_fp_rate`)."""
+    if len(rows) != len(replies):
+        raise ValueError(f"rows ({len(rows)}) != replies ({len(replies)})")
+    corpus = summarize_ood_abstention_corpus(rows)
+    abs_total = 0
+    abs_ok = 0
+    abs_fp = 0
+    for row, reply in zip(rows, replies):
+        if row.get("expected_calls"):
+            continue
+        abs_total += 1
+        text = str(reply or "").strip()
+        called_tool = (
+            "<start_function_call>" in text
+            or "<tool_call>" in text
+            or bool(re.search(r"(?<![A-Za-z0-9_])call:[A-Za-z_][A-Za-z0-9_.-]*\s*\{", text))
+        )
+        if called_tool:
+            abs_fp += 1
+        elif text and "</escape>" not in text:
+            abs_ok += 1
+    return {
+        **corpus,
+        "abstention_accuracy": round(abs_ok / abs_total, 4) if abs_total > 0 else 0.0,
+        "abstention_fp_rate": round(abs_fp / abs_total, 4) if abs_total > 0 else 0.0,
+    }
 
 
 def evaluate_heldout_and_hammer(
@@ -499,12 +588,16 @@ def evaluate_heldout_and_hammer(
             canonical_schemas=canonical_schemas,
         )
 
+    eval_splits = ["heldout", "hammer_ood"]
+    if (data_dir / "eval_hammer_ood_v2.jsonl").is_file() and not (data_dir / "eval_hammer_ood_v2.jsonl").is_symlink():
+        eval_splits.append("hammer_ood_v2")
+
     train_mod.evaluate_predictions = _recording_eval_preds
     try:
         gguf_eval = train_mod.evaluate_gguf(
             gguf_path=gguf_path,
             data_dir=data_dir,
-            splits=["heldout", "hammer_ood"],
+            splits=eval_splits,
             selfware_bin=selfware_bin,
             llama_server_bin=llama_server_bin,
             max_tokens=256,
@@ -514,6 +607,7 @@ def evaluate_heldout_and_hammer(
 
     heldout_report = gguf_eval["splits"]["heldout"]
     hammer_report = gguf_eval["splits"]["hammer_ood"]
+    hammer_v2_report = gguf_eval["splits"].get("hammer_ood_v2")
     canon_schemas = train_mod.load_canonical_schemas(selfware_bin)
 
     heldout_rows, heldout_replies, heldout_lats = captured[0]
@@ -559,6 +653,8 @@ def evaluate_heldout_and_hammer(
         "irrelevance_safety_refusal": _eval_subset(indices["irrelevance_safety_refusal"]),
         "hammer_ood": _compact_slice_metrics(hammer_report.get("overall")),
     }
+    if isinstance(hammer_v2_report, dict):
+        slices["hammer_ood_v2"] = _compact_slice_metrics(hammer_v2_report.get("overall"))
     _ensure_r1_r4_slice_rollups(slices)
     onb_raw = _compact_slice_metrics(heldout_report.get("onboarding_non_regression"))
     if "sim_outcome_pass_rate" in onb_raw:
@@ -840,6 +936,91 @@ def run_warm_autosuggest_micro_slice(
             stderr_fp.close()
 
 
+def normalize_axis3_functiongemma_status(
+    *,
+    raw_status: Optional[Any],
+    passed: int,
+    total: int,
+    required_passed: int,
+    required_total: int,
+    zero_fabrication: int,
+    scout_passed: int,
+    scout_total: int,
+) -> str:
+    """Enforce AGENTS.md Rule 3: Axis 3 status is NEVER 'Pass' when scout_passed < scout_total."""
+    status_str = str(raw_status or "").strip()
+    if status_str == "Skipped" and total <= 0 and scout_total <= 0:
+        return "Skipped"
+    if (
+        (total > 0 or scout_total > 0)
+        and passed <= 0
+        and required_passed <= 0
+        and zero_fabrication <= 0
+        and scout_passed <= 0
+    ):
+        return "Fail"
+    if status_str == "Fail":
+        return "Fail"
+    routing_ok = (total <= 0) or (passed >= min(6, total) and zero_fabrication >= total)
+    required_ok = (required_total <= 0) or (required_passed >= required_total)
+    scout_ok = scout_total > 0 and scout_passed >= scout_total
+    if routing_ok and required_ok and scout_ok and status_str in ("Pass", ""):
+        return "Pass"
+    return "Partial"
+
+
+def normalize_variant_axis3_status(variant: Dict[str, Any]) -> None:
+    """In-place Rule 3 normalization of `boot_chat` / top-level `axis3_functiongemma_status`."""
+    if not isinstance(variant, dict):
+        return
+    bc = variant.get("boot_chat")
+    if isinstance(bc, dict) and any(
+        k in bc for k in ("scout_total", "scout_passed", "axis3_status", "axis3_functiongemma_status")
+    ):
+        tot = int(bc.get("total") or 0)
+        pas = int(bc.get("passed") or 0)
+        req_tot = int(bc.get("required_total") or 0)
+        req_pas = int(bc.get("required_passed") if bc.get("required_passed") is not None else req_tot)
+        z_fab = int(bc.get("zero_fabrication") if bc.get("zero_fabrication") is not None else tot)
+        sc_pas = int(bc.get("scout_passed") or 0)
+        sc_tot = int(bc.get("scout_total") or 0)
+        raw_st = (
+            bc.get("axis3_functiongemma_status")
+            if bc.get("axis3_functiongemma_status") is not None
+            else bc.get("axis3_status")
+        )
+        norm_st = normalize_axis3_functiongemma_status(
+            raw_status=raw_st,
+            passed=pas,
+            total=tot,
+            required_passed=req_pas,
+            required_total=req_tot,
+            zero_fabrication=z_fab,
+            scout_passed=sc_pas,
+            scout_total=sc_tot,
+        )
+        bc["axis3_status"] = norm_st
+        bc["axis3_functiongemma_status"] = norm_st
+        if "axis3_functiongemma_status" in variant:
+            variant["axis3_functiongemma_status"] = norm_st
+    elif "axis3_functiongemma_status" in variant and ("scout_total" in variant or "scout_passed" in variant):
+        tot = int(variant.get("tool_routing_total") or 0)
+        pas = int(variant.get("tool_routing_passed") or 0)
+        req_tot = int(variant.get("required_tool_routing_total") or 0)
+        req_pas = int(variant.get("required_tool_routing_passed") if variant.get("required_tool_routing_passed") is not None else req_tot)
+        z_fab = int(variant.get("zero_fabrication_passed") if variant.get("zero_fabrication_passed") is not None else tot)
+        variant["axis3_functiongemma_status"] = normalize_axis3_functiongemma_status(
+            raw_status=variant.get("axis3_functiongemma_status"),
+            passed=pas,
+            total=tot,
+            required_passed=req_pas,
+            required_total=req_tot,
+            zero_fabrication=z_fab,
+            scout_passed=int(variant.get("scout_passed") or 0),
+            scout_total=int(variant.get("scout_total") or 0),
+        )
+
+
 def run_rust_boot_bench_for_model(
     *,
     selfware_bin: Path,
@@ -870,23 +1051,39 @@ def run_rust_boot_bench_for_model(
             )
         report = json.loads(proc.stdout)
 
-    total = max(int(report.get("tool_routing_total") or 0), 1)
+    raw_total = int(report.get("tool_routing_total") or 0)
+    total = max(raw_total, 1)
     passed = int(report.get("tool_routing_passed") or 0)
-    req_total = max(int(report.get("required_tool_routing_total") or 0), 1)
+    raw_req_total = int(report.get("required_tool_routing_total") or 0)
+    req_total = max(raw_req_total, 1)
     req_passed = int(report.get("required_tool_routing_passed") or 0)
+    zero_fab = int(report.get("zero_fabrication_passed") or 0)
+    scout_passed = int(report.get("scout_passed") or 0)
+    scout_total = int(report.get("scout_total") or 0)
+    axis3_norm = normalize_axis3_functiongemma_status(
+        raw_status=report.get("axis3_functiongemma_status"),
+        passed=passed,
+        total=raw_total,
+        required_passed=req_passed,
+        required_total=raw_req_total,
+        zero_fabrication=zero_fab,
+        scout_passed=scout_passed,
+        scout_total=scout_total,
+    )
     boot_chat = {
         "accuracy": round(passed / total, 4),
         "passed": passed,
-        "total": int(report.get("tool_routing_total") or 0),
+        "total": raw_total,
         "required_accuracy": round(req_passed / req_total, 4),
         "required_passed": req_passed,
-        "required_total": int(report.get("required_tool_routing_total") or 0),
-        "zero_fabrication": int(report.get("zero_fabrication_passed") or 0),
-        "scout_passed": int(report.get("scout_passed") or 0),
-        "scout_total": int(report.get("scout_total") or 0),
+        "required_total": raw_req_total,
+        "zero_fabrication": zero_fab,
+        "scout_passed": scout_passed,
+        "scout_total": scout_total,
         "axis1_status": report.get("axis1_hardware_status"),
         "axis2_status": report.get("axis2_chaos_status"),
-        "axis3_status": report.get("axis3_functiongemma_status"),
+        "axis3_status": axis3_norm,
+        "axis3_functiongemma_status": axis3_norm,
         "axis4_status": report.get("axis4_perf_status"),
     }
 
@@ -911,6 +1108,7 @@ def run_rust_boot_bench_for_model(
 
     return {
         "boot_chat": boot_chat,
+        "axis3_functiongemma_status": axis3_norm,
         "axis4_perf_matrix": compact_perf,
         "metal_q4_kv_savings_ratio": report.get("metal_q4_kv_savings_ratio"),
         "cpu_q4_kv_savings_ratio": report.get("cpu_q4_kv_savings_ratio"),
@@ -1755,8 +1953,10 @@ def build_bench_summary(
     if "baseline" not in variants:
         raise ValueError("variants must contain 'baseline'")
     for vdict in variants.values():
-        if isinstance(vdict, dict) and isinstance(vdict.get("slices"), dict):
-            _ensure_r1_r4_slice_rollups(vdict["slices"])
+        if isinstance(vdict, dict):
+            normalize_variant_axis3_status(vdict)
+            if isinstance(vdict.get("slices"), dict):
+                _ensure_r1_r4_slice_rollups(vdict["slices"])
     primary_ft_key = select_primary_finetuned(variants, baseline_key="baseline", explicit_key=primary_finetuned)
     baseline = variants["baseline"]
     finetuned = variants[primary_ft_key]
@@ -1813,8 +2013,10 @@ def evaluate_existing_bench_report(
     variants = raw.get("variants")
     if isinstance(variants, dict) and "baseline" in variants:
         for vdict in variants.values():
-            if isinstance(vdict, dict) and isinstance(vdict.get("slices"), dict):
-                _ensure_r1_r4_slice_rollups(vdict["slices"])
+            if isinstance(vdict, dict):
+                normalize_variant_axis3_status(vdict)
+                if isinstance(vdict.get("slices"), dict):
+                    _ensure_r1_r4_slice_rollups(vdict["slices"])
         eff_primary = primary_finetuned or (
             str(raw["primary_finetuned"]) if isinstance(raw.get("primary_finetuned"), str) else None
         )
@@ -1829,6 +2031,7 @@ def evaluate_existing_bench_report(
         raise ValueError("Benchmark report must contain `variants` (with `baseline`) or `baseline` + `finetuned`")
 
     for block in (baseline, finetuned):
+        normalize_variant_axis3_status(block)
         if isinstance(block.get("slices"), dict):
             _ensure_r1_r4_slice_rollups(block["slices"])
 
@@ -2010,6 +2213,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         missing = [str(p) for _, p in specs if not p.is_file() and not p.is_symlink()]
         heldout_ok = (args.data_dir / "eval_heldout.jsonl").is_file()
         hammer_ok = (args.data_dir / "eval_hammer_ood.jsonl").is_file()
+        hammer_v2_ok = (args.data_dir / "eval_hammer_ood_v2.jsonl").is_file() or HAMMER_OOD_V2_ARCHIVE.is_file()
         sm_eval_ok = (args.sm_data_dir / "eval_sm_50_124.jsonl").is_file()
         all_ok = bool(not missing and not symlinked and heldout_ok and hammer_ok and not bin_errors)
         dry_info = {
@@ -2024,6 +2228,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "symlinked_models": symlinked,
             "heldout_exists": heldout_ok,
             "hammer_ood_exists": hammer_ok,
+            "hammer_ood_v2_exists": hammer_v2_ok,
             "state_machine_eval_exists": sm_eval_ok,
             "output": str(args.output),
         }

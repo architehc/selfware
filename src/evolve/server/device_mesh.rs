@@ -223,6 +223,9 @@ pub struct PersistedMeshTrustedRoots {
     /// Optional expected Apple App ID (`<TeamID>.<BundleID>`) enforced against `authData.rpIdHash`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_apple_app_id: Option<String>,
+    /// Optional expected Android application package name enforced against Keymaster tag `709` (`AttestationApplicationId`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_android_package_name: Option<String>,
 }
 
 impl Default for PersistedMeshTrustedRoots {
@@ -234,6 +237,7 @@ impl Default for PersistedMeshTrustedRoots {
             trusted_root_certs_der_hex: BTreeMap::new(),
             revoked_attestation_serials: BTreeSet::new(),
             expected_apple_app_id: None,
+            expected_android_package_name: None,
         }
     }
 }
@@ -321,6 +325,8 @@ struct PersistedMeshState {
     revoked_attestation_serials: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expected_apple_app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_android_package_name: Option<String>,
     #[serde(default)]
     highest_consumed_totp_step: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -343,6 +349,7 @@ impl Default for PersistedMeshState {
             trusted_attestation_root_certs_der_hex: BTreeMap::new(),
             revoked_attestation_serials: BTreeSet::new(),
             expected_apple_app_id: None,
+            expected_android_package_name: None,
             highest_consumed_totp_step: None,
             device_pairing_watermarks_ms: BTreeMap::new(),
             pubkey_pairing_watermarks_ms: BTreeMap::new(),
@@ -578,6 +585,112 @@ pub fn build_vault_sync_transcript(
 /// Build the canonical transcript signed by a paired device for `GET /api/mesh/approvals`.
 pub fn build_poll_approvals_transcript(device_id: &str, timestamp_ms: u64) -> String {
     format!("selfware-mesh-poll-approvals:v1:{device_id}:{timestamp_ms}")
+}
+
+/// Compute the canonical `SHA-256` hex digest over the ordered pending approval cards
+/// returned in `GET /api/mesh/approvals`.
+pub fn compute_poll_approvals_digest_sha256(approvals: &[PendingApprovalCard]) -> String {
+    let joined = approvals
+        .iter()
+        .map(|card| {
+            format!(
+                "{}:{}:{}:{}",
+                card.approval_id,
+                card.payload_sha256.trim().to_ascii_lowercase(),
+                card.biometric_challenge_nonce.trim().to_ascii_lowercase(),
+                card.expires_at_ms
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    sha256_hex(joined.as_bytes())
+}
+
+/// Build the canonical transcript signed by the desktop hub in `GET /api/mesh/approvals` responses.
+pub fn build_poll_approvals_ack_transcript(
+    device_id: &str,
+    request_ts_ms: u64,
+    polled_at_unix_ms: u64,
+    count: usize,
+    approvals_digest_sha256: &str,
+) -> String {
+    let dev = device_id.trim();
+    let digest_lower = approvals_digest_sha256.trim().to_ascii_lowercase();
+    format!(
+        "selfware-mesh-poll-ack:v1:{dev}:{request_ts_ms}:{polled_at_unix_ms}:{count}:{digest_lower}"
+    )
+}
+
+/// Build the canonical `v2` transcript signed by the desktop hub in `POST /api/mesh/approvals/:id/decide` responses (`P0 #3`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_decide_ack_transcript(
+    approval_id: &str,
+    device_id: &str,
+    decision: &str,
+    permission_answer: &str,
+    payload_sha256: &str,
+    toctou_mode: &str,
+    toctou_verified: bool,
+    workspace_toctou_verified: bool,
+    closure_toctou_verified: bool,
+    idempotent_replay: bool,
+    hardware_attestation_verified: bool,
+    decided_at_unix_ms: u64,
+    cloud_bytes_sent: u64,
+) -> String {
+    let appr = approval_id.trim();
+    let dev = device_id.trim();
+    let decision_lower = decision.trim().to_ascii_lowercase();
+    let permission_answer_lower = permission_answer.trim().to_ascii_lowercase();
+    let payload_sha256_lower = payload_sha256.trim().to_ascii_lowercase();
+    let toctou_mode_lower = toctou_mode.trim().to_ascii_lowercase();
+    format!(
+        "selfware-mesh-decide-ack:v2:{appr}:{dev}:{decision_lower}:{permission_answer_lower}:{payload_sha256_lower}:{toctou_mode_lower}:{toctou_verified}:{workspace_toctou_verified}:{closure_toctou_verified}:{idempotent_replay}:{hardware_attestation_verified}:{decided_at_unix_ms}:{cloud_bytes_sent}"
+    )
+}
+
+/// Validate an Apple App ID in `<TeamID>.<BundleID>` format (e.g. `A1B2C3D4E5.design.selfware.substrate`),
+/// requiring a `4..=16`-character uppercase ASCII alphanumeric `TeamID` followed by `.` and at least
+/// two non-empty bundle identifier segments.
+pub fn validate_apple_app_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+        return Err(
+            "expected_apple_app_id must be non-empty <TeamID>.<BundleID> (<= 256 chars)"
+                .to_string(),
+        );
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.len() < 3 {
+        return Err(
+            "expected_apple_app_id must have <TeamID>.<BundleID> format with at least two bundle ID segments"
+                .to_string(),
+        );
+    }
+    let team_id = parts[0];
+    if !(4..=16).contains(&team_id.len())
+        || !team_id
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return Err(
+            "expected_apple_app_id TeamID must be 4..=16 uppercase ASCII alphanumeric characters"
+                .to_string(),
+        );
+    }
+    for seg in &parts[1..] {
+        if seg.is_empty()
+            || !seg.as_bytes()[0].is_ascii_alphanumeric()
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(format!(
+                "invalid bundle identifier segment '{seg}' in expected_apple_app_id"
+            ));
+        }
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Build the canonical colon-delimited transcript signed for `POST /api/mesh/approvals/:id/decide`.
@@ -3448,6 +3561,8 @@ pub struct AttestationVerificationPolicy<'a> {
     pub revoked_serials: &'a BTreeSet<String>,
     /// Optional expected `SHA-256(bundle_or_app_id)` enforced against Apple App Attest `authData.rpIdHash`.
     pub expected_apple_rp_id_hash: Option<[u8; 32]>,
+    /// Optional expected Android application package name enforced against Keymaster tag `709` (`AttestationApplicationId`).
+    pub expected_android_package_name: Option<&'a str>,
 }
 
 /// Detailed verified platform attestation result.
@@ -3465,6 +3580,10 @@ pub struct VerifiedPlatformAttestation {
     pub root_spki_sha256: [u8; 32],
     /// Verified normalized certificate serial numbers from leaf `[0]` to root `[last]`.
     pub chain_serials_hex: Vec<String>,
+    /// Verified Apple App Attest `credCert` uncompressed P-256 public key when format is `"apple_app_attest_cbor_v1"`.
+    pub app_attest_cred_p256: Option<[u8; 65]>,
+    /// Verified 32-byte `authData.rpIdHash` (`SHA-256(<TeamID>.<BundleID>)`) when format is `"apple_app_attest_cbor_v1"`.
+    pub app_attest_rp_id_hash: Option<[u8; 32]>,
 }
 
 fn check_cert_validity_and_revocation(
@@ -3621,11 +3740,384 @@ fn verify_x509_chain_against_policy(
     Ok((chain, anchor))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedAndroidAttestationApplicationId {
+    package_names: Vec<String>,
+    signature_digests: Vec<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ParsedAndroidAuthorizationList {
+    purposes: Option<Vec<u32>>,
+    algorithm: Option<u32>,
+    digests: Option<Vec<u32>>,
+    no_auth_required: bool,
+    user_auth_type: Option<u32>,
+    auth_timeout: Option<u64>,
+    origin: Option<u32>,
+    attestation_application_id: Option<ParsedAndroidAttestationApplicationId>,
+}
+
+fn der_read_any_tag_tlv(input: &[u8]) -> Result<(u8, u32, &[u8], &[u8]), String> {
+    if input.is_empty() {
+        return Err("truncated ASN.1 DER tag".to_string());
+    }
+    let first = input[0];
+    let class_pc = first & 0xe0;
+    let low_tag = first & 0x1f;
+    let (tag_num, after_tag) = if low_tag < 0x1f {
+        (u32::from(low_tag), &input[1..])
+    } else {
+        let mut idx = 1usize;
+        let mut acc = 0u32;
+        let mut saw_end = false;
+        while idx < input.len() {
+            let b = input[idx];
+            if idx == 1 && (b & 0x7f) == 0 {
+                return Err("non-minimal leading zero in ASN.1 high-tag-number varint".to_string());
+            }
+            if idx > 5 {
+                return Err("ASN.1 high-tag-number exceeds u32".to_string());
+            }
+            acc = acc
+                .checked_shl(7)
+                .and_then(|v| v.checked_add(u32::from(b & 0x7f)))
+                .ok_or_else(|| "ASN.1 high-tag-number overflow".to_string())?;
+            idx += 1;
+            if (b & 0x80) == 0 {
+                saw_end = true;
+                break;
+            }
+        }
+        if !saw_end {
+            return Err("truncated ASN.1 high-tag-number varint".to_string());
+        }
+        if acc < 31 {
+            return Err("non-minimal ASN.1 high-tag-number encoding (< 31)".to_string());
+        }
+        (acc, &input[idx..])
+    };
+
+    if after_tag.is_empty() {
+        return Err("truncated ASN.1 DER length".to_string());
+    }
+    let first_len = after_tag[0];
+    let (len_hdr_bytes, val_len) = if (first_len & 0x80) == 0 {
+        (1usize, usize::from(first_len))
+    } else {
+        let num_bytes = usize::from(first_len & 0x7f);
+        if num_bytes == 0 || num_bytes > 4 {
+            return Err("indefinite or oversized ASN.1 DER length encoding".to_string());
+        }
+        if after_tag.len() < 1 + num_bytes {
+            return Err("truncated multi-byte ASN.1 DER length".to_string());
+        }
+        if after_tag[1] == 0 {
+            return Err("non-minimal leading zero in ASN.1 DER length".to_string());
+        }
+        let mut len = 0usize;
+        for &b in &after_tag[1..1 + num_bytes] {
+            len = (len << 8) | usize::from(b);
+        }
+        if len < 128 {
+            return Err("non-minimal multi-byte ASN.1 DER length (< 128)".to_string());
+        }
+        (1 + num_bytes, len)
+    };
+    let end = len_hdr_bytes
+        .checked_add(val_len)
+        .ok_or_else(|| "ASN.1 DER length overflow".to_string())?;
+    if after_tag.len() < end {
+        return Err("ASN.1 DER value exceeds enclosing buffer".to_string());
+    }
+    Ok((
+        class_pc,
+        tag_num,
+        &after_tag[len_hdr_bytes..end],
+        &after_tag[end..],
+    ))
+}
+
+fn der_read_u64(input: &[u8]) -> Result<(u64, &[u8]), String> {
+    let (bytes, rest) = der_read_nonneg_int_bytes(input)?;
+    if bytes.len() > 8 {
+        return Err("ASN.1 INTEGER exceeds u64".to_string());
+    }
+    let mut val = 0u64;
+    for &b in bytes {
+        val = (val << 8) | u64::from(b);
+    }
+    Ok((val, rest))
+}
+
+fn parse_android_attestation_application_id(
+    octets: &[u8],
+    list_name: &str,
+) -> Result<ParsedAndroidAttestationApplicationId, String> {
+    let (seq_tag, _raw, seq_body, seq_tail) = der_read_tlv(octets).map_err(|e| {
+        format!("Android {list_name} ATTESTATION_APPLICATION_ID (tag 709) invalid SEQUENCE: {e}")
+    })?;
+    if seq_tag != 0x30 || !seq_tail.is_empty() {
+        return Err(format!(
+            "Android {list_name} ATTESTATION_APPLICATION_ID (tag 709) must be a single DER SEQUENCE"
+        ));
+    }
+    let (pkg_set_tag, _raw, mut pkg_cur, after_pkgs) = der_read_tlv(seq_body).map_err(|e| {
+        format!("Android {list_name} AttestationApplicationId.package_infos invalid SET: {e}")
+    })?;
+    if pkg_set_tag != 0x31 {
+        return Err(format!(
+            "Android {list_name} AttestationApplicationId.package_infos must be SET OF AttestationPackageInfo"
+        ));
+    }
+    let (sig_set_tag, _raw, mut sig_cur, after_sigs) = der_read_tlv(after_pkgs).map_err(|e| {
+        format!("Android {list_name} AttestationApplicationId.signature_digests invalid SET: {e}")
+    })?;
+    if sig_set_tag != 0x31 || !after_sigs.is_empty() {
+        return Err(format!(
+            "Android {list_name} AttestationApplicationId.signature_digests must be final SET OF OCTET STRING"
+        ));
+    }
+
+    let mut package_names = Vec::new();
+    while !pkg_cur.is_empty() {
+        let (pi_tag, _raw, pi_body, next_pi) = der_read_tlv(pkg_cur).map_err(|e| {
+            format!("Android {list_name} AttestationPackageInfo invalid SEQUENCE: {e}")
+        })?;
+        if pi_tag != 0x30 {
+            return Err(format!(
+                "Android {list_name} AttestationPackageInfo must be DER SEQUENCE"
+            ));
+        }
+        let (pn_tag, _raw, pn_bytes, after_pn) = der_read_tlv(pi_body).map_err(|e| {
+            format!("Android {list_name} AttestationPackageInfo.package_name DER error: {e}")
+        })?;
+        if pn_tag != 0x04 {
+            return Err(format!(
+                "Android {list_name} AttestationPackageInfo.package_name must be OCTET STRING"
+            ));
+        }
+        let pn_str = std::str::from_utf8(pn_bytes).map_err(|_| {
+            format!("Android {list_name} AttestationPackageInfo.package_name is not valid UTF-8")
+        })?;
+        if pn_str.trim().is_empty() || pn_str.chars().any(char::is_control) {
+            return Err(format!(
+                "Android {list_name} AttestationPackageInfo.package_name must be non-empty without control chars"
+            ));
+        }
+        let (ver_tag, _raw, ver_body, pi_tail) = der_read_tlv(after_pn).map_err(|e| {
+            format!("Android {list_name} AttestationPackageInfo.version DER error: {e}")
+        })?;
+        if ver_tag != 0x02 || ver_body.is_empty() || !pi_tail.is_empty() {
+            return Err(format!(
+                "Android {list_name} AttestationPackageInfo.version must be final DER INTEGER"
+            ));
+        }
+        if ver_body.len() > 1
+            && ((ver_body[0] == 0x00 && (ver_body[1] & 0x80) == 0)
+                || (ver_body[0] == 0xff && (ver_body[1] & 0x80) != 0))
+        {
+            return Err(format!(
+                "Android {list_name} AttestationPackageInfo.version has non-minimal DER INTEGER encoding"
+            ));
+        }
+        package_names.push(pn_str.to_string());
+        pkg_cur = next_pi;
+    }
+    if package_names.is_empty() {
+        return Err(format!(
+            "Android {list_name} AttestationApplicationId must contain at least one package_info"
+        ));
+    }
+
+    let mut signature_digests = Vec::new();
+    while !sig_cur.is_empty() {
+        let (sd_tag, _raw, sd_bytes, next_sd) = der_read_tlv(sig_cur).map_err(|e| {
+            format!("Android {list_name} AttestationApplicationId.signature_digest DER error: {e}")
+        })?;
+        if sd_tag != 0x04 {
+            return Err(format!(
+                "Android {list_name} AttestationApplicationId.signature_digest must be OCTET STRING"
+            ));
+        }
+        if sd_bytes.len() < 32 {
+            return Err(format!(
+                "Android {list_name} AttestationApplicationId.signature_digest length {} < 32 bytes",
+                sd_bytes.len()
+            ));
+        }
+        signature_digests.push(sd_bytes.to_vec());
+        sig_cur = next_sd;
+    }
+    if signature_digests.is_empty() {
+        return Err(format!(
+            "Android {list_name} AttestationApplicationId must contain at least one signature_digest"
+        ));
+    }
+
+    Ok(ParsedAndroidAttestationApplicationId {
+        package_names,
+        signature_digests,
+    })
+}
+
+fn parse_android_authorization_list(
+    mut cursor: &[u8],
+    list_name: &str,
+) -> Result<ParsedAndroidAuthorizationList, String> {
+    let mut out = ParsedAndroidAuthorizationList::default();
+    let mut seen_tags = BTreeSet::new();
+    while !cursor.is_empty() {
+        let (class_pc, tag_num, body, next) = der_read_any_tag_tlv(cursor)
+            .map_err(|e| format!("Android {list_name} AuthorizationList DER error: {e}"))?;
+        if class_pc != 0xa0 {
+            return Err(format!(
+                "Android {list_name} AuthorizationList entry must be context-specific EXPLICIT constructed (0xA0), got 0x{class_pc:02x}"
+            ));
+        }
+        if !seen_tags.insert(tag_num) {
+            return Err(format!(
+                "Android {list_name} AuthorizationList contains duplicate tag [{tag_num}]"
+            ));
+        }
+        match tag_num {
+            1 => {
+                let (set_tag, _raw, mut set_cur, set_tail) = der_read_tlv(body)
+                    .map_err(|e| format!("Android {list_name} PURPOSE (tag 1) invalid SET: {e}"))?;
+                if set_tag != 0x31 || !set_tail.is_empty() {
+                    return Err(format!(
+                        "Android {list_name} PURPOSE (tag 1) must wrap a single DER SET OF INTEGER"
+                    ));
+                }
+                let mut purposes = Vec::new();
+                while !set_cur.is_empty() {
+                    let (p, after_p) = der_read_small_u32(set_cur).map_err(|e| {
+                        format!("Android {list_name} PURPOSE (tag 1) invalid INTEGER: {e}")
+                    })?;
+                    purposes.push(p);
+                    set_cur = after_p;
+                }
+                out.purposes = Some(purposes);
+            }
+            2 => {
+                let (alg, tail) = der_read_small_u32(body).map_err(|e| {
+                    format!("Android {list_name} ALGORITHM (tag 2) invalid INTEGER: {e}")
+                })?;
+                if !tail.is_empty() {
+                    return Err(format!(
+                        "Android {list_name} ALGORITHM (tag 2) has trailing bytes"
+                    ));
+                }
+                out.algorithm = Some(alg);
+            }
+            5 => {
+                let (set_tag, _raw, mut set_cur, set_tail) = der_read_tlv(body)
+                    .map_err(|e| format!("Android {list_name} DIGEST (tag 5) invalid SET: {e}"))?;
+                if set_tag != 0x31 || !set_tail.is_empty() {
+                    return Err(format!(
+                        "Android {list_name} DIGEST (tag 5) must wrap a single DER SET OF INTEGER"
+                    ));
+                }
+                let mut digests = Vec::new();
+                while !set_cur.is_empty() {
+                    let (d, after_d) = der_read_small_u32(set_cur).map_err(|e| {
+                        format!("Android {list_name} DIGEST (tag 5) invalid INTEGER: {e}")
+                    })?;
+                    digests.push(d);
+                    set_cur = after_d;
+                }
+                out.digests = Some(digests);
+            }
+            503 => {
+                if !body.is_empty() {
+                    let (null_tag, _raw, null_body, null_tail) =
+                        der_read_tlv(body).map_err(|e| {
+                            format!("Android {list_name} NO_AUTH_REQUIRED (tag 503) DER error: {e}")
+                        })?;
+                    if null_tag != 0x05 || !null_body.is_empty() || !null_tail.is_empty() {
+                        return Err(format!(
+                            "Android {list_name} NO_AUTH_REQUIRED (tag 503) must wrap ASN.1 NULL"
+                        ));
+                    }
+                }
+                out.no_auth_required = true;
+            }
+            504 => {
+                let (auth_type, tail) = der_read_small_u32(body).map_err(|e| {
+                    format!("Android {list_name} USER_AUTH_TYPE (tag 504) invalid INTEGER: {e}")
+                })?;
+                if !tail.is_empty() {
+                    return Err(format!(
+                        "Android {list_name} USER_AUTH_TYPE (tag 504) has trailing bytes"
+                    ));
+                }
+                out.user_auth_type = Some(auth_type);
+            }
+            505 => {
+                let (timeout_secs, tail) = der_read_u64(body).map_err(|e| {
+                    format!("Android {list_name} AUTH_TIMEOUT (tag 505) invalid INTEGER: {e}")
+                })?;
+                if !tail.is_empty() {
+                    return Err(format!(
+                        "Android {list_name} AUTH_TIMEOUT (tag 505) has trailing bytes"
+                    ));
+                }
+                out.auth_timeout = Some(timeout_secs);
+            }
+            702 => {
+                let (origin, tail) = der_read_small_u32(body).map_err(|e| {
+                    format!("Android {list_name} ORIGIN (tag 702) invalid INTEGER: {e}")
+                })?;
+                if !tail.is_empty() {
+                    return Err(format!(
+                        "Android {list_name} ORIGIN (tag 702) has trailing bytes"
+                    ));
+                }
+                out.origin = Some(origin);
+            }
+            709 => {
+                let (oct_tag, _raw, oct_body, oct_tail) = der_read_tlv(body).map_err(|e| {
+                    format!(
+                        "Android {list_name} ATTESTATION_APPLICATION_ID (tag 709) invalid OCTET STRING: {e}"
+                    )
+                })?;
+                if oct_tag != 0x04 || !oct_tail.is_empty() {
+                    return Err(format!(
+                        "Android {list_name} ATTESTATION_APPLICATION_ID (tag 709) must wrap a single OCTET STRING"
+                    ));
+                }
+                let parsed_app = parse_android_attestation_application_id(oct_body, list_name)?;
+                out.attestation_application_id = Some(parsed_app);
+            }
+            _ => {
+                if body.is_empty() {
+                    return Err(format!(
+                        "Android {list_name} AuthorizationList tag [{tag_num}] has empty EXPLICIT body"
+                    ));
+                }
+                let mut inner = body;
+                while !inner.is_empty() {
+                    let (_, _, _, rem) = der_read_any_tag_tlv(inner).map_err(|e| {
+                        format!(
+                            "Android {list_name} AuthorizationList tag [{tag_num}] malformed inner DER: {e}"
+                        )
+                    })?;
+                    inner = rem;
+                }
+            }
+        }
+        cursor = next;
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone)]
 struct ParsedAndroidKeyDescription {
     attestation_security_level: u8,
     keymaster_security_level: u8,
     attestation_challenge: Vec<u8>,
+    software_enforced: ParsedAndroidAuthorizationList,
+    hardware_enforced: ParsedAndroidAuthorizationList,
 }
 
 fn parse_android_key_attestation_extension(
@@ -3647,19 +4139,237 @@ fn parse_android_key_attestation_extension(
     if uid_tag != 0x04 {
         return Err("Android KeyDescription uniqueId must be OCTET STRING".to_string());
     }
-    let (sw_tag, _sw_raw, _sw_val, cur) = der_read_tlv(cur)?;
+    let (sw_tag, _sw_raw, sw_val, cur) = der_read_tlv(cur)?;
     if sw_tag != 0x30 {
         return Err("Android KeyDescription softwareEnforced must be SEQUENCE".to_string());
     }
-    let (hw_tag, _hw_raw, _hw_val, end) = der_read_tlv(cur)?;
+    let (hw_tag, _hw_raw, hw_val, end) = der_read_tlv(cur)?;
     if hw_tag != 0x30 || !end.is_empty() {
         return Err("Android KeyDescription hardwareEnforced must be final SEQUENCE".to_string());
     }
+    let software_enforced = parse_android_authorization_list(sw_val, "softwareEnforced")?;
+    let hardware_enforced = parse_android_authorization_list(hw_val, "hardwareEnforced")?;
     Ok(ParsedAndroidKeyDescription {
         attestation_security_level,
         keymaster_security_level,
         attestation_challenge: ch_val.to_vec(),
+        software_enforced,
+        hardware_enforced,
     })
+}
+
+fn enforce_android_hardware_biometric_policy(
+    key_desc: &ParsedAndroidKeyDescription,
+    policy: &AttestationVerificationPolicy<'_>,
+) -> Result<(), String> {
+    if key_desc.hardware_enforced.no_auth_required || key_desc.software_enforced.no_auth_required {
+        return Err(
+            "Android Key Attestation rejected: NO_AUTH_REQUIRED (tag 503) is set".to_string(),
+        );
+    }
+
+    // Tag 1 (KM_TAG_PURPOSE): required in hardwareEnforced, non-empty, contains KM_PURPOSE_SIGN (2),
+    // and every purpose in hardwareEnforced / softwareEnforced must be SIGN (2) or VERIFY (3).
+    match key_desc.hardware_enforced.purposes.as_deref() {
+        Some(hw_purposes) if !hw_purposes.is_empty() => {
+            if !hw_purposes.contains(&2) {
+                return Err(
+                    "Android Key Attestation rejected: hardwareEnforced PURPOSE (tag 1) does not contain KM_PURPOSE_SIGN (2)"
+                        .to_string(),
+                );
+            }
+            if let Some(&bad) = hw_purposes.iter().find(|&&p| !matches!(p, 2 | 3)) {
+                return Err(format!(
+                    "Android Key Attestation rejected: hardwareEnforced PURPOSE (tag 1) contains disallowed purpose {bad} (only SIGN=2 and VERIFY=3 allowed)"
+                ));
+            }
+        }
+        _ => {
+            return Err(
+                "Android Key Attestation rejected: missing or empty hardwareEnforced PURPOSE (tag 1 containing KM_PURPOSE_SIGN == 2 required)"
+                    .to_string(),
+            );
+        }
+    }
+    if let Some(ref sw_purposes) = key_desc.software_enforced.purposes {
+        if sw_purposes.is_empty() {
+            return Err(
+                "Android Key Attestation rejected: softwareEnforced PURPOSE (tag 1) is empty"
+                    .to_string(),
+            );
+        }
+        if let Some(&bad) = sw_purposes.iter().find(|&&p| !matches!(p, 2 | 3)) {
+            return Err(format!(
+                "Android Key Attestation rejected: softwareEnforced PURPOSE (tag 1) contains disallowed purpose {bad} (only SIGN=2 and VERIFY=3 allowed)"
+            ));
+        }
+    }
+
+    // Tag 2 (KM_TAG_ALGORITHM): INTEGER == 3 (KM_ALGORITHM_EC) required in hardwareEnforced.
+    match key_desc.hardware_enforced.algorithm {
+        Some(3) => {}
+        Some(other) => {
+            return Err(format!(
+                "Android Key Attestation rejected: hardwareEnforced ALGORITHM (tag 2) is {other} (expected KM_ALGORITHM_EC == 3)"
+            ));
+        }
+        None => {
+            return Err(
+                "Android Key Attestation rejected: missing hardwareEnforced ALGORITHM (tag 2 == KM_ALGORITHM_EC)"
+                    .to_string(),
+            );
+        }
+    }
+    if let Some(sw_alg) = key_desc.software_enforced.algorithm {
+        if sw_alg != 3 {
+            return Err(format!(
+                "Android Key Attestation rejected: softwareEnforced ALGORITHM (tag 2) is {sw_alg} (expected KM_ALGORITHM_EC == 3)"
+            ));
+        }
+    }
+
+    // Tag 5 (KM_TAG_DIGEST): SET OF INTEGER required in hardwareEnforced, must contain KM_DIGEST_SHA_2_256 (4),
+    // and must NOT contain KM_DIGEST_NONE (0) in either hardwareEnforced or softwareEnforced.
+    match key_desc.hardware_enforced.digests.as_deref() {
+        Some(hw_digests) if !hw_digests.is_empty() => {
+            if hw_digests.contains(&0) {
+                return Err(
+                    "Android Key Attestation rejected: hardwareEnforced DIGEST (tag 5) permits KM_DIGEST_NONE (0)"
+                        .to_string(),
+                );
+            }
+            if !hw_digests.contains(&4) {
+                return Err(
+                    "Android Key Attestation rejected: hardwareEnforced DIGEST (tag 5) does not contain KM_DIGEST_SHA_2_256 (4)"
+                        .to_string(),
+                );
+            }
+        }
+        _ => {
+            return Err(
+                "Android Key Attestation rejected: missing or empty hardwareEnforced DIGEST (tag 5 containing KM_DIGEST_SHA_2_256 == 4 required)"
+                    .to_string(),
+            );
+        }
+    }
+    if let Some(ref sw_digests) = key_desc.software_enforced.digests {
+        if sw_digests.contains(&0) {
+            return Err(
+                "Android Key Attestation rejected: softwareEnforced DIGEST (tag 5) permits KM_DIGEST_NONE (0)"
+                    .to_string(),
+            );
+        }
+    }
+
+    // Tag 504 (KM_TAG_USER_AUTH_TYPE): HW_AUTH_BIOMETRIC (2, bit 0x02 without password fallback) required in hardwareEnforced.
+    match key_desc.hardware_enforced.user_auth_type {
+        Some(val) if (val & 0x02) != 0 && val == 2 => {}
+        Some(other) => {
+            return Err(format!(
+                "Android Key Attestation rejected: hardwareEnforced USER_AUTH_TYPE (tag 504) is {other} (expected HW_AUTH_BIOMETRIC == 2)"
+            ));
+        }
+        None => {
+            if key_desc.software_enforced.user_auth_type.is_some() {
+                return Err(
+                    "Android Key Attestation rejected: USER_AUTH_TYPE (tag 504) is only in softwareEnforced (hardwareEnforced HW_AUTH_BIOMETRIC == 2 required)"
+                        .to_string(),
+                );
+            }
+            return Err(
+                "Android Key Attestation rejected: missing hardwareEnforced USER_AUTH_TYPE (tag 504 == 2)"
+                    .to_string(),
+            );
+        }
+    }
+    if let Some(sw_auth) = key_desc.software_enforced.user_auth_type {
+        if sw_auth != 2 {
+            return Err(format!(
+                "Android Key Attestation rejected: softwareEnforced USER_AUTH_TYPE (tag 504) is {sw_auth} (expected HW_AUTH_BIOMETRIC == 2)"
+            ));
+        }
+    }
+
+    // Tag 505 (KM_TAG_AUTH_TIMEOUT): MUST be absent (None) or Some(0) in BOTH hardwareEnforced and softwareEnforced.
+    if let Some(hw_timeout) = key_desc.hardware_enforced.auth_timeout {
+        if hw_timeout > 0 {
+            return Err(format!(
+                "Android Key Attestation rejected: hardwareEnforced AUTH_TIMEOUT (tag 505) is {hw_timeout}s (must be absent or 0 for per-operation biometric prompt)"
+            ));
+        }
+    }
+    if let Some(sw_timeout) = key_desc.software_enforced.auth_timeout {
+        if sw_timeout > 0 {
+            return Err(format!(
+                "Android Key Attestation rejected: softwareEnforced AUTH_TIMEOUT (tag 505) is {sw_timeout}s (must be absent or 0 for per-operation biometric prompt)"
+            ));
+        }
+    }
+
+    // Tag 702 (KM_TAG_ORIGIN): KM_ORIGIN_GENERATED (0) required in hardwareEnforced (and None or Some(0) in softwareEnforced).
+    match key_desc.hardware_enforced.origin {
+        Some(0) => {}
+        Some(other) => {
+            return Err(format!(
+                "Android Key Attestation rejected: hardwareEnforced ORIGIN (tag 702) is {other} (expected KM_ORIGIN_GENERATED == 0)"
+            ));
+        }
+        None => {
+            return Err(
+                "Android Key Attestation rejected: missing hardwareEnforced ORIGIN (tag 702 == KM_ORIGIN_GENERATED)"
+                    .to_string(),
+            );
+        }
+    }
+    if let Some(sw_origin) = key_desc.software_enforced.origin {
+        if sw_origin != 0 {
+            return Err(format!(
+                "Android Key Attestation rejected: softwareEnforced ORIGIN (tag 702) is {sw_origin} (expected KM_ORIGIN_GENERATED == 0)"
+            ));
+        }
+    }
+
+    // Tag 709 (KM_TAG_ATTESTATION_APPLICATION_ID): check hw.or(sw), require valid package & signature_digest,
+    // and enforce expected_android_package_name when configured.
+    let app_id = match (
+        key_desc
+            .hardware_enforced
+            .attestation_application_id
+            .as_ref(),
+        key_desc
+            .software_enforced
+            .attestation_application_id
+            .as_ref(),
+    ) {
+        (Some(hw_app), Some(sw_app)) => {
+            if hw_app != sw_app {
+                return Err(
+                    "Android Key Attestation rejected: conflicting ATTESTATION_APPLICATION_ID (tag 709) between hardwareEnforced and softwareEnforced"
+                        .to_string(),
+                );
+            }
+            hw_app
+        }
+        (Some(hw_app), None) => hw_app,
+        (None, Some(sw_app)) => sw_app,
+        (None, None) => {
+            return Err(
+                "Android Key Attestation rejected: missing ATTESTATION_APPLICATION_ID (tag 709)"
+                    .to_string(),
+            );
+        }
+    };
+    if let Some(expected_pkg) = policy.expected_android_package_name {
+        let clean_expected = expected_pkg.trim();
+        if clean_expected.is_empty() || !app_id.package_names.iter().any(|p| p == clean_expected) {
+            return Err(format!(
+                "Android Key Attestation rejected: ATTESTATION_APPLICATION_ID packages {:?} do not match expected_android_package_name '{clean_expected}'",
+                app_id.package_names
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 fn parse_apple_app_attest_nonce_extension(ext_octets: &[u8]) -> Result<[u8; 32], String> {
@@ -3697,33 +4407,38 @@ fn parse_apple_app_attest_nonce_extension(ext_octets: &[u8]) -> Result<[u8; 32],
     Ok(out)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CborMapKey {
+    Text(String),
+    Int(i64),
+}
+
 #[derive(Debug, Clone)]
 enum CborItem {
-    #[allow(dead_code)]
     Uint(u64),
-    NegInt,
+    NegInt(i64),
     Bytes(Vec<u8>),
     Text(String),
     Array(Vec<CborItem>),
-    Map(Vec<(String, CborItem)>),
+    Map(Vec<(CborMapKey, CborItem)>),
     Simple,
 }
 
-fn cbor_read_arg(input: &[u8], ai: u8) -> Result<(usize, &[u8]), String> {
+fn cbor_read_arg_u64(input: &[u8], ai: u8) -> Result<(u64, &[u8]), String> {
     match ai {
-        0..=23 => Ok((usize::from(ai), input)),
+        0..=23 => Ok((u64::from(ai), input)),
         24 => {
             if input.is_empty() {
                 return Err("truncated 1-byte CBOR length".to_string());
             }
-            Ok((usize::from(input[0]), &input[1..]))
+            Ok((u64::from(input[0]), &input[1..]))
         }
         25 => {
             if input.len() < 2 {
                 return Err("truncated 2-byte CBOR length".to_string());
             }
             Ok((
-                usize::from(u16::from_be_bytes([input[0], input[1]])),
+                u64::from(u16::from_be_bytes([input[0], input[1]])),
                 &input[2..],
             ))
         }
@@ -3732,7 +4447,7 @@ fn cbor_read_arg(input: &[u8], ai: u8) -> Result<(usize, &[u8]), String> {
                 return Err("truncated 4-byte CBOR length".to_string());
             }
             Ok((
-                u32::from_be_bytes([input[0], input[1], input[2], input[3]]) as usize,
+                u64::from(u32::from_be_bytes([input[0], input[1], input[2], input[3]])),
                 &input[4..],
             ))
         }
@@ -3742,9 +4457,7 @@ fn cbor_read_arg(input: &[u8], ai: u8) -> Result<(usize, &[u8]), String> {
             }
             let mut b = [0u8; 8];
             b.copy_from_slice(&input[..8]);
-            let v = u64::from_be_bytes(b);
-            let u = usize::try_from(v).map_err(|_| "CBOR u64 exceeds usize".to_string())?;
-            Ok((u, &input[8..]))
+            Ok((u64::from_be_bytes(b), &input[8..]))
         }
         31 => Err("indefinite-length CBOR encoding rejected".to_string()),
         _ => Err(format!("unsupported CBOR additional info {ai}")),
@@ -3761,11 +4474,19 @@ fn cbor_decode_item(input: &[u8], depth: usize) -> Result<(CborItem, &[u8]), Str
     let head = input[0];
     let major = head >> 5;
     let ai = head & 0x1f;
-    let (arg, mut cur) = cbor_read_arg(&input[1..], ai)?;
+    let (arg_u64, mut cur) = cbor_read_arg_u64(&input[1..], ai)?;
     match major {
-        0 => Ok((CborItem::Uint(arg as u64), cur)),
-        1 => Ok((CborItem::NegInt, cur)),
+        0 => Ok((CborItem::Uint(arg_u64), cur)),
+        1 => {
+            if arg_u64 > (i64::MAX as u64) {
+                return Err("CBOR negative integer overflows i64".to_string());
+            }
+            let neg_val = -1i64 - (arg_u64 as i64);
+            Ok((CborItem::NegInt(neg_val), cur))
+        }
         2 => {
+            let arg = usize::try_from(arg_u64)
+                .map_err(|_| "CBOR byte string exceeds usize".to_string())?;
             if cur.len() < arg || arg > 2 * 1024 * 1024 {
                 return Err("CBOR byte string exceeds bounds".to_string());
             }
@@ -3773,6 +4494,8 @@ fn cbor_decode_item(input: &[u8], depth: usize) -> Result<(CborItem, &[u8]), Str
             Ok((CborItem::Bytes(bytes), &cur[arg..]))
         }
         3 => {
+            let arg = usize::try_from(arg_u64)
+                .map_err(|_| "CBOR text string exceeds usize".to_string())?;
             if cur.len() < arg || arg > 256 * 1024 {
                 return Err("CBOR text string exceeds bounds".to_string());
             }
@@ -3782,6 +4505,8 @@ fn cbor_decode_item(input: &[u8], depth: usize) -> Result<(CborItem, &[u8]), Str
             Ok((CborItem::Text(s), &cur[arg..]))
         }
         4 => {
+            let arg = usize::try_from(arg_u64)
+                .map_err(|_| "CBOR array length exceeds usize".to_string())?;
             if arg > 64 {
                 return Err("CBOR array length exceeds maximum (64)".to_string());
             }
@@ -3794,20 +4519,31 @@ fn cbor_decode_item(input: &[u8], depth: usize) -> Result<(CborItem, &[u8]), Str
             Ok((CborItem::Array(items), cur))
         }
         5 => {
+            let arg = usize::try_from(arg_u64)
+                .map_err(|_| "CBOR map entry count exceeds usize".to_string())?;
             if arg > 64 {
                 return Err("CBOR map entry count exceeds maximum (64)".to_string());
             }
-            let mut entries: Vec<(String, CborItem)> = Vec::with_capacity(arg);
+            let mut entries: Vec<(CborMapKey, CborItem)> = Vec::with_capacity(arg);
             for _ in 0..arg {
                 let (k_item, after_k) = cbor_decode_item(cur, depth + 1)?;
-                let CborItem::Text(k_str) = k_item else {
-                    return Err("expected text key in App Attest CBOR map".to_string());
+                let map_key = match k_item {
+                    CborItem::Text(k_str) => CborMapKey::Text(k_str),
+                    CborItem::Uint(u) => {
+                        let i = i64::try_from(u)
+                            .map_err(|_| "CBOR integer map key overflows i64".to_string())?;
+                        CborMapKey::Int(i)
+                    }
+                    CborItem::NegInt(n) => CborMapKey::Int(n),
+                    _ => {
+                        return Err("expected integer or text key in CBOR map".to_string());
+                    }
                 };
-                if entries.iter().any(|(ek, _)| ek == &k_str) {
-                    return Err(format!("duplicate CBOR map key '{k_str}'"));
+                if entries.iter().any(|(ek, _)| ek == &map_key) {
+                    return Err(format!("duplicate CBOR map key {map_key:?}"));
                 }
                 let (v_item, after_v) = cbor_decode_item(after_k, depth + 1)?;
-                entries.push((k_str, v_item));
+                entries.push((map_key, v_item));
                 cur = after_v;
             }
             Ok((CborItem::Map(entries), cur))
@@ -3819,11 +4555,26 @@ fn cbor_decode_item(input: &[u8], depth: usize) -> Result<(CborItem, &[u8]), Str
 
 struct ParsedAppleAppAttestCbor {
     x5c_certs_der: Vec<Vec<u8>>,
+    #[allow(dead_code)]
+    receipt_der: Vec<u8>,
     auth_data: Vec<u8>,
 }
 
-fn cbor_map_find<'a>(entries: &'a [(String, CborItem)], key: &str) -> Option<&'a CborItem> {
-    entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+fn cbor_map_find_text<'a>(
+    entries: &'a [(CborMapKey, CborItem)],
+    key: &str,
+) -> Option<&'a CborItem> {
+    entries
+        .iter()
+        .find(|(k, _)| matches!(k, CborMapKey::Text(s) if s == key))
+        .map(|(_, v)| v)
+}
+
+fn cbor_map_find_int(entries: &[(CborMapKey, CborItem)], key: i64) -> Option<&CborItem> {
+    entries
+        .iter()
+        .find(|(k, _)| matches!(k, CborMapKey::Int(i) if *i == key))
+        .map(|(_, v)| v)
 }
 
 fn parse_apple_app_attest_cbor(cbor_bytes: &[u8]) -> Result<ParsedAppleAppAttestCbor, String> {
@@ -3834,7 +4585,17 @@ fn parse_apple_app_attest_cbor(cbor_bytes: &[u8]) -> Result<ParsedAppleAppAttest
     let CborItem::Map(top_entries) = root else {
         return Err("Apple App Attest CBOR payload must be a map".to_string());
     };
-    match cbor_map_find(&top_entries, "fmt") {
+    for (k, _) in &top_entries {
+        match k {
+            CborMapKey::Text(s) if matches!(s.as_str(), "fmt" | "attStmt" | "authData") => {}
+            other => {
+                return Err(format!(
+                    "unexpected top-level key {other:?} in Apple App Attest CBOR map (expected exact {{\"fmt\", \"attStmt\", \"authData\"}})"
+                ));
+            }
+        }
+    }
+    match cbor_map_find_text(&top_entries, "fmt") {
         Some(CborItem::Text(fmt_str)) if fmt_str == "apple-appattest" => {}
         Some(CborItem::Text(other)) => {
             return Err(format!(
@@ -3843,17 +4604,50 @@ fn parse_apple_app_attest_cbor(cbor_bytes: &[u8]) -> Result<ParsedAppleAppAttest
         }
         _ => return Err("Apple App Attest CBOR map missing 'fmt'".to_string()),
     }
-    let Some(CborItem::Bytes(auth_data)) = cbor_map_find(&top_entries, "authData") else {
+    let Some(CborItem::Bytes(auth_data)) = cbor_map_find_text(&top_entries, "authData") else {
         return Err("Apple App Attest CBOR map missing byte-string 'authData'".to_string());
     };
-    let Some(CborItem::Map(att_stmt)) = cbor_map_find(&top_entries, "attStmt") else {
+    let Some(CborItem::Map(att_stmt)) = cbor_map_find_text(&top_entries, "attStmt") else {
         return Err("Apple App Attest CBOR map missing 'attStmt' map".to_string());
     };
-    let Some(CborItem::Array(x5c_items)) = cbor_map_find(att_stmt, "x5c") else {
+    if top_entries.len() != 3 {
+        return Err(
+            "Apple App Attest CBOR top-level map must contain exact keys {\"fmt\", \"attStmt\", \"authData\"}"
+                .to_string(),
+        );
+    }
+    for (k, _) in att_stmt {
+        match k {
+            CborMapKey::Text(s) if matches!(s.as_str(), "x5c" | "receipt") => {}
+            other => {
+                return Err(format!(
+                    "unexpected attStmt key {other:?} in Apple App Attest CBOR (expected exact {{\"x5c\", \"receipt\"}})"
+                ));
+            }
+        }
+    }
+    let Some(CborItem::Array(x5c_items)) = cbor_map_find_text(att_stmt, "x5c") else {
         return Err("Apple App Attest attStmt missing 'x5c' certificate array".to_string());
     };
-    if x5c_items.is_empty() {
-        return Err("Apple App Attest attStmt.x5c must not be empty".to_string());
+    if x5c_items.len() < 2 {
+        return Err(format!(
+            "Apple App Attest attStmt.x5c must contain at least 2 certificates ([credCert, intermediateCA, ...]), got {}",
+            x5c_items.len()
+        ));
+    }
+    let Some(CborItem::Bytes(receipt)) = cbor_map_find_text(att_stmt, "receipt") else {
+        return Err("Apple App Attest attStmt missing byte-string 'receipt'".to_string());
+    };
+    if att_stmt.len() != 2 {
+        return Err(
+            "Apple App Attest attStmt must contain exact keys {\"x5c\", \"receipt\"}".to_string(),
+        );
+    }
+    if receipt.len() < 16 || receipt[0] != 0x30 {
+        return Err(
+            "Apple App Attest attStmt.receipt must be a non-empty DER CMS/PKCS#7 SEQUENCE (>= 16 bytes, tag 0x30)"
+                .to_string(),
+        );
     }
     let mut x5c_certs_der = Vec::with_capacity(x5c_items.len());
     for item in x5c_items {
@@ -3864,7 +4658,75 @@ fn parse_apple_app_attest_cbor(cbor_bytes: &[u8]) -> Result<ParsedAppleAppAttest
     }
     Ok(ParsedAppleAppAttestCbor {
         x5c_certs_der,
+        receipt_der: receipt.clone(),
         auth_data: auth_data.clone(),
+    })
+}
+
+struct ParsedAppleAppAttestAssertionCbor {
+    authenticator_data: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+fn parse_apple_app_attest_assertion_cbor(
+    cbor_bytes: &[u8],
+) -> Result<ParsedAppleAppAttestAssertionCbor, String> {
+    let (root, tail) = cbor_decode_item(cbor_bytes, 0)?;
+    if !tail.is_empty() {
+        return Err(
+            "trailing bytes after top-level Apple App Attest assertion CBOR map".to_string(),
+        );
+    }
+    let CborItem::Map(top_entries) = root else {
+        return Err("Apple App Attest assertion CBOR payload must be a map".to_string());
+    };
+    for (k, _) in &top_entries {
+        match k {
+            CborMapKey::Text(s) if matches!(s.as_str(), "authenticatorData" | "signature") => {}
+            other => {
+                return Err(format!(
+                    "unexpected key {other:?} in Apple App Attest assertion CBOR map (expected exact {{\"authenticatorData\", \"signature\"}})"
+                ));
+            }
+        }
+    }
+    let Some(CborItem::Bytes(authenticator_data)) =
+        cbor_map_find_text(&top_entries, "authenticatorData")
+    else {
+        return Err(
+            "Apple App Attest assertion CBOR map missing byte-string 'authenticatorData'"
+                .to_string(),
+        );
+    };
+    let Some(CborItem::Bytes(signature)) = cbor_map_find_text(&top_entries, "signature") else {
+        return Err(
+            "Apple App Attest assertion CBOR map missing byte-string 'signature'".to_string(),
+        );
+    };
+    if top_entries.len() != 2 {
+        return Err(
+            "Apple App Attest assertion CBOR map must contain exact keys {\"authenticatorData\", \"signature\"}"
+                .to_string(),
+        );
+    }
+    if authenticator_data.len() != 37 {
+        return Err(format!(
+            "Apple App Attest assertion authenticatorData must be exactly 37 bytes, got {}",
+            authenticator_data.len()
+        ));
+    }
+    if (authenticator_data[32] & 0x40) != 0 || (authenticator_data[32] & 0x80) != 0 {
+        return Err(
+            "Apple App Attest assertion authenticatorData must not set AT (0x40) or ED (0x80) flags"
+                .to_string(),
+        );
+    }
+    if signature.is_empty() {
+        return Err("Apple App Attest assertion signature is empty".to_string());
+    }
+    Ok(ParsedAppleAppAttestAssertionCbor {
+        authenticator_data: authenticator_data.clone(),
+        signature: signature.clone(),
     })
 }
 
@@ -3943,6 +4805,21 @@ pub fn build_platform_biometric_attestation_transcript(
     }
 }
 
+/// Build the canonical Apple App Attest key-binding transcript signed by a separate Secure Enclave
+/// biometric P-256 key (`biometric_pubkey_hex`) and committed inside `app_attest_client_data_json`.
+pub fn build_app_attest_key_bind_transcript(
+    device_id: &str,
+    key_id: &str,
+    biometric_pubkey_hex: &str,
+    challenge_nonce_hex: &str,
+) -> String {
+    let dev = device_id.trim();
+    let kid = key_id.trim().to_ascii_lowercase();
+    let bio_pk = biometric_pubkey_hex.trim().to_ascii_lowercase();
+    let nonce = challenge_nonce_hex.trim().to_ascii_lowercase();
+    format!("selfware-mesh-app-attest-key-bind:v1:{dev}:{kid}:{bio_pk}:{nonce}")
+}
+
 /// Wire envelope for platform hardware-keystore / Secure-Enclave cryptographic attestation
 /// submitted during `POST /api/mesh/pair` (`P0 #1`, 1:1 wire-compatible with `selfware_mobile::HardwareBiometricAttestationProof`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3992,6 +4869,13 @@ pub struct HardwareBiometricAttestationEnvelope {
     /// Exact UTF-8 JSON `clientData` string hashed into `DCAppAttestService` for `"apple_app_attest_cbor_v1"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_attest_client_data_json: Option<String>,
+    /// Optional Apple App ID (`<TeamID>.<BundleID>`) verified against `authData.rpIdHash` for `"apple_app_attest_cbor_v1"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_attest_app_id: Option<String>,
+    /// Optional hex P-256 `ECDSA-SHA256` signature by `biometric_pubkey_hex` proving possession of a separate
+    /// Secure Enclave biometric key committed inside `app_attest_client_data_json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biometric_enrollment_signature_hex: Option<String>,
     /// Optional hex challenge nonce bound into Android `attestationChallenge` or Apple `clientData`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub challenge_nonce_hex: Option<String>,
@@ -4011,6 +4895,8 @@ impl Default for HardwareBiometricAttestationEnvelope {
             app_attest_object_b64: None,
             app_attest_key_id: None,
             app_attest_client_data_json: None,
+            app_attest_app_id: None,
+            biometric_enrollment_signature_hex: None,
             challenge_nonce_hex: None,
         }
     }
@@ -4160,6 +5046,8 @@ impl HardwareBiometricAttestationEnvelope {
                     root_p256_uncompressed: Some(root_uncompressed),
                     root_spki_sha256: root_spki_sha,
                     chain_serials_hex: chain_serials,
+                    app_attest_cred_p256: None,
+                    app_attest_rp_id_hash: None,
                 })
             }
             ATTESTATION_FORMAT_ANDROID_KEY_X509_V1 => {
@@ -4229,6 +5117,7 @@ impl HardwareBiometricAttestationEnvelope {
                             .to_string(),
                     );
                 }
+                enforce_android_hardware_biometric_policy(&key_desc, policy)?;
 
                 let candidate_platforms: &[&str] = if plat_lower == "seeker" {
                     &["android", "seeker"]
@@ -4286,7 +5175,9 @@ impl HardwareBiometricAttestationEnvelope {
                     .iter()
                     .map(|c| c.serial_hex_normalized.clone())
                     .collect();
-                if !serials.contains(&anchor.serial_hex_normalized) {
+                if !anchor.serial_hex_normalized.is_empty()
+                    && !serials.contains(&anchor.serial_hex_normalized)
+                {
                     serials.push(anchor.serial_hex_normalized.clone());
                 }
                 Ok(VerifiedPlatformAttestation {
@@ -4296,6 +5187,8 @@ impl HardwareBiometricAttestationEnvelope {
                     root_p256_uncompressed: root_p256,
                     root_spki_sha256: sha256_bytes(&anchor.spki_raw),
                     chain_serials_hex: serials,
+                    app_attest_cred_p256: None,
+                    app_attest_rp_id_hash: None,
                 })
             }
             ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1 => {
@@ -4307,6 +5200,12 @@ impl HardwareBiometricAttestationEnvelope {
                 if canonical_prov != "secure_enclave" {
                     return Err(
                         "apple_app_attest_cbor_v1 requires key_provenance 'secure_enclave'"
+                            .to_string(),
+                    );
+                }
+                if policy.require_enrolled_root && policy.expected_apple_rp_id_hash.is_none() {
+                    return Err(
+                        "Apple App Attest requires expected_apple_app_id (<TeamID>.<BundleID>) configured on DeviceMeshHub"
                             .to_string(),
                     );
                 }
@@ -4346,14 +5245,34 @@ impl HardwareBiometricAttestationEnvelope {
                 if ct_eq(rp_id_hash, &[0u8; 32]) {
                     return Err("Apple App Attest authData rpIdHash is all zeros".to_string());
                 }
+                let mut rp_id_hash_arr = [0u8; 32];
+                rp_id_hash_arr.copy_from_slice(rp_id_hash);
                 if let Some(ref expected_rp) = policy.expected_apple_rp_id_hash {
-                    if !ct_eq(rp_id_hash, expected_rp) {
+                    if !ct_eq(&rp_id_hash_arr, expected_rp) {
                         return Err(
                             "Apple App Attest authData rpIdHash mismatches expected bundle/app ID hash"
                                 .to_string(),
                         );
                     }
+                } else if policy.require_enrolled_root {
+                    return Err(
+                        "Apple App Attest requires expected_apple_app_id (<TeamID>.<BundleID>) configured on DeviceMeshHub"
+                            .to_string(),
+                    );
                 }
+                let validated_env_app_id = match self.app_attest_app_id.as_deref() {
+                    Some(raw_app_id) => {
+                        let valid_id = validate_apple_app_id(raw_app_id)?;
+                        if !ct_eq(&sha256_bytes(valid_id.as_bytes()), &rp_id_hash_arr) {
+                            return Err(
+                                "Apple App Attest app_attest_app_id SHA-256 mismatches authData rpIdHash"
+                                    .to_string(),
+                            );
+                        }
+                        Some(valid_id)
+                    }
+                    None => None,
+                };
                 let sign_count = u32::from_be_bytes([
                     parsed_cbor.auth_data[33],
                     parsed_cbor.auth_data[34],
@@ -4365,31 +5284,115 @@ impl HardwareBiometricAttestationEnvelope {
                         "Apple App Attest initial attestation requires signCount == 0, got {sign_count}"
                     ));
                 }
-                if (parsed_cbor.auth_data[32] & 0x40) != 0 {
-                    if parsed_cbor.auth_data.len() < 87 {
-                        return Err(
-                            "Apple App Attest authData AT flag set but length < 87 bytes"
-                                .to_string(),
-                        );
-                    }
-                    let aaguid = &parsed_cbor.auth_data[37..53];
-                    if !ct_eq(aaguid, b"appattest\0\0\0\0\0\0\0")
-                        && !ct_eq(aaguid, b"appattestdevelop")
-                    {
-                        return Err(
-                            "Apple App Attest authData AAGUID rejected (expected 'appattest' or 'appattestdevelop')"
-                                .to_string(),
-                        );
-                    }
-                    let cred_len =
-                        u16::from_be_bytes([parsed_cbor.auth_data[53], parsed_cbor.auth_data[54]]);
-                    if cred_len != 32 || !ct_eq(&parsed_cbor.auth_data[55..87], &key_id_32b) {
-                        return Err(
-                            "Apple App Attest authData credentialId mismatches app_attest_key_id"
-                                .to_string(),
-                        );
-                    }
+                if (parsed_cbor.auth_data[32] & 0x40) == 0 {
+                    return Err(
+                        "Apple App Attest authData missing AT (0x40) attested credential data flag"
+                            .to_string(),
+                    );
                 }
+                if parsed_cbor.auth_data.len() <= 87 {
+                    return Err(
+                        "Apple App Attest authData truncated at <= 87 bytes: missing CBOR COSE_Key credentialPublicKey"
+                            .to_string(),
+                    );
+                }
+                let aaguid = &parsed_cbor.auth_data[37..53];
+                if ct_eq(aaguid, b"appattestdevelop") {
+                    return Err(
+                        "Apple App Attest development AAGUID ('appattestdevelop') rejected; only production 'appattest' AAGUID is accepted"
+                            .to_string(),
+                    );
+                }
+                if !ct_eq(aaguid, b"appattest\0\0\0\0\0\0\0") {
+                    return Err(
+                        "Apple App Attest authData AAGUID rejected (expected production 'appattest')"
+                            .to_string(),
+                    );
+                }
+                let cred_len =
+                    u16::from_be_bytes([parsed_cbor.auth_data[53], parsed_cbor.auth_data[54]]);
+                if cred_len != 32 || !ct_eq(&parsed_cbor.auth_data[55..87], &key_id_32b) {
+                    return Err(
+                        "Apple App Attest authData credentialId mismatches app_attest_key_id"
+                            .to_string(),
+                    );
+                }
+                let (cose_item, after_cose) = cbor_decode_item(&parsed_cbor.auth_data[87..], 0)
+                    .map_err(|e| format!("Apple App Attest authData[87..] invalid CBOR COSE_Key: {e}"))?;
+                let CborItem::Map(cose_entries) = cose_item else {
+                    return Err(
+                        "Apple App Attest authData[87..] COSE_Key must be a CBOR map".to_string(),
+                    );
+                };
+                if !matches!(cbor_map_find_int(&cose_entries, 1), Some(CborItem::Uint(2))) {
+                    return Err(
+                        "Apple App Attest COSE_Key must specify kty (1) == EC2 (2)".to_string(),
+                    );
+                }
+                if !matches!(
+                    cbor_map_find_int(&cose_entries, 3),
+                    Some(CborItem::NegInt(-7))
+                ) {
+                    return Err(
+                        "Apple App Attest COSE_Key must specify alg (3) == ES256 (-7)".to_string(),
+                    );
+                }
+                if !matches!(
+                    cbor_map_find_int(&cose_entries, -1),
+                    Some(CborItem::Uint(1))
+                ) {
+                    return Err(
+                        "Apple App Attest COSE_Key must specify crv (-1) == P-256 (1)".to_string(),
+                    );
+                }
+                let Some(CborItem::Bytes(cose_x)) = cbor_map_find_int(&cose_entries, -2) else {
+                    return Err(
+                        "Apple App Attest COSE_Key missing 32-byte x coordinate (-2)".to_string(),
+                    );
+                };
+                let Some(CborItem::Bytes(cose_y)) = cbor_map_find_int(&cose_entries, -3) else {
+                    return Err(
+                        "Apple App Attest COSE_Key missing 32-byte y coordinate (-3)".to_string(),
+                    );
+                };
+                if cose_x.len() != 32 || cose_y.len() != 32 {
+                    return Err(
+                        "Apple App Attest COSE_Key P-256 x/y coordinates must each be 32 bytes"
+                            .to_string(),
+                    );
+                }
+                let has_ed = (parsed_cbor.auth_data[32] & 0x80) != 0;
+                if has_ed {
+                    if after_cose.is_empty() {
+                        return Err(
+                            "Apple App Attest authData ED (0x80) flag set without CBOR extensions map"
+                                .to_string(),
+                        );
+                    }
+                    let (ext_item, ext_tail) = cbor_decode_item(after_cose, 0).map_err(|e| {
+                        format!("Apple App Attest authData invalid CBOR extensions map: {e}")
+                    })?;
+                    if !matches!(ext_item, CborItem::Map(_)) || !ext_tail.is_empty() {
+                        return Err(
+                            "Apple App Attest authData ED (0x80) extensions must be a single CBOR map with zero trailing bytes"
+                                .to_string(),
+                        );
+                    }
+                } else if !after_cose.is_empty() {
+                    return Err(
+                        "Apple App Attest authData has unconsumed trailing bytes after COSE_Key with ED (0x80) == 0"
+                            .to_string(),
+                    );
+                }
+                let mut cose_raw_uncompressed = [0u8; 65];
+                cose_raw_uncompressed[0] = 0x04;
+                cose_raw_uncompressed[1..33].copy_from_slice(cose_x);
+                cose_raw_uncompressed[33..65].copy_from_slice(cose_y);
+                let cose_p256 = p256_normalize_uncompressed_pubkey(&cose_raw_uncompressed)
+                    .ok_or_else(|| {
+                        "Apple App Attest authData COSE_Key (0x04 || x || y) is not a valid NIST P-256 curve point"
+                            .to_string()
+                    })?;
 
                 let cd_json: Value = serde_json::from_str(client_data_raw)
                     .map_err(|e| format!("invalid app_attest_client_data_json: {e}"))?;
@@ -4401,6 +5404,39 @@ impl HardwareBiometricAttestationEnvelope {
                 {
                     return Err(
                         "simulator environment rejected in App Attest clientData".to_string()
+                    );
+                }
+                let mut validated_cd_app_id: Option<String> = None;
+                if let Some(cd_app_val) = cd_json
+                    .get("app_id")
+                    .or_else(|| cd_json.get("app_attest_app_id"))
+                {
+                    if !cd_app_val.is_null() {
+                        let raw_cd_app = cd_app_val.as_str().ok_or_else(|| {
+                            "Apple App Attest clientData app_id must be a string".to_string()
+                        })?;
+                        let valid_cd_app = validate_apple_app_id(raw_cd_app)?;
+                        if !ct_eq(&sha256_bytes(valid_cd_app.as_bytes()), &rp_id_hash_arr) {
+                            return Err(
+                                "Apple App Attest clientData app_id SHA-256 mismatches authData rpIdHash"
+                                    .to_string(),
+                            );
+                        }
+                        if let Some(ref env_id) = validated_env_app_id {
+                            if !ct_eq(valid_cd_app.as_bytes(), env_id.as_bytes()) {
+                                return Err(
+                                    "Apple App Attest clientData app_id mismatches envelope app_attest_app_id"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        validated_cd_app_id = Some(valid_cd_app);
+                    }
+                }
+                if validated_env_app_id.is_none() && validated_cd_app_id.is_none() {
+                    return Err(
+                        "Apple App Attest requires explicit <TeamID>.<BundleID> in app_attest_app_id or clientData.app_id"
+                            .to_string(),
                     );
                 }
                 let cd_dev = cd_json
@@ -4455,8 +5491,8 @@ impl HardwareBiometricAttestationEnvelope {
                             .to_string(),
                     );
                 }
+                let cd_nonce_norm = hex::encode(&cd_nonce_bytes);
                 if let Some(ref top_nonce_hex) = clean_nonce {
-                    let cd_nonce_norm = hex::encode(&cd_nonce_bytes);
                     if !ct_eq(cd_nonce_norm.as_bytes(), top_nonce_hex.as_bytes()) {
                         return Err(
                             "Apple App Attest clientData challenge_nonce_hex mismatches challenge_nonce_hex"
@@ -4475,9 +5511,17 @@ impl HardwareBiometricAttestationEnvelope {
                     );
                 };
                 let cred_pub_sha = sha256_bytes(&cred_p256);
-                if !ct_eq(&cred_pub_sha, &key_id_32b) {
+                if !ct_eq(&cred_pub_sha, &key_id_32b)
+                    || !ct_eq(&parsed_cbor.auth_data[55..87], &cred_pub_sha)
+                {
                     return Err(
-                        "Apple App Attest credCert public key SHA-256 mismatches app_attest_key_id"
+                        "Apple App Attest credCert public key SHA-256 mismatches app_attest_key_id / authData credentialId"
+                            .to_string(),
+                    );
+                }
+                if !ct_eq(&cose_p256, &cred_p256) {
+                    return Err(
+                        "Apple App Attest authData COSE_Key public key mismatches credCert P-256 public key"
                             .to_string(),
                     );
                 }
@@ -4504,6 +5548,139 @@ impl HardwareBiometricAttestationEnvelope {
                     );
                 }
 
+                // Require cryptographic binding between `cred_p256` and `bio_uncompressed`:
+                // Either the App Attest credential key itself is the biometric key (`ct_eq`),
+                // OR `biometric_enrollment_signature_hex` MUST be committed inside `clientData`
+                // and verify under `bio_uncompressed` over the canonical enrollment transcript.
+                let cd_enroll_sig_opt = match cd_json.get("biometric_enrollment_signature_hex") {
+                    Some(v) if !v.is_null() => {
+                        let s = v
+                            .as_str()
+                            .ok_or_else(|| {
+                                "Apple App Attest clientData biometric_enrollment_signature_hex must be a string"
+                                    .to_string()
+                            })?
+                            .trim();
+                        if s.is_empty() {
+                            return Err(
+                                "Apple App Attest clientData biometric_enrollment_signature_hex must not be empty"
+                                    .to_string(),
+                            );
+                        }
+                        Some(s.to_string())
+                    }
+                    _ => None,
+                };
+                let env_enroll_sig_opt = match self.biometric_enrollment_signature_hex.as_deref() {
+                    Some(raw) => {
+                        let s = raw.trim();
+                        if s.is_empty() {
+                            return Err(
+                                "Apple App Attest biometric_enrollment_signature_hex must not be empty"
+                                    .to_string(),
+                            );
+                        }
+                        Some(s.to_string())
+                    }
+                    None => None,
+                };
+                let same_cred_and_bio = ct_eq(&cred_p256, &bio_uncompressed);
+                if !same_cred_and_bio && cd_enroll_sig_opt.is_none() {
+                    return Err(
+                        "Apple App Attest separate biometric_pubkey_hex requires biometric_enrollment_signature_hex committed in app_attest_client_data_json"
+                            .to_string(),
+                    );
+                }
+                if cd_enroll_sig_opt.is_some() || env_enroll_sig_opt.is_some() {
+                    let cd_sig_hex = cd_enroll_sig_opt.ok_or_else(|| {
+                        "Apple App Attest biometric_enrollment_signature_hex must be present inside app_attest_client_data_json"
+                            .to_string()
+                    })?;
+                    let enroll_sig_bytes = hex::decode(&cd_sig_hex).map_err(|e| {
+                        format!(
+                            "invalid biometric_enrollment_signature_hex in App Attest clientData: {e}"
+                        )
+                    })?;
+                    if let Some(ref env_sig_hex) = env_enroll_sig_opt {
+                        let env_sig_bytes = hex::decode(env_sig_hex).map_err(|e| {
+                            format!("invalid biometric_enrollment_signature_hex on envelope: {e}")
+                        })?;
+                        if !ct_eq(&enroll_sig_bytes, &env_sig_bytes) {
+                            return Err(
+                                "Apple App Attest envelope biometric_enrollment_signature_hex mismatches clientData"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    let key_id_hex = hex::encode(key_id_32b);
+                    let effective_nonce = clean_nonce.as_deref().unwrap_or(&cd_nonce_norm);
+                    let bio_candidates = [
+                        self.biometric_pubkey_hex.trim(),
+                        cd_bio.trim(),
+                        canonical_bio_hex.as_str(),
+                    ];
+                    let mut enroll_sig_verified = false;
+                    for bio_cand in bio_candidates {
+                        let bio_lower = bio_cand.to_ascii_lowercase();
+                        let tx_platform = build_platform_biometric_attestation_transcript(
+                            device_id,
+                            "ios",
+                            bio_cand,
+                            Some(effective_nonce),
+                        );
+                        let tx_bio_v1 = format!(
+                            "selfware-mesh-biometric-attestation:v1:{}:ios:{}:{}",
+                            device_id.trim(),
+                            bio_lower,
+                            effective_nonce
+                        );
+                        let tx_bind_hex = build_app_attest_key_bind_transcript(
+                            device_id,
+                            &key_id_hex,
+                            bio_cand,
+                            effective_nonce,
+                        );
+                        let tx_bind_raw_lower = build_app_attest_key_bind_transcript(
+                            device_id,
+                            key_id_raw,
+                            bio_cand,
+                            effective_nonce,
+                        );
+                        let tx_bind_raw_exact = format!(
+                            "selfware-mesh-app-attest-key-bind:v1:{}:{}:{}:{}",
+                            device_id.trim(),
+                            key_id_raw,
+                            bio_lower,
+                            effective_nonce
+                        );
+                        for cand_tx in [
+                            tx_platform.as_str(),
+                            tx_bio_v1.as_str(),
+                            tx_bind_hex.as_str(),
+                            tx_bind_raw_lower.as_str(),
+                            tx_bind_raw_exact.as_str(),
+                        ] {
+                            if p256_verify_sha256(
+                                &bio_uncompressed,
+                                cand_tx.as_bytes(),
+                                &enroll_sig_bytes,
+                            ) {
+                                enroll_sig_verified = true;
+                                break;
+                            }
+                        }
+                        if enroll_sig_verified {
+                            break;
+                        }
+                    }
+                    if !enroll_sig_verified {
+                        return Err(
+                            "Apple App Attest biometric_enrollment_signature_hex failed P-256 ECDSA-SHA256 verification under biometric_pubkey_hex"
+                                .to_string(),
+                        );
+                    }
+                }
+
                 let root_p256 = match anchor.public_key {
                     X509SubjectPublicKey::EcP256(pk) => Some(pk),
                     _ => None,
@@ -4520,7 +5697,9 @@ impl HardwareBiometricAttestationEnvelope {
                     .iter()
                     .map(|c| c.serial_hex_normalized.clone())
                     .collect();
-                if !serials.contains(&anchor.serial_hex_normalized) {
+                if !anchor.serial_hex_normalized.is_empty()
+                    && !serials.contains(&anchor.serial_hex_normalized)
+                {
                     serials.push(anchor.serial_hex_normalized.clone());
                 }
                 Ok(VerifiedPlatformAttestation {
@@ -4530,6 +5709,8 @@ impl HardwareBiometricAttestationEnvelope {
                     root_p256_uncompressed: root_p256,
                     root_spki_sha256: sha256_bytes(&anchor.spki_raw),
                     chain_serials_hex: serials,
+                    app_attest_cred_p256: Some(cred_p256),
+                    app_attest_rp_id_hash: Some(rp_id_hash_arr),
                 })
             }
             other => Err(format!(
@@ -4554,6 +5735,7 @@ impl HardwareBiometricAttestationEnvelope {
             require_enrolled_root: false,
             revoked_serials: &empty_revoked,
             expected_apple_rp_id_hash: None,
+            expected_android_package_name: None,
         };
         let verified = self.verify_for_device_with_policy(device_id, platform, &policy)?;
         let root_repr = match verified.root_p256_uncompressed {
@@ -4746,7 +5928,7 @@ impl MeshBootstrap {
         let sec_hex = Zeroizing::new(hex::encode(*self.shared_secret));
         Zeroizing::new(format!(
             "{MESH_PAIRING_URI_PREFIX}v={}&ep={ep_enc}&pk={}&sec={}&fp={}",
-            self.version, self.desktop_public_key_hex, &*sec_hex, self.fingerprint_hex
+            self.version, self.desktop_public_key_hex, *sec_hex, self.fingerprint_hex
         ))
     }
 
@@ -4818,6 +6000,15 @@ pub struct PairedDevice {
     /// True ONLY when the biometric P-256 public key passed cryptographic verification against an enrolled trusted hardware attestation root (`P0 #1`).
     #[serde(default)]
     pub biometric_hardware_attested: bool,
+    /// Optional verified Apple App Attest `credCert` uncompressed NIST P-256 public key hex (`130` chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_attest_cred_p256_pubkey_hex: Option<String>,
+    /// Optional verified Apple App Attest `authData.rpIdHash` hex (`64` chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_attest_rp_id_hash_hex: Option<String>,
+    /// Monotonic Apple App Attest assertion counter (`signCount`), persisted across decisions.
+    #[serde(default)]
+    pub app_attest_sign_count: u32,
     /// Unix timestamp in milliseconds when initial pairing completed.
     pub paired_at_ms: u64,
     /// Unix timestamp in milliseconds of the last verified signed request.
@@ -4955,7 +6146,6 @@ pub struct VerifiedApprovalResolution {
     #[serde(default)]
     pub client_timestamp_ms: u64,
     /// Authoritative server commit timestamp (ms) captured under the final commit lock (`P0 #3`).
-    #[serde(default)]
     pub server_commit_timestamp_ms: u64,
     /// Authoritative server commit timestamp (ms) when the decision committed (`== server_commit_timestamp_ms`).
     pub decided_at_ms: u64,
@@ -4980,6 +6170,12 @@ pub struct VerifiedApprovalResolution {
     pub biometric_verified: bool,
     /// Lowercase 128-character hex of the verified 64-byte transport Ed25519 signature.
     pub signature_hex: String,
+    /// Monotonic Apple App Attest `signCount` committed when this card was decided (`P0 #2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_app_attest_sign_count: Option<u32>,
+    /// Lowercase `SHA-256` hex digest of the decoded CBOR Apple App Attest assertion committed when this card was decided (`P0 #2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_app_attest_assertion_sha256: Option<String>,
 }
 
 /// Staged desktop action awaiting remote biometric approval on a paired mobile device.
@@ -5060,6 +6256,7 @@ pub struct MeshTelemetrySnapshot {
 
 /// Wire request body for `POST /api/mesh/pair`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PairDeviceRequest {
     /// Mobile device identifier (`[a-zA-Z0-9][a-zA-Z0-9._-]{1,63}`).
     pub device_id: String,
@@ -5077,16 +6274,10 @@ pub struct PairDeviceRequest {
     pub hmac_hex: String,
     /// 128-char hex 64-byte Ed25519 signature over `pair_transcript`.
     pub device_signature_hex: String,
-    /// Optional hex dedicated hardware-biometric public key (`65B` uncompressed P-256 or legacy `32B`, distinct from `device_public_key_hex`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub biometric_pubkey_hex: Option<String>,
-    /// Optional biometric signature algorithm (`"p256_ecdsa_sha256"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub biometric_key_algorithm: Option<String>,
-    /// Optional 128-char hex Ed25519 signature by `device_public_key_hex` over `build_biometric_key_bind_transcript(...)`.
+    /// Required 128-char hex Ed25519 signature by `device_public_key_hex` over `build_biometric_key_bind_transcript(...)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub biometric_key_bind_sig_hex: Option<String>,
-    /// Optional cryptographic platform hardware-keystore / Secure-Enclave P-256 attestation envelope (`P0 #1`).
+    /// Required cryptographic platform hardware-keystore / Secure-Enclave P-256 attestation envelope (`P0 #1`).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -5172,12 +6363,11 @@ pub struct DecideApprovalRequest {
     /// 128-char hex Ed25519 signature over `approval_id:payload_sha256:decision:ts:biometric_modality`.
     pub signature_hex: String,
     /// Optional hex dedicated hardware-biometric public key (must match device's enrolled P-256 biometric key and differ from transport key).
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        alias = "biometric_p256_pubkey_hex"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub biometric_pubkey_hex: Option<String>,
+    /// Optional synonymous P-256 public key hex field emitted alongside `biometric_pubkey_hex` by mobile bundles (`P0 #1`/`P0 #3`: explicit field avoids Serde duplicate-alias rejection while verifying agreement).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biometric_p256_pubkey_hex: Option<String>,
     /// Optional biometric signature algorithm (`"p256_ecdsa_sha256"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub biometric_key_algorithm: Option<String>,
@@ -5185,13 +6375,17 @@ pub struct DecideApprovalRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub biometric_challenge_nonce: Option<String>,
     /// Hex NIST P-256 `ECDSA-SHA256` signature (ASN.1 DER or `64B` raw `r||s`) by the hardware-biometric key over `build_biometric_assertion_transcript(...)`.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        alias = "biometric_p256_sig_der_hex",
-        alias = "biometric_assertion_p256_sig_hex"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub biometric_assertion_sig_hex: Option<String>,
+    /// Optional synonymous DER-encoded P-256 signature hex field emitted alongside `biometric_assertion_sig_hex` by mobile bundles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biometric_p256_sig_der_hex: Option<String>,
+    /// Optional synonymous P-256 assertion signature hex field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biometric_assertion_p256_sig_hex: Option<String>,
+    /// Optional Base64-encoded Apple `DCAppAttestService.generateAssertion` CBOR object (`{ "authenticatorData": bytes, "signature": bytes }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_attest_assertion_b64: Option<String>,
 }
 
 type LocalOffloadFn =
@@ -5307,6 +6501,10 @@ impl ApprovedExecutionLease {
             ));
         }
 
+        self.hub
+            .refresh_trusted_roots_from_disk_if_present()
+            .map_err(|e| format!("trusted roots refresh failed before tool execution: {e}"))?;
+
         {
             let mut guard = self
                 .hub
@@ -5314,6 +6512,17 @@ impl ApprovedExecutionLease {
                 .lock()
                 .map_err(|_| "mesh state lock poisoned".to_string())?;
             let _ = revoke_invalidated_attested_devices_locked(&self.hub.project_root, &mut guard);
+            if let Some(card) = guard.approvals.get(&self.lease.approval_id) {
+                if let Some(mutated) = guard.mutated_payload_hashes.get(&self.lease.approval_id) {
+                    if !ct_eq(mutated.as_bytes(), card.payload_sha256.as_bytes()) {
+                        guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
+                        return Err(
+                            "workspace payload mutated after approval was staged/committed"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
             let Some(dev) = guard.paired_devices.get(&self.lease.decided_by_device_id) else {
                 guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
                 return Err(
@@ -5364,12 +6573,17 @@ pub struct WorkspaceTargetEntry {
 #[derive(Clone)]
 enum WorkspaceRevalidatorMode {
     /// Single-file byte-concatenation mode matching [`read_regular_workspace_payload`].
-    LegacySinglePayload { target_file: PathBuf },
+    LegacySinglePayload {
+        target_file: PathBuf,
+    },
     /// Multi-target structured baseline mode enforcing `workspace_root` containment, no-symlink
     /// ancestors, `O_NOFOLLOW` regular-file re-hashing for `Present`, and `NotFound` for `Absent`.
     MultiTarget {
         workspace_root: PathBuf,
         targets: Vec<WorkspaceTargetEntry>,
+    },
+    DirectMultiTargetCompat {
+        target_files: Vec<PathBuf>,
     },
 }
 
@@ -5413,6 +6627,37 @@ pub enum StagedApprovalWaitOutcome {
     Cancelled,
 }
 
+/// Execution-time TOCTOU & continuous attestation revalidation guard (`P0 #2c`/`#2d`, `P0 #3`).
+///
+/// Returned alongside [`StagedAgentApproval`] and invoked immediately before `tool.execute(...)`
+/// so any target file mutation, symlink swap, or trusted root / certificate serial revocation
+/// occurring *after* `POST /api/mesh/approvals/:id/decide` committed `Approved` (`Once`) aborts
+/// tool execution before a single byte is mutated.
+#[derive(Clone, Debug)]
+pub struct MeshExecutionBaselineGuard {
+    /// Owning [`DeviceMeshHub`] holding the committed approval card, baselines, and trusted roots.
+    pub hub: Arc<DeviceMeshHub>,
+    /// Committed approval card identifier (`PendingApprovalCard.approval_id`).
+    pub approval_id: String,
+}
+
+impl MeshExecutionBaselineGuard {
+    /// Construct a new [`MeshExecutionBaselineGuard`] for `(hub, approval_id)`.
+    pub fn new(hub: Arc<DeviceMeshHub>, approval_id: impl Into<String>) -> Self {
+        Self {
+            hub,
+            approval_id: approval_id.into(),
+        }
+    }
+
+    /// Re-verify trusted roots on disk, deciding device attestation/non-revocation, committed
+    /// `Approved` (`Once`) status, `O_NOFOLLOW` filesystem target baselines, and live closure
+    /// payload digest immediately prior to `tool.execute(...)`.
+    pub fn revalidate_before_execution(&self) -> Result<(), String> {
+        self.hub.revalidate_approved_execution(&self.approval_id)
+    }
+}
+
 /// RAII handle for an agent-originated [`PendingApprovalCard`] on [`DeviceMeshHub`] (`P0 #3`).
 ///
 /// Dropping an unsettled [`StagedAgentApproval`] (for example when a local TUI or CLI operator
@@ -5423,6 +6668,8 @@ pub struct StagedAgentApproval {
     card: PendingApprovalCard,
     rx: Option<oneshot::Receiver<PermissionAnswer>>,
     settled: bool,
+    /// Execution-time revalidation guard checked immediately before `tool.execute(...)`.
+    pub execution_guard: MeshExecutionBaselineGuard,
 }
 
 impl StagedAgentApproval {
@@ -5434,6 +6681,11 @@ impl StagedAgentApproval {
     /// Return the staged card's `approval_id`.
     pub fn approval_id(&self) -> &str {
         &self.card.approval_id
+    }
+
+    /// Return a clone of the [`MeshExecutionBaselineGuard`] to verify right before `tool.execute(...)`.
+    pub fn execution_guard(&self) -> MeshExecutionBaselineGuard {
+        self.execution_guard.clone()
     }
 
     /// Arm the committed single-use [`ApprovedExecutionLease`] for pre-dispatch verification in `tool_dispatch` (`P1 #7a`).
@@ -6234,7 +7486,7 @@ fn lex_shell_command_tokens(cmd: &str) -> Vec<ShellToken> {
             };
             continue;
         }
-        if (ch == '1' || ch == '2')
+        if ch.is_ascii_digit()
             && i + 1 < chars.len()
             && (chars[i + 1] == '>' || chars[i + 1] == '<')
         {
@@ -6335,7 +7587,452 @@ fn is_shell_env_assignment(word: &str) -> bool {
 }
 
 fn token_contains_shell_expansion(word: &str) -> bool {
-    word.contains('$') || word.contains('`') || word.contains('*') || word.contains('?')
+    word.contains('$')
+        || word.contains('`')
+        || word.contains('*')
+        || word.contains('?')
+        || word.starts_with('~')
+}
+
+fn is_harmless_special_shell_target(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.is_empty()
+        || trimmed == "-"
+        || matches!(
+            trimmed,
+            "/dev/null"
+                | "/dev/zero"
+                | "/dev/urandom"
+                | "/dev/random"
+                | "/dev/stdin"
+                | "/dev/stdout"
+                | "/dev/stderr"
+        )
+}
+
+fn gnu_long_opt_matches(opt: &str, canonical: &str) -> bool {
+    opt == canonical || (opt.len() >= 3 && canonical.starts_with(opt))
+}
+
+fn is_dangerous_shell_env_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "PATH"
+            | "CDPATH"
+            | "IFS"
+            | "ENV"
+            | "BASH_ENV"
+            | "ZDOTDIR"
+            | "SHELLOPTS"
+            | "BASHOPTS"
+            | "PS4"
+            | "PROMPT_COMMAND"
+            | "PYTHONPATH"
+            | "PYTHONSTARTUP"
+            | "NODE_OPTIONS"
+            | "PERL5OPT"
+            | "PERL5LIB"
+            | "RUBYOPT"
+            | "RUBYLIB"
+    ) || upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("GIT_EXEC_PATH")
+        || upper.starts_with("GIT_SSH")
+        || upper.starts_with("GIT_CONFIG")
+        || upper.starts_with("GIT_EXTERNAL_DIFF")
+        || upper.starts_with("BASH_FUNC_")
+}
+
+fn skip_sed_regex_address(chars: &[char], start: usize, delim: char) -> Result<usize, String> {
+    let mut i = start;
+    let mut in_bracket = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' {
+            if i + 1 >= chars.len() {
+                return Err("unterminated escape inside sed regex".to_string());
+            }
+            i += 2;
+            continue;
+        }
+        if in_bracket {
+            if c == '[' && i + 1 < chars.len() && matches!(chars[i + 1], ':' | '.' | '=') {
+                let kind = chars[i + 1];
+                i += 2;
+                while i + 1 < chars.len() && !(chars[i] == kind && chars[i + 1] == ']') {
+                    i += 1;
+                }
+                i = (i + 2).min(chars.len());
+                continue;
+            }
+            if c == ']' {
+                in_bracket = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '[' {
+            in_bracket = true;
+            i += 1;
+            if i < chars.len() && chars[i] == '^' {
+                i += 1;
+            }
+            if i < chars.len() && chars[i] == ']' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == delim {
+            return Ok(i + 1);
+        }
+        i += 1;
+    }
+    Err("unterminated regex delimiter in sed script".to_string())
+}
+
+fn skip_sed_single_address(chars: &[char], start: usize) -> Result<Option<usize>, String> {
+    let mut i = start;
+    while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+        i += 1;
+    }
+    if i >= chars.len() {
+        return Ok(None);
+    }
+    match chars[i] {
+        '/' => Ok(Some(skip_sed_regex_address(chars, i + 1, '/')?)),
+        '\\' => {
+            if i + 1 >= chars.len() || chars[i + 1] == '\n' {
+                return Err("malformed custom-delimiter address in sed script".to_string());
+            }
+            let delim = chars[i + 1];
+            Ok(Some(skip_sed_regex_address(chars, i + 2, delim)?))
+        }
+        '$' => Ok(Some(i + 1)),
+        '+' | '~' => {
+            let mut idx = i + 1;
+            let digits_start = idx;
+            while idx < chars.len() && chars[idx].is_ascii_digit() {
+                idx += 1;
+            }
+            if idx == digits_start {
+                return Err("malformed relative/step address in sed script".to_string());
+            }
+            Ok(Some(idx))
+        }
+        c if c.is_ascii_digit() => {
+            let mut idx = i + 1;
+            while idx < chars.len() && chars[idx].is_ascii_digit() {
+                idx += 1;
+            }
+            if idx < chars.len() && chars[idx] == '~' {
+                idx += 1;
+                while idx < chars.len() && chars[idx].is_ascii_digit() {
+                    idx += 1;
+                }
+            }
+            Ok(Some(idx))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Fail-closed parser for `sed` scripts in remote approval baseline capture.
+/// Rejects subshell execution (`e`, `s/.../.../e`) and untracked external file I/O (`w`, `W`, `r`, `R`, `s/.../.../w`).
+fn validate_sed_script_for_remote_approval(script: &str) -> Result<(), String> {
+    let chars: Vec<char> = script.chars().collect();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+
+    while i < chars.len() {
+        while i < chars.len() && (chars[i].is_whitespace() || chars[i] == ';') {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        if chars[i] == '#' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if chars[i] == '}' {
+            if brace_depth == 0 {
+                return Err("unmatched '}' in sed script".to_string());
+            }
+            brace_depth -= 1;
+            i += 1;
+            continue;
+        }
+
+        if let Some(after_a1) = skip_sed_single_address(&chars, i)? {
+            i = after_a1;
+            while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+                i += 1;
+            }
+            if i < chars.len() && chars[i] == ',' {
+                i += 1;
+                let Some(after_a2) = skip_sed_single_address(&chars, i)? else {
+                    return Err("missing second address after ',' in sed script".to_string());
+                };
+                i = after_a2;
+            }
+        }
+        while i < chars.len() && matches!(chars[i], ' ' | '\t' | '!') {
+            i += 1;
+        }
+        if i >= chars.len() {
+            return Err("dangling address without command in sed script".to_string());
+        }
+
+        let cmd = chars[i];
+        i += 1;
+        match cmd {
+            '{' => {
+                brace_depth += 1;
+            }
+            'e' | 'w' | 'W' | 'r' | 'R' => {
+                return Err(format!(
+                    "refusing unsafe sed subshell/file command '{cmd}' in remote shell approval"
+                ));
+            }
+            's' => {
+                if i >= chars.len() || matches!(chars[i], '\n' | '\\') {
+                    return Err("malformed delimiter in sed 's' command".to_string());
+                }
+                let delim = chars[i];
+                i = skip_sed_regex_address(&chars, i + 1, delim)?;
+                let mut found_end = false;
+                while i < chars.len() {
+                    if chars[i] == '\\' {
+                        if i + 1 >= chars.len() {
+                            return Err("unterminated escape in sed 's' replacement".to_string());
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if chars[i] == delim {
+                        i += 1;
+                        found_end = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !found_end {
+                    return Err("unterminated replacement in sed 's' command".to_string());
+                }
+                let mut saw_trailing_space = false;
+                while i < chars.len() && !matches!(chars[i], ';' | '\n' | '}' | '#') {
+                    let fc = chars[i];
+                    if matches!(fc, ' ' | '\t' | '\r') {
+                        saw_trailing_space = true;
+                        i += 1;
+                        continue;
+                    }
+                    if saw_trailing_space {
+                        return Err(format!(
+                            "refusing unexpected trailing token '{fc}' after sed 's' flags"
+                        ));
+                    }
+                    if matches!(fc, 'e' | 'w') {
+                        return Err(format!(
+                            "refusing unsafe sed substitute flag '{fc}' in remote shell approval"
+                        ));
+                    }
+                    if !(fc.is_ascii_digit() || matches!(fc, 'g' | 'p' | 'I' | 'i' | 'M' | 'm')) {
+                        return Err(format!(
+                            "refusing unrecognized sed substitute flag '{fc}' in remote shell approval"
+                        ));
+                    }
+                    i += 1;
+                }
+            }
+            'y' => {
+                if i >= chars.len() || matches!(chars[i], '\n' | '\\') {
+                    return Err("malformed delimiter in sed 'y' command".to_string());
+                }
+                let delim = chars[i];
+                i += 1;
+                for _ in 0..2 {
+                    let mut closed = false;
+                    while i < chars.len() {
+                        if chars[i] == '\\' {
+                            if i + 1 >= chars.len() {
+                                return Err("unterminated escape in sed 'y' command".to_string());
+                            }
+                            i += 2;
+                            continue;
+                        }
+                        if chars[i] == delim {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if !closed {
+                        return Err("unterminated sed 'y' command".to_string());
+                    }
+                }
+                while i < chars.len() && matches!(chars[i], ' ' | '\t' | '\r') {
+                    i += 1;
+                }
+                if i < chars.len() && !matches!(chars[i], ';' | '\n' | '}' | '#') {
+                    return Err(format!(
+                        "unexpected trailing token '{}' after sed 'y' command",
+                        chars[i]
+                    ));
+                }
+            }
+            'p' | 'P' | 'd' | 'D' | 'n' | 'N' | 'h' | 'H' | 'g' | 'G' | 'x' | '=' | 'z' | 'F' => {
+                while i < chars.len() && matches!(chars[i], ' ' | '\t' | '\r') {
+                    i += 1;
+                }
+                if i < chars.len() && !matches!(chars[i], ';' | '\n' | '}' | '#') {
+                    return Err(format!(
+                        "unexpected argument '{}' after sed '{cmd}' command",
+                        chars[i]
+                    ));
+                }
+            }
+            'q' | 'Q' | 'l' | 'L' => {
+                while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+                    i += 1;
+                }
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                while i < chars.len() && matches!(chars[i], ' ' | '\t' | '\r') {
+                    i += 1;
+                }
+                if i < chars.len() && !matches!(chars[i], ';' | '\n' | '}' | '#') {
+                    return Err(format!(
+                        "unexpected trailing token '{}' after sed '{cmd}' command",
+                        chars[i]
+                    ));
+                }
+            }
+            ':' | 'b' | 't' | 'T' => {
+                while i < chars.len() && !matches!(chars[i], ';' | '\n' | '}') {
+                    i += 1;
+                }
+            }
+            'a' | 'i' | 'c' => {
+                while i < chars.len() {
+                    if chars[i] == '\\' && i + 1 < chars.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if chars[i] == '\n' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "refusing unrecognized or unsafe sed command '{cmd}' in remote shell approval"
+                ));
+            }
+        }
+    }
+
+    if brace_depth != 0 {
+        return Err("unclosed '{' in sed script".to_string());
+    }
+    Ok(())
+}
+
+/// Fail-closed check for inline `awk` programs in remote approval baseline capture.
+/// Rejects `system(...)`, shell command pipes / coprocesses (`|`, `|&`), and statement-level
+/// `print`/`printf` file redirections (`>`, `>>`).
+fn validate_awk_script_for_remote_approval(script: &str) -> Result<(), String> {
+    let chars: Vec<char> = script.chars().collect();
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    let mut in_print_stmt = false;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '#' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '"' {
+            i += 1;
+            while i < chars.len() && chars[i] != '"' {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if i < chars.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '(' {
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if c == ')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if matches!(c, ';' | '\n' | '{' | '}') {
+            in_print_stmt = false;
+            i += 1;
+            continue;
+        }
+        if c == '|' {
+            if i + 1 < chars.len() && chars[i + 1] == '|' {
+                i += 2;
+                continue;
+            }
+            return Err(
+                "refusing awk shell pipe / coprocess operator '|' in remote shell approval"
+                    .to_string(),
+            );
+        }
+        if c == '>' && in_print_stmt && paren_depth == 0 {
+            return Err(
+                "refusing awk file redirection '>' in print/printf statement in remote shell approval"
+                    .to_string(),
+            );
+        }
+        if c.is_ascii_alphabetic() || c == '_' {
+            let start = i;
+            i += 1;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let ident: String = chars[start..i].iter().collect();
+            if ident == "system" {
+                let mut k = i;
+                while k < chars.len() && matches!(chars[k], ' ' | '\t') {
+                    k += 1;
+                }
+                if k < chars.len() && chars[k] == '(' {
+                    return Err(
+                        "refusing awk 'system(...)' subshell call in remote shell approval"
+                            .to_string(),
+                    );
+                }
+            } else if matches!(ident.as_str(), "print" | "printf") && paren_depth == 0 {
+                in_print_stmt = true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
 }
 
 /// Extract explicit path operands, redirection targets, and workspace file tokens for a shell
@@ -6350,20 +8047,35 @@ pub fn capture_shell_workspace_baseline(
     let mut effective_cwd = canon_root.clone();
 
     if let Some(obj) = args.as_object() {
-        if let Some(raw_cwd) = obj
-            .get("cwd")
-            .or_else(|| obj.get("workdir"))
-            .or_else(|| obj.get("working_dir"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if let Some(resolved_dir) = resolve_shell_target_nofollow(
-                workspace_root,
-                &canon_root,
-                &canon_root,
-                Path::new(raw_cwd),
-            )? {
+        for cwd_key in ["cwd", "workdir", "working_dir"] {
+            if let Some(val) = obj.get(cwd_key) {
+                if val.is_null() {
+                    continue;
+                }
+                let Some(raw_s) = val.as_str() else {
+                    return Err(format!("shell argument '{cwd_key}' must be a string"));
+                };
+                let raw_cwd = raw_s.trim();
+                if raw_cwd.is_empty() {
+                    continue;
+                }
+                if token_contains_shell_expansion(raw_cwd) {
+                    return Err(format!(
+                        "refusing shell expansion in '{cwd_key}' argument '{raw_cwd}'"
+                    ));
+                }
+                let resolved_dir = resolve_shell_target_nofollow(
+                    workspace_root,
+                    &canon_root,
+                    &canon_root,
+                    Path::new(raw_cwd),
+                )?
+                .ok_or_else(|| {
+                    format!(
+                        "refusing shell cwd '{raw_cwd}' escaping workspace_root '{}'",
+                        canon_root.display()
+                    )
+                })?;
                 let meta = fs::symlink_metadata(&resolved_dir).map_err(|e| {
                     format!("failed stating shell cwd '{}': {e}", resolved_dir.display())
                 })?;
@@ -6374,6 +8086,25 @@ pub fn capture_shell_workspace_baseline(
                     ));
                 }
                 effective_cwd = resolved_dir;
+                break;
+            }
+        }
+
+        if let Some(env_val) = obj.get("env") {
+            if !env_val.is_null() {
+                let Some(env_map) = env_val.as_object() else {
+                    return Err("shell 'env' argument must be a JSON object".to_string());
+                };
+                for (k, v) in env_map {
+                    if !v.is_string() {
+                        return Err(format!("shell 'env' value for key '{k}' must be a string"));
+                    }
+                    if is_dangerous_shell_env_key(k) {
+                        return Err(format!(
+                            "refusing dangerous shell environment override '{k}' in remote shell approval"
+                        ));
+                    }
+                }
             }
         }
     }
@@ -6416,11 +8147,17 @@ pub fn capture_shell_workspace_baseline(
                                 || target_w.starts_with('&')
                                 || op == "<<"
                                 || op == "<<<";
-                            if !is_fd_dup
-                                && !target_w.is_empty()
-                                && !token_contains_shell_expansion(target_w)
-                            {
-                                explicit_raw_targets.push((cur_cwd.clone(), target_w.clone()));
+                            if !is_fd_dup && !target_w.is_empty() {
+                                let is_write_redir = op.contains('>');
+                                if token_contains_shell_expansion(target_w) {
+                                    if is_write_redir {
+                                        return Err(format!(
+                                            "refusing shell expansion in output redirection target '{target_w}'"
+                                        ));
+                                    }
+                                } else {
+                                    explicit_raw_targets.push((cur_cwd.clone(), target_w.clone()));
+                                }
                             }
                             idx += 2;
                             continue;
@@ -6441,17 +8178,332 @@ pub fn capture_shell_workspace_baseline(
         let mut cmd_idx = 0usize;
         while cmd_idx < words.len() {
             let w = words[cmd_idx].as_str();
-            if is_shell_env_assignment(w)
-                || matches!(w, "env" | "nohup" | "time" | "command" | "builtin")
-            {
+            if is_shell_env_assignment(w) {
+                if let Some((lhs, _)) = w.split_once('=') {
+                    if is_dangerous_shell_env_key(lhs) {
+                        return Err(format!(
+                            "refusing dangerous shell environment assignment '{lhs}' in remote shell approval"
+                        ));
+                    }
+                }
                 cmd_idx += 1;
                 continue;
             }
-            if matches!(w, "timeout" | "nice") {
-                cmd_idx = (cmd_idx + 2).min(words.len());
-                continue;
+            let wrap_base = Path::new(w)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(w);
+            match wrap_base {
+                "env" => {
+                    cmd_idx += 1;
+                    while cmd_idx < words.len() {
+                        let tok = words[cmd_idx].as_str();
+                        if is_shell_env_assignment(tok) {
+                            if let Some((lhs, _)) = tok.split_once('=') {
+                                if is_dangerous_shell_env_key(lhs) {
+                                    return Err(format!(
+                                        "refusing dangerous env assignment '{lhs}' in remote shell approval"
+                                    ));
+                                }
+                            }
+                            cmd_idx += 1;
+                            continue;
+                        }
+                        if tok == "--" {
+                            cmd_idx += 1;
+                            while cmd_idx < words.len() && is_shell_env_assignment(&words[cmd_idx])
+                            {
+                                if let Some((lhs, _)) = words[cmd_idx].split_once('=') {
+                                    if is_dangerous_shell_env_key(lhs) {
+                                        return Err(format!(
+                                            "refusing dangerous env assignment '{lhs}' in remote shell approval"
+                                        ));
+                                    }
+                                }
+                                cmd_idx += 1;
+                            }
+                            break;
+                        }
+                        if tok == "-" {
+                            cmd_idx += 1;
+                            continue;
+                        }
+                        if !tok.starts_with('-') {
+                            if tok.contains('=') {
+                                return Err(format!(
+                                    "refusing non-identifier env assignment '{tok}' in remote shell approval"
+                                ));
+                            }
+                            break;
+                        }
+                        if let Some(long_raw) = tok.strip_prefix("--") {
+                            let (opt_name, eq_val) = match long_raw.split_once('=') {
+                                Some((k, v)) => (k, Some(v)),
+                                None => (long_raw, None),
+                            };
+                            if gnu_long_opt_matches(opt_name, "chdir")
+                                || gnu_long_opt_matches(opt_name, "altpath")
+                                || gnu_long_opt_matches(opt_name, "split-string")
+                                || gnu_long_opt_matches(opt_name, "argv0")
+                            {
+                                return Err(format!(
+                                    "refusing unsafe env option '{tok}' in remote shell approval"
+                                ));
+                            }
+                            if gnu_long_opt_matches(opt_name, "ignore-environment")
+                                || gnu_long_opt_matches(opt_name, "null")
+                                || gnu_long_opt_matches(opt_name, "debug")
+                            {
+                                if eq_val.is_some() {
+                                    return Err(format!(
+                                        "refusing unexpected value on env option '{tok}'"
+                                    ));
+                                }
+                                cmd_idx += 1;
+                                continue;
+                            }
+                            if gnu_long_opt_matches(opt_name, "unset") {
+                                let (unset_name, step) = if let Some(v) = eq_val {
+                                    (v, 1usize)
+                                } else {
+                                    let Some(v) = words.get(cmd_idx + 1) else {
+                                        return Err(
+                                            "env '--unset' missing variable name".to_string()
+                                        );
+                                    };
+                                    (v.as_str(), 2usize)
+                                };
+                                let upper = unset_name.trim().to_ascii_uppercase();
+                                if upper.is_empty() || matches!(upper.as_str(), "PATH" | "IFS") {
+                                    return Err(format!(
+                                        "refusing unsafe env '--unset' target '{unset_name}' in remote shell approval"
+                                    ));
+                                }
+                                cmd_idx += step;
+                                continue;
+                            }
+                            return Err(format!(
+                                "refusing unrecognized env option '{tok}' in remote shell approval"
+                            ));
+                        }
+
+                        // Short option cluster on `env` (e.g. `-C`, `-C/tmp`, `-P/tmp`, `-S...`, `-i`, `-uFOO`, `-iC`)
+                        let cluster = &tok[1..];
+                        let mut step = 1usize;
+                        for (byte_idx, ch) in cluster.char_indices() {
+                            match ch {
+                                'C' | 'P' | 'S' | 'a' => {
+                                    return Err(format!(
+                                        "refusing unsafe env option '-{ch}' in '{tok}' in remote shell approval"
+                                    ));
+                                }
+                                'i' | '0' | 'v' => {}
+                                'u' => {
+                                    let rest = &cluster[byte_idx + ch.len_utf8()..];
+                                    let unset_name = if !rest.is_empty() {
+                                        rest
+                                    } else {
+                                        let Some(v) = words.get(cmd_idx + 1) else {
+                                            return Err(
+                                                "env '-u' missing variable name".to_string()
+                                            );
+                                        };
+                                        step = 2;
+                                        v.as_str()
+                                    };
+                                    let upper = unset_name.trim().to_ascii_uppercase();
+                                    if upper.is_empty() || matches!(upper.as_str(), "PATH" | "IFS")
+                                    {
+                                        return Err(format!(
+                                            "refusing unsafe env '-u' target '{unset_name}' in remote shell approval"
+                                        ));
+                                    }
+                                    break;
+                                }
+                                _ => {
+                                    return Err(format!(
+                                        "refusing unrecognized env short option '-{ch}' in '{tok}'"
+                                    ));
+                                }
+                            }
+                        }
+                        cmd_idx += step;
+                    }
+                    if cmd_idx >= words.len() {
+                        return Err(
+                            "refusing bare 'env' invocation without wrapped command in remote shell approval"
+                                .to_string(),
+                        );
+                    }
+                    continue;
+                }
+                "nohup" | "builtin" | "exec" => {
+                    cmd_idx += 1;
+                    if cmd_idx < words.len() && words[cmd_idx] == "--" {
+                        cmd_idx += 1;
+                    }
+                    continue;
+                }
+                "time" => {
+                    cmd_idx += 1;
+                    while cmd_idx < words.len() {
+                        let tw = words[cmd_idx].as_str();
+                        if tw == "--" {
+                            cmd_idx += 1;
+                            break;
+                        }
+                        if matches!(
+                            tw,
+                            "-p" | "--portability" | "-v" | "--verbose" | "-q" | "--quiet"
+                        ) {
+                            cmd_idx += 1;
+                            continue;
+                        }
+                        if tw.starts_with('-') {
+                            return Err(format!(
+                                "refusing unsafe 'time' option '{tw}' in remote shell approval"
+                            ));
+                        }
+                        break;
+                    }
+                    continue;
+                }
+                "command" => {
+                    cmd_idx += 1;
+                    let mut lookup_only = false;
+                    while cmd_idx < words.len() {
+                        let cw = words[cmd_idx].as_str();
+                        if cw == "--" {
+                            cmd_idx += 1;
+                            break;
+                        }
+                        if !cw.starts_with('-') || cw == "-" {
+                            break;
+                        }
+                        for ch in cw[1..].chars() {
+                            match ch {
+                                'p' => {}
+                                'v' | 'V' => lookup_only = true,
+                                _ => {
+                                    return Err(format!(
+                                        "refusing unrecognized 'command' option '{cw}'"
+                                    ));
+                                }
+                            }
+                        }
+                        cmd_idx += 1;
+                    }
+                    if lookup_only {
+                        cmd_idx = words.len();
+                        break;
+                    }
+                    continue;
+                }
+                "nice" => {
+                    cmd_idx += 1;
+                    while cmd_idx < words.len() {
+                        let nw = words[cmd_idx].as_str();
+                        if nw == "--" {
+                            cmd_idx += 1;
+                            break;
+                        }
+                        if matches!(nw, "-n" | "--adjustment") {
+                            if cmd_idx + 1 >= words.len() {
+                                return Err(format!("nice option '{nw}' missing adjustment value"));
+                            }
+                            cmd_idx += 2;
+                            continue;
+                        }
+                        if nw.starts_with("--adjustment=")
+                            || nw.starts_with("-n")
+                            || (nw.starts_with('-')
+                                && nw.len() > 1
+                                && nw[1..]
+                                    .bytes()
+                                    .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-')))
+                        {
+                            cmd_idx += 1;
+                            continue;
+                        }
+                        if nw.starts_with('-') {
+                            return Err(format!("refusing unrecognized 'nice' option '{nw}'"));
+                        }
+                        break;
+                    }
+                    continue;
+                }
+                "timeout" => {
+                    cmd_idx += 1;
+                    while cmd_idx < words.len() {
+                        let tw = words[cmd_idx].as_str();
+                        if tw == "--" {
+                            cmd_idx += 1;
+                            break;
+                        }
+                        if matches!(tw, "-k" | "--kill-after" | "-s" | "--signal") {
+                            if cmd_idx + 1 >= words.len() {
+                                return Err(format!("timeout option '{tw}' missing value"));
+                            }
+                            cmd_idx += 2;
+                            continue;
+                        }
+                        if tw.starts_with("--kill-after=")
+                            || tw.starts_with("--signal=")
+                            || tw.starts_with("-k")
+                            || tw.starts_with("-s")
+                            || matches!(
+                                tw,
+                                "--foreground" | "--preserve-status" | "-v" | "--verbose"
+                            )
+                        {
+                            cmd_idx += 1;
+                            continue;
+                        }
+                        if tw.starts_with('-') {
+                            return Err(format!("refusing unrecognized 'timeout' option '{tw}'"));
+                        }
+                        break;
+                    }
+                    if cmd_idx >= words.len() {
+                        return Err("timeout missing duration or command operand".to_string());
+                    }
+                    cmd_idx += 1; // step over mandatory DURATION operand
+                    continue;
+                }
+                "stdbuf" => {
+                    cmd_idx += 1;
+                    while cmd_idx < words.len() {
+                        let sw = words[cmd_idx].as_str();
+                        if sw == "--" {
+                            cmd_idx += 1;
+                            break;
+                        }
+                        if matches!(sw, "-i" | "--input" | "-o" | "--output" | "-e" | "--error") {
+                            if cmd_idx + 1 >= words.len() {
+                                return Err(format!("stdbuf option '{sw}' missing mode operand"));
+                            }
+                            cmd_idx += 2;
+                            continue;
+                        }
+                        if sw.starts_with("--input=")
+                            || sw.starts_with("--output=")
+                            || sw.starts_with("--error=")
+                            || sw.starts_with("-i")
+                            || sw.starts_with("-o")
+                            || sw.starts_with("-e")
+                        {
+                            cmd_idx += 1;
+                            continue;
+                        }
+                        if sw.starts_with('-') {
+                            return Err(format!("refusing unrecognized 'stdbuf' option '{sw}'"));
+                        }
+                        break;
+                    }
+                    continue;
+                }
+                _ => break,
             }
-            break;
         }
         if cmd_idx >= words.len() {
             continue;
@@ -6464,20 +8516,51 @@ pub fn capture_shell_workspace_baseline(
         let args_slice = &words[cmd_idx + 1..];
 
         if prog_base == "cd" {
-            if let Some(dir_arg) = args_slice.first() {
-                if !dir_arg.is_empty() && dir_arg != "-" && !token_contains_shell_expansion(dir_arg)
-                {
-                    if let Ok(Some(next_dir)) = resolve_shell_target_nofollow(
-                        workspace_root,
-                        &canon_root,
-                        &cur_cwd,
-                        Path::new(dir_arg),
-                    ) {
-                        cur_cwd = next_dir;
-                        effective_cwd = cur_cwd.clone();
-                    }
+            let mut cd_idx = 0usize;
+            while cd_idx < args_slice.len() {
+                let ca = args_slice[cd_idx].as_str();
+                if ca == "--" {
+                    cd_idx += 1;
+                    break;
                 }
+                if ca == "-P" {
+                    cd_idx += 1;
+                    continue;
+                }
+                if ca.starts_with('-') {
+                    return Err(format!(
+                        "refusing unsupported 'cd' option '{ca}' in remote shell approval"
+                    ));
+                }
+                break;
             }
+            let Some(dir_arg) = args_slice.get(cd_idx) else {
+                return Err(
+                    "refusing bare 'cd' (implicit $HOME) in remote shell approval".to_string(),
+                );
+            };
+            if cd_idx + 1 < args_slice.len() {
+                return Err("refusing extra positional operands on 'cd'".to_string());
+            }
+            if dir_arg.is_empty() || dir_arg == "-" || token_contains_shell_expansion(dir_arg) {
+                return Err(format!(
+                    "refusing ambiguous or unexpanded 'cd' target '{dir_arg}' in remote shell approval"
+                ));
+            }
+            let next_dir = resolve_shell_target_nofollow(
+                workspace_root,
+                &canon_root,
+                &cur_cwd,
+                Path::new(dir_arg),
+            )?
+            .ok_or_else(|| {
+                format!(
+                    "refusing 'cd' target '{dir_arg}' escaping workspace_root '{}'",
+                    canon_root.display()
+                )
+            })?;
+            cur_cwd = next_dir;
+            effective_cwd = cur_cwd.clone();
             continue;
         }
 
@@ -6492,9 +8575,7 @@ pub fn capture_shell_workspace_baseline(
                     if !after_ddash && a.starts_with('-') && a.len() > 1 {
                         continue;
                     }
-                    if !token_contains_shell_expansion(a) {
-                        explicit_raw_targets.push((cur_cwd.clone(), a.clone()));
-                    }
+                    explicit_raw_targets.push((cur_cwd.clone(), a.clone()));
                 }
             }
             "mv" | "cp" | "install" | "ln" => {
@@ -6510,35 +8591,82 @@ pub fn capture_shell_workspace_baseline(
                     if !after_ddash
                         && matches!(a.as_str(), "-t" | "--target-directory" | "-S" | "--suffix")
                     {
-                        if matches!(a.as_str(), "-t" | "--target-directory")
-                            && j + 1 < args_slice.len()
-                        {
-                            let d = &args_slice[j + 1];
-                            if !token_contains_shell_expansion(d) {
-                                explicit_raw_targets.push((cur_cwd.clone(), d.clone()));
-                            }
+                        if matches!(a.as_str(), "-t" | "--target-directory") {
+                            let Some(d) = args_slice.get(j + 1) else {
+                                return Err(format!("{prog_base} option '{a}' missing directory"));
+                            };
+                            explicit_raw_targets.push((cur_cwd.clone(), d.clone()));
                         }
                         j += 2;
                         continue;
                     }
-                    if !after_ddash && a.starts_with('-') && a.len() > 1 {
-                        if let Some(d) = a.strip_prefix("--target-directory=") {
-                            if !token_contains_shell_expansion(d) {
-                                explicit_raw_targets.push((cur_cwd.clone(), d.to_string()));
+                    if !after_ddash
+                        && prog_base == "install"
+                        && matches!(
+                            a.as_str(),
+                            "-m" | "--mode" | "-o" | "--owner" | "-g" | "--group"
+                        )
+                    {
+                        j += 2;
+                        continue;
+                    }
+                    if !after_ddash && a.starts_with("--") {
+                        let long_raw = &a[2..];
+                        if let Some((opt_name, val)) = long_raw.split_once('=') {
+                            if gnu_long_opt_matches(opt_name, "target-directory") {
+                                explicit_raw_targets.push((cur_cwd.clone(), val.to_string()));
                             }
+                        } else if gnu_long_opt_matches(long_raw, "target-directory") {
+                            let Some(d) = args_slice.get(j + 1) else {
+                                return Err(format!("{prog_base} option '{a}' missing directory"));
+                            };
+                            explicit_raw_targets.push((cur_cwd.clone(), d.clone()));
+                            j += 2;
+                            continue;
                         }
                         j += 1;
                         continue;
                     }
-                    if !token_contains_shell_expansion(a) {
-                        explicit_raw_targets.push((cur_cwd.clone(), a.clone()));
+                    if !after_ddash && a.starts_with('-') && a.len() > 1 {
+                        // Inspect short-option clusters for attached/bundled `-t<dir>` or `-t <dir>`
+                        let cluster = &a[1..];
+                        let mut step = 1usize;
+                        for (byte_idx, ch) in cluster.char_indices() {
+                            if ch == 't' {
+                                let rest = &cluster[byte_idx + ch.len_utf8()..];
+                                if !rest.is_empty() {
+                                    explicit_raw_targets.push((cur_cwd.clone(), rest.to_string()));
+                                } else {
+                                    let Some(d) = args_slice.get(j + 1) else {
+                                        return Err(format!(
+                                            "{prog_base} option '{a}' missing directory"
+                                        ));
+                                    };
+                                    explicit_raw_targets.push((cur_cwd.clone(), d.clone()));
+                                    step = 2;
+                                }
+                                break;
+                            }
+                            if ch == 'S' {
+                                let rest = &cluster[byte_idx + ch.len_utf8()..];
+                                if rest.is_empty() {
+                                    step = 2;
+                                }
+                                break;
+                            }
+                        }
+                        j += step;
+                        continue;
                     }
+                    explicit_raw_targets.push((cur_cwd.clone(), a.clone()));
                     j += 1;
                 }
             }
             "sed" => {
                 let mut after_ddash = false;
                 let mut saw_explicit_script = false;
+                let mut saw_in_place = false;
+                let mut scripts: Vec<String> = Vec::new();
                 let mut positional: Vec<String> = Vec::new();
                 let mut j = 0usize;
                 while j < args_slice.len() {
@@ -6548,23 +8676,253 @@ pub fn capture_shell_workspace_baseline(
                         j += 1;
                         continue;
                     }
-                    if !after_ddash && matches!(a.as_str(), "-e" | "--expression") {
-                        saw_explicit_script = true;
-                        j += 2;
-                        continue;
-                    }
-                    if !after_ddash && matches!(a.as_str(), "-f" | "--file") {
-                        saw_explicit_script = true;
-                        if j + 1 < args_slice.len()
-                            && !token_contains_shell_expansion(&args_slice[j + 1])
-                        {
-                            explicit_raw_targets.push((cur_cwd.clone(), args_slice[j + 1].clone()));
-                        }
-                        j += 2;
-                        continue;
-                    }
                     if !after_ddash && a == "-i" {
+                        saw_in_place = true;
                         if j + 1 < args_slice.len() && args_slice[j + 1].is_empty() {
+                            j += 2;
+                        } else {
+                            j += 1;
+                        }
+                        continue;
+                    }
+                    if !after_ddash && a.starts_with("--") {
+                        let long_raw = &a[2..];
+                        let (opt_name, eq_val) = match long_raw.split_once('=') {
+                            Some((k, v)) => (k, Some(v)),
+                            None => (long_raw, None),
+                        };
+                        if gnu_long_opt_matches(opt_name, "file") {
+                            return Err(format!(
+                                "refusing sed external script-file option '{a}' in remote shell approval"
+                            ));
+                        }
+                        if gnu_long_opt_matches(opt_name, "follow-symlinks") {
+                            return Err(format!(
+                                "refusing sed '--follow-symlinks' option '{a}' in remote shell approval"
+                            ));
+                        }
+                        if gnu_long_opt_matches(opt_name, "in-place") {
+                            if let Some(sfx) = eq_val {
+                                if !sfx.is_empty() {
+                                    return Err(format!(
+                                        "refusing sed non-empty in-place backup suffix '{a}' in remote shell approval"
+                                    ));
+                                }
+                            }
+                            saw_in_place = true;
+                            j += 1;
+                            continue;
+                        }
+                        if gnu_long_opt_matches(opt_name, "expression") {
+                            saw_explicit_script = true;
+                            if let Some(sc) = eq_val {
+                                scripts.push(sc.to_string());
+                                j += 1;
+                            } else {
+                                let Some(sc) = args_slice.get(j + 1) else {
+                                    return Err(
+                                        "sed '--expression' missing script operand".to_string()
+                                    );
+                                };
+                                scripts.push(sc.clone());
+                                j += 2;
+                            }
+                            continue;
+                        }
+                        if eq_val.is_none()
+                            && (gnu_long_opt_matches(opt_name, "quiet")
+                                || gnu_long_opt_matches(opt_name, "silent")
+                                || gnu_long_opt_matches(opt_name, "regexp-extended")
+                                || gnu_long_opt_matches(opt_name, "separate")
+                                || gnu_long_opt_matches(opt_name, "unbuffered")
+                                || gnu_long_opt_matches(opt_name, "null-data")
+                                || gnu_long_opt_matches(opt_name, "posix")
+                                || gnu_long_opt_matches(opt_name, "binary"))
+                        {
+                            j += 1;
+                            continue;
+                        }
+                        return Err(format!(
+                            "refusing unrecognized or unsafe sed option '{a}' in remote shell approval"
+                        ));
+                    }
+                    if !after_ddash && a.starts_with('-') && a.len() > 1 {
+                        let cluster = &a[1..];
+                        let mut consumed_next = false;
+                        for (byte_idx, ch) in cluster.char_indices() {
+                            match ch {
+                                'f' => {
+                                    return Err(format!(
+                                        "refusing sed script-file option '{a}' in remote shell approval"
+                                    ));
+                                }
+                                'i' => {
+                                    return Err(format!(
+                                        "refusing attached or combined sed in-place option '{a}' in remote shell approval"
+                                    ));
+                                }
+                                'e' => {
+                                    saw_explicit_script = true;
+                                    let rest = &cluster[byte_idx + ch.len_utf8()..];
+                                    if !rest.is_empty() {
+                                        scripts.push(rest.to_string());
+                                    } else {
+                                        let Some(sc) = args_slice.get(j + 1) else {
+                                            return Err(format!(
+                                                "sed option '{a}' missing script operand"
+                                            ));
+                                        };
+                                        scripts.push(sc.clone());
+                                        consumed_next = true;
+                                    }
+                                    break;
+                                }
+                                'n' | 'E' | 'r' | 's' | 'u' | 'z' | 'b' => {}
+                                _ => {
+                                    return Err(format!(
+                                        "refusing unrecognized sed short option '-{ch}' in '{a}'"
+                                    ));
+                                }
+                            }
+                        }
+                        j += if consumed_next { 2 } else { 1 };
+                        continue;
+                    }
+                    positional.push(a.clone());
+                    j += 1;
+                }
+
+                let file_operands = if saw_explicit_script {
+                    &positional[..]
+                } else {
+                    let Some((first_script, rest_files)) = positional.split_first() else {
+                        return Err("sed invocation missing script operand".to_string());
+                    };
+                    scripts.push(first_script.clone());
+                    rest_files
+                };
+                if scripts.is_empty() {
+                    return Err("sed invocation resolved zero scripts".to_string());
+                }
+                for sc in &scripts {
+                    validate_sed_script_for_remote_approval(sc)?;
+                }
+                if saw_in_place && file_operands.is_empty() {
+                    return Err(
+                        "refusing 'sed -i' without explicit workspace target file operands"
+                            .to_string(),
+                    );
+                }
+                for f in file_operands {
+                    if f.is_empty() {
+                        continue;
+                    }
+                    if saw_in_place && (f == "-" || token_contains_shell_expansion(f)) {
+                        return Err(format!(
+                            "refusing ambiguous or unexpanded target '{f}' for 'sed -i'"
+                        ));
+                    }
+                    explicit_raw_targets.push((cur_cwd.clone(), f.clone()));
+                }
+            }
+            "find" => {
+                let mut saw_predicate = false;
+                for a in args_slice {
+                    if matches!(
+                        a.as_str(),
+                        "-exec"
+                            | "-execdir"
+                            | "-ok"
+                            | "-okdir"
+                            | "-delete"
+                            | "-fprint"
+                            | "-fprint0"
+                            | "-fprintf"
+                            | "-fls"
+                    ) || a == "--files0-from"
+                        || a.starts_with("--files0-from=")
+                    {
+                        return Err(format!(
+                            "refusing unsafe find action/option '{a}' in remote shell approval"
+                        ));
+                    }
+                    if a != "--" && (a.starts_with('-') || matches!(a.as_str(), "(" | "!" | ",")) {
+                        saw_predicate = true;
+                        continue;
+                    }
+                    if !saw_predicate && a != "--" {
+                        explicit_raw_targets.push((cur_cwd.clone(), a.clone()));
+                    }
+                }
+            }
+            "rg" | "ripgrep" => {
+                let mut after_ddash = false;
+                for a in args_slice {
+                    if !after_ddash && a == "--" {
+                        after_ddash = true;
+                        continue;
+                    }
+                    if !after_ddash {
+                        if let Some(long_raw) = a.strip_prefix("--") {
+                            let opt_name = long_raw.split('=').next().unwrap_or(long_raw);
+                            if opt_name == "pre" || gnu_long_opt_matches(opt_name, "hostname-bin") {
+                                return Err(format!(
+                                    "refusing unsafe ripgrep execution option '{a}' in remote shell approval"
+                                ));
+                            }
+                        }
+                        if a.starts_with('-') {
+                            continue;
+                        }
+                    }
+                    if !token_contains_shell_expansion(a) {
+                        ambient_raw_candidates.push((cur_cwd.clone(), a.clone()));
+                    }
+                }
+            }
+            "awk" | "gawk" | "mawk" | "nawk" => {
+                let mut after_ddash = false;
+                let mut saw_explicit_script = false;
+                let mut scripts: Vec<String> = Vec::new();
+                let mut positional: Vec<String> = Vec::new();
+                let mut j = 0usize;
+                while j < args_slice.len() {
+                    let a = &args_slice[j];
+                    if !after_ddash && a == "--" {
+                        after_ddash = true;
+                        j += 1;
+                        continue;
+                    }
+                    if !after_ddash && a.starts_with("--") {
+                        let long_raw = &a[2..];
+                        let (opt_name, eq_val) = match long_raw.split_once('=') {
+                            Some((k, v)) => (k, Some(v)),
+                            None => (long_raw, None),
+                        };
+                        if gnu_long_opt_matches(opt_name, "file")
+                            || gnu_long_opt_matches(opt_name, "include")
+                            || gnu_long_opt_matches(opt_name, "load")
+                            || gnu_long_opt_matches(opt_name, "exec")
+                        {
+                            return Err(format!(
+                                "refusing unsafe awk external file/extension option '{a}' in remote shell approval"
+                            ));
+                        }
+                        if gnu_long_opt_matches(opt_name, "source") {
+                            saw_explicit_script = true;
+                            if let Some(sc) = eq_val {
+                                scripts.push(sc.to_string());
+                                j += 1;
+                            } else {
+                                let Some(sc) = args_slice.get(j + 1) else {
+                                    return Err("awk '--source' missing program text".to_string());
+                                };
+                                scripts.push(sc.clone());
+                                j += 2;
+                            }
+                            continue;
+                        }
+                        if matches!(opt_name, "field-separator" | "assign") && eq_val.is_none() {
                             j += 2;
                             continue;
                         }
@@ -6572,15 +8930,42 @@ pub fn capture_shell_workspace_baseline(
                         continue;
                     }
                     if !after_ddash && a.starts_with('-') && a.len() > 1 {
-                        if a.starts_with("--expression=") {
-                            saw_explicit_script = true;
-                        } else if let Some(sf) = a.strip_prefix("--file=") {
-                            saw_explicit_script = true;
-                            if !token_contains_shell_expansion(sf) {
-                                explicit_raw_targets.push((cur_cwd.clone(), sf.to_string()));
+                        let cluster = &a[1..];
+                        let mut step = 1usize;
+                        for (byte_idx, ch) in cluster.char_indices() {
+                            match ch {
+                                'f' | 'i' | 'l' | 'E' => {
+                                    return Err(format!(
+                                        "refusing unsafe awk option '-{ch}' in '{a}' in remote shell approval"
+                                    ));
+                                }
+                                'e' => {
+                                    saw_explicit_script = true;
+                                    let rest = &cluster[byte_idx + ch.len_utf8()..];
+                                    if !rest.is_empty() {
+                                        scripts.push(rest.to_string());
+                                    } else {
+                                        let Some(sc) = args_slice.get(j + 1) else {
+                                            return Err(format!(
+                                                "awk option '{a}' missing program text"
+                                            ));
+                                        };
+                                        scripts.push(sc.clone());
+                                        step = 2;
+                                    }
+                                    break;
+                                }
+                                'F' | 'v' => {
+                                    let rest = &cluster[byte_idx + ch.len_utf8()..];
+                                    if rest.is_empty() {
+                                        step = 2;
+                                    }
+                                    break;
+                                }
+                                _ => {}
                             }
                         }
-                        j += 1;
+                        j += step;
                         continue;
                     }
                     positional.push(a.clone());
@@ -6588,39 +8973,230 @@ pub fn capture_shell_workspace_baseline(
                 }
                 let file_operands = if saw_explicit_script {
                     &positional[..]
-                } else if positional.len() > 1 {
-                    &positional[1..]
+                } else if let Some((prog_src, rest)) = positional.split_first() {
+                    scripts.push(prog_src.clone());
+                    rest
                 } else {
                     &[]
                 };
+                for sc in &scripts {
+                    validate_awk_script_for_remote_approval(sc)?;
+                }
                 for f in file_operands {
-                    if !f.is_empty() && !token_contains_shell_expansion(f) {
+                    if !is_shell_env_assignment(f) && !f.is_empty() {
                         explicit_raw_targets.push((cur_cwd.clone(), f.clone()));
                     }
+                }
+            }
+            "git" => {
+                let mut after_ddash = false;
+                let mut git_subcmd: Option<String> = None;
+                let mut j = 0usize;
+                while j < args_slice.len() {
+                    let a = &args_slice[j];
+                    if !after_ddash && a == "--" {
+                        after_ddash = true;
+                        j += 1;
+                        continue;
+                    }
+                    if !after_ddash && a.starts_with("--") {
+                        let long_raw = &a[2..];
+                        let (opt_name, eq_val) = match long_raw.split_once('=') {
+                            Some((k, v)) => (k, Some(v)),
+                            None => (long_raw, None),
+                        };
+                        if gnu_long_opt_matches(opt_name, "exec-path")
+                            || gnu_long_opt_matches(opt_name, "upload-pack")
+                            || gnu_long_opt_matches(opt_name, "receive-pack")
+                            || gnu_long_opt_matches(opt_name, "config-env")
+                            || gnu_long_opt_matches(opt_name, "ext-diff")
+                            || gnu_long_opt_matches(opt_name, "git-dir")
+                            || gnu_long_opt_matches(opt_name, "work-tree")
+                        {
+                            return Err(format!(
+                                "refusing unsafe git execution/repo-override option '{a}' in remote shell approval"
+                            ));
+                        }
+                        if gnu_long_opt_matches(opt_name, "output") {
+                            let (out_file, step) = if let Some(v) = eq_val {
+                                (v.to_string(), 1usize)
+                            } else {
+                                let Some(v) = args_slice.get(j + 1) else {
+                                    return Err("git '--output' missing file path".to_string());
+                                };
+                                (v.clone(), 2usize)
+                            };
+                            explicit_raw_targets.push((cur_cwd.clone(), out_file));
+                            j += step;
+                            continue;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    if !after_ddash && a.starts_with('-') && a.len() > 1 {
+                        if git_subcmd.is_none() {
+                            if a == "-c" || a.starts_with("-c") {
+                                return Err(format!(
+                                    "refusing unsafe git '-c' config override '{a}' in remote shell approval"
+                                ));
+                            }
+                            if a == "-C" || a.starts_with("-C") {
+                                let (dir_val, step) = if a.len() > 2 {
+                                    (&a[2..], 1usize)
+                                } else {
+                                    let Some(d) = args_slice.get(j + 1) else {
+                                        return Err("git '-C' missing directory".to_string());
+                                    };
+                                    (d.as_str(), 2usize)
+                                };
+                                if token_contains_shell_expansion(dir_val) {
+                                    return Err(format!(
+                                        "refusing shell expansion in git '-C' target '{dir_val}'"
+                                    ));
+                                }
+                                let next_dir = resolve_shell_target_nofollow(
+                                    workspace_root,
+                                    &canon_root,
+                                    &cur_cwd,
+                                    Path::new(dir_val),
+                                )?
+                                .ok_or_else(|| {
+                                    format!(
+                                        "refusing git '-C' target '{dir_val}' escaping workspace_root '{}'",
+                                        canon_root.display()
+                                    )
+                                })?;
+                                cur_cwd = next_dir;
+                                j += step;
+                                continue;
+                            }
+                        } else if matches!(git_subcmd.as_deref(), Some("clone" | "fetch" | "pull"))
+                            && (a == "-u"
+                                || (a.starts_with("-u") && git_subcmd.as_deref() == Some("clone")))
+                        {
+                            if git_subcmd.as_deref() == Some("clone") {
+                                return Err(format!(
+                                    "refusing unsafe 'git clone -u' upload-pack option '{a}' in remote shell approval"
+                                ));
+                            }
+                        } else if matches!(
+                            git_subcmd.as_deref(),
+                            Some("archive" | "format-patch" | "bundle")
+                        ) && (a == "-o" || a.starts_with("-o"))
+                        {
+                            let (out_val, step) = if a.len() > 2 {
+                                (a[2..].to_string(), 1usize)
+                            } else {
+                                let Some(v) = args_slice.get(j + 1) else {
+                                    return Err("git '-o' missing output file".to_string());
+                                };
+                                (v.clone(), 2usize)
+                            };
+                            explicit_raw_targets.push((cur_cwd.clone(), out_val));
+                            j += step;
+                            continue;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    if git_subcmd.is_none() {
+                        git_subcmd = Some(a.clone());
+                    } else if !a.contains("://") && !token_contains_shell_expansion(a) {
+                        ambient_raw_candidates.push((cur_cwd.clone(), a.clone()));
+                    }
+                    j += 1;
+                }
+            }
+            "sort" | "tree" => {
+                let mut after_ddash = false;
+                let mut j = 0usize;
+                while j < args_slice.len() {
+                    let a = &args_slice[j];
+                    if !after_ddash && a == "--" {
+                        after_ddash = true;
+                        j += 1;
+                        continue;
+                    }
+                    if !after_ddash && a.starts_with("--") {
+                        let long_raw = &a[2..];
+                        let (opt_name, eq_val) = match long_raw.split_once('=') {
+                            Some((k, v)) => (k, Some(v)),
+                            None => (long_raw, None),
+                        };
+                        if gnu_long_opt_matches(opt_name, "output") {
+                            let (out_file, step) = if let Some(v) = eq_val {
+                                (v.to_string(), 1usize)
+                            } else {
+                                let Some(v) = args_slice.get(j + 1) else {
+                                    return Err(format!("{prog_base} '--output' missing file"));
+                                };
+                                (v.clone(), 2usize)
+                            };
+                            explicit_raw_targets.push((cur_cwd.clone(), out_file));
+                            j += step;
+                            continue;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    if !after_ddash && a.starts_with('-') && a.len() > 1 {
+                        let cluster = &a[1..];
+                        let mut step = 1usize;
+                        for (byte_idx, ch) in cluster.char_indices() {
+                            if ch == 'o' {
+                                let rest = &cluster[byte_idx + ch.len_utf8()..];
+                                if !rest.is_empty() {
+                                    explicit_raw_targets.push((cur_cwd.clone(), rest.to_string()));
+                                } else {
+                                    let Some(v) = args_slice.get(j + 1) else {
+                                        return Err(format!("{prog_base} '-o' missing file"));
+                                    };
+                                    explicit_raw_targets.push((cur_cwd.clone(), v.clone()));
+                                    step = 2;
+                                }
+                                break;
+                            }
+                        }
+                        j += step;
+                        continue;
+                    }
+                    if !token_contains_shell_expansion(a) {
+                        ambient_raw_candidates.push((cur_cwd.clone(), a.clone()));
+                    }
+                    j += 1;
                 }
             }
             "chmod" | "chown" | "chgrp" => {
                 let mut after_ddash = false;
                 let mut positional: Vec<String> = Vec::new();
-                for a in args_slice {
+                let mut j = 0usize;
+                while j < args_slice.len() {
+                    let a = &args_slice[j];
                     if !after_ddash && a == "--" {
                         after_ddash = true;
+                        j += 1;
+                        continue;
+                    }
+                    if !after_ddash && a == "--reference" {
+                        let Some(rf) = args_slice.get(j + 1) else {
+                            return Err(format!("{prog_base} '--reference' missing file"));
+                        };
+                        explicit_raw_targets.push((cur_cwd.clone(), rf.clone()));
+                        j += 2;
                         continue;
                     }
                     if !after_ddash && a.starts_with('-') && a.len() > 1 {
                         if let Some(rf) = a.strip_prefix("--reference=") {
-                            if !token_contains_shell_expansion(rf) {
-                                explicit_raw_targets.push((cur_cwd.clone(), rf.to_string()));
-                            }
+                            explicit_raw_targets.push((cur_cwd.clone(), rf.to_string()));
                         }
+                        j += 1;
                         continue;
                     }
                     positional.push(a.clone());
+                    j += 1;
                 }
                 for f in positional.into_iter().skip(1) {
-                    if !token_contains_shell_expansion(&f) {
-                        explicit_raw_targets.push((cur_cwd.clone(), f));
-                    }
+                    explicit_raw_targets.push((cur_cwd.clone(), f));
                 }
             }
             "truncate" => {
@@ -6635,34 +9211,35 @@ pub fn capture_shell_workspace_baseline(
                     }
                     if !after_ddash && matches!(a.as_str(), "-s" | "--size" | "-r" | "--reference")
                     {
-                        if matches!(a.as_str(), "-r" | "--reference")
-                            && j + 1 < args_slice.len()
-                            && !token_contains_shell_expansion(&args_slice[j + 1])
-                        {
-                            explicit_raw_targets.push((cur_cwd.clone(), args_slice[j + 1].clone()));
+                        if matches!(a.as_str(), "-r" | "--reference") {
+                            let Some(rf) = args_slice.get(j + 1) else {
+                                return Err("truncate '--reference' missing file".to_string());
+                            };
+                            explicit_raw_targets.push((cur_cwd.clone(), rf.clone()));
                         }
                         j += 2;
                         continue;
                     }
                     if !after_ddash && a.starts_with('-') && a.len() > 1 {
-                        if let Some(rf) = a.strip_prefix("--reference=") {
-                            if !token_contains_shell_expansion(rf) {
+                        if let Some(rf) = a
+                            .strip_prefix("--reference=")
+                            .or_else(|| a.strip_prefix("-r"))
+                        {
+                            if !rf.is_empty() {
                                 explicit_raw_targets.push((cur_cwd.clone(), rf.to_string()));
                             }
                         }
                         j += 1;
                         continue;
                     }
-                    if !token_contains_shell_expansion(a) {
-                        explicit_raw_targets.push((cur_cwd.clone(), a.clone()));
-                    }
+                    explicit_raw_targets.push((cur_cwd.clone(), a.clone()));
                     j += 1;
                 }
             }
             "dd" => {
                 for a in args_slice {
                     if let Some(p) = a.strip_prefix("of=").or_else(|| a.strip_prefix("if=")) {
-                        if !p.is_empty() && !token_contains_shell_expansion(p) {
+                        if !p.is_empty() {
                             explicit_raw_targets.push((cur_cwd.clone(), p.to_string()));
                         }
                     }
@@ -6684,11 +9261,10 @@ pub fn capture_shell_workspace_baseline(
                             "-i" | "--input" | "-o" | "--output" | "-r" | "--reject-file"
                         )
                     {
-                        if j + 1 < args_slice.len()
-                            && !token_contains_shell_expansion(&args_slice[j + 1])
-                        {
-                            explicit_raw_targets.push((cur_cwd.clone(), args_slice[j + 1].clone()));
-                        }
+                        let Some(val) = args_slice.get(j + 1) else {
+                            return Err(format!("patch option '{a}' missing file path"));
+                        };
+                        explicit_raw_targets.push((cur_cwd.clone(), val.clone()));
                         j += 2;
                         continue;
                     }
@@ -6698,29 +9274,37 @@ pub fn capture_shell_workspace_baseline(
                             "-p" | "--strip" | "-d" | "--directory" | "-F" | "--fuzz"
                         )
                     {
-                        if matches!(a.as_str(), "-d" | "--directory")
-                            && j + 1 < args_slice.len()
-                            && !token_contains_shell_expansion(&args_slice[j + 1])
-                        {
-                            explicit_raw_targets.push((cur_cwd.clone(), args_slice[j + 1].clone()));
+                        if matches!(a.as_str(), "-d" | "--directory") {
+                            let Some(val) = args_slice.get(j + 1) else {
+                                return Err(format!("patch option '{a}' missing directory"));
+                            };
+                            explicit_raw_targets.push((cur_cwd.clone(), val.clone()));
                         }
                         j += 2;
                         continue;
                     }
                     if !after_ddash && a.starts_with('-') && a.len() > 1 {
-                        for pfx in ["--input=", "--output=", "--reject-file=", "--directory="] {
+                        for pfx in [
+                            "--input=",
+                            "--output=",
+                            "--reject-file=",
+                            "--directory=",
+                            "-i",
+                            "-o",
+                            "-r",
+                            "-d",
+                        ] {
                             if let Some(val) = a.strip_prefix(pfx) {
-                                if !token_contains_shell_expansion(val) {
+                                if !val.is_empty() {
                                     explicit_raw_targets.push((cur_cwd.clone(), val.to_string()));
                                 }
+                                break;
                             }
                         }
                         j += 1;
                         continue;
                     }
-                    if !token_contains_shell_expansion(a) {
-                        explicit_raw_targets.push((cur_cwd.clone(), a.clone()));
-                    }
+                    explicit_raw_targets.push((cur_cwd.clone(), a.clone()));
                     j += 1;
                 }
             }
@@ -6738,14 +9322,27 @@ pub fn capture_shell_workspace_baseline(
 
     let mut target_paths = BTreeSet::new();
     for (base_dir, raw_tok) in explicit_raw_targets {
-        if let Some(resolved) = resolve_shell_target_nofollow(
+        if is_harmless_special_shell_target(&raw_tok) {
+            continue;
+        }
+        if token_contains_shell_expansion(&raw_tok) {
+            return Err(format!(
+                "refusing shell expansion or glob in explicit shell target '{raw_tok}'"
+            ));
+        }
+        let resolved = resolve_shell_target_nofollow(
             workspace_root,
             &canon_root,
             &base_dir,
             Path::new(&raw_tok),
-        )? {
-            target_paths.insert(resolved);
-        }
+        )?
+        .ok_or_else(|| {
+            format!(
+                "refusing shell target path '{raw_tok}' escaping workspace_root '{}'",
+                canon_root.display()
+            )
+        })?;
+        target_paths.insert(resolved);
     }
     for (base_dir, raw_tok) in ambient_raw_candidates {
         let candidate = if Path::new(&raw_tok).is_absolute() {
@@ -7279,6 +9876,18 @@ fn verify_workspace_revalidator_locked(
             }
             Ok(())
         }
+        WorkspaceRevalidatorMode::DirectMultiTargetCompat { target_files } => {
+            let live_payload =
+                read_workspace_targets_payload(target_files, &ws_reval.canonical_args)?;
+            let live_sha = sha256_hex(&live_payload);
+            if !ct_eq(live_sha.as_bytes(), staged_sha.as_bytes()) {
+                return Err(
+                    "workspace_file_mutated_since_staged: live workspace payload hash diverged from staged approval payload (TOCTOU blocked)"
+                        .to_string(),
+                );
+            }
+            Ok(())
+        }
     }
 }
 
@@ -7319,40 +9928,39 @@ fn sweep_expired_approvals_locked(guard: &mut HubState, now_ms: u64) -> usize {
         guard.mutated_payload_hashes.remove(id);
     }
 
-    // Prune any auxiliary entries whose approval card is missing or no longer `Pending`.
+    // Prune any auxiliary entries whose approval card is missing or neither `Pending` nor `Decided(Once)`.
+    // Retaining `Decided(Once)` baselines (bounded by `MAX_RETAINED_TERMINAL_APPROVALS` below) allows
+    // `MeshExecutionBaselineGuard::revalidate_before_execution()` to re-run `O_NOFOLLOW` target checks
+    // immediately prior to `tool.execute(...)`.
+    let keep_baselines_for = |card: &PendingApprovalCard| -> bool {
+        card.status == ApprovalCardStatus::Pending
+            || (card.status == ApprovalCardStatus::Decided
+                && card
+                    .resolution
+                    .as_ref()
+                    .is_some_and(|r| r.decision == ApprovalDecision::Once))
+    };
     guard.approval_waiters.retain(|id, _| {
         guard
             .approvals
             .get(id)
             .is_some_and(|c| c.status == ApprovalCardStatus::Pending)
     });
-    guard.toctou_revalidators.retain(|id, _| {
-        guard
-            .approvals
-            .get(id)
-            .is_some_and(|c| c.status == ApprovalCardStatus::Pending)
-    });
-    guard.workspace_file_revalidators.retain(|id, _| {
-        guard
-            .approvals
-            .get(id)
-            .is_some_and(|c| c.status == ApprovalCardStatus::Pending)
-    });
-    guard.pre_dispatch_revalidators.retain(|id, _| {
-        guard
-            .approvals
-            .get(id)
-            .is_some_and(|c| c.status == ApprovalCardStatus::Pending)
-    });
+    guard
+        .toctou_revalidators
+        .retain(|id, _| guard.approvals.get(id).is_some_and(keep_baselines_for));
+    guard
+        .workspace_file_revalidators
+        .retain(|id, _| guard.approvals.get(id).is_some_and(keep_baselines_for));
+    guard
+        .pre_dispatch_revalidators
+        .retain(|id, _| guard.approvals.get(id).is_some_and(keep_baselines_for));
     guard
         .committed_execution_leases
         .retain(|_, lease| now_ms <= lease.expires_at_ms);
-    guard.mutated_payload_hashes.retain(|id, _| {
-        guard
-            .approvals
-            .get(id)
-            .is_some_and(|c| c.status == ApprovalCardStatus::Pending)
-    });
+    guard
+        .mutated_payload_hashes
+        .retain(|id, _| guard.approvals.get(id).is_some_and(keep_baselines_for));
 
     // Bound retained terminal (`Decided` / `Expired` / `Cancelled`) cards FIFO (`P1 #7`).
     let mut terminal_order: Vec<(u64, u64, String)> = guard
@@ -7395,6 +10003,621 @@ pub fn read_regular_workspace_payload(
     file_bytes.push(0);
     file_bytes.extend_from_slice(canonical_args);
     Ok(file_bytes)
+}
+
+/// Capture the canonical TOCTOU pre-image across `1..=N` workspace target files together with
+/// `canonical_args`, recording either `ExistingRegularBytes` (via `O_NOFOLLOW` + `nlink == 1`)
+/// or `AbsentVerifiedParentNoSymlink` (verifying no symlink ancestors and `symlink_metadata` `NotFound`).
+pub fn read_workspace_targets_payload<I, P>(
+    target_files: I,
+    canonical_args: &[u8],
+) -> Result<Vec<u8>, String>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    let paths: Vec<PathBuf> = target_files
+        .into_iter()
+        .map(|p| p.as_ref().to_path_buf())
+        .collect();
+    if paths.is_empty() {
+        return Err("workspace target file list must not be empty".to_string());
+    }
+    let mut out = Vec::with_capacity(256 + canonical_args.len());
+    out.extend_from_slice(b"SWTOCTOU\x01");
+    out.extend_from_slice(&(paths.len() as u32).to_be_bytes());
+    for target in &paths {
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "workspace target '{}' has no verifiable parent directory",
+                    target.display()
+                )
+            })?;
+        validate_no_symlink_ancestors(parent).map_err(|e| e.to_string())?;
+        let path_bytes = target.to_string_lossy().into_owned().into_bytes();
+        out.extend_from_slice(&(path_bytes.len() as u32).to_be_bytes());
+        out.extend_from_slice(&path_bytes);
+        match fs::symlink_metadata(target) {
+            Ok(sym) => {
+                if sym.file_type().is_symlink() || !sym.file_type().is_file() {
+                    return Err(format!(
+                        "refusing symlink or non-regular workspace target '{}'",
+                        target.display()
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if sym.nlink() != 1 {
+                        return Err(format!(
+                            "refusing hardlinked workspace target '{}' (nlink={})",
+                            target.display(),
+                            sym.nlink()
+                        ));
+                    }
+                }
+                let bytes = crate::tools::file::read_regular_single_link_bytes_capped(
+                    target,
+                    64 * 1024 * 1024,
+                )
+                .map_err(|e| {
+                    format!(
+                        "failed reading regular workspace target '{}': {e}",
+                        target.display()
+                    )
+                })?;
+                out.push(0x01);
+                out.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+                out.extend_from_slice(&bytes);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                validate_no_symlink_ancestors(parent).map_err(|e| e.to_string())?;
+                out.push(0x00);
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed inspecting workspace target '{}': {err}",
+                    target.display()
+                ));
+            }
+        }
+    }
+    out.extend_from_slice(b"ARGS");
+    out.extend_from_slice(&(canonical_args.len() as u64).to_be_bytes());
+    out.extend_from_slice(canonical_args);
+    Ok(out)
+}
+
+fn write_canonical_json_bytes(value: &Value, out: &mut Vec<u8>) {
+    match value {
+        Value::Null => out.extend_from_slice(b"null"),
+        Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+        Value::Number(n) => out.extend_from_slice(n.to_string().as_bytes()),
+        Value::String(s) => {
+            if let Ok(encoded) = serde_json::to_string(s) {
+                out.extend_from_slice(encoded.as_bytes());
+            }
+        }
+        Value::Array(items) => {
+            out.push(b'[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_canonical_json_bytes(item, out);
+            }
+            out.push(b']');
+        }
+        Value::Object(map) => {
+            let sorted: BTreeMap<&str, &Value> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            out.push(b'{');
+            for (idx, (k, v)) in sorted.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                if let Ok(encoded_key) = serde_json::to_string(k) {
+                    out.extend_from_slice(encoded_key.as_bytes());
+                }
+                out.push(b':');
+                write_canonical_json_bytes(v, out);
+            }
+            out.push(b'}');
+        }
+    }
+}
+
+/// Deterministically serialize `(tool_name, args)` with lexicographically sorted JSON object keys.
+pub fn canonical_tool_call_args_bytes(tool_name: &str, args: &Value) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128);
+    out.extend_from_slice(b"{\"args\":");
+    write_canonical_json_bytes(args, &mut out);
+    out.extend_from_slice(b",\"tool\":");
+    if let Ok(encoded_tool) = serde_json::to_string(tool_name.trim()) {
+        out.extend_from_slice(encoded_tool.as_bytes());
+    }
+    out.push(b'}');
+    out
+}
+
+fn extract_path_alias_value(obj: &serde_json::Map<String, Value>) -> Option<&Value> {
+    obj.get("path")
+        .or_else(|| obj.get("file_path"))
+        .or_else(|| obj.get("file"))
+        .or_else(|| obj.get("filepath"))
+}
+
+fn resolve_safe_workspace_target_path(
+    workspace_root: &Path,
+    raw_path: &str,
+    allow_in_workspace_absolute: bool,
+) -> Result<PathBuf, String> {
+    use std::path::Component;
+
+    if raw_path.is_empty() || raw_path.chars().any(char::is_control) {
+        return Err(
+            "workspace target path must be non-empty and free of control characters".to_string(),
+        );
+    }
+    if raw_path.contains('\\') {
+        return Err(format!(
+            "refusing backslash path separator in workspace target '{raw_path}'"
+        ));
+    }
+    validate_no_symlink_ancestors(workspace_root).map_err(|e| e.to_string())?;
+    let ws_meta = fs::symlink_metadata(workspace_root).map_err(|e| {
+        format!(
+            "failed inspecting workspace_root '{}': {e}",
+            workspace_root.display()
+        )
+    })?;
+    if ws_meta.file_type().is_symlink() || !ws_meta.file_type().is_dir() {
+        return Err(format!(
+            "refusing symlinked or non-directory workspace_root '{}'",
+            workspace_root.display()
+        ));
+    }
+
+    let candidate = Path::new(raw_path);
+    for comp in candidate.components() {
+        if matches!(comp, Component::ParentDir | Component::Prefix(_)) {
+            return Err(format!(
+                "refusing parent-directory traversal ('..') or prefix in workspace target '{raw_path}'"
+            ));
+        }
+    }
+
+    let rel_source: &Path = if candidate.is_absolute() || raw_path.starts_with('/') {
+        if !allow_in_workspace_absolute {
+            return Err(format!(
+                "refusing absolute workspace target path '{raw_path}'"
+            ));
+        }
+        candidate.strip_prefix(workspace_root).map_err(|_| {
+            format!(
+                "refusing target path '{}' outside workspace_root '{}'",
+                raw_path,
+                workspace_root.display()
+            )
+        })?
+    } else {
+        candidate
+    };
+
+    let mut normalized = workspace_root.to_path_buf();
+    let mut added_component = false;
+    for comp in rel_source.components() {
+        match comp {
+            Component::Normal(seg) => {
+                if seg.is_empty() {
+                    return Err(format!("invalid empty path segment in '{raw_path}'"));
+                }
+                normalized.push(seg);
+                added_component = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "refusing disallowed path component in workspace target '{raw_path}'"
+                ));
+            }
+        }
+    }
+    if !added_component {
+        return Err(format!(
+            "workspace target '{raw_path}' must reference a file inside workspace_root"
+        ));
+    }
+
+    let parent = normalized
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            format!(
+                "workspace target '{}' has no verifiable parent directory",
+                normalized.display()
+            )
+        })?;
+    validate_no_symlink_ancestors(parent).map_err(|e| e.to_string())?;
+    match fs::symlink_metadata(&normalized) {
+        Ok(sym) => {
+            if sym.file_type().is_symlink() || !sym.file_type().is_file() {
+                return Err(format!(
+                    "refusing symlink or non-regular workspace target '{}'",
+                    normalized.display()
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if sym.nlink() != 1 {
+                    return Err(format!(
+                        "refusing hardlinked workspace target '{}' (nlink={})",
+                        normalized.display(),
+                        sym.nlink()
+                    ));
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "failed inspecting workspace target '{}': {err}",
+                normalized.display()
+            ));
+        }
+    }
+    Ok(normalized)
+}
+
+fn diff_has_disallowed_git_file_mode(diff: &str) -> bool {
+    let is_disallowed_mode = |raw: &str| -> bool {
+        let Some(tok) = raw.split_whitespace().next() else {
+            return true;
+        };
+        let tok = tok.strip_prefix('+').unwrap_or(tok);
+        if tok.is_empty() || !tok.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            return true;
+        }
+        let Ok(mode) = u64::from_str_radix(tok, 8) else {
+            return true;
+        };
+        let file_type = mode & 0o170000;
+        if file_type == 0o120000 || file_type == 0o160000 {
+            return true;
+        }
+        !matches!(mode, 0o100644 | 0o100755)
+    };
+    for line in diff.lines() {
+        let trimmed = line.trim();
+        for prefix in ["new file mode", "deleted file mode", "old mode", "new mode"] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                if (rest.is_empty() || rest.starts_with(char::is_whitespace))
+                    && is_disallowed_mode(rest)
+                {
+                    return true;
+                }
+            }
+        }
+        if trimmed.starts_with("index ") {
+            let mut parts = trimmed.split_whitespace();
+            let _kw = parts.next();
+            let rev_range = parts.next();
+            let mode_tok = parts.next();
+            if rev_range.is_some_and(|r| r.contains(".."))
+                && mode_tok.is_some_and(is_disallowed_mode)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn parse_hunk_line_counts(header: &str) -> Option<(usize, usize)> {
+    let body = header.strip_prefix("@@ ")?;
+    let (ranges, _) = body.split_once(" @@")?;
+    let mut parts = ranges.split_whitespace();
+    let old_part = parts.next()?.strip_prefix('-')?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+    let parse_count = |s: &str| -> Option<usize> {
+        match s.split_once(',') {
+            Some((_start, count)) => count.parse::<usize>().ok(),
+            None => {
+                let _start = s.parse::<usize>().ok()?;
+                Some(1)
+            }
+        }
+    };
+    Some((parse_count(old_part)?, parse_count(new_part)?))
+}
+
+fn parse_strict_diff_git_paths(rest: &str) -> Result<(&str, &str), String> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() || trimmed.contains('"') || rest.chars().any(char::is_control) {
+        return Err(format!("malformed or quoted diff --git header '{rest}'"));
+    }
+    if let Some(a_rest) = trimmed.strip_prefix("a/") {
+        let Some((a_path, b_path)) = a_rest.rsplit_once(" b/") else {
+            return Err(format!("malformed diff --git header '{rest}'"));
+        };
+        let a_clean = a_path.trim();
+        let b_clean = b_path.trim();
+        if a_clean.is_empty() || b_clean.is_empty() {
+            return Err(format!("empty path in diff --git header '{rest}'"));
+        }
+        return Ok((a_clean, b_clean));
+    }
+    let Some((a_raw, b_raw)) = trimmed.split_once(' ') else {
+        return Err(format!("malformed diff --git header '{rest}'"));
+    };
+    let b_raw = b_raw.trim();
+    if b_raw.is_empty() || b_raw.contains(' ') {
+        return Err(format!("ambiguous diff --git header '{rest}'"));
+    }
+    let a_clean = a_raw.strip_prefix("a/").unwrap_or(a_raw).trim();
+    let b_clean = b_raw.strip_prefix("b/").unwrap_or(b_raw).trim();
+    if a_clean.is_empty() || b_clean.is_empty() {
+        return Err(format!("empty path in diff --git header '{rest}'"));
+    }
+    Ok((a_clean, b_clean))
+}
+
+fn extract_patch_apply_target_paths(
+    workspace_root: &Path,
+    args: &Value,
+) -> Result<Vec<PathBuf>, String> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| "patch_apply arguments must be a JSON object".to_string())?;
+    let diff = obj
+        .get("diff")
+        .or_else(|| obj.get("patch"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| "patch_apply requires a 'diff' or 'patch' string".to_string())?;
+    if diff.trim().is_empty() {
+        return Err("patch_apply diff must not be empty".to_string());
+    }
+    crate::tools::patch_apply::check_diff_header_safety(diff)?;
+    if diff_has_disallowed_git_file_mode(diff) {
+        return Err(
+            "patch_apply refuses symlink (120000), submodule (160000), or disallowed git file modes"
+                .to_string(),
+        );
+    }
+
+    let mut targets = BTreeSet::new();
+    let mut rem_old = 0usize;
+    let mut rem_new = 0usize;
+
+    for line in diff.lines() {
+        let in_active_hunk = rem_old > 0 || rem_new > 0;
+        if in_active_hunk {
+            if line.starts_with('\\') {
+                continue;
+            }
+            if line.starts_with('+') {
+                rem_new = rem_new.saturating_sub(1);
+                continue;
+            }
+            if line.starts_with('-') {
+                rem_old = rem_old.saturating_sub(1);
+                continue;
+            }
+            if line.starts_with(' ') || line.is_empty() {
+                rem_old = rem_old.saturating_sub(1);
+                rem_new = rem_new.saturating_sub(1);
+                continue;
+            }
+            // Malformed hunk line count fallback: treat header lines strictly outside hunk.
+            rem_old = 0;
+            rem_new = 0;
+        }
+
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            let (a_path, b_path) = parse_strict_diff_git_paths(rest)?;
+            for p in [a_path, b_path] {
+                if p != "/dev/null" {
+                    targets.insert(resolve_safe_workspace_target_path(
+                        workspace_root,
+                        p,
+                        false,
+                    )?);
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            let p = rest.split('\t').next().unwrap_or("").trim();
+            if p != "/dev/null" {
+                if p.is_empty()
+                    || p.starts_with('/')
+                    || p.starts_with('\\')
+                    || p.contains('"')
+                    || p.chars().any(char::is_control)
+                {
+                    return Err(format!("patch_apply rejected unsafe '---' header '{line}'"));
+                }
+                if let Some(stripped) = p.strip_prefix("a/") {
+                    targets.insert(resolve_safe_workspace_target_path(
+                        workspace_root,
+                        stripped,
+                        false,
+                    )?);
+                } else {
+                    targets.insert(resolve_safe_workspace_target_path(
+                        workspace_root,
+                        p,
+                        false,
+                    )?);
+                    if let Some((_, p1_rest)) = p.split_once('/') {
+                        targets.insert(resolve_safe_workspace_target_path(
+                            workspace_root,
+                            p1_rest,
+                            false,
+                        )?);
+                    }
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            let p = rest.split('\t').next().unwrap_or("").trim();
+            if p != "/dev/null" {
+                if p.is_empty()
+                    || p.starts_with('/')
+                    || p.starts_with('\\')
+                    || p.contains('"')
+                    || p.chars().any(char::is_control)
+                {
+                    return Err(format!("patch_apply rejected unsafe '+++' header '{line}'"));
+                }
+                if let Some(stripped) = p.strip_prefix("b/") {
+                    targets.insert(resolve_safe_workspace_target_path(
+                        workspace_root,
+                        stripped,
+                        false,
+                    )?);
+                } else {
+                    targets.insert(resolve_safe_workspace_target_path(
+                        workspace_root,
+                        p,
+                        false,
+                    )?);
+                    if let Some((_, p1_rest)) = p.split_once('/') {
+                        targets.insert(resolve_safe_workspace_target_path(
+                            workspace_root,
+                            p1_rest,
+                            false,
+                        )?);
+                    }
+                }
+            }
+        } else if let Some(rest) = line
+            .strip_prefix("rename from ")
+            .or_else(|| line.strip_prefix("rename to "))
+            .or_else(|| line.strip_prefix("copy from "))
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            let p = rest.split('\t').next().unwrap_or("").trim();
+            if p != "/dev/null" {
+                targets.insert(resolve_safe_workspace_target_path(
+                    workspace_root,
+                    p,
+                    false,
+                )?);
+            }
+        } else if line.starts_with("@@ ") {
+            let (o, n) = parse_hunk_line_counts(line)
+                .ok_or_else(|| format!("malformed unified diff hunk header '{line}'"))?;
+            rem_old = o;
+            rem_new = n;
+        }
+    }
+
+    if targets.is_empty() {
+        return Err("patch_apply diff did not reference any target workspace files".to_string());
+    }
+    Ok(targets.into_iter().collect())
+}
+
+/// Extract, validate, and snapshot all target workspace paths for a workspace-mutating tool call,
+/// returning `Ok(Some((target_paths, canonical_preimage_bytes, preimage_sha256_hex)))` or `Ok(None)`
+/// for non-workspace-file tools (`shell_exec`, `git_push`, etc.).
+pub fn extract_and_snapshot_tool_call_targets(
+    workspace_root: &Path,
+    tool_name: &str,
+    args: &Value,
+    risk_label: &str,
+) -> Result<Option<(Vec<PathBuf>, Vec<u8>, String)>, String> {
+    let trimmed_tool = tool_name.trim();
+    let targets_opt: Option<Vec<PathBuf>> = match trimmed_tool {
+        "file_edit" | "file_write" | "file_delete" | "file_fim_edit" => {
+            let obj = args
+                .as_object()
+                .ok_or_else(|| format!("{trimmed_tool} arguments must be a JSON object"))?;
+            let raw_path = extract_path_alias_value(obj)
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{trimmed_tool} missing 'path' string"))?;
+            Some(vec![resolve_safe_workspace_target_path(
+                workspace_root,
+                raw_path,
+                true,
+            )?])
+        }
+        "file_multi_edit" => {
+            let obj = args
+                .as_object()
+                .ok_or_else(|| "file_multi_edit arguments must be a JSON object".to_string())?;
+            let mut set = BTreeSet::new();
+            let top_resolved = match extract_path_alias_value(obj) {
+                Some(v) if !v.is_null() => {
+                    let s = v.as_str().ok_or_else(|| {
+                        "file_multi_edit top-level 'path' must be a string".to_string()
+                    })?;
+                    let p = resolve_safe_workspace_target_path(workspace_root, s, true)?;
+                    set.insert(p.clone());
+                    Some(p)
+                }
+                _ => None,
+            };
+            let edits = obj
+                .get("edits")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "file_multi_edit missing 'edits' array".to_string())?;
+            if edits.is_empty() {
+                return Err("file_multi_edit 'edits' array must not be empty".to_string());
+            }
+            for (idx, item) in edits.iter().enumerate() {
+                let item_obj = item
+                    .as_object()
+                    .ok_or_else(|| format!("file_multi_edit edits[{idx}] must be a JSON object"))?;
+                match extract_path_alias_value(item_obj) {
+                    Some(v) if !v.is_null() => {
+                        let s = v.as_str().ok_or_else(|| {
+                            format!("file_multi_edit edits[{idx}] 'path' must be a string")
+                        })?;
+                        set.insert(resolve_safe_workspace_target_path(workspace_root, s, true)?);
+                    }
+                    _ => {
+                        if top_resolved.is_none() {
+                            return Err(format!(
+                                "file_multi_edit edits[{idx}] missing 'path' and no top-level 'path' provided"
+                            ));
+                        }
+                    }
+                }
+            }
+            Some(set.into_iter().collect())
+        }
+        "patch_apply" => Some(extract_patch_apply_target_paths(workspace_root, args)?),
+        _ => {
+            if card_requires_workspace_file_toctou(trimmed_tool, risk_label) {
+                let raw_path = args
+                    .as_object()
+                    .and_then(extract_path_alias_value)
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        format!(
+                            "workspace-mutating tool '{trimmed_tool}' requires verifiable target file path(s) for TOCTOU revalidation"
+                        )
+                    })?;
+                Some(vec![resolve_safe_workspace_target_path(
+                    workspace_root,
+                    raw_path,
+                    true,
+                )?])
+            } else {
+                None
+            }
+        }
+    };
+
+    let Some(target_paths) = targets_opt else {
+        return Ok(None);
+    };
+    let canonical_args = canonical_tool_call_args_bytes(trimmed_tool, args);
+    let payload = read_workspace_targets_payload(&target_paths, &canonical_args)?;
+    let sha_hex = sha256_hex(&payload);
+    Ok(Some((target_paths, payload, sha_hex)))
 }
 
 fn validate_slug_id(raw: &str, min_len: usize, max_len: usize) -> bool {
@@ -7446,107 +10669,7 @@ fn is_device_attestation_bound(dev: &PairedDevice) -> bool {
 }
 
 fn paired_device_satisfies_live_attestation_trust(guard: &HubState, dev: &PairedDevice) -> bool {
-    if dev.revoked || !dev.biometric_hardware_attested {
-        return false;
-    }
-    let Some(ref raw_p256) = dev.biometric_p256_public_key else {
-        return false;
-    };
-    if p256_normalize_uncompressed_pubkey(raw_p256).is_none() {
-        return false;
-    }
-
-    let spki_pin_opt = match dev.biometric_attestation_root_spki_sha256_hex.as_deref() {
-        Some(h) if !h.trim().is_empty() => match hex_decode_exact::<32>(h.trim()) {
-            Ok(pin) if !ct_eq(&pin, &[0u8; 32]) => Some(pin),
-            _ => return false,
-        },
-        _ => None,
-    };
-    let p256_root_opt = match dev.biometric_attestation_root_hex.as_deref() {
-        Some(h) if !h.trim().is_empty() => match hex::decode(h.trim())
-            .ok()
-            .and_then(|raw| p256_normalize_uncompressed_pubkey(&raw))
-        {
-            Some(pk) => Some(pk),
-            None => return false,
-        },
-        _ => None,
-    };
-    if spki_pin_opt.is_none() && p256_root_opt.is_none() {
-        // Missing root anchor on persisted/live attested record -> fail closed (`P1 #7c`).
-        return false;
-    }
-
-    let spki_enrolled = spki_pin_opt.is_some_and(|pin| {
-        guard
-            .trusted_attestation_roots_spki_sha256
-            .values()
-            .any(|trusted| ct_eq(trusted, &pin))
-    });
-    let p256_enrolled = p256_root_opt.is_some_and(|rpk| {
-        let derived_spki_sha = sha256_bytes(&p256_spki_der_from_uncompressed(&rpk));
-        guard
-            .trusted_attestation_roots_p256
-            .values()
-            .any(|trusted| ct_eq(trusted, &rpk))
-            || guard
-                .trusted_attestation_roots_spki_sha256
-                .values()
-                .any(|trusted| ct_eq(trusted, &derived_spki_sha))
-    });
-    if !spki_enrolled && !p256_enrolled {
-        return false;
-    }
-
-    let fmt = dev
-        .biometric_attestation_format
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or("");
-    if matches!(
-        fmt,
-        ATTESTATION_FORMAT_ANDROID_KEY_X509_V1 | ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1
-    ) && dev.biometric_attestation_chain_serials_hex.is_empty()
-    {
-        // X.509 / AppAttest paired device missing persisted chain serials -> fail closed (`P1 #7c`).
-        return false;
-    }
-
-    for ser in &dev.biometric_attestation_chain_serials_hex {
-        let Ok(norm) = normalize_attestation_serial_hex(ser) else {
-            return false;
-        };
-        if guard.revoked_attestation_serials.contains(ser)
-            || guard.revoked_attestation_serials.contains(&norm)
-        {
-            return false;
-        }
-    }
-
-    for der in guard.trusted_attestation_root_certs_der.values() {
-        let Ok(parsed) = parse_x509_der_certificate(der) else {
-            continue;
-        };
-        let matches_spki =
-            spki_pin_opt.is_some_and(|pin| ct_eq(&sha256_bytes(&parsed.spki_raw), &pin));
-        let matches_p256 = match (&parsed.public_key, p256_root_opt) {
-            (X509SubjectPublicKey::EcP256(pk), Some(rpk)) => ct_eq(pk, &rpk),
-            _ => false,
-        };
-        if (matches_spki || matches_p256)
-            && (guard
-                .revoked_attestation_serials
-                .contains(&parsed.serial_hex_normalized)
-                || guard
-                    .revoked_attestation_serials
-                    .contains(&parsed.serial_hex_raw))
-        {
-            return false;
-        }
-    }
-
-    true
+    verify_paired_device_attestation_still_trusted(guard, dev).is_ok()
 }
 
 fn cancel_all_pending_approvals_on_trust_invalidation_locked(
@@ -7582,8 +10705,9 @@ fn revoke_invalidated_attested_devices_locked(
         .paired_devices
         .iter()
         .filter(|(_, dev)| {
-            is_device_attestation_bound(dev)
-                && !paired_device_satisfies_live_attestation_trust(guard, dev)
+            !dev.revoked
+                && is_device_attestation_bound(dev)
+                && verify_paired_device_attestation_still_trusted(guard, dev).is_err()
         })
         .map(|(id, _)| id.clone())
         .collect();
@@ -7594,15 +10718,17 @@ fn revoke_invalidated_attested_devices_locked(
     let now_ms = now_unix_ms();
     let mut max_prev_gen = guard.next_pairing_generation.max(guard.state_version);
     for dev_id in &invalidated {
-        if let Some(removed) = guard.paired_devices.remove(dev_id) {
-            max_prev_gen = max_prev_gen.max(removed.pairing_generation);
-            let wm = now_ms.max(removed.paired_at_ms);
+        if let Some(dev) = guard.paired_devices.get_mut(dev_id) {
+            dev.revoked = true;
+            dev.biometric_hardware_attested = false;
+            max_prev_gen = max_prev_gen.max(dev.pairing_generation);
+            let wm = now_ms.max(dev.paired_at_ms);
             guard
                 .device_pairing_watermarks_ms
                 .entry(dev_id.clone())
                 .and_modify(|cur| *cur = (*cur).max(wm))
                 .or_insert(wm);
-            let pk_hex = removed.public_key_hex.trim().to_ascii_lowercase();
+            let pk_hex = dev.public_key_hex.trim().to_ascii_lowercase();
             if !pk_hex.is_empty() {
                 guard
                     .pubkey_pairing_watermarks_ms
@@ -7644,9 +10770,12 @@ struct PersistedAttestationSnapshot {
     root_certs_der: BTreeMap<String, Vec<u8>>,
     revoked_serials: BTreeSet<String>,
     expected_apple_app_id: Option<String>,
+    expected_android_package_name: Option<String>,
     device_pairing_watermarks_ms: BTreeMap<String, u64>,
     pubkey_pairing_watermarks_ms: BTreeMap<String, u64>,
 }
+
+type DeviceMeshState = HubState;
 
 struct HubState {
     lan_mesh_enabled: bool,
@@ -7665,6 +10794,9 @@ struct HubState {
     trusted_attestation_root_certs_der: BTreeMap<String, Vec<u8>>,
     revoked_attestation_serials: BTreeSet<String>,
     expected_apple_app_id: Option<String>,
+    disk_backed_expected_apple_app_id: Option<String>,
+    in_memory_expected_apple_app_id_override: Option<Option<String>>,
+    expected_android_package_name: Option<String>,
     disk_backed_root_labels: HashSet<String>,
     in_memory_root_labels: HashSet<String>,
     disk_backed_revoked_serials: HashSet<String>,
@@ -7699,10 +10831,220 @@ impl HubState {
             root_certs_der: self.trusted_attestation_root_certs_der.clone(),
             revoked_serials: self.revoked_attestation_serials.clone(),
             expected_apple_app_id: self.expected_apple_app_id.clone(),
+            expected_android_package_name: self.expected_android_package_name.clone(),
             device_pairing_watermarks_ms: self.device_pairing_watermarks_ms.clone(),
             pubkey_pairing_watermarks_ms: self.pubkey_pairing_watermarks_ms.clone(),
         }
     }
+}
+
+/// Continuously verify that an existing [`PairedDeviceRecord`] remains hardware-attested,
+/// non-revoked, anchored to a still-enrolled trusted attestation root, and free of any
+/// revoked leaf, intermediate, or root certificate serial (`P0 #3`).
+fn verify_paired_device_attestation_still_trusted(
+    guard: &DeviceMeshState,
+    dev: &PairedDeviceRecord,
+) -> Result<(), &'static str> {
+    if guard.trusted_roots_load_error.is_some() {
+        return Err("trusted_roots_corrupt");
+    }
+
+    let fmt = dev
+        .biometric_attestation_format
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    if (fmt.eq_ignore_ascii_case(ATTESTATION_FORMAT_ANDROID_KEY_X509_V1)
+        || fmt.eq_ignore_ascii_case(ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1))
+        && dev.biometric_attestation_chain_serials_hex.is_empty()
+    {
+        return Err("attestation_certificate_revoked");
+    }
+
+    // Check serial revocation across all stored leaf/intermediate/root serials first so
+    // serial-revoked devices report `"attestation_certificate_revoked"` even after downgrade.
+    for ser in &dev.biometric_attestation_chain_serials_hex {
+        if guard.revoked_attestation_serials.contains(ser) {
+            return Err("attestation_certificate_revoked");
+        }
+        match normalize_attestation_serial_hex(ser) {
+            Ok(norm) => {
+                if guard.revoked_attestation_serials.contains(&norm) {
+                    return Err("attestation_certificate_revoked");
+                }
+            }
+            Err(_) => return Err("attestation_certificate_revoked"),
+        }
+    }
+
+    let raw_spki = dev
+        .biometric_attestation_root_spki_sha256_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_p256 = dev
+        .biometric_attestation_root_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let parsed_spki_pin = match raw_spki {
+        Some(spki_str) => {
+            let pin = hex_decode_exact::<32>(spki_str).map_err(|_| "attestation_root_removed")?;
+            if ct_eq(&pin, &[0u8; 32]) {
+                return Err("attestation_root_removed");
+            }
+            Some(pin)
+        }
+        None => None,
+    };
+    let parsed_p256_root = match raw_p256 {
+        Some(p256_str) => {
+            let bytes = hex::decode(p256_str).map_err(|_| "attestation_root_removed")?;
+            Some(p256_normalize_uncompressed_pubkey(&bytes).ok_or("attestation_root_removed")?)
+        }
+        None => None,
+    };
+
+    // Also check enrolled root CA certificates in DER for serial revocation when matched by SPKI or P-256 key.
+    if parsed_spki_pin.is_some() || parsed_p256_root.is_some() {
+        let root_cert_revoked = guard
+            .trusted_attestation_root_certs_der
+            .values()
+            .filter_map(|der| parse_x509_der_certificate(der).ok())
+            .any(|parsed| {
+                let matches_spki =
+                    parsed_spki_pin.is_some_and(|pin| ct_eq(&sha256_bytes(&parsed.spki_raw), &pin));
+                let matches_p256 = match (&parsed.public_key, parsed_p256_root) {
+                    (X509SubjectPublicKey::EcP256(pk), Some(rpk)) => ct_eq(pk, &rpk),
+                    _ => false,
+                };
+                (matches_spki || matches_p256)
+                    && (guard
+                        .revoked_attestation_serials
+                        .contains(&parsed.serial_hex_normalized)
+                        || guard
+                            .revoked_attestation_serials
+                            .contains(&parsed.serial_hex_raw))
+            });
+        if root_cert_revoked {
+            return Err("attestation_certificate_revoked");
+        }
+    }
+
+    // If the device has a pinned root identifier, verify that root is still enrolled!
+    match (parsed_spki_pin, parsed_p256_root) {
+        (Some(pin), opt_rpk) => {
+            if let Some(rpk) = opt_rpk {
+                let derived = sha256_bytes(&p256_spki_der_from_uncompressed(&rpk));
+                if !ct_eq(&derived, &pin) {
+                    return Err("attestation_root_removed");
+                }
+            }
+            let spki_still_trusted = guard
+                .trusted_attestation_roots_spki_sha256
+                .values()
+                .any(|t| ct_eq(t, &pin));
+            if !spki_still_trusted {
+                return Err("attestation_root_removed");
+            }
+        }
+        (None, Some(rpk)) => {
+            let derived_spki = sha256_bytes(&p256_spki_der_from_uncompressed(&rpk));
+            let p256_still_trusted = guard
+                .trusted_attestation_roots_p256
+                .values()
+                .any(|t| ct_eq(t, &rpk))
+                || guard
+                    .trusted_attestation_roots_spki_sha256
+                    .values()
+                    .any(|t| ct_eq(t, &derived_spki));
+            if !p256_still_trusted {
+                return Err("attestation_root_removed");
+            }
+        }
+        (None, None) => {
+            if dev.revoked {
+                return Err("device_attestation_revoked");
+            }
+            if !dev.biometric_hardware_attested {
+                return Err("biometric_hardware_attestation_required");
+            }
+            return Err("attestation_root_removed");
+        }
+    }
+
+    let is_apple_app_attest = fmt.eq_ignore_ascii_case(ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1)
+        || dev
+            .app_attest_cred_p256_pubkey_hex
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        || dev
+            .app_attest_rp_id_hash_hex
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    if is_apple_app_attest {
+        let Some(configured_app_id) = guard
+            .expected_apple_app_id
+            .as_deref()
+            .and_then(|raw| validate_apple_app_id(raw).ok())
+        else {
+            return Err("apple_app_id_unconfigured");
+        };
+        let expected_rp = sha256_bytes(configured_app_id.as_bytes());
+        let Some(dev_rp_hex) = dev
+            .app_attest_rp_id_hash_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err("apple_app_id_mismatch");
+        };
+        let Ok(dev_rp_bytes) = hex_decode_exact::<32>(dev_rp_hex) else {
+            return Err("apple_app_id_mismatch");
+        };
+        if !ct_eq(&dev_rp_bytes, &expected_rp) {
+            return Err("apple_app_id_mismatch");
+        }
+    }
+
+    if dev.revoked {
+        return Err("device_attestation_revoked");
+    }
+    if !dev.biometric_hardware_attested {
+        return Err("biometric_hardware_attestation_required");
+    }
+    let has_valid_bio_p256 = dev
+        .biometric_p256_public_key
+        .as_deref()
+        .and_then(p256_normalize_uncompressed_pubkey)
+        .is_some();
+    if !has_valid_bio_p256 {
+        return Err("biometric_hardware_attestation_required");
+    }
+    Ok(())
+}
+
+/// Sweep all paired devices in `guard`, immediately downgrading (`biometric_hardware_attested = false`,
+/// `revoked = true`) any hardware-attested active device that fails [`verify_paired_device_attestation_still_trusted`].
+fn revalidate_existing_paired_devices_locked(guard: &mut DeviceMeshState) -> usize {
+    let to_downgrade: Vec<String> = guard
+        .paired_devices
+        .iter()
+        .filter(|(_, dev)| {
+            dev.biometric_hardware_attested
+                && !dev.revoked
+                && verify_paired_device_attestation_still_trusted(guard, dev).is_err()
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in &to_downgrade {
+        if let Some(dev) = guard.paired_devices.get_mut(id) {
+            dev.biometric_hardware_attested = false;
+            dev.revoked = true;
+        }
+    }
+    to_downgrade.len()
 }
 
 struct HubIdentityMaterial {
@@ -7746,6 +11088,7 @@ pub struct DeviceMeshHub {
     identity: Arc<std::sync::OnceLock<HubIdentityMaterial>>,
     http_client: Client,
     op_lock: Arc<Mutex<()>>,
+    decision_commit_lock: Arc<tokio::sync::Mutex<()>>,
     state: Arc<Mutex<HubState>>,
 }
 
@@ -8011,18 +11354,43 @@ impl DeviceMeshHub {
                 revoked_attestation_serials.insert(norm);
             }
         }
-        let mut expected_apple_app_id = initial_persisted
-            .expected_apple_app_id
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let mut expected_apple_app_id = None;
+        let mut expected_android_package_name = initial_persisted
+            .expected_android_package_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut initial_app_id_error: Option<String> = None;
+        if let Some(raw_app_id) = initial_persisted.expected_apple_app_id {
+            let trimmed = raw_app_id.trim();
+            if !trimmed.is_empty() {
+                match validate_apple_app_id(trimmed) {
+                    Ok(valid) => expected_apple_app_id = Some(valid),
+                    Err(e) => initial_app_id_error = Some(e),
+                }
+            }
+        }
+        let persisted_load_error = persisted_load_error.or(initial_app_id_error);
 
         let mut disk_backed_root_labels = HashSet::new();
+        let mut in_memory_root_labels = HashSet::new();
         let mut disk_backed_revoked_serials = HashSet::new();
+        let mut in_memory_revoked_serials = HashSet::new();
+        let mut disk_backed_expected_apple_app_id: Option<String> = None;
         let trusted_roots_load_error = if identity_load_error.is_some() {
             None
         } else {
             match read_persisted_trusted_roots_if_present(&root_path) {
                 Ok(Some(disk_roots)) => {
+                    // When `mesh_trusted_roots.json` exists on disk, it is authoritative for
+                    // disk-backed roots and `expected_apple_app_id` (never resurrect roots or
+                    // an old `expected_apple_app_id` removed from `mesh_trusted_roots.json`
+                    // via an older `mesh_state.json` snapshot).
+                    trusted_attestation_roots_p256.clear();
+                    trusted_attestation_roots_spki_sha256.clear();
+                    trusted_attestation_root_certs_der.clear();
+                    expected_apple_app_id = None;
                     for (label, sha_hex) in &disk_roots.trusted_roots_spki_sha256 {
                         if let Ok(pin) = hex_decode_exact::<32>(sha_hex) {
                             trusted_attestation_roots_spki_sha256.insert(label.clone(), pin);
@@ -8059,15 +11427,44 @@ impl DeviceMeshHub {
                             disk_backed_revoked_serials.insert(norm);
                         }
                     }
+                    if let Some(ref pkg) = disk_roots.expected_android_package_name {
+                        let clean_pkg = pkg.trim();
+                        if !clean_pkg.is_empty() {
+                            expected_android_package_name = Some(clean_pkg.to_string());
+                        }
+                    }
+                    let mut disk_app_id_err: Option<MeshError> = None;
                     if let Some(ref app_id) = disk_roots.expected_apple_app_id {
                         let clean = app_id.trim();
                         if !clean.is_empty() {
-                            expected_apple_app_id = Some(clean.to_string());
+                            match validate_apple_app_id(clean) {
+                                Ok(valid) => {
+                                    disk_backed_expected_apple_app_id = Some(valid.clone());
+                                    expected_apple_app_id = Some(valid);
+                                }
+                                Err(e) => {
+                                    disk_app_id_err = Some(MeshError::PersistenceFailed(format!(
+                                        "invalid expected_apple_app_id in {MESH_TRUSTED_ROOTS_FILENAME}: {e}"
+                                    )));
+                                }
+                            }
                         }
+                    }
+                    disk_app_id_err
+                }
+                Ok(None) => {
+                    for lbl in trusted_attestation_roots_spki_sha256
+                        .keys()
+                        .chain(trusted_attestation_roots_p256.keys())
+                        .chain(trusted_attestation_root_certs_der.keys())
+                    {
+                        in_memory_root_labels.insert(lbl.clone());
+                    }
+                    for ser in &revoked_attestation_serials {
+                        in_memory_revoked_serials.insert(ser.clone());
                     }
                     None
                 }
-                Ok(None) => None,
                 Err(err) => Some(err),
             }
         };
@@ -8150,10 +11547,13 @@ impl DeviceMeshHub {
             trusted_attestation_root_certs_der,
             revoked_attestation_serials,
             expected_apple_app_id,
+            disk_backed_expected_apple_app_id,
+            in_memory_expected_apple_app_id_override: None,
+            expected_android_package_name,
             disk_backed_root_labels,
-            in_memory_root_labels: HashSet::new(),
+            in_memory_root_labels,
             disk_backed_revoked_serials,
-            in_memory_revoked_serials: HashSet::new(),
+            in_memory_revoked_serials,
             highest_consumed_totp_step: initial_persisted.highest_consumed_totp_step,
             consumed_totp_steps,
             consumed_totp_order,
@@ -8187,6 +11587,7 @@ impl DeviceMeshHub {
             identity: Arc::new(identity),
             http_client,
             op_lock,
+            decision_commit_lock: Arc::new(tokio::sync::Mutex::new(())),
             state: Arc::new(Mutex::new(state)),
         }
     }
@@ -8279,9 +11680,109 @@ impl DeviceMeshHub {
         hex::encode(self.desktop_public_key())
     }
 
+    /// Alias for [`Self::desktop_public_key_hex`].
+    pub fn public_key_hex(&self) -> String {
+        self.desktop_public_key_hex()
+    }
+
     /// Return the lowercase 64-character `SHA-256` fingerprint of the desktop public key.
     pub fn desktop_fingerprint_hex(&self) -> String {
         ed25519_fingerprint_hex(&self.desktop_public_key())
+    }
+
+    /// Alias for [`Self::desktop_fingerprint_hex`].
+    pub fn fingerprint_hex(&self) -> String {
+        self.desktop_fingerprint_hex()
+    }
+
+    /// Alias for [`Self::can_originate_remote_approvals`].
+    pub fn has_active_attested_paired_devices(&self) -> bool {
+        self.can_originate_remote_approvals()
+    }
+
+    /// Auto-load a [`DeviceMeshHub`] from `<project_root>/.selfware/mesh_vault/mesh_state.json`
+    /// without mutating disk when an active non-revoked hardware-attested paired device exists.
+    pub fn try_autoload_if_active_attested(
+        project_root: &Path,
+        upstream_endpoint: &str,
+        configured_model: &str,
+    ) -> Option<Arc<Self>> {
+        let persisted = read_persisted_mesh_state_if_present(project_root)
+            .ok()
+            .flatten()?;
+        let has_attested = persisted.paired_devices.values().any(|d| {
+            !d.revoked && d.biometric_hardware_attested && d.biometric_p256_public_key.is_some()
+        });
+        if !has_attested {
+            return None;
+        }
+        let hub = Self::new(project_root, upstream_endpoint, configured_model);
+        hub.can_originate_remote_approvals().then(|| Arc::new(hub))
+    }
+
+    /// Cancel a pending remote approval card.
+    pub fn cancel_pending_approval(&self, approval_id: &str) -> bool {
+        self.cancel_staged_approval(approval_id)
+    }
+
+    /// Originate a TOCTOU-protected [`PendingApprovalCard`] for a tool call.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_tool_call_approval(
+        &self,
+        workspace_root: &Path,
+        tool_name: &str,
+        args: &Value,
+        risk_label: &str,
+        summary: &str,
+        diff_or_preview: &str,
+        ttl_ms: u64,
+    ) -> Result<(PendingApprovalCard, oneshot::Receiver<PermissionAnswer>), String> {
+        let canonical_args = canonical_tool_call_args_bytes(tool_name, args);
+        let expected_canonical_args_sha256 = sha256_hex(&canonical_args);
+        if let Some((target_paths, preimage_payload, sha_hex)) =
+            extract_and_snapshot_tool_call_targets(workspace_root, tool_name, args, risk_label)?
+        {
+            let ws = WorkspaceFileRevalidator {
+                mode: WorkspaceRevalidatorMode::DirectMultiTargetCompat {
+                    target_files: target_paths,
+                },
+                canonical_args,
+                expected_canonical_args_sha256: expected_canonical_args_sha256.clone(),
+            };
+            let ws_for_pre = ws.clone();
+            let pre_fn: PreDispatchRevalidatorFn =
+                Arc::new(move || verify_workspace_revalidator_locked(&ws_for_pre, &sha_hex));
+            self.stage_approval_internal(
+                ApprovalCardDraft {
+                    approval_id: String::new(),
+                    tool_name: tool_name.to_string(),
+                    risk_label: risk_label.to_string(),
+                    summary: summary.to_string(),
+                    diff_or_preview: diff_or_preview.to_string(),
+                    canonical_payload: preimage_payload,
+                    ttl_ms,
+                },
+                Some(expected_canonical_args_sha256),
+                Some(workspace_root.to_string_lossy().into_owned()),
+                Some(ws),
+                None,
+                Some(pre_fn),
+            )
+        } else {
+            let expected_sha = sha256_hex(&canonical_args);
+            self.stage_approval_with_revalidator(
+                ApprovalCardDraft {
+                    approval_id: String::new(),
+                    tool_name: tool_name.to_string(),
+                    risk_label: risk_label.to_string(),
+                    summary: summary.to_string(),
+                    diff_or_preview: diff_or_preview.to_string(),
+                    canonical_payload: canonical_args,
+                    ttl_ms,
+                },
+                move || Ok(expected_sha.clone()),
+            )
+        }
     }
 
     /// Enable or disable private LAN / USB mesh endpoints at runtime.
@@ -8351,7 +11852,14 @@ impl DeviceMeshHub {
     pub fn list_paired_devices(&self) -> Vec<PairedDevice> {
         self.state
             .lock()
-            .map(|guard| guard.paired_devices.values().cloned().collect())
+            .map(|guard| {
+                guard
+                    .paired_devices
+                    .values()
+                    .filter(|d| !d.revoked)
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -8572,7 +12080,7 @@ impl DeviceMeshHub {
     }
 
     /// Remove an enrolled trusted attestation root by `root_label`, immediately revoking any
-    /// paired devices anchored to that root and cancelling their pending approvals (`P1 #7c`).
+    /// paired devices anchored to that root and cancelling their pending approvals (`P0 #3`, `P1 #7c`).
     pub fn remove_trusted_attestation_root(&self, root_label: &str) -> Result<bool, String> {
         let label = root_label.trim();
         let mut guard = self
@@ -8591,29 +12099,67 @@ impl DeviceMeshHub {
         guard.in_memory_root_labels.remove(label);
         guard.disk_backed_root_labels.remove(label);
         let removed = r1 || r2 || r3;
-        if removed {
-            let invalidated =
-                revoke_invalidated_attested_devices_locked(&self.project_root, &mut guard);
-            if invalidated.is_empty() && guard.persisted_load_error.is_none() {
-                let mesh_vault_dir = self.project_root.join(".selfware").join("mesh_vault");
-                let state_path = mesh_vault_dir.join(MESH_STATE_FILENAME);
-                if fs::symlink_metadata(&state_path).is_ok() {
-                    guard.state_version = guard.state_version.saturating_add(1);
-                    let attest = guard.snapshot_attestation();
-                    let snapshot = build_persisted_mesh_snapshot(
-                        guard.state_version,
-                        guard.next_pairing_generation,
-                        &guard.paired_devices,
-                        &attest,
-                        guard.highest_consumed_totp_step,
-                        &guard.vault_versions,
-                        &guard.vault_digests,
-                    );
-                    let _ = persist_mesh_state_file(&mesh_vault_dir, &snapshot);
-                }
+        let invalidated =
+            revoke_invalidated_attested_devices_locked(&self.project_root, &mut guard);
+        if removed && invalidated.is_empty() && guard.persisted_load_error.is_none() {
+            let mesh_vault_dir = self.project_root.join(".selfware").join("mesh_vault");
+            let state_path = mesh_vault_dir.join(MESH_STATE_FILENAME);
+            if fs::symlink_metadata(&state_path).is_ok() {
+                guard.state_version = guard.state_version.saturating_add(1);
+                let attest = guard.snapshot_attestation();
+                let snapshot = build_persisted_mesh_snapshot(
+                    guard.state_version,
+                    guard.next_pairing_generation,
+                    &guard.paired_devices,
+                    &attest,
+                    guard.highest_consumed_totp_step,
+                    &guard.vault_versions,
+                    &guard.vault_digests,
+                );
+                let _ = persist_mesh_state_file(&mesh_vault_dir, &snapshot);
             }
         }
         Ok(removed)
+    }
+
+    /// Clear all enrolled trusted attestation roots on this [`DeviceMeshHub`], immediately
+    /// sweeping and revoking all hardware-attested paired devices (`P0 #3`).
+    pub fn clear_trusted_attestation_roots(&self) -> Result<usize, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "mesh state lock poisoned".to_string())?;
+        let count = guard
+            .trusted_attestation_roots_spki_sha256
+            .len()
+            .max(guard.trusted_attestation_roots_p256.len())
+            .max(guard.trusted_attestation_root_certs_der.len());
+        guard.trusted_attestation_roots_p256.clear();
+        guard.trusted_attestation_roots_spki_sha256.clear();
+        guard.trusted_attestation_root_certs_der.clear();
+        guard.in_memory_root_labels.clear();
+        guard.disk_backed_root_labels.clear();
+        let invalidated =
+            revoke_invalidated_attested_devices_locked(&self.project_root, &mut guard);
+        if count > 0 && invalidated.is_empty() && guard.persisted_load_error.is_none() {
+            let mesh_vault_dir = self.project_root.join(".selfware").join("mesh_vault");
+            let state_path = mesh_vault_dir.join(MESH_STATE_FILENAME);
+            if fs::symlink_metadata(&state_path).is_ok() {
+                guard.state_version = guard.state_version.saturating_add(1);
+                let attest = guard.snapshot_attestation();
+                let snapshot = build_persisted_mesh_snapshot(
+                    guard.state_version,
+                    guard.next_pairing_generation,
+                    &guard.paired_devices,
+                    &attest,
+                    guard.highest_consumed_totp_step,
+                    &guard.vault_versions,
+                    &guard.vault_digests,
+                );
+                let _ = persist_mesh_state_file(&mesh_vault_dir, &snapshot);
+            }
+        }
+        Ok(invalidated.len())
     }
 
     /// List enrolled trusted hardware attestation P-256 roots (`label -> 130-char uncompressed hex`).
@@ -8644,7 +12190,7 @@ impl DeviceMeshHub {
 
     /// Add a certificate serial number (hex or `dec:<decimal>`) to `revoked_attestation_serials`,
     /// immediately revoking any paired devices whose attestation chain includes that serial and
-    /// cancelling pending approvals (`P1 #7c`).
+    /// cancelling pending approvals (`P0 #3`, `P1 #7c`).
     pub fn revoke_attestation_serial(&self, serial_hex: &str) -> Result<String, String> {
         let norm = normalize_attestation_serial_hex(serial_hex)?;
         let mut guard = self
@@ -8696,17 +12242,16 @@ impl DeviceMeshHub {
             .unwrap_or_default()
     }
 
-    /// Configure or clear the expected Apple App ID (`<TeamID>.<BundleID>`) verified against `authData.rpIdHash`.
+    /// Configure or clear the expected Apple App ID (`<TeamID>.<BundleID>`) verified against `authData.rpIdHash`,
+    /// immediately sweeping and revoking any already-paired Apple App Attest devices whose `rpIdHash` no longer matches (`P0 #2`).
     pub fn set_expected_apple_app_id(&self, app_id: Option<String>) -> Result<(), String> {
         let cleaned = match app_id {
             Some(raw) => {
-                let t = raw.trim().to_string();
+                let t = raw.trim();
                 if t.is_empty() {
                     None
-                } else if t.len() > 256 || t.chars().any(char::is_control) {
-                    return Err("invalid expected_apple_app_id".to_string());
                 } else {
-                    Some(t)
+                    Some(validate_apple_app_id(t)?)
                 }
             }
             None => None,
@@ -8715,7 +12260,29 @@ impl DeviceMeshHub {
             .state
             .lock()
             .map_err(|_| "mesh state lock poisoned".to_string())?;
-        guard.expected_apple_app_id = cleaned;
+        let changed = guard.expected_apple_app_id != cleaned;
+        guard.expected_apple_app_id = cleaned.clone();
+        guard.in_memory_expected_apple_app_id_override = Some(cleaned);
+        let invalidated =
+            revoke_invalidated_attested_devices_locked(&self.project_root, &mut guard);
+        if changed && invalidated.is_empty() && guard.persisted_load_error.is_none() {
+            let mesh_vault_dir = self.project_root.join(".selfware").join("mesh_vault");
+            let state_path = mesh_vault_dir.join(MESH_STATE_FILENAME);
+            if fs::symlink_metadata(&state_path).is_ok() {
+                guard.state_version = guard.state_version.saturating_add(1);
+                let attest = guard.snapshot_attestation();
+                let snapshot = build_persisted_mesh_snapshot(
+                    guard.state_version,
+                    guard.next_pairing_generation,
+                    &guard.paired_devices,
+                    &attest,
+                    guard.highest_consumed_totp_step,
+                    &guard.vault_versions,
+                    &guard.vault_digests,
+                );
+                let _ = persist_mesh_state_file(&mesh_vault_dir, &snapshot);
+            }
+        }
         Ok(())
     }
 
@@ -8725,6 +12292,25 @@ impl DeviceMeshHub {
             .lock()
             .ok()
             .and_then(|g| g.expected_apple_app_id.clone())
+    }
+
+    /// Configure or clear the expected Android application package name verified against Keymaster tag `709` (`AttestationApplicationId`).
+    pub fn set_expected_android_package_name(&self, pkg: Option<String>) {
+        let cleaned = pkg.and_then(|raw| {
+            let t = raw.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        });
+        if let Ok(mut guard) = self.state.lock() {
+            guard.expected_android_package_name = cleaned;
+        }
+    }
+
+    /// Return the currently configured expected Android application package name, if any.
+    pub fn expected_android_package_name(&self) -> Option<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.expected_android_package_name.clone())
     }
 
     /// Onboard trusted hardware attestation roots (and optional revoked serials / Apple App ID)
@@ -8773,6 +12359,10 @@ impl DeviceMeshHub {
             self.set_expected_apple_app_id(Some(app_id))?;
             count += 1;
         }
+        if let Some(pkg) = parsed.expected_android_package_name {
+            self.set_expected_android_package_name(Some(pkg));
+            count += 1;
+        }
         Ok(count)
     }
 
@@ -8801,6 +12391,7 @@ impl DeviceMeshHub {
                 .collect(),
             revoked_attestation_serials: guard.revoked_attestation_serials.clone(),
             expected_apple_app_id: guard.expected_apple_app_id.clone(),
+            expected_android_package_name: guard.expected_android_package_name.clone(),
         })
     }
 
@@ -8818,14 +12409,19 @@ impl DeviceMeshHub {
                 .chain(store.trusted_root_certs_der_hex.keys())
                 .cloned()
                 .collect();
+            guard.in_memory_root_labels.clear();
             guard.disk_backed_revoked_serials =
                 store.revoked_attestation_serials.into_iter().collect();
+            guard.in_memory_revoked_serials.clear();
+            guard.disk_backed_expected_apple_app_id = store.expected_apple_app_id.clone();
+            guard.in_memory_expected_apple_app_id_override = None;
         }
         Ok(path)
     }
 
     /// Refresh `<project_root>/.selfware/mesh_trusted_roots.json` if present on disk, failing closed
-    /// on symlink, hardlink, permission (`mode & 0o077 != 0`), or JSON/X.509 corruption.
+    /// on symlink, hardlink, permission (`mode & 0o077 != 0`), or JSON/X.509 corruption, and immediately
+    /// sweeping already-paired devices against updated roots & revoked serials (`P0 #3`).
     pub fn refresh_trusted_roots_from_disk_if_present(&self) -> Result<(), MeshError> {
         let disk_opt = match read_persisted_trusted_roots_if_present(&self.project_root) {
             Ok(opt) => opt,
@@ -8836,101 +12432,137 @@ impl DeviceMeshHub {
                 return Err(err);
             }
         };
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| MeshError::LockPoisoned("mesh lock poisoned".to_string()))?;
-        guard.trusted_roots_load_error = None;
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| MeshError::LockPoisoned("mesh lock poisoned".to_string()))?;
+            guard.trusted_roots_load_error = None;
 
-        // Clear previously disk-loaded labels/serials that are not pinned in memory, then re-apply disk store.
-        let prev_disk_labels: Vec<String> = guard.disk_backed_root_labels.drain().collect();
-        for lbl in prev_disk_labels {
-            if !guard.in_memory_root_labels.contains(&lbl) {
-                guard.trusted_attestation_roots_p256.remove(&lbl);
-                guard.trusted_attestation_roots_spki_sha256.remove(&lbl);
-                guard.trusted_attestation_root_certs_der.remove(&lbl);
+            // Clear previously disk-loaded labels/serials that are not pinned in memory, then re-apply disk store.
+            let prev_disk_labels: Vec<String> = guard.disk_backed_root_labels.drain().collect();
+            for lbl in prev_disk_labels {
+                if !guard.in_memory_root_labels.contains(&lbl) {
+                    guard.trusted_attestation_roots_p256.remove(&lbl);
+                    guard.trusted_attestation_roots_spki_sha256.remove(&lbl);
+                    guard.trusted_attestation_root_certs_der.remove(&lbl);
+                }
             }
-        }
-        let prev_disk_serials: Vec<String> = guard.disk_backed_revoked_serials.drain().collect();
-        for ser in prev_disk_serials {
-            if !guard.in_memory_revoked_serials.contains(&ser) {
-                guard.revoked_attestation_serials.remove(&ser);
+            let prev_disk_serials: Vec<String> =
+                guard.disk_backed_revoked_serials.drain().collect();
+            for ser in prev_disk_serials {
+                if !guard.in_memory_revoked_serials.contains(&ser) {
+                    guard.revoked_attestation_serials.remove(&ser);
+                }
             }
-        }
 
-        if let Some(disk_roots) = disk_opt {
-            for (label, sha_hex) in &disk_roots.trusted_roots_spki_sha256 {
-                let pin = hex_decode_exact::<32>(sha_hex).map_err(|e| {
-                    MeshError::PersistenceFailed(format!(
-                        "invalid SPKI SHA-256 for '{label}' in {MESH_TRUSTED_ROOTS_FILENAME}: {e}"
-                    ))
-                })?;
-                guard
-                    .trusted_attestation_roots_spki_sha256
-                    .insert(label.clone(), pin);
-                guard.disk_backed_root_labels.insert(label.clone());
-            }
-            for (label, pk_hex) in &disk_roots.trusted_roots_p256_hex {
-                let raw = hex::decode(pk_hex.trim()).map_err(|e| {
-                    MeshError::PersistenceFailed(format!(
-                        "invalid P-256 hex for '{label}' in {MESH_TRUSTED_ROOTS_FILENAME}: {e}"
-                    ))
-                })?;
-                let norm = p256_normalize_uncompressed_pubkey(&raw).ok_or_else(|| {
-                    MeshError::PersistenceFailed(format!(
-                        "off-curve P-256 root '{label}' in {MESH_TRUSTED_ROOTS_FILENAME}"
-                    ))
-                })?;
-                let spki_der = p256_spki_der_from_uncompressed(&norm);
-                guard
-                    .trusted_attestation_roots_spki_sha256
-                    .insert(label.clone(), sha256_bytes(&spki_der));
-                guard
-                    .trusted_attestation_roots_p256
-                    .insert(label.clone(), norm);
-                guard.disk_backed_root_labels.insert(label.clone());
-            }
-            for (label, cert_hex) in &disk_roots.trusted_root_certs_der_hex {
-                let der = hex::decode(cert_hex.trim()).map_err(|e| {
-                    MeshError::PersistenceFailed(format!(
-                        "invalid cert DER hex for '{label}' in {MESH_TRUSTED_ROOTS_FILENAME}: {e}"
-                    ))
-                })?;
-                let parsed = parse_x509_der_certificate(&der).map_err(|e| {
-                    MeshError::PersistenceFailed(format!(
-                        "invalid X.509 cert for '{label}' in {MESH_TRUSTED_ROOTS_FILENAME}: {e}"
-                    ))
-                })?;
-                guard
-                    .trusted_attestation_roots_spki_sha256
-                    .insert(label.clone(), sha256_bytes(&parsed.spki_raw));
-                if let X509SubjectPublicKey::EcP256(pk) = parsed.public_key {
+            if let Some(disk_roots) = disk_opt {
+                for (label, sha_hex) in &disk_roots.trusted_roots_spki_sha256 {
+                    let pin = hex_decode_exact::<32>(sha_hex).map_err(|e| {
+                        MeshError::PersistenceFailed(format!(
+                            "invalid SPKI SHA-256 for '{label}' in {MESH_TRUSTED_ROOTS_FILENAME}: {e}"
+                        ))
+                    })?;
+                    guard
+                        .trusted_attestation_roots_spki_sha256
+                        .insert(label.clone(), pin);
+                    guard.disk_backed_root_labels.insert(label.clone());
+                }
+                for (label, pk_hex) in &disk_roots.trusted_roots_p256_hex {
+                    let raw = hex::decode(pk_hex.trim()).map_err(|e| {
+                        MeshError::PersistenceFailed(format!(
+                            "invalid P-256 hex for '{label}' in {MESH_TRUSTED_ROOTS_FILENAME}: {e}"
+                        ))
+                    })?;
+                    let norm = p256_normalize_uncompressed_pubkey(&raw).ok_or_else(|| {
+                        MeshError::PersistenceFailed(format!(
+                            "off-curve P-256 root '{label}' in {MESH_TRUSTED_ROOTS_FILENAME}"
+                        ))
+                    })?;
+                    let spki_der = p256_spki_der_from_uncompressed(&norm);
+                    guard
+                        .trusted_attestation_roots_spki_sha256
+                        .insert(label.clone(), sha256_bytes(&spki_der));
                     guard
                         .trusted_attestation_roots_p256
-                        .insert(label.clone(), pk);
+                        .insert(label.clone(), norm);
+                    guard.disk_backed_root_labels.insert(label.clone());
                 }
-                guard
-                    .trusted_attestation_root_certs_der
-                    .insert(label.clone(), der);
-                guard.disk_backed_root_labels.insert(label.clone());
-            }
-            for ser in &disk_roots.revoked_attestation_serials {
-                let norm = normalize_attestation_serial_hex(ser).map_err(|e| {
-                    MeshError::PersistenceFailed(format!(
-                        "invalid revoked serial in {MESH_TRUSTED_ROOTS_FILENAME}: {e}"
-                    ))
-                })?;
-                guard.revoked_attestation_serials.insert(norm.clone());
-                guard.disk_backed_revoked_serials.insert(norm);
-            }
-            if let Some(app_id) = disk_roots.expected_apple_app_id {
-                let t = app_id.trim().to_string();
-                if !t.is_empty() {
-                    guard.expected_apple_app_id = Some(t);
+                for (label, cert_hex) in &disk_roots.trusted_root_certs_der_hex {
+                    let der = hex::decode(cert_hex.trim()).map_err(|e| {
+                        MeshError::PersistenceFailed(format!(
+                            "invalid cert DER hex for '{label}' in {MESH_TRUSTED_ROOTS_FILENAME}: {e}"
+                        ))
+                    })?;
+                    let parsed = parse_x509_der_certificate(&der).map_err(|e| {
+                        MeshError::PersistenceFailed(format!(
+                            "invalid X.509 cert for '{label}' in {MESH_TRUSTED_ROOTS_FILENAME}: {e}"
+                        ))
+                    })?;
+                    guard
+                        .trusted_attestation_roots_spki_sha256
+                        .insert(label.clone(), sha256_bytes(&parsed.spki_raw));
+                    if let X509SubjectPublicKey::EcP256(pk) = parsed.public_key {
+                        guard
+                            .trusted_attestation_roots_p256
+                            .insert(label.clone(), pk);
+                    }
+                    guard
+                        .trusted_attestation_root_certs_der
+                        .insert(label.clone(), der);
+                    guard.disk_backed_root_labels.insert(label.clone());
+                }
+                for ser in &disk_roots.revoked_attestation_serials {
+                    let norm = normalize_attestation_serial_hex(ser).map_err(|e| {
+                        MeshError::PersistenceFailed(format!(
+                            "invalid revoked serial in {MESH_TRUSTED_ROOTS_FILENAME}: {e}"
+                        ))
+                    })?;
+                    guard.revoked_attestation_serials.insert(norm.clone());
+                    guard.disk_backed_revoked_serials.insert(norm);
+                }
+                let new_disk_app_id = match disk_roots.expected_apple_app_id {
+                    Some(ref app_id) if !app_id.trim().is_empty() => {
+                        let valid = validate_apple_app_id(app_id.trim()).map_err(|e| {
+                            MeshError::PersistenceFailed(format!(
+                                "invalid expected_apple_app_id in {MESH_TRUSTED_ROOTS_FILENAME}: {e}"
+                            ))
+                        })?;
+                        Some(valid)
+                    }
+                    _ => None,
+                };
+                let disk_app_id_changed =
+                    new_disk_app_id != guard.disk_backed_expected_apple_app_id;
+                guard.disk_backed_expected_apple_app_id = new_disk_app_id.clone();
+                if disk_app_id_changed {
+                    guard.in_memory_expected_apple_app_id_override = None;
+                    guard.expected_apple_app_id = new_disk_app_id;
+                } else if let Some(ref mem_override) =
+                    guard.in_memory_expected_apple_app_id_override
+                {
+                    guard.expected_apple_app_id = mem_override.clone();
+                } else {
+                    guard.expected_apple_app_id = new_disk_app_id;
+                }
+                if let Some(pkg) = disk_roots.expected_android_package_name {
+                    let t = pkg.trim();
+                    if !t.is_empty() {
+                        guard.expected_android_package_name = Some(t.to_string());
+                    }
+                }
+            } else {
+                if guard.disk_backed_expected_apple_app_id.take().is_some()
+                    && guard.in_memory_expected_apple_app_id_override.is_none()
+                {
+                    guard.expected_apple_app_id = None;
+                }
+                if let Some(ref mem_override) = guard.in_memory_expected_apple_app_id_override {
+                    guard.expected_apple_app_id = mem_override.clone();
                 }
             }
+            let _ = revoke_invalidated_attested_devices_locked(&self.project_root, &mut guard);
         }
-        let _ = revoke_invalidated_attested_devices_locked(&self.project_root, &mut guard);
         Ok(())
     }
 
@@ -8952,16 +12584,20 @@ impl DeviceMeshHub {
         false
     }
 
-    /// Return `true` when LAN mesh operations are enabled, hub identity/state is healthy,
-    /// and at least one active (non-revoked), hardware-attested NIST P-256 biometric device
-    /// is paired and eligible to settle `POST /api/mesh/approvals/:id/decide` (`P0 #3`).
+    /// Return `true` when LAN mesh operations are enabled, hub identity/state/trusted-roots are healthy,
+    /// and at least one active (non-revoked), hardware-attested NIST P-256 biometric device whose
+    /// attestation root & serial chain are STILL trusted is paired and eligible to settle `/decide` (`P0 #3`).
     pub fn can_originate_remote_approvals(&self) -> bool {
+        if self.refresh_trusted_roots_from_disk_if_present().is_err() {
+            return false;
+        }
         let Ok(mut guard) = self.state.lock() else {
             return false;
         };
         if !guard.lan_mesh_enabled
             || guard.identity_load_error.is_some()
             || guard.persisted_load_error.is_some()
+            || guard.trusted_roots_load_error.is_some()
         {
             return false;
         }
@@ -8969,7 +12605,7 @@ impl DeviceMeshHub {
         guard
             .paired_devices
             .values()
-            .any(|d| paired_device_satisfies_live_attestation_trust(&guard, d))
+            .any(|d| verify_paired_device_attestation_still_trusted(&guard, d).is_ok())
     }
 
     /// Register a live in-process [`DeviceMeshHub`] serving `workspace_root` so agents and
@@ -9509,12 +13145,192 @@ impl DeviceMeshHub {
             pre_dispatch_reval,
         )?;
 
+        let execution_guard =
+            MeshExecutionBaselineGuard::new(Arc::clone(self), card.approval_id.clone());
         Ok(StagedAgentApproval {
             hub: Arc::clone(self),
             card,
             rx: Some(rx),
             settled: false,
+            execution_guard,
         })
+    }
+
+    /// Re-verify live `O_NOFOLLOW` target baselines (`WorkspaceFileRevalidator`) and/or closure
+    /// payload digest for `approval_id` (`P0 #2c`/`#2d`).
+    pub fn verify_approval_target_baselines(&self, approval_id: &str) -> Result<(), String> {
+        let id = approval_id.trim();
+        let (staged_sha, requires_ws, ws_reval_opt, closure_opt, pre_opt) = {
+            let guard = self
+                .state
+                .lock()
+                .map_err(|_| "mesh state lock poisoned".to_string())?;
+            let card = guard
+                .approvals
+                .get(id)
+                .ok_or_else(|| format!("unknown approval_id '{id}'"))?;
+            if let Some(mutated) = guard.mutated_payload_hashes.get(id) {
+                if !ct_eq(mutated.as_bytes(), card.payload_sha256.as_bytes()) {
+                    return Err(
+                        "workspace payload mutated after approval was staged/committed".to_string(),
+                    );
+                }
+            }
+            let ws_opt = guard.workspace_file_revalidators.get(id).cloned();
+            let cl_opt = guard.toctou_revalidators.get(id).cloned();
+            let pre_opt = guard.pre_dispatch_revalidators.get(id).cloned();
+            let requires_ws = ws_opt.is_some()
+                || card_requires_workspace_file_toctou(&card.tool_name, &card.risk_label);
+            (
+                card.payload_sha256.clone(),
+                requires_ws,
+                ws_opt,
+                cl_opt,
+                pre_opt,
+            )
+        };
+
+        if ws_reval_opt.is_none() && closure_opt.is_none() && pre_opt.is_none() {
+            return Err(format!(
+                "missing TOCTOU baseline revalidator for approval '{id}'"
+            ));
+        }
+        if requires_ws && ws_reval_opt.is_none() {
+            return Err(format!(
+                "missing O_NOFOLLOW workspace target baseline revalidator for '{id}'"
+            ));
+        }
+        if let Some(ref ws_reval) = ws_reval_opt {
+            verify_workspace_revalidator_locked(ws_reval, &staged_sha)?;
+        }
+        if let Some(cl_reval) = closure_opt {
+            let live_raw = cl_reval()?;
+            let live_sha = live_raw.trim().to_ascii_lowercase();
+            if !ct_eq(live_sha.as_bytes(), staged_sha.as_bytes()) {
+                return Err(
+                    "live closure payload digest diverged from committed approval payload"
+                        .to_string(),
+                );
+            }
+        }
+        if let Some(pre_reval) = pre_opt {
+            pre_reval()?;
+        }
+        Ok(())
+    }
+
+    /// Execution-time revalidation invoked by [`MeshExecutionBaselineGuard::revalidate_before_execution`]
+    /// right before `tool.execute(...)` (`P0 #2c`/`#2d`, `P0 #3`).
+    pub fn revalidate_approved_execution(&self, approval_id: &str) -> Result<(), String> {
+        let id = approval_id.trim();
+        self.refresh_trusted_roots_from_disk_if_present()
+            .map_err(|e| format!("trusted roots refresh failed before tool execution: {e}"))?;
+
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| "mesh state lock poisoned".to_string())?;
+            let Some(card) = guard.approvals.get(id).cloned() else {
+                return Err(format!(
+                    "committed approval card '{id}' missing before tool execution"
+                ));
+            };
+            if card.status != ApprovalCardStatus::Decided {
+                return Err(format!(
+                    "approval card '{id}' is in status {:?} (expected Decided)",
+                    card.status
+                ));
+            }
+            let Some(ref res) = card.resolution else {
+                return Err(format!(
+                    "approval card '{id}' has no VerifiedApprovalResolution"
+                ));
+            };
+            if res.decision != ApprovalDecision::Once {
+                return Err(format!(
+                    "approval card '{id}' decision is {:?} (expected Once)",
+                    res.decision
+                ));
+            }
+            if !res.biometric_verified
+                || !res.biometric_key_signature_valid
+                || !res.toctou_verified
+                || !ct_eq(
+                    res.payload_sha256.as_bytes(),
+                    card.payload_sha256.as_bytes(),
+                )
+            {
+                return Err(format!(
+                    "approval card '{id}' resolution lacks complete biometric/TOCTOU verification flags"
+                ));
+            }
+            let decider_id = res.decided_by_device_id.trim();
+            let Some(decider) = guard.paired_devices.get(decider_id) else {
+                guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
+                if let Some(c_mut) = guard.approvals.get_mut(id) {
+                    c_mut.status = ApprovalCardStatus::Cancelled;
+                }
+                return Err(format!(
+                    "deciding paired device '{decider_id}' was removed/revoked before tool execution"
+                ));
+            };
+            if let Err(reason) = verify_paired_device_attestation_still_trusted(&guard, decider) {
+                guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
+                if let Some(c_mut) = guard.approvals.get_mut(id) {
+                    c_mut.status = ApprovalCardStatus::Cancelled;
+                }
+                return Err(format!(
+                    "deciding paired device '{decider_id}' failed execution-time attestation revalidation ({reason})"
+                ));
+            }
+            if decider.paired_at_ms > card.created_at_ms {
+                guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
+                if let Some(c_mut) = guard.approvals.get_mut(id) {
+                    c_mut.status = ApprovalCardStatus::Cancelled;
+                }
+                return Err(format!(
+                    "deciding paired device '{decider_id}' was re-paired after approval staging"
+                ));
+            }
+            let live_bio_hex = decider
+                .biometric_p256_public_key
+                .as_deref()
+                .and_then(p256_normalize_uncompressed_pubkey)
+                .map(hex::encode)
+                .unwrap_or_default();
+            if live_bio_hex.is_empty()
+                || !ct_eq(
+                    live_bio_hex.as_bytes(),
+                    res.biometric_public_key_hex
+                        .trim()
+                        .to_ascii_lowercase()
+                        .as_bytes(),
+                )
+            {
+                guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
+                if let Some(c_mut) = guard.approvals.get_mut(id) {
+                    c_mut.status = ApprovalCardStatus::Cancelled;
+                }
+                return Err(format!(
+                    "deciding paired device '{decider_id}' biometric public key changed before execution"
+                ));
+            }
+        }
+
+        if let Err(err) = self.verify_approval_target_baselines(id) {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
+                if let Some(c_mut) = guard.approvals.get_mut(id) {
+                    c_mut.status = ApprovalCardStatus::Cancelled;
+                }
+            }
+            return Err(format!(
+                "post-approval TOCTOU drift detected before execution: {err}"
+            ));
+        }
+
+        Ok(())
     }
 
     /// Record that the workspace payload backing `approval_id` mutated after staging (TOCTOU drift).
@@ -9541,7 +13357,11 @@ impl DeviceMeshHub {
             Ok(mut guard) => {
                 sweep_expired_approvals_locked(&mut guard, now_unix_ms());
                 MeshTelemetrySnapshot {
-                    paired_device_count: guard.paired_devices.len(),
+                    paired_device_count: guard
+                        .paired_devices
+                        .values()
+                        .filter(|d| !d.revoked)
+                        .count(),
                     cloud_bytes_sent: 0,
                     lan_bytes_received: guard.lan_bytes_received,
                     lan_bytes_sent: guard.lan_bytes_sent,
@@ -10004,6 +13824,16 @@ fn read_persisted_mesh_state_from_dir(
             state_path.display()
         ))
     })?;
+    if let Some(ref raw_app_id) = parsed.expected_apple_app_id {
+        if !raw_app_id.trim().is_empty() {
+            validate_apple_app_id(raw_app_id).map_err(|e| {
+                MeshError::PersistenceFailed(format!(
+                    "invalid expected_apple_app_id in '{}': {e}",
+                    state_path.display()
+                ))
+            })?;
+        }
+    }
     if parsed.schema_version != MESH_STATE_SCHEMA_VERSION {
         return Err(MeshError::PersistenceFailed(format!(
             "unsupported mesh state schema_version {} in '{}' (expected {})",
@@ -10366,13 +14196,20 @@ pub fn parse_trusted_roots_pem_or_json(
         if !app_id_val.is_null() {
             let s = app_id_val
                 .as_str()
-                .ok_or_else(|| "expected_apple_app_id must be a string or null".to_string())?
-                .trim();
-            if !s.is_empty() {
-                if s.len() > 256 || s.chars().any(char::is_control) {
-                    return Err("invalid expected_apple_app_id".to_string());
-                }
-                store.expected_apple_app_id = Some(s.to_string());
+                .ok_or_else(|| "expected_apple_app_id must be a string or null".to_string())?;
+            let valid = validate_apple_app_id(s)?;
+            store.expected_apple_app_id = Some(valid);
+            loaded_any = true;
+        }
+    }
+    if let Some(pkg_val) = obj.get("expected_android_package_name") {
+        if !pkg_val.is_null() {
+            let s = pkg_val.as_str().ok_or_else(|| {
+                "expected_android_package_name must be a string or null".to_string()
+            })?;
+            let clean = s.trim();
+            if !clean.is_empty() {
+                store.expected_android_package_name = Some(clean.to_string());
                 loaded_any = true;
             }
         }
@@ -10381,6 +14218,13 @@ pub fn parse_trusted_roots_pem_or_json(
         && !obj.contains_key("trusted_roots_spki_sha256")
         && !obj.contains_key("trusted_roots_p256_hex")
         && !obj.contains_key("revoked_attestation_serials")
+        && !obj.get("roots").is_some_and(Value::is_array)
+        && !obj
+            .get("trusted_root_certs_der_hex")
+            .is_some_and(Value::is_object)
+        && !obj
+            .get("trusted_root_certs_pem")
+            .is_some_and(Value::is_object)
     {
         return Err(
             "trusted roots JSON contained no recognized roots or serial fields".to_string(),
@@ -10534,6 +14378,13 @@ pub fn write_persisted_trusted_roots(
     project_root: &Path,
     store: &PersistedMeshTrustedRoots,
 ) -> Result<PathBuf, MeshError> {
+    if let Some(ref raw_app_id) = store.expected_apple_app_id {
+        validate_apple_app_id(raw_app_id).map_err(|e| {
+            MeshError::PersistenceFailed(format!(
+                "refusing to persist invalid expected_apple_app_id: {e}"
+            ))
+        })?;
+    }
     let dot_selfware = project_root.join(".selfware");
     validate_no_symlink_ancestors(&dot_selfware)?;
     match fs::symlink_metadata(project_root) {
@@ -10628,6 +14479,7 @@ fn build_persisted_mesh_snapshot(
         trusted_attestation_root_certs_der_hex,
         revoked_attestation_serials: attest.revoked_serials.clone(),
         expected_apple_app_id: attest.expected_apple_app_id.clone(),
+        expected_android_package_name: attest.expected_android_package_name.clone(),
         highest_consumed_totp_step,
         device_pairing_watermarks_ms: attest.device_pairing_watermarks_ms.clone(),
         pubkey_pairing_watermarks_ms: attest.pubkey_pairing_watermarks_ms.clone(),
@@ -10754,10 +14606,26 @@ fn reconcile_monotonic_disk_state(
                 guard.revoked_attestation_serials.insert(norm);
             }
         }
-        if let Some(ref app_id) = disk.expected_apple_app_id {
-            let t = app_id.trim();
+        let disk_valid_app_id = match disk.expected_apple_app_id {
+            Some(ref app_id) if !app_id.trim().is_empty() => {
+                let valid = validate_apple_app_id(app_id.trim()).map_err(|e| {
+                    MeshError::PersistenceFailed(format!(
+                        "invalid expected_apple_app_id in {MESH_STATE_FILENAME}: {e}"
+                    ))
+                })?;
+                Some(valid)
+            }
+            _ => None,
+        };
+        if guard.in_memory_expected_apple_app_id_override.is_none()
+            && guard.disk_backed_expected_apple_app_id.is_none()
+        {
+            guard.expected_apple_app_id = disk_valid_app_id;
+        }
+        if let Some(ref pkg) = disk.expected_android_package_name {
+            let t = pkg.trim();
             if !t.is_empty() {
-                guard.expected_apple_app_id = Some(t.to_string());
+                guard.expected_android_package_name = Some(t.to_string());
             }
         }
         if let Some(disk_step) = disk.highest_consumed_totp_step {
@@ -10780,6 +14648,7 @@ fn reconcile_monotonic_disk_state(
             }
         }
         guard.state_version = disk.state_version;
+        let _ = revalidate_existing_paired_devices_locked(guard);
     }
     Ok(guard.state_version)
 }
@@ -11485,20 +15354,73 @@ async fn pair_handler(
         .map_err(MeshError::into_api_error)?;
 
     struct VerifiedPairBiometric {
-        legacy_ed25519_pk: Option<[u8; 32]>,
-        p256_uncompressed_pk: Option<[u8; 65]>,
+        p256_uncompressed_pk: [u8; 65],
         attestation_root_p256: Option<[u8; 65]>,
-        attestation_root_spki_sha256: Option<[u8; 32]>,
-        attestation_format: Option<String>,
+        attestation_root_spki_sha256: [u8; 32],
+        attestation_format: String,
         chain_serials_hex: Vec<String>,
-        provenance: Option<String>,
-        hardware_attested: bool,
+        provenance: String,
+        app_attest_cred_p256: Option<[u8; 65]>,
+        app_attest_rp_id_hash: Option<[u8; 32]>,
     }
 
-    let pair_bio: VerifiedPairBiometric = if let Some(ref attest_env) =
-        body.biometric_hardware_attestation
-    {
-        let (roots_p256_vec, roots_spki_vec, root_certs_vec, revoked_set, expected_rp_hash) = {
+    let attest_env = body
+        .biometric_hardware_attestation
+        .as_ref()
+        .ok_or_else(|| {
+            mesh_error(
+                StatusCode::FORBIDDEN,
+                "biometric_hardware_attestation_required",
+                "missing biometric_hardware_attestation envelope on /api/mesh/pair",
+            )
+        })?;
+    let bind_sig_raw = body
+        .biometric_key_bind_sig_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            mesh_error(
+                StatusCode::FORBIDDEN,
+                "biometric_hardware_attestation_required",
+                "missing biometric_key_bind_sig_hex proving transport binding of hardware P-256 biometric key",
+            )
+        })?;
+
+    let plat_lower = platform.trim().to_ascii_lowercase();
+    let required_native_fmt = match plat_lower.as_str() {
+        "ios" => ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1,
+        "android" | "seeker" => ATTESTATION_FORMAT_ANDROID_KEY_X509_V1,
+        _ => {
+            return Err(mesh_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_device_metadata",
+                format!(
+                    "unsupported mobile platform '{platform}' (expected 'ios', 'android', or 'seeker')"
+                ),
+            ));
+        }
+    };
+    let eff_fmt = attest_env.effective_format().to_ascii_lowercase();
+    if eff_fmt != required_native_fmt {
+        return Err(mesh_error(
+            StatusCode::FORBIDDEN,
+            "biometric_hardware_attestation_required",
+            format!(
+                "platform '{plat_lower}' requires native hardware attestation_format '{required_native_fmt}', got '{eff_fmt}'"
+            ),
+        ));
+    }
+
+    let pair_bio: VerifiedPairBiometric = {
+        let (
+            roots_p256_vec,
+            roots_spki_vec,
+            root_certs_vec,
+            revoked_set,
+            expected_rp_hash,
+            expected_android_pkg,
+        ) = {
             let guard = hub.state.lock().map_err(|_| {
                 mesh_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -11512,7 +15434,8 @@ async fn pair_handler(
             let rp_hash = guard
                 .expected_apple_app_id
                 .as_deref()
-                .map(|id| sha256_bytes(id.trim().as_bytes()));
+                .and_then(|id| validate_apple_app_id(id).ok())
+                .map(|valid| sha256_bytes(valid.as_bytes()));
             (
                 guard
                     .trusted_attestation_roots_p256
@@ -11531,6 +15454,7 @@ async fn pair_handler(
                     .collect::<Vec<_>>(),
                 guard.revoked_attestation_serials.clone(),
                 rp_hash,
+                guard.expected_android_package_name.clone(),
             )
         };
 
@@ -11542,6 +15466,7 @@ async fn pair_handler(
             require_enrolled_root: true,
             revoked_serials: &revoked_set,
             expected_apple_rp_id_hash: expected_rp_hash,
+            expected_android_package_name: expected_android_pkg.as_deref(),
         };
 
         let verified = attest_env
@@ -11555,47 +15480,6 @@ async fn pair_handler(
             })?;
         let bio_p256 = verified.biometric_p256_uncompressed;
 
-        if let Some(raw_top_bio) = body
-            .biometric_pubkey_hex
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let top_bytes = hex::decode(raw_top_bio).map_err(|e| {
-                mesh_error(
-                    StatusCode::FORBIDDEN,
-                    "biometric_hardware_attestation_required",
-                    format!("invalid biometric_pubkey_hex: {e}"),
-                )
-            })?;
-            let top_norm = p256_normalize_uncompressed_pubkey(&top_bytes).ok_or_else(|| {
-                mesh_error(
-                    StatusCode::FORBIDDEN,
-                    "biometric_hardware_attestation_required",
-                    "biometric_pubkey_hex is not a valid NIST P-256 public key",
-                )
-            })?;
-            if !ct_eq(&top_norm, &bio_p256) {
-                return Err(mesh_error(
-                    StatusCode::FORBIDDEN,
-                    "biometric_hardware_attestation_required",
-                    "biometric_pubkey_hex disagrees with biometric_hardware_attestation",
-                ));
-            }
-        }
-
-        let bind_sig_raw = body
-            .biometric_key_bind_sig_hex
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                mesh_error(
-                    StatusCode::FORBIDDEN,
-                    "biometric_hardware_attestation_required",
-                    "missing biometric_key_bind_sig_hex proving transport binding of hardware P-256 biometric key",
-                )
-            })?;
         let bind_sig = hex_decode_exact::<64>(bind_sig_raw).map_err(|e| {
             mesh_error(
                 StatusCode::FORBIDDEN,
@@ -11603,6 +15487,12 @@ async fn pair_handler(
                 e,
             )
         })?;
+        let bind_tx_supplied = build_biometric_key_bind_transcript(
+            &body.device_id,
+            &body.device_public_key_hex,
+            &attest_env.biometric_pubkey_hex,
+            body.timestamp_ms,
+        );
         let canonical_bio_hex = hex::encode(bio_p256);
         let bind_tx_canonical = build_biometric_key_bind_transcript(
             device_id,
@@ -11610,18 +15500,8 @@ async fn pair_handler(
             &canonical_bio_hex,
             body.timestamp_ms,
         );
-        let supplied_bio_str = body
-            .biometric_pubkey_hex
-            .as_deref()
-            .unwrap_or(&attest_env.biometric_pubkey_hex);
-        let bind_tx_supplied = build_biometric_key_bind_transcript(
-            device_id,
-            &pk_hex,
-            supplied_bio_str,
-            body.timestamp_ms,
-        );
-        if !ed25519_verify(&device_pk, bind_tx_canonical.as_bytes(), &bind_sig)
-            && !ed25519_verify(&device_pk, bind_tx_supplied.as_bytes(), &bind_sig)
+        if !ed25519_verify(&device_pk, bind_tx_supplied.as_bytes(), &bind_sig)
+            && !ed25519_verify(&device_pk, bind_tx_canonical.as_bytes(), &bind_sig)
         {
             return Err(mesh_error(
                 StatusCode::FORBIDDEN,
@@ -11631,91 +15511,14 @@ async fn pair_handler(
         }
 
         VerifiedPairBiometric {
-            legacy_ed25519_pk: None,
-            p256_uncompressed_pk: Some(bio_p256),
+            p256_uncompressed_pk: bio_p256,
             attestation_root_p256: verified.root_p256_uncompressed,
-            attestation_root_spki_sha256: Some(verified.root_spki_sha256),
-            attestation_format: Some(verified.attestation_format.to_string()),
+            attestation_root_spki_sha256: verified.root_spki_sha256,
+            attestation_format: verified.attestation_format.to_string(),
             chain_serials_hex: verified.chain_serials_hex,
-            provenance: Some(verified.canonical_provenance.to_string()),
-            hardware_attested: true,
-        }
-    } else if let Some(raw_bio_hex) = body
-        .biometric_pubkey_hex
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        // Unattested P-256 biometric keys without `biometric_hardware_attestation` are rejected fail-closed!
-        if raw_bio_hex.len() != 64 {
-            return Err(mesh_error(
-                StatusCode::FORBIDDEN,
-                "biometric_hardware_attestation_required",
-                "unattested P-256 biometric_pubkey_hex rejected: biometric_hardware_attestation proof is required",
-            ));
-        }
-        let bio_pk = hex_decode_exact::<32>(raw_bio_hex).map_err(|e| {
-            mesh_error(StatusCode::FORBIDDEN, "biometric_attestation_unverified", e)
-        })?;
-        if !is_valid_ed25519_public_key(&bio_pk) {
-            return Err(mesh_error(
-                StatusCode::FORBIDDEN,
-                "biometric_attestation_unverified",
-                "biometric Ed25519 public key is non-canonical or small-order",
-            ));
-        }
-        if ct_eq(&bio_pk, &device_pk) {
-            return Err(mesh_error(
-                StatusCode::FORBIDDEN,
-                "biometric_attestation_unverified",
-                "biometric_pubkey_hex must be a dedicated hardware-biometric key distinct from the device transport key",
-            ));
-        }
-        let bind_sig_raw = body
-            .biometric_key_bind_sig_hex
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                mesh_error(
-                    StatusCode::FORBIDDEN,
-                    "biometric_attestation_unverified",
-                    "missing biometric_key_bind_sig_hex proving transport binding of biometric_pubkey_hex",
-                )
-            })?;
-        let bind_sig = hex_decode_exact::<64>(bind_sig_raw).map_err(|e| {
-            mesh_error(StatusCode::FORBIDDEN, "biometric_attestation_unverified", e)
-        })?;
-        let bio_pk_hex = hex::encode(bio_pk);
-        let bind_tx =
-            build_biometric_key_bind_transcript(device_id, &pk_hex, &bio_pk_hex, body.timestamp_ms);
-        if !ed25519_verify(&device_pk, bind_tx.as_bytes(), &bind_sig) {
-            return Err(mesh_error(
-                StatusCode::FORBIDDEN,
-                "biometric_attestation_unverified",
-                "biometric_key_bind_sig_hex verification failed against device Ed25519 key",
-            ));
-        }
-        VerifiedPairBiometric {
-            legacy_ed25519_pk: Some(bio_pk),
-            p256_uncompressed_pk: None,
-            attestation_root_p256: None,
-            attestation_root_spki_sha256: None,
-            attestation_format: None,
-            chain_serials_hex: Vec::new(),
-            provenance: None,
-            hardware_attested: false,
-        }
-    } else {
-        VerifiedPairBiometric {
-            legacy_ed25519_pk: None,
-            p256_uncompressed_pk: None,
-            attestation_root_p256: None,
-            attestation_root_spki_sha256: None,
-            attestation_format: None,
-            chain_serials_hex: Vec::new(),
-            provenance: None,
-            hardware_attested: false,
+            provenance: verified.canonical_provenance.to_string(),
+            app_attest_cred_p256: verified.app_attest_cred_p256,
+            app_attest_rp_id_hash: verified.app_attest_rp_id_hash,
         }
     };
 
@@ -11740,36 +15543,53 @@ async fn pair_handler(
                 }
                 let base_version = reconcile_monotonic_disk_state(&mut guard, disk_opt)?;
 
-                // Re-verify root membership & serial non-revocation inside exclusive lock!
-                if pair_bio.hardware_attested {
-                    for ser in &pair_bio.chain_serials_hex {
-                        if guard.revoked_attestation_serials.contains(ser) {
-                            return Err(MeshError::SafetyRejected {
-                                code: "biometric_hardware_attestation_required",
-                                detail: format!(
-                                    "attestation certificate serial '{ser}' is revoked"
-                                ),
-                            });
-                        }
-                    }
-                    let root_still_trusted = pair_bio
-                        .attestation_root_spki_sha256
-                        .is_some_and(|pin| {
-                            guard
-                                .trusted_attestation_roots_spki_sha256
-                                .values()
-                                .any(|t| ct_eq(t, &pin))
-                        })
-                        || pair_bio.attestation_root_p256.is_some_and(|rpk| {
-                            guard
-                                .trusted_attestation_roots_p256
-                                .values()
-                                .any(|t| ct_eq(t, &rpk))
-                        });
-                    if !root_still_trusted {
+                // Re-verify root membership, serial non-revocation, and Apple App ID inside exclusive lock!
+                for ser in &pair_bio.chain_serials_hex {
+                    if guard.revoked_attestation_serials.contains(ser) {
                         return Err(MeshError::SafetyRejected {
                             code: "biometric_hardware_attestation_required",
-                            detail: "attestation root is not enrolled in DeviceMeshHub trusted hardware attestation roots".to_string(),
+                            detail: format!("attestation certificate serial '{ser}' is revoked"),
+                        });
+                    }
+                }
+                let root_still_trusted = guard
+                    .trusted_attestation_roots_spki_sha256
+                    .values()
+                    .any(|t| ct_eq(t, &pair_bio.attestation_root_spki_sha256))
+                    || pair_bio.attestation_root_p256.is_some_and(|rpk| {
+                        guard
+                            .trusted_attestation_roots_p256
+                            .values()
+                            .any(|t| ct_eq(t, &rpk))
+                    });
+                if !root_still_trusted {
+                    return Err(MeshError::SafetyRejected {
+                        code: "biometric_hardware_attestation_required",
+                        detail: "attestation root is not enrolled in DeviceMeshHub trusted hardware attestation roots".to_string(),
+                    });
+                }
+                if pair_bio
+                    .attestation_format
+                    .eq_ignore_ascii_case(ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1)
+                {
+                    let Some(live_app_id) = guard
+                        .expected_apple_app_id
+                        .as_deref()
+                        .and_then(|id| validate_apple_app_id(id).ok())
+                    else {
+                        return Err(MeshError::SafetyRejected {
+                            code: "biometric_hardware_attestation_required",
+                            detail: "Apple App Attest requires expected_apple_app_id configured on DeviceMeshHub".to_string(),
+                        });
+                    };
+                    let live_rp = sha256_bytes(live_app_id.as_bytes());
+                    if !pair_bio
+                        .app_attest_rp_id_hash
+                        .is_some_and(|rp| ct_eq(&rp, &live_rp))
+                    {
+                        return Err(MeshError::SafetyRejected {
+                            code: "biometric_hardware_attestation_required",
+                            detail: "Apple App Attest authData rpIdHash mismatches expected_apple_app_id".to_string(),
                         });
                     }
                 }
@@ -11781,25 +15601,23 @@ async fn pair_handler(
                         detail: "TOTP time-step was already consumed; wait for the next 30s TOTP window".to_string(),
                     });
                 }
-                let mut effective_bio_pk = pair_bio.legacy_ed25519_pk;
-                let mut effective_p256_pk = pair_bio.p256_uncompressed_pk.map(|k| k.to_vec());
-                let mut effective_bio_alg = pair_bio
-                    .p256_uncompressed_pk
-                    .map(|_| BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string());
-                let mut effective_bio_prov = pair_bio.provenance.clone();
-                let mut effective_bio_fmt = pair_bio.attestation_format.clone();
-                let mut effective_bio_root_hex = pair_bio.attestation_root_p256.map(hex::encode);
-                let mut effective_bio_root_spki_hex =
-                    pair_bio.attestation_root_spki_sha256.map(hex::encode);
-                let mut effective_bio_chain_serials = if pair_bio.hardware_attested {
-                    pair_bio.chain_serials_hex.clone()
-                } else {
-                    Vec::new()
-                };
-                let mut effective_bio_attested = pair_bio.hardware_attested;
+                let effective_p256_pk = Some(pair_bio.p256_uncompressed_pk.to_vec());
+                let effective_bio_alg = Some(BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string());
+                let effective_bio_prov = Some(pair_bio.provenance.clone());
+                let effective_bio_fmt = Some(pair_bio.attestation_format.clone());
+                let effective_bio_root_hex = pair_bio.attestation_root_p256.map(hex::encode);
+                let effective_bio_root_spki_hex =
+                    Some(hex::encode(pair_bio.attestation_root_spki_sha256));
+                let effective_bio_chain_serials = pair_bio.chain_serials_hex.clone();
+                let effective_app_attest_cred_hex =
+                    pair_bio.app_attest_cred_p256.map(hex::encode);
+                let effective_app_attest_rp_hex =
+                    pair_bio.app_attest_rp_id_hash.map(hex::encode);
+                let mut effective_app_attest_sign_count = 0u32;
                 let mut prev_pairing_gen = 0u64;
                 if let Some(existing) = guard.paired_devices.get(&device_id_owned) {
                     prev_pairing_gen = existing.pairing_generation;
+                    effective_app_attest_sign_count = existing.app_attest_sign_count;
                     if !ct_eq(&existing.ed25519_public_key, &device_pk) {
                         return Err(MeshError::Conflict {
                             code: "device_key_pin_mismatch",
@@ -11807,22 +15625,15 @@ async fn pair_handler(
                                 .to_string(),
                         });
                     }
-                    if existing
-                        .biometric_public_key
-                        .zip(pair_bio.legacy_ed25519_pk)
-                        .is_some_and(|(prev_bio, new_bio)| !ct_eq(&prev_bio, &new_bio))
-                    {
+                    if existing.biometric_public_key.is_some() {
                         return Err(MeshError::Conflict {
                             code: "device_key_pin_mismatch",
-                            detail: "device_id is already pinned to a different biometric Ed25519 public key"
+                            detail: "device_id is already pinned to a different biometric public key algorithm"
                                 .to_string(),
                         });
                     }
-                    if let (Some(ref prev_p256), Some(ref new_p256)) = (
-                        &existing.biometric_p256_public_key,
-                        &pair_bio.p256_uncompressed_pk,
-                    ) {
-                        if !ct_eq(prev_p256.as_slice(), new_p256) {
+                    if let Some(ref prev_p256) = existing.biometric_p256_public_key {
+                        if !ct_eq(prev_p256.as_slice(), &pair_bio.p256_uncompressed_pk) {
                             return Err(MeshError::Conflict {
                                 code: "device_key_pin_mismatch",
                                 detail: "device_id is already pinned to a different hardware P-256 biometric key"
@@ -11830,109 +15641,17 @@ async fn pair_handler(
                             });
                         }
                     }
-                    if (existing.biometric_p256_public_key.is_some()
-                        && pair_bio.legacy_ed25519_pk.is_some())
-                        || (existing.biometric_public_key.is_some()
-                            && pair_bio.p256_uncompressed_pk.is_some())
-                    {
-                        return Err(MeshError::Conflict {
-                            code: "device_key_pin_mismatch",
-                            detail: "device_id is already pinned to a different biometric public key algorithm"
-                                .to_string(),
-                        });
-                    }
-                    if !pair_bio.hardware_attested
-                        && effective_bio_pk.is_none()
-                        && effective_p256_pk.is_none()
-                    {
-                        effective_bio_pk = existing.biometric_public_key;
-                        effective_p256_pk = existing.biometric_p256_public_key.clone();
-                        effective_bio_alg = existing.biometric_key_algorithm.clone();
-                        effective_bio_prov = existing.biometric_key_provenance.clone();
-
-                        if !existing.revoked && existing.biometric_hardware_attested {
-                            let has_valid_p256 = existing
-                                .biometric_p256_public_key
-                                .as_deref()
-                                .and_then(p256_normalize_uncompressed_pubkey)
-                                .is_some();
-                            let spki_pin_opt = existing
-                                .biometric_attestation_root_spki_sha256_hex
-                                .as_deref()
-                                .and_then(|h| hex_decode_exact::<32>(h).ok());
-                            let p256_root_opt = existing
-                                .biometric_attestation_root_hex
-                                .as_deref()
-                                .and_then(|h| hex::decode(h.trim()).ok())
-                                .and_then(|raw| p256_normalize_uncompressed_pubkey(&raw));
-                            let root_still_enrolled = spki_pin_opt.is_some_and(|pin| {
-                                guard
-                                    .trusted_attestation_roots_spki_sha256
-                                    .values()
-                                    .any(|t| ct_eq(t, &pin))
-                            }) || p256_root_opt.is_some_and(|rpk| {
-                                guard
-                                    .trusted_attestation_roots_p256
-                                    .values()
-                                    .any(|t| ct_eq(t, &rpk))
+                    if let (Some(ref prev_cred_hex), Some(ref new_cred)) = (
+                        &existing.app_attest_cred_p256_pubkey_hex,
+                        &pair_bio.app_attest_cred_p256,
+                    ) {
+                        let new_cred_hex = hex::encode(new_cred);
+                        if !ct_eq(prev_cred_hex.as_bytes(), new_cred_hex.as_bytes()) {
+                            return Err(MeshError::Conflict {
+                                code: "device_key_pin_mismatch",
+                                detail: "device_id is already pinned to a different Apple App Attest credential key"
+                                    .to_string(),
                             });
-                            let chain_serial_revoked = existing
-                                .biometric_attestation_chain_serials_hex
-                                .iter()
-                                .any(|ser| {
-                                    guard.revoked_attestation_serials.contains(ser)
-                                        || normalize_attestation_serial_hex(ser).is_ok_and(|n| {
-                                            guard.revoked_attestation_serials.contains(&n)
-                                        })
-                                });
-                            let root_cert_serial_revoked = guard
-                                .trusted_attestation_root_certs_der
-                                .values()
-                                .filter_map(|der| parse_x509_der_certificate(der).ok())
-                                .any(|parsed| {
-                                    let matches_spki = spki_pin_opt.is_some_and(|pin| {
-                                        ct_eq(&sha256_bytes(&parsed.spki_raw), &pin)
-                                    });
-                                    let matches_p256 = match (&parsed.public_key, p256_root_opt) {
-                                        (X509SubjectPublicKey::EcP256(pk), Some(rpk)) => {
-                                            ct_eq(pk, &rpk)
-                                        }
-                                        _ => false,
-                                    };
-                                    (matches_spki || matches_p256)
-                                        && (guard
-                                            .revoked_attestation_serials
-                                            .contains(&parsed.serial_hex_normalized)
-                                            || guard
-                                                .revoked_attestation_serials
-                                                .contains(&parsed.serial_hex_raw))
-                                });
-                            if has_valid_p256
-                                && root_still_enrolled
-                                && !chain_serial_revoked
-                                && !root_cert_serial_revoked
-                            {
-                                effective_bio_fmt = existing.biometric_attestation_format.clone();
-                                effective_bio_root_hex =
-                                    existing.biometric_attestation_root_hex.clone();
-                                effective_bio_root_spki_hex =
-                                    existing.biometric_attestation_root_spki_sha256_hex.clone();
-                                effective_bio_chain_serials =
-                                    existing.biometric_attestation_chain_serials_hex.clone();
-                                effective_bio_attested = true;
-                            } else {
-                                effective_bio_fmt = None;
-                                effective_bio_root_hex = None;
-                                effective_bio_root_spki_hex = None;
-                                effective_bio_chain_serials = Vec::new();
-                                effective_bio_attested = false;
-                            }
-                        } else {
-                            effective_bio_fmt = None;
-                            effective_bio_root_hex = None;
-                            effective_bio_root_spki_hex = None;
-                            effective_bio_chain_serials = Vec::new();
-                            effective_bio_attested = false;
                         }
                     }
                 }
@@ -11966,10 +15685,7 @@ async fn pair_handler(
                     .ok_or_else(|| {
                         MeshError::PersistenceFailed("pairing_generation overflow".to_string())
                     })?;
-                let effective_bio_hex = effective_p256_pk
-                    .as_ref()
-                    .map(hex::encode)
-                    .or_else(|| effective_bio_pk.map(hex::encode));
+                let effective_bio_hex = Some(hex::encode(pair_bio.p256_uncompressed_pk));
                 let fingerprint_hex = ed25519_fingerprint_hex(&device_pk);
                 let record = PairedDevice {
                     device_id: device_id_owned.clone(),
@@ -11980,7 +15696,7 @@ async fn pair_handler(
                     ed25519_public_key: device_pk,
                     public_key_hex: pk_hex_for_pair.clone(),
                     fingerprint_hex,
-                    biometric_public_key: effective_bio_pk,
+                    biometric_public_key: None,
                     biometric_p256_public_key: effective_p256_pk,
                     biometric_public_key_hex: effective_bio_hex,
                     biometric_key_algorithm: effective_bio_alg,
@@ -11989,7 +15705,10 @@ async fn pair_handler(
                     biometric_attestation_root_hex: effective_bio_root_hex,
                     biometric_attestation_root_spki_sha256_hex: effective_bio_root_spki_hex,
                     biometric_attestation_chain_serials_hex: effective_bio_chain_serials,
-                    biometric_hardware_attested: effective_bio_attested,
+                    biometric_hardware_attested: true,
+                    app_attest_cred_p256_pubkey_hex: effective_app_attest_cred_hex,
+                    app_attest_rp_id_hash_hex: effective_app_attest_rp_hex,
+                    app_attest_sign_count: effective_app_attest_sign_count,
                     paired_at_ms: effective_paired_at_ms,
                     last_seen_ms: effective_paired_at_ms,
                     peer_ip: peer_ip_str,
@@ -12224,6 +15943,9 @@ async fn offload_handler(
         .map(|v| v.len() as u64)
         .unwrap_or(0);
 
+    hub.refresh_trusted_roots_from_disk_if_present()
+        .map_err(MeshError::into_api_error)?;
+
     let (upstream_ep, model_name, tier, local_handler) = {
         let mut guard = hub.state.lock().map_err(|_| {
             mesh_error(
@@ -12420,6 +16142,9 @@ async fn vault_sync_handler(
     let transcript_owned = transcript.clone();
     let actual_sha_for_io = actual_sha.clone();
     let incoming_version = body.version;
+
+    hub.refresh_trusted_roots_from_disk_if_present()
+        .map_err(MeshError::into_api_error)?;
 
     // Serialize read-verify-persist-commit under the operation-level lock (`op_lock` + `flock(LOCK_EX)`),
     // verifying monotonic version BEFORE writing and committing in-memory version bumps ONLY after
@@ -12658,6 +16383,9 @@ async fn list_approvals_handler(
         .map_err(|e| mesh_error(StatusCode::UNAUTHORIZED, "invalid_ed25519_signature", e))?;
     let transcript = build_poll_approvals_transcript(device_id, ts_ms);
 
+    hub.refresh_trusted_roots_from_disk_if_present()
+        .map_err(MeshError::into_api_error)?;
+
     let pending: Vec<PendingApprovalCard> = {
         let mut guard = hub.state.lock().map_err(|_| {
             mesh_error(
@@ -12667,28 +16395,42 @@ async fn list_approvals_handler(
             )
         })?;
         let _ = revoke_invalidated_attested_devices_locked(&hub.project_root, &mut guard);
-        let Some(device) = guard.paired_devices.get_mut(device_id) else {
-            return Err(mesh_error(
-                StatusCode::UNAUTHORIZED,
-                "unpaired_device",
-                "device_id is not paired with this desktop mesh hub",
-            ));
-        };
-        if device.revoked {
-            return Err(mesh_error(
-                StatusCode::UNAUTHORIZED,
-                "unpaired_device",
-                "device_id pairing has been revoked",
-            ));
-        }
-        if !ed25519_verify(&device.ed25519_public_key, transcript.as_bytes(), &sig) {
+        let dev_snapshot = guard
+            .paired_devices
+            .get(device_id)
+            .cloned()
+            .ok_or_else(|| {
+                mesh_error(
+                    StatusCode::UNAUTHORIZED,
+                    "unpaired_device",
+                    "device_id is not paired with this desktop mesh hub",
+                )
+            })?;
+        if !ed25519_verify(
+            &dev_snapshot.ed25519_public_key,
+            transcript.as_bytes(),
+            &sig,
+        ) {
             return Err(mesh_error(
                 StatusCode::UNAUTHORIZED,
                 "invalid_ed25519_signature",
                 "Ed25519 signature verification failed for approvals poll",
             ));
         }
-        device.last_seen_ms = now_ms;
+        if let Err(reason_code) =
+            verify_paired_device_attestation_still_trusted(&guard, &dev_snapshot)
+        {
+            return Err(mesh_error(
+                StatusCode::FORBIDDEN,
+                reason_code,
+                format!(
+                    "paired device failed continuous attestation/revocation verification ({reason_code})"
+                ),
+            ));
+        }
+        if let Some(device) = guard.paired_devices.get_mut(device_id) {
+            device.last_seen_ms = now_ms;
+        }
 
         sweep_expired_approvals_locked(&mut guard, now_ms);
         guard
@@ -12699,9 +16441,18 @@ async fn list_approvals_handler(
             .collect()
     };
 
+    let count = pending.len();
+    let digest = compute_poll_approvals_digest_sha256(&pending);
+    let poll_ack_tx = build_poll_approvals_ack_transcript(device_id, ts_ms, now_ms, count, &digest);
+    let desktop_sig = ed25519_sign(hub.desktop_seed_bytes(), poll_ack_tx.as_bytes());
     let payload = json!({
         "approvals": pending,
-        "count": pending.len(),
+        "count": count,
+        "polled_at_unix_ms": now_ms,
+        "approvals_digest_sha256": digest,
+        "desktop_public_key_hex": hub.public_key_hex(),
+        "desktop_fingerprint_hex": hub.fingerprint_hex(),
+        "desktop_signature_hex": hex::encode(desktop_sig),
         "cloud_bytes_sent": 0,
     });
     let resp_bytes = serde_json::to_vec(&payload)
@@ -12711,6 +16462,120 @@ async fn list_approvals_handler(
         guard.lan_bytes_sent = guard.lan_bytes_sent.saturating_add(resp_bytes);
     }
     Ok(Json(payload))
+}
+
+fn verify_apple_app_attest_decision_assertion(
+    raw_b64: &str,
+    cred_hex: &str,
+    dev_app_attest_rp_hex: Option<&str>,
+    hub_expected_apple_app_id: Option<&str>,
+    bio_transcript: &str,
+) -> MeshApiResult<(u32, String)> {
+    let trimmed_b64 = raw_b64.trim();
+    if trimmed_b64.is_empty() {
+        return Err(mesh_error(
+            StatusCode::FORBIDDEN,
+            "biometric_attestation_unverified",
+            "app_attest_assertion_b64 must not be empty",
+        ));
+    }
+    let cred_bytes = hex::decode(cred_hex.trim()).map_err(|e| {
+        mesh_error(
+            StatusCode::FORBIDDEN,
+            "biometric_attestation_unverified",
+            format!("invalid enrolled app_attest_cred_p256_pubkey_hex: {e}"),
+        )
+    })?;
+    let cred_p256 = p256_normalize_uncompressed_pubkey(&cred_bytes).ok_or_else(|| {
+        mesh_error(
+            StatusCode::FORBIDDEN,
+            "biometric_attestation_unverified",
+            "enrolled Apple App Attest credential key is not a valid P-256 point",
+        )
+    })?;
+    let configured_app_id = hub_expected_apple_app_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            mesh_error(
+                StatusCode::FORBIDDEN,
+                "apple_app_id_unconfigured",
+                "Apple App Attest assertion requires expected_apple_app_id configured on DeviceMeshHub",
+            )
+        })?;
+    let valid_app_id = validate_apple_app_id(configured_app_id)
+        .map_err(|e| mesh_error(StatusCode::FORBIDDEN, "apple_app_id_unconfigured", e))?;
+    let expected_rp_hash = sha256_bytes(valid_app_id.as_bytes());
+    let enrolled_rp_hex = dev_app_attest_rp_hex
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            mesh_error(
+                StatusCode::FORBIDDEN,
+                "apple_app_id_mismatch",
+                "Apple App Attest paired device missing enrolled app_attest_rp_id_hash_hex",
+            )
+        })?;
+    let enrolled_rp_hash = hex_decode_exact::<32>(enrolled_rp_hex).map_err(|e| {
+        mesh_error(
+            StatusCode::FORBIDDEN,
+            "biometric_attestation_unverified",
+            format!("invalid enrolled app_attest_rp_id_hash_hex: {e}"),
+        )
+    })?;
+    if !ct_eq(&enrolled_rp_hash, &expected_rp_hash) {
+        return Err(mesh_error(
+            StatusCode::FORBIDDEN,
+            "apple_app_id_mismatch",
+            "enrolled device Apple App Attest rpIdHash mismatches current DeviceMeshHub expected_apple_app_id",
+        ));
+    }
+    let cbor_bytes = base64_decode_flexible(trimmed_b64).map_err(|e| {
+        mesh_error(
+            StatusCode::FORBIDDEN,
+            "biometric_attestation_unverified",
+            format!("invalid app_attest_assertion_b64: {e}"),
+        )
+    })?;
+    let parsed_assertion = parse_apple_app_attest_assertion_cbor(&cbor_bytes)
+        .map_err(|e| mesh_error(StatusCode::FORBIDDEN, "biometric_attestation_unverified", e))?;
+    if !ct_eq(
+        &parsed_assertion.authenticator_data[0..32],
+        &expected_rp_hash,
+    ) || !ct_eq(
+        &parsed_assertion.authenticator_data[0..32],
+        &enrolled_rp_hash,
+    ) {
+        return Err(mesh_error(
+            StatusCode::FORBIDDEN,
+            "apple_app_id_mismatch",
+            "Apple App Attest assertion authenticatorData rpIdHash mismatch",
+        ));
+    }
+    let sign_count = u32::from_be_bytes([
+        parsed_assertion.authenticator_data[33],
+        parsed_assertion.authenticator_data[34],
+        parsed_assertion.authenticator_data[35],
+        parsed_assertion.authenticator_data[36],
+    ]);
+    let client_data_hash = sha256_bytes(bio_transcript.as_bytes());
+    let mut composite =
+        Vec::with_capacity(parsed_assertion.authenticator_data.len() + client_data_hash.len());
+    composite.extend_from_slice(&parsed_assertion.authenticator_data);
+    composite.extend_from_slice(&client_data_hash);
+    let apple_assertion_nonce = sha256_bytes(&composite);
+    if !p256_verify_sha256(
+        &cred_p256,
+        &apple_assertion_nonce,
+        &parsed_assertion.signature,
+    ) {
+        return Err(mesh_error(
+            StatusCode::FORBIDDEN,
+            "biometric_attestation_unverified",
+            "Apple App Attest assertion P-256 signature verification failed",
+        ));
+    }
+    Ok((sign_count, sha256_hex(&cbor_bytes)))
 }
 
 async fn decide_approval_handler(
@@ -12782,6 +16647,9 @@ async fn decide_approval_handler(
         .map(|v| v.len() as u64)
         .unwrap_or(0);
 
+    hub.refresh_trusted_roots_from_disk_if_present()
+        .map_err(MeshError::into_api_error)?;
+
     struct CapturedDecisionDeviceSnapshot {
         device_id: String,
         pairing_generation: u64,
@@ -12791,6 +16659,7 @@ async fn decide_approval_handler(
         biometric_hardware_attested: bool,
         biometric_attestation_root_hex: Option<String>,
         biometric_attestation_root_spki_sha256_hex: Option<String>,
+        app_attest_cred_p256_pubkey_hex: Option<String>,
         biometric_attestation_chain_serials_hex: Vec<String>,
     }
 
@@ -12807,6 +16676,7 @@ async fn decide_approval_handler(
     }
 
     fn build_decided_approval_response_json(
+        hub: &DeviceMeshHub,
         approval_id: &str,
         res: &VerifiedApprovalResolution,
         idempotent_replay: bool,
@@ -12816,6 +16686,22 @@ async fn decide_approval_handler(
             PermissionAnswer::Once => "once",
             _ => unreachable!("ApprovalDecision maps strictly to Deny | Once"),
         };
+        let decide_ack_tx = build_decide_ack_transcript(
+            approval_id,
+            &res.decided_by_device_id,
+            res.decision.as_canonical_str(),
+            answer_str,
+            &res.payload_sha256,
+            res.toctou_mode.as_str(),
+            res.toctou_verified,
+            res.workspace_toctou_verified,
+            res.closure_toctou_verified,
+            idempotent_replay,
+            res.biometric_verified,
+            res.server_commit_timestamp_ms,
+            0,
+        );
+        let desktop_sig = ed25519_sign(hub.desktop_seed_bytes(), decide_ack_tx.as_bytes());
         json!({
             "status": "decided",
             "idempotent_replay": idempotent_replay,
@@ -12836,13 +16722,18 @@ async fn decide_approval_handler(
             "biometric_modality": res.biometric_modality,
             "client_timestamp_ms": res.client_timestamp_ms,
             "server_commit_timestamp_ms": res.server_commit_timestamp_ms,
+            "decided_at_unix_ms": res.server_commit_timestamp_ms,
             "decided_at_ms": res.decided_at_ms,
+            "desktop_public_key_hex": hub.public_key_hex(),
+            "desktop_fingerprint_hex": hub.fingerprint_hex(),
+            "desktop_signature_hex": hex::encode(desktop_sig),
             "cloud_bytes_sent": 0,
         })
     }
 
     #[allow(clippy::too_many_arguments)]
     fn reconcile_decided_card_idempotently(
+        hub: &DeviceMeshHub,
         approval_id: &str,
         prev_res: Option<&VerifiedApprovalResolution>,
         device_id: &str,
@@ -12851,6 +16742,8 @@ async fn decide_approval_handler(
         live_bio_p256_pk_hex: &str,
         supplied_payload_sha256: &str,
         requested_decision: ApprovalDecision,
+        requires_apple_app_attest: bool,
+        incoming_app_attest: Option<(u32, &str)>,
     ) -> MeshApiResult<Value> {
         let Some(res) = prev_res else {
             return Err(mesh_toctou_error(
@@ -12887,7 +16780,34 @@ async fn decide_approval_handler(
                 "conflicting decision submitted for an already-decided approval card",
             ));
         }
-        Ok(build_decided_approval_response_json(approval_id, res, true))
+        if requires_apple_app_attest
+            || res.committed_app_attest_sign_count.is_some()
+            || res.committed_app_attest_assertion_sha256.is_some()
+        {
+            let matched_committed = match (
+                incoming_app_attest,
+                res.committed_app_attest_sign_count,
+                res.committed_app_attest_assertion_sha256.as_deref(),
+            ) {
+                (Some((inc_sc, inc_sha)), Some(comm_sc), Some(comm_sha)) => {
+                    inc_sc == comm_sc && ct_eq(inc_sha.as_bytes(), comm_sha.as_bytes())
+                }
+                _ => false,
+            };
+            if !matched_committed {
+                return Err(mesh_toctou_error(
+                    StatusCode::CONFLICT,
+                    "app_attest_sign_count_replay",
+                    "Apple App Attest retry assertion or signCount does not match card's committed assertion",
+                ));
+            }
+        }
+        Ok(build_decided_approval_response_json(
+            hub,
+            approval_id,
+            res,
+            true,
+        ))
     }
 
     struct PreflightCommitContext {
@@ -12899,6 +16819,8 @@ async fn decide_approval_handler(
         captured_device: CapturedDecisionDeviceSnapshot,
         requires_workspace_toctou: bool,
         card_workspace_path: Option<String>,
+        verified_app_attest_new_sign_count: Option<u32>,
+        verified_app_attest_assertion_sha256: Option<String>,
     }
 
     enum PreflightOutcome {
@@ -12914,7 +16836,7 @@ async fn decide_approval_handler(
                 "mesh lock poisoned",
             )
         })?;
-        // P1 #7c: Re-verify live trust-store root membership and chain serial non-revocation at `/decide` preflight!
+        // P1 #7c / P0 #3: Re-verify live trust-store root membership and chain serial non-revocation at `/decide` preflight!
         let _ = revoke_invalidated_attested_devices_locked(&hub.project_root, &mut guard);
         let (
             transport_pk,
@@ -12924,39 +16846,60 @@ async fn decide_approval_handler(
             captured_paired_at_ms,
             captured_att_root_hex,
             captured_att_root_spki_hex,
+            dev_attestation_format,
+            dev_app_attest_cred_hex,
+            dev_app_attest_rp_hex,
+            dev_app_attest_sign_count,
             captured_att_chain_serials,
+            preflight_trust_check,
         ) = {
-            let Some(device) = guard.paired_devices.get_mut(device_id) else {
-                return Err(mesh_error(
-                    StatusCode::UNAUTHORIZED,
-                    "unpaired_device",
-                    "device_id is not paired with this desktop mesh hub",
-                ));
-            };
-            if device.revoked {
-                return Err(mesh_error(
-                    StatusCode::UNAUTHORIZED,
-                    "unpaired_device",
-                    "device_id pairing has been revoked",
-                ));
-            }
-            if !ed25519_verify(&device.ed25519_public_key, transcript.as_bytes(), &sig) {
+            let dev_ro = guard
+                .paired_devices
+                .get(device_id)
+                .cloned()
+                .ok_or_else(|| {
+                    mesh_error(
+                        StatusCode::UNAUTHORIZED,
+                        "unpaired_device",
+                        "device_id is not paired with this desktop mesh hub",
+                    )
+                })?;
+            if !ed25519_verify(&dev_ro.ed25519_public_key, transcript.as_bytes(), &sig) {
                 return Err(mesh_error(
                     StatusCode::UNAUTHORIZED,
                     "invalid_ed25519_signature",
                     "Ed25519 signature verification failed for remote approval decision",
                 ));
             }
-            device.last_seen_ms = now_ms;
+            let trust_res = verify_paired_device_attestation_still_trusted(&guard, &dev_ro);
+            if let Err(reason_code) = trust_res {
+                if reason_code != "biometric_hardware_attestation_required" {
+                    return Err(mesh_error(
+                        StatusCode::FORBIDDEN,
+                        reason_code,
+                        format!(
+                            "paired device failed continuous attestation/revocation verification ({reason_code})"
+                        ),
+                    ));
+                }
+            }
+            if let Some(device) = guard.paired_devices.get_mut(device_id) {
+                device.last_seen_ms = now_ms;
+            }
             (
-                device.ed25519_public_key,
-                device.biometric_p256_public_key.clone(),
-                device.biometric_hardware_attested,
-                device.pairing_generation,
-                device.paired_at_ms,
-                device.biometric_attestation_root_hex.clone(),
-                device.biometric_attestation_root_spki_sha256_hex.clone(),
-                device.biometric_attestation_chain_serials_hex.clone(),
+                dev_ro.ed25519_public_key,
+                dev_ro.biometric_p256_public_key,
+                dev_ro.biometric_hardware_attested,
+                dev_ro.pairing_generation,
+                dev_ro.paired_at_ms,
+                dev_ro.biometric_attestation_root_hex,
+                dev_ro.biometric_attestation_root_spki_sha256_hex,
+                dev_ro.biometric_attestation_format,
+                dev_ro.app_attest_cred_p256_pubkey_hex,
+                dev_ro.app_attest_rp_id_hash_hex,
+                dev_ro.app_attest_sign_count,
+                dev_ro.biometric_attestation_chain_serials_hex,
+                trust_res,
             )
         };
         guard.lan_bytes_received = guard.lan_bytes_received.saturating_add(req_bytes);
@@ -12995,7 +16938,7 @@ async fn decide_approval_handler(
                     "approval_expired",
                     "approval card expired before decision arrived",
                 ));
-            }
+            };
             if card.created_at_ms < captured_paired_at_ms
                 || body.timestamp_ms < captured_paired_at_ms
             {
@@ -13026,13 +16969,16 @@ async fn decide_approval_handler(
             ));
         }
 
-        // Check basic assertion presence, transport-key reuse, and challenge nonce first.
-        if let Some(raw_supplied_bpk) = body
-            .biometric_pubkey_hex
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        let supplied_bio_pks: Vec<&str> = [
+            body.biometric_pubkey_hex.as_deref(),
+            body.biometric_p256_pubkey_hex.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+        for &raw_supplied_bpk in &supplied_bio_pks {
             if raw_supplied_bpk.len() == 64 {
                 if let Ok(ed_cand) = hex_decode_exact::<32>(raw_supplied_bpk) {
                     if ct_eq(&ed_cand, &transport_pk) {
@@ -13045,18 +16991,32 @@ async fn decide_approval_handler(
                 }
             }
         }
-        let bio_sig_raw = body
-            .biometric_assertion_sig_hex
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                mesh_error(
+        let supplied_bio_sigs: Vec<&str> = [
+            body.biometric_assertion_sig_hex.as_deref(),
+            body.biometric_p256_sig_der_hex.as_deref(),
+            body.biometric_assertion_p256_sig_hex.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+        let Some(&bio_sig_raw) = supplied_bio_sigs.first() else {
+            return Err(mesh_error(
+                StatusCode::FORBIDDEN,
+                "biometric_attestation_unverified",
+                "missing biometric_assertion_sig_hex hardware-biometric signature",
+            ));
+        };
+        for &extra_sig in supplied_bio_sigs.iter().skip(1) {
+            if !extra_sig.eq_ignore_ascii_case(bio_sig_raw) {
+                return Err(mesh_error(
                     StatusCode::FORBIDDEN,
                     "biometric_attestation_unverified",
-                    "missing biometric_assertion_sig_hex hardware-biometric signature",
-                )
-            })?;
+                    "conflicting biometric assertion signature fields in decision request",
+                ));
+            }
+        }
         let supplied_nonce = body
             .biometric_challenge_nonce
             .as_deref()
@@ -13077,10 +17037,13 @@ async fn decide_approval_handler(
             ));
         }
 
-        // CRITICAL DESKTOP GATE (`P0 #1`):
-        // Reject with `403 Forbidden ("biometric_hardware_attestation_required")` whenever the paired
-        // device lacks verified platform hardware attestation — NEVER transition `card.status = Decided`
-        // or release `approval_waiters`!
+        if let Err(reason_code) = preflight_trust_check {
+            return Err(mesh_error(
+                StatusCode::FORBIDDEN,
+                reason_code,
+                "paired device biometric key lacks verified platform hardware attestation; remote approval release forbidden",
+            ));
+        }
         if !bio_hw_attested {
             return Err(mesh_error(
                 StatusCode::FORBIDDEN,
@@ -13095,7 +17058,7 @@ async fn decide_approval_handler(
                 "paired device has no enrolled hardware-attested NIST P-256 biometric public key",
             ));
         };
-        let Some(pinned_p256) = p256_normalize_uncompressed_pubkey(&pinned_p256_vec) else {
+        let Some(pinned_p256_pk) = p256_normalize_uncompressed_pubkey(&pinned_p256_vec) else {
             return Err(mesh_error(
                 StatusCode::FORBIDDEN,
                 "biometric_hardware_attestation_required",
@@ -13103,12 +17066,7 @@ async fn decide_approval_handler(
             ));
         };
 
-        if let Some(raw_supplied_bpk) = body
-            .biometric_pubkey_hex
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        for raw_supplied_bpk in supplied_bio_pks {
             let supplied_bytes = hex::decode(raw_supplied_bpk).map_err(|e| {
                 mesh_error(
                     StatusCode::FORBIDDEN,
@@ -13116,15 +17074,14 @@ async fn decide_approval_handler(
                     e.to_string(),
                 )
             })?;
-            let supplied_norm =
-                p256_normalize_uncompressed_pubkey(&supplied_bytes).ok_or_else(|| {
-                    mesh_error(
-                        StatusCode::FORBIDDEN,
-                        "biometric_attestation_unverified",
-                        "biometric_pubkey_hex is not a valid NIST P-256 public key",
-                    )
-                })?;
-            if !ct_eq(&supplied_norm, &pinned_p256) {
+            let Some(supplied_norm) = p256_normalize_uncompressed_pubkey(&supplied_bytes) else {
+                return Err(mesh_error(
+                    StatusCode::FORBIDDEN,
+                    "biometric_attestation_unverified",
+                    "biometric_pubkey_hex is not a valid NIST P-256 public key",
+                ));
+            };
+            if !ct_eq(&supplied_norm, &pinned_p256_pk) {
                 return Err(mesh_error(
                     StatusCode::FORBIDDEN,
                     "biometric_attestation_unverified",
@@ -13149,7 +17106,7 @@ async fn decide_approval_handler(
             body.timestamp_ms,
             &modality,
         );
-        if !p256_verify_sha256(&pinned_p256, bio_transcript.as_bytes(), &bio_sig_bytes) {
+        if !p256_verify_sha256(&pinned_p256_pk, bio_transcript.as_bytes(), &bio_sig_bytes) {
             return Err(mesh_error(
                 StatusCode::FORBIDDEN,
                 "biometric_attestation_unverified",
@@ -13157,10 +17114,74 @@ async fn decide_approval_handler(
             ));
         }
 
-        let pinned_bio_pk_hex = hex::encode(pinned_p256);
+        let requires_apple_app_attest = dev_app_attest_cred_hex
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || dev_attestation_format.as_deref().is_some_and(|f| {
+                f.trim()
+                    .eq_ignore_ascii_case(ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1)
+            });
+        let verified_app_attest: Option<(u32, String)> = if requires_apple_app_attest {
+            let cred_hex = dev_app_attest_cred_hex
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    mesh_error(
+                        StatusCode::FORBIDDEN,
+                        "biometric_attestation_unverified",
+                        "Apple App Attest paired device missing enrolled credential public key",
+                    )
+                })?;
+            let raw_b64 = body
+                .app_attest_assertion_b64
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    mesh_error(
+                        StatusCode::FORBIDDEN,
+                        "biometric_attestation_unverified",
+                        "Apple App Attest enrolled device requires app_attest_assertion_b64 per decision",
+                    )
+                })?;
+            let (sign_count, assertion_sha256) = verify_apple_app_attest_decision_assertion(
+                raw_b64,
+                cred_hex,
+                dev_app_attest_rp_hex.as_deref(),
+                guard.expected_apple_app_id.as_deref(),
+                &bio_transcript,
+            )?;
+            if card_status != ApprovalCardStatus::Decided && sign_count <= dev_app_attest_sign_count
+            {
+                return Err(mesh_error(
+                    StatusCode::CONFLICT,
+                    "app_attest_sign_count_replay",
+                    format!(
+                        "Apple App Attest assertion signCount {sign_count} <= stored {}",
+                        dev_app_attest_sign_count
+                    ),
+                ));
+            }
+            Some((sign_count, assertion_sha256))
+        } else if body.app_attest_assertion_b64.is_some() {
+            return Err(mesh_error(
+                StatusCode::FORBIDDEN,
+                "biometric_attestation_unverified",
+                "paired device has no enrolled Apple App Attest credential public key",
+            ));
+        } else {
+            None
+        };
+
+        let pinned_bio_pk_hex = hex::encode(pinned_p256_pk);
         let live_ed25519_pk_hex = hex::encode(transport_pk);
         if card_status == ApprovalCardStatus::Decided {
+            let incoming_ref = verified_app_attest
+                .as_ref()
+                .map(|(sc, sha)| (*sc, sha.as_str()));
             let replay_payload = reconcile_decided_card_idempotently(
+                &hub,
                 approval_id,
                 card_prev_resolution.as_ref(),
                 device_id,
@@ -13169,13 +17190,16 @@ async fn decide_approval_handler(
                 &pinned_bio_pk_hex,
                 &supplied_sha,
                 parsed_decision,
+                requires_apple_app_attest,
+                incoming_ref,
             )?;
             PreflightOutcome::ReconciledReplay(replay_payload)
         } else {
-            if guard
-                .mutated_payload_hashes
-                .get(approval_id)
-                .is_some_and(|mutated| !ct_eq(mutated.as_bytes(), staged_sha.as_bytes()))
+            if parsed_decision == ApprovalDecision::Once
+                && guard
+                    .mutated_payload_hashes
+                    .get(approval_id)
+                    .is_some_and(|mutated| !ct_eq(mutated.as_bytes(), staged_sha.as_bytes()))
             {
                 guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
                 return Err(mesh_toctou_error(
@@ -13189,6 +17213,7 @@ async fn decide_approval_handler(
             let closure_revalidator = guard.toctou_revalidators.get(approval_id).cloned();
             let requires_ws_toctou = has_ws_revalidator
                 || card_requires_workspace_file_toctou(&card_tool_name, &card_risk_label);
+
             if !has_ws_revalidator && closure_revalidator.is_none() {
                 guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
                 return Err(mesh_toctou_error(
@@ -13197,8 +17222,6 @@ async fn decide_approval_handler(
                     "no live decision-time TOCTOU workspace revalidator is registered for this approval card",
                 ));
             }
-            // P0 #3: Symmetric TOCTOU semantics across BOTH `once` and `deny`: workspace-mutating
-            // cards MUST carry a live `O_NOFOLLOW` `WorkspaceFileRevalidator` regardless of decision.
             if requires_ws_toctou && !has_ws_revalidator {
                 guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
                 return Err(mesh_toctou_error(
@@ -13213,22 +17236,29 @@ async fn decide_approval_handler(
                 pairing_generation: captured_pairing_gen,
                 paired_at_ms: captured_paired_at_ms,
                 ed25519_pubkey: transport_pk,
-                biometric_p256_pubkey: pinned_p256,
+                biometric_p256_pubkey: pinned_p256_pk,
                 biometric_hardware_attested: bio_hw_attested,
                 biometric_attestation_root_hex: captured_att_root_hex,
                 biometric_attestation_root_spki_sha256_hex: captured_att_root_spki_hex,
+                app_attest_cred_p256_pubkey_hex: dev_app_attest_cred_hex,
                 biometric_attestation_chain_serials_hex: captured_att_chain_serials,
             };
 
+            let (verified_new_sc, verified_assert_sha) = match verified_app_attest {
+                Some((sc, sha)) => (Some(sc), Some(sha)),
+                None => (None, None),
+            };
             PreflightOutcome::ProceedToCommit(Box::new(PreflightCommitContext {
                 staged_sha,
                 card_nonce,
                 pinned_bio_pk_hex,
-                bio_sig_hex: hex::encode(bio_sig_bytes),
+                bio_sig_hex: hex::encode(&bio_sig_bytes),
                 closure_revalidator,
                 captured_device: captured,
                 requires_workspace_toctou: requires_ws_toctou,
                 card_workspace_path,
+                verified_app_attest_new_sign_count: verified_new_sc,
+                verified_app_attest_assertion_sha256: verified_assert_sha,
             }))
         }
     };
@@ -13242,6 +17272,8 @@ async fn decide_approval_handler(
         captured_device,
         requires_workspace_toctou,
         card_workspace_path,
+        verified_app_attest_new_sign_count,
+        verified_app_attest_assertion_sha256,
     } = match preflight {
         PreflightOutcome::ReconciledReplay(payload) => {
             let resp_bytes = serde_json::to_vec(&payload)
@@ -13266,81 +17298,108 @@ async fn decide_approval_handler(
         Some(ws) => Some(workspace_approval_dispatch_mutex(ws).lock_owned().await),
         None => None,
     };
+    let _decision_commit_guard = hub.decision_commit_lock.lock().await;
 
     let had_closure_revalidator = closure_revalidator.is_some();
     let closure_reval_outcome = closure_revalidator.map(|f| f());
+    hub.refresh_trusted_roots_from_disk_if_present()
+        .map_err(MeshError::into_api_error)?;
 
-    let payload = {
-        let mut guard = hub.state.lock().map_err(|_| {
-            mesh_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "lock_poisoned",
-                "mesh lock poisoned",
-            )
-        })?;
+    struct CommitInputs {
+        approval_id: String,
+        device_id: String,
+        supplied_sha: String,
+        parsed_decision: ApprovalDecision,
+        modality: String,
+        client_timestamp_ms: u64,
+        staged_sha: String,
+        card_nonce: String,
+        pinned_bio_pk_hex: String,
+        bio_sig_hex: String,
+        sig_hex: String,
+        captured_device: CapturedDecisionDeviceSnapshot,
+        requires_workspace_toctou: bool,
+        had_closure_revalidator: bool,
+        closure_reval_outcome: Option<Result<String, String>>,
+        verified_app_attest_new_sign_count: Option<u32>,
+        verified_app_attest_assertion_sha256: Option<String>,
+    }
 
-        // P0 #2: Re-verify under the final commit lock that the paired device is STILL present,
-        // NOT revoked, `pairing_generation` is unchanged, keys/root/chain serials are unchanged,
-        // and `biometric_hardware_attested == true` before touching card state or releasing `approval_waiters`!
-        let Some(live_dev) = guard.paired_devices.get(&captured_device.device_id) else {
+    enum PreparedCommitOutcome {
+        ReconciledReplay(Value),
+        Ready {
+            toctou_mode: ApprovalToctouMode,
+            toctou_verified: bool,
+            workspace_toctou_verified: bool,
+            closure_toctou_verified: bool,
+            finish_ms: u64,
+        },
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn validate_and_prepare_commit(
+        hub: &DeviceMeshHub,
+        guard: &mut HubState,
+        inp: &CommitInputs,
+    ) -> MeshApiResult<PreparedCommitOutcome> {
+        let Some(live_dev) = guard.paired_devices.get(&inp.captured_device.device_id) else {
             return Err(mesh_toctou_error(
                 StatusCode::CONFLICT,
                 "device_revoked_or_repaired",
-                "paired device was revoked before approval decision could commit",
+                "paired device record changed or was removed before approval decision could commit",
             ));
         };
-        if live_dev.revoked {
-            return Err(mesh_toctou_error(
-                StatusCode::CONFLICT,
-                "device_revoked_or_repaired",
-                "paired device was revoked before approval decision could commit",
-            ));
-        }
-        if live_dev.pairing_generation != captured_device.pairing_generation
-            || live_dev.paired_at_ms != captured_device.paired_at_ms
+        if live_dev.pairing_generation != inp.captured_device.pairing_generation
+            || live_dev.paired_at_ms != inp.captured_device.paired_at_ms
             || !ct_eq(
                 &live_dev.ed25519_public_key,
-                &captured_device.ed25519_pubkey,
+                &inp.captured_device.ed25519_pubkey,
             )
             || !live_dev
                 .biometric_p256_public_key
                 .as_deref()
                 .and_then(p256_normalize_uncompressed_pubkey)
-                .is_some_and(|pk| ct_eq(&pk, &captured_device.biometric_p256_pubkey))
+                .is_some_and(|pk| ct_eq(&pk, &inp.captured_device.biometric_p256_pubkey))
             || !ct_opt_attestation_root_eq(
                 live_dev.biometric_attestation_root_hex.as_deref(),
-                captured_device.biometric_attestation_root_hex.as_deref(),
+                inp.captured_device
+                    .biometric_attestation_root_hex
+                    .as_deref(),
             )
             || !ct_opt_attestation_root_eq(
                 live_dev
                     .biometric_attestation_root_spki_sha256_hex
                     .as_deref(),
-                captured_device
+                inp.captured_device
                     .biometric_attestation_root_spki_sha256_hex
                     .as_deref(),
             )
+            || !ct_opt_attestation_root_eq(
+                live_dev.app_attest_cred_p256_pubkey_hex.as_deref(),
+                inp.captured_device
+                    .app_attest_cred_p256_pubkey_hex
+                    .as_deref(),
+            )
             || live_dev.biometric_attestation_chain_serials_hex
-                != captured_device.biometric_attestation_chain_serials_hex
+                != inp.captured_device.biometric_attestation_chain_serials_hex
         {
             return Err(mesh_toctou_error(
                 StatusCode::CONFLICT,
                 "device_pairing_generation_mismatch",
-                "paired device pairing_generation, pinned keys, or attestation root changed concurrently before approval decision could commit",
-            ));
-        }
-        if !live_dev.biometric_hardware_attested || !captured_device.biometric_hardware_attested {
-            return Err(mesh_error(
-                StatusCode::FORBIDDEN,
-                "biometric_hardware_attestation_required",
-                "paired device lacks verified platform hardware biometric attestation at commit time",
+                "paired device credentials or pairing generation changed before approval decision could commit",
             ));
         }
 
-        // P1 #7c: Re-verify under the final commit lock against the live trust store that
-        // (1) the device's pinned attestation root is STILL enrolled, and
-        // (2) NONE of the serials in its attestation chain (root, intermediate, leaf) are revoked!
-        if !paired_device_satisfies_live_attestation_trust(&guard, live_dev) {
-            let _ = revoke_invalidated_attested_devices_locked(&hub.project_root, &mut guard);
+        // P0 #3 / P1 #7c: Re-verify under the final commit lock against the live trust store
+        // that the device is not revoked, its pinned attestation root is STILL enrolled, and
+        // NONE of the serials in its attestation chain (root, intermediate, leaf) are revoked!
+        if live_dev.revoked
+            || !live_dev.biometric_hardware_attested
+            || live_dev.biometric_hardware_attested
+                != inp.captured_device.biometric_hardware_attested
+            || !paired_device_satisfies_live_attestation_trust(guard, live_dev)
+        {
+            let _ = revoke_invalidated_attested_devices_locked(&hub.project_root, guard);
             return Err(mesh_toctou_error(
                 StatusCode::CONFLICT,
                 "device_revoked_or_repaired",
@@ -13348,11 +17407,39 @@ async fn decide_approval_handler(
             ));
         }
 
-        let live_dev_paired_at_ms = live_dev.paired_at_ms;
-        let live_ed25519_pk_hex = hex::encode(captured_device.ed25519_pubkey);
-        let finish_ms = now_unix_ms();
+        let live_requires_apple = live_dev
+            .app_attest_cred_p256_pubkey_hex
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || live_dev
+                .biometric_attestation_format
+                .as_deref()
+                .is_some_and(|f| {
+                    f.trim()
+                        .eq_ignore_ascii_case(ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1)
+                });
+        if live_requires_apple
+            && (live_dev
+                .app_attest_cred_p256_pubkey_hex
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+                || inp.verified_app_attest_new_sign_count.is_none())
         {
-            let Some(card) = guard.approvals.get_mut(approval_id) else {
+            return Err(mesh_toctou_error(
+                StatusCode::FORBIDDEN,
+                "biometric_attestation_unverified",
+                "Apple App Attest device missing verified decision assertion or credential key at commit",
+            ));
+        }
+        let live_dev_paired_at_ms = live_dev.paired_at_ms;
+        let live_dev_sign_count = live_dev.app_attest_sign_count;
+        let live_ed25519_pk_hex = hex::encode(inp.captured_device.ed25519_pubkey);
+        let finish_ms = now_unix_ms();
+
+        {
+            let Some(card) = guard.approvals.get_mut(&inp.approval_id) else {
                 return Err(mesh_error(
                     StatusCode::NOT_FOUND,
                     "approval_not_found",
@@ -13360,17 +17447,23 @@ async fn decide_approval_handler(
                 ));
             };
             if card.status == ApprovalCardStatus::Decided {
+                let incoming_ref = inp
+                    .verified_app_attest_new_sign_count
+                    .zip(inp.verified_app_attest_assertion_sha256.as_deref());
                 let replay_payload = reconcile_decided_card_idempotently(
-                    approval_id,
+                    hub,
+                    &inp.approval_id,
                     card.resolution.as_ref(),
-                    device_id,
-                    captured_device.pairing_generation,
+                    &inp.device_id,
+                    inp.captured_device.pairing_generation,
                     &live_ed25519_pk_hex,
-                    &pinned_bio_pk_hex,
-                    &supplied_sha,
-                    parsed_decision,
+                    &inp.pinned_bio_pk_hex,
+                    &inp.supplied_sha,
+                    inp.parsed_decision,
+                    live_requires_apple,
+                    incoming_ref,
                 )?;
-                return Ok(Json(replay_payload));
+                return Ok(PreparedCommitOutcome::ReconciledReplay(replay_payload));
             }
             if card.status == ApprovalCardStatus::Cancelled {
                 return Err(mesh_error(
@@ -13381,7 +17474,7 @@ async fn decide_approval_handler(
             }
             if card.status == ApprovalCardStatus::Expired || finish_ms >= card.expires_at_ms {
                 card.status = ApprovalCardStatus::Expired;
-                sweep_expired_approvals_locked(&mut guard, finish_ms);
+                sweep_expired_approvals_locked(guard, finish_ms);
                 return Err(mesh_error(
                     StatusCode::GONE,
                     "approval_expired",
@@ -13389,7 +17482,7 @@ async fn decide_approval_handler(
                 ));
             }
             if card.created_at_ms < live_dev_paired_at_ms
-                || body.timestamp_ms < live_dev_paired_at_ms
+                || inp.client_timestamp_ms < live_dev_paired_at_ms
             {
                 guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
                 return Err(mesh_toctou_error(
@@ -13400,10 +17493,35 @@ async fn decide_approval_handler(
             }
         }
 
+        if let Some(new_sc) = inp.verified_app_attest_new_sign_count {
+            if new_sc <= live_dev_sign_count {
+                return Err(mesh_toctou_error(
+                    StatusCode::CONFLICT,
+                    "replay_detected",
+                    "concurrent Apple App Attest assertion already committed an equal or higher signCount",
+                ));
+            }
+        }
+
+        let has_mutated_drift = guard
+            .mutated_payload_hashes
+            .get(&inp.approval_id)
+            .is_some_and(|mutated| !ct_eq(mutated.as_bytes(), inp.staged_sha.as_bytes()));
+        if has_mutated_drift && inp.parsed_decision == ApprovalDecision::Once {
+            guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
+            return Err(mesh_toctou_error(
+                StatusCode::CONFLICT,
+                "approval_workspace_toctou_mismatch",
+                "underlying workspace payload mutated after approval card was staged (TOCTOU blocked)",
+            ));
+        }
+
         let mut closure_payload_verified = false;
-        if let Some(outcome) = closure_reval_outcome {
-            if !guard.toctou_revalidators.contains_key(approval_id)
-                && !guard.workspace_file_revalidators.contains_key(approval_id)
+        if let Some(ref outcome) = inp.closure_reval_outcome {
+            if !guard.toctou_revalidators.contains_key(&inp.approval_id)
+                && !guard
+                    .workspace_file_revalidators
+                    .contains_key(&inp.approval_id)
             {
                 guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
                 return Err(mesh_toctou_error(
@@ -13415,7 +17533,9 @@ async fn decide_approval_handler(
             match outcome {
                 Ok(live_raw) => {
                     let live_sha = live_raw.trim().to_ascii_lowercase();
-                    if !ct_eq(live_sha.as_bytes(), staged_sha.as_bytes()) {
+                    if ct_eq(live_sha.as_bytes(), inp.staged_sha.as_bytes()) {
+                        closure_payload_verified = true;
+                    } else {
                         guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
                         return Err(mesh_toctou_error(
                             StatusCode::CONFLICT,
@@ -13423,7 +17543,6 @@ async fn decide_approval_handler(
                             "live workspace payload hash diverged from staged approval payload (TOCTOU blocked)",
                         ));
                     }
-                    closure_payload_verified = true;
                 }
                 Err(err) => {
                     guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
@@ -13435,39 +17554,32 @@ async fn decide_approval_handler(
                 }
             }
         }
-        if guard
-            .mutated_payload_hashes
-            .get(approval_id)
-            .is_some_and(|mutated| !ct_eq(mutated.as_bytes(), staged_sha.as_bytes()))
-        {
-            guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
-            return Err(mesh_toctou_error(
-                StatusCode::CONFLICT,
-                "approval_workspace_toctou_mismatch",
-                "underlying workspace payload mutated after approval card was staged (TOCTOU blocked)",
-            ));
-        }
 
-        // Re-read and hash all live workspace targets via `O_NOFOLLOW` INSIDE the final commit lock
-        // immediately before transitioning `Decided` and releasing the waiter channel (`P0 #3`).
         let live_workspace_toctou_verified =
-            if let Some(ws_reval) = guard.workspace_file_revalidators.get(approval_id) {
-                if let Err(err) = verify_workspace_revalidator_locked(ws_reval, &staged_sha) {
-                    guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
-                    return Err(mesh_toctou_error(
-                        StatusCode::CONFLICT,
-                        "approval_workspace_toctou_mismatch",
-                        format!("live workspace TOCTOU revalidation failed: {err}"),
-                    ));
+            if let Some(ws_reval) = guard.workspace_file_revalidators.get(&inp.approval_id) {
+                match verify_workspace_revalidator_locked(ws_reval, &inp.staged_sha) {
+                    Ok(()) => !has_mutated_drift,
+                    Err(err) => {
+                        if inp.parsed_decision == ApprovalDecision::Once {
+                            guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
+                            return Err(mesh_toctou_error(
+                                StatusCode::CONFLICT,
+                                "approval_workspace_toctou_mismatch",
+                                format!("live workspace TOCTOU revalidation failed: {err}"),
+                            ));
+                        }
+                        false
+                    }
                 }
-                true
             } else {
                 false
             };
 
-        // Fail closed symmetrically for BOTH `once` and `deny` if workspace TOCTOU verification was
-        // required and did not verify, or if neither workspace nor closure revalidation verified (`P0 #3`, `P1 #7b`).
-        if requires_workspace_toctou && !live_workspace_toctou_verified {
+        if inp.requires_workspace_toctou
+            && !guard
+                .workspace_file_revalidators
+                .contains_key(&inp.approval_id)
+        {
             guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
             return Err(mesh_toctou_error(
                 StatusCode::CONFLICT,
@@ -13475,16 +17587,44 @@ async fn decide_approval_handler(
                 "live O_NOFOLLOW workspace TOCTOU verification failed or missing; refusing approval commit",
             ));
         }
+
         let (
             resolved_toctou_mode,
             resolved_toctou_verified,
             resolved_ws_toctou_verified,
             resolved_closure_toctou_verified,
-        ) = ApprovalToctouMode::evaluate(
-            live_workspace_toctou_verified,
-            had_closure_revalidator && closure_payload_verified,
-        );
-        if !resolved_toctou_verified {
+        ) = if inp.requires_workspace_toctou {
+            ApprovalToctouMode::evaluate(
+                !has_mutated_drift && live_workspace_toctou_verified,
+                false,
+            )
+        } else {
+            ApprovalToctouMode::evaluate(
+                !has_mutated_drift && live_workspace_toctou_verified,
+                !has_mutated_drift && inp.had_closure_revalidator && closure_payload_verified,
+            )
+        };
+
+        if inp.parsed_decision == ApprovalDecision::Once {
+            if inp.requires_workspace_toctou && !resolved_toctou_verified {
+                guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
+                return Err(mesh_toctou_error(
+                    StatusCode::CONFLICT,
+                    "approval_workspace_toctou_required",
+                    "live O_NOFOLLOW workspace TOCTOU verification failed or missing; refusing to release 'once' approval",
+                ));
+            }
+            if !resolved_toctou_verified {
+                guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
+                return Err(mesh_toctou_error(
+                    StatusCode::CONFLICT,
+                    "approval_toctou_revalidator_missing",
+                    "decision-time TOCTOU verification did not complete; refusing approval commit",
+                ));
+            }
+        } else if !(inp.requires_workspace_toctou
+            || (inp.had_closure_revalidator && closure_payload_verified))
+        {
             guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
             return Err(mesh_toctou_error(
                 StatusCode::CONFLICT,
@@ -13494,92 +17634,255 @@ async fn decide_approval_handler(
         }
 
         let commit_ms = now_unix_ms().max(finish_ms);
-        let pre_reval_opt = guard.pre_dispatch_revalidators.remove(approval_id);
-        let (card_tool_name, card_args_sha_opt, card_ws_path_opt, card_expires_at_ms) = {
-            let Some(card) = guard.approvals.get_mut(approval_id) else {
-                return Err(mesh_error(
-                    StatusCode::NOT_FOUND,
-                    "approval_not_found",
-                    "unknown approval_id",
-                ));
-            };
+        if let Some(card) = guard.approvals.get_mut(&inp.approval_id) {
             if commit_ms >= card.expires_at_ms {
                 card.status = ApprovalCardStatus::Expired;
-                sweep_expired_approvals_locked(&mut guard, commit_ms);
+                sweep_expired_approvals_locked(guard, commit_ms);
                 return Err(mesh_error(
                     StatusCode::GONE,
                     "approval_expired",
                     "approval card expired before decision completed",
                 ));
             }
-            (
-                card.tool_name.clone(),
-                card.canonical_args_sha256.clone(),
-                card.workspace_path.clone(),
-                card.expires_at_ms,
-            )
-        };
+        }
 
-        let answer = parsed_decision.to_permission_answer();
-        let resolution = VerifiedApprovalResolution {
-            decision: parsed_decision,
-            decided_by_device_id: device_id.to_string(),
-            decided_by_pairing_generation: captured_device.pairing_generation,
-            decided_by_ed25519_public_key_hex: live_ed25519_pk_hex,
-            biometric_modality: modality.clone(),
-            biometric_public_key_hex: pinned_bio_pk_hex.clone(),
-            biometric_challenge_nonce: card_nonce.clone(),
-            biometric_assertion_sig_hex: bio_sig_hex,
-            client_timestamp_ms: body.timestamp_ms,
-            server_commit_timestamp_ms: commit_ms,
-            decided_at_ms: commit_ms,
-            payload_sha256: staged_sha.clone(),
+        Ok(PreparedCommitOutcome::Ready {
             toctou_mode: resolved_toctou_mode,
             toctou_verified: resolved_toctou_verified,
             workspace_toctou_verified: resolved_ws_toctou_verified,
             closure_toctou_verified: resolved_closure_toctou_verified,
+            finish_ms: commit_ms,
+        })
+    }
+
+    fn apply_final_card_commit(
+        hub: &DeviceMeshHub,
+        guard: &mut HubState,
+        inp: &CommitInputs,
+        toctou_mode: ApprovalToctouMode,
+        toctou_verified: bool,
+        workspace_toctou_verified: bool,
+        closure_toctou_verified: bool,
+        commit_ms: u64,
+    ) -> Value {
+        let answer = inp.parsed_decision.to_permission_answer();
+        let pre_reval_opt = guard
+            .pre_dispatch_revalidators
+            .get(&inp.approval_id)
+            .cloned();
+        let mut lease_info = None;
+        let resolution = VerifiedApprovalResolution {
+            decision: inp.parsed_decision,
+            decided_by_device_id: inp.device_id.clone(),
+            decided_by_pairing_generation: inp.captured_device.pairing_generation,
+            decided_by_ed25519_public_key_hex: hex::encode(inp.captured_device.ed25519_pubkey),
+            biometric_modality: inp.modality.clone(),
+            biometric_public_key_hex: inp.pinned_bio_pk_hex.clone(),
+            biometric_challenge_nonce: inp.card_nonce.clone(),
+            biometric_assertion_sig_hex: inp.bio_sig_hex.clone(),
+            client_timestamp_ms: inp.client_timestamp_ms,
+            server_commit_timestamp_ms: commit_ms,
+            decided_at_ms: commit_ms,
+            payload_sha256: inp.staged_sha.clone(),
+            toctou_mode,
+            toctou_verified,
+            workspace_toctou_verified,
+            closure_toctou_verified,
             biometric_key_signature_valid: true,
             biometric_verified: true,
-            signature_hex: hex::encode(sig),
+            signature_hex: inp.sig_hex.clone(),
+            committed_app_attest_sign_count: inp.verified_app_attest_new_sign_count,
+            committed_app_attest_assertion_sha256: inp.verified_app_attest_assertion_sha256.clone(),
         };
-        if let Some(card) = guard.approvals.get_mut(approval_id) {
-            card.toctou_mode = resolved_toctou_mode;
+        if let Some(card) = guard.approvals.get_mut(&inp.approval_id) {
+            lease_info = Some((
+                card.tool_name.clone(),
+                card.canonical_args_sha256.clone(),
+                card.workspace_path.clone(),
+                card.expires_at_ms,
+            ));
+            card.toctou_mode = toctou_mode;
             card.status = ApprovalCardStatus::Decided;
             card.resolution = Some(resolution.clone());
         }
-        if parsed_decision == ApprovalDecision::Once {
-            if let (Some(pre_reval), Some(args_sha)) = (pre_reval_opt, card_args_sha_opt) {
+        if inp.parsed_decision == ApprovalDecision::Once {
+            if let (
+                Some(pre_reval),
+                Some((card_tool_name, Some(args_sha), card_ws_path_opt, card_expires_at_ms)),
+            ) = (pre_reval_opt, lease_info)
+            {
                 let lease_ws_root = card_ws_path_opt
                     .as_deref()
                     .map(Path::new)
                     .and_then(|p| resolve_workspace_root_nofollow(p).ok())
                     .unwrap_or_else(|| normalize_workspace_registry_key(&hub.project_root));
                 guard.committed_execution_leases.insert(
-                    approval_id.to_string(),
+                    inp.approval_id.clone(),
                     CommittedApprovalLease {
-                        approval_id: approval_id.to_string(),
+                        approval_id: inp.approval_id.clone(),
                         tool_name: card_tool_name,
                         canonical_args_sha256: args_sha,
                         workspace_root: lease_ws_root,
-                        decided_by_device_id: device_id.to_string(),
-                        decided_by_pairing_generation: captured_device.pairing_generation,
+                        decided_by_device_id: inp.device_id.clone(),
+                        decided_by_pairing_generation: inp.captured_device.pairing_generation,
                         revalidator: pre_reval,
                         expires_at_ms: commit_ms.saturating_add(120_000).max(card_expires_at_ms),
                         armed_for_dispatch: false,
                     },
                 );
             }
+        } else {
+            guard.toctou_revalidators.remove(&inp.approval_id);
+            guard.workspace_file_revalidators.remove(&inp.approval_id);
+            guard.pre_dispatch_revalidators.remove(&inp.approval_id);
+            guard.mutated_payload_hashes.remove(&inp.approval_id);
         }
-        guard.toctou_revalidators.remove(approval_id);
-        guard.workspace_file_revalidators.remove(approval_id);
-        guard.mutated_payload_hashes.remove(approval_id);
-        if let Some(tx) = guard.approval_waiters.remove(approval_id) {
+        if let Some(tx) = guard.approval_waiters.remove(&inp.approval_id) {
             let _ = tx.send(answer);
         }
-        sweep_expired_approvals_locked(&mut guard, commit_ms);
-        build_decided_approval_response_json(approval_id, &resolution, false)
+        sweep_expired_approvals_locked(guard, commit_ms);
+        build_decided_approval_response_json(hub, &inp.approval_id, &resolution, false)
+    }
+
+    let commit_inputs = CommitInputs {
+        approval_id: approval_id.to_string(),
+        device_id: device_id.to_string(),
+        supplied_sha,
+        parsed_decision,
+        modality: modality.clone(),
+        client_timestamp_ms: body.timestamp_ms,
+        staged_sha: staged_sha.clone(),
+        card_nonce: card_nonce.clone(),
+        pinned_bio_pk_hex: pinned_bio_pk_hex.clone(),
+        bio_sig_hex,
+        sig_hex: hex::encode(sig),
+        captured_device,
+        requires_workspace_toctou,
+        had_closure_revalidator,
+        closure_reval_outcome,
+        verified_app_attest_new_sign_count,
+        verified_app_attest_assertion_sha256,
     };
 
+    let payload = if let Some(new_sc) = commit_inputs.verified_app_attest_new_sign_count {
+        let hub_for_commit = hub.clone();
+        tokio::task::spawn_blocking(move || -> MeshApiResult<Value> {
+            let mut api_err_slot: Option<(StatusCode, Json<Value>)> = None;
+            let op_res =
+                hub_for_commit.with_exclusive_mesh_op(true, |hub_inner, disk_opt| {
+                    let mut guard = hub_inner.state.lock().map_err(|_| {
+                        MeshError::LockPoisoned("mesh lock poisoned".to_string())
+                    })?;
+                    if let Some(ref load_err) = guard.persisted_load_error {
+                        return Err(MeshError::PersistenceFailed(format!(
+                            "refusing decision commit while on-disk {MESH_STATE_FILENAME} is corrupt: {load_err}"
+                        )));
+                    }
+                    let base_version = reconcile_monotonic_disk_state(&mut guard, disk_opt)?;
+                    let (toctou_mode, toctou_ok, ws_ok, cl_ok, finish_ms) =
+                        match validate_and_prepare_commit(hub_inner, &mut guard, &commit_inputs) {
+                            Ok(PreparedCommitOutcome::ReconciledReplay(replay_val)) => {
+                                return Ok(Some(replay_val));
+                            }
+                            Ok(PreparedCommitOutcome::Ready {
+                                toctou_mode,
+                                toctou_verified,
+                                workspace_toctou_verified,
+                                closure_toctou_verified,
+                                finish_ms,
+                            }) => (
+                                toctou_mode,
+                                toctou_verified,
+                                workspace_toctou_verified,
+                                closure_toctou_verified,
+                                finish_ms,
+                            ),
+                            Err(api_err) => {
+                                api_err_slot = Some(api_err);
+                                return Ok(None);
+                            }
+                        };
+                    let mut next_devices = guard.paired_devices.clone();
+                    if let Some(dev_mut) = next_devices.get_mut(&commit_inputs.device_id) {
+                        dev_mut.app_attest_sign_count = new_sc;
+                        dev_mut.last_seen_ms = finish_ms;
+                    }
+                    let next_version = base_version.checked_add(1).ok_or_else(|| {
+                        MeshError::PersistenceFailed("mesh state_version overflow".to_string())
+                    })?;
+                    let mesh_root = hub_inner.ensure_mesh_vault_root()?;
+                    let snapshot = build_persisted_mesh_snapshot(
+                        next_version,
+                        guard.next_pairing_generation,
+                        &next_devices,
+                        &guard.snapshot_attestation(),
+                        guard.highest_consumed_totp_step,
+                        &guard.vault_versions,
+                        &guard.vault_digests,
+                    );
+                    persist_mesh_state_file(&mesh_root, &snapshot)?;
+                    guard.paired_devices = next_devices;
+                    guard.state_version = next_version;
+                    let resp_json = apply_final_card_commit(
+                        hub_inner,
+                        &mut guard,
+                        &commit_inputs,
+                        toctou_mode,
+                        toctou_ok,
+                        ws_ok,
+                        cl_ok,
+                        finish_ms,
+                    );
+                    Ok(Some(resp_json))
+                });
+            match op_res {
+                Ok(Some(res)) => Ok(res),
+                Ok(None) => Err(api_err_slot.unwrap_or_else(|| {
+                    mesh_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "mesh_persistence_failed",
+                        "decision commit aborted without error detail",
+                    )
+                })),
+                Err(mesh_err) => Err(mesh_err.into_api_error()),
+            }
+        })
+        .await
+        .map_err(|_| {
+            mesh_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "mesh_persistence_failed",
+                "mesh decision persistence worker failed",
+            )
+        })??
+    } else {
+        let mut guard = hub.state.lock().map_err(|_| {
+            mesh_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "lock_poisoned",
+                "mesh lock poisoned",
+            )
+        })?;
+        match validate_and_prepare_commit(&hub, &mut guard, &commit_inputs)? {
+            PreparedCommitOutcome::ReconciledReplay(replay_val) => replay_val,
+            PreparedCommitOutcome::Ready {
+                toctou_mode,
+                toctou_verified,
+                workspace_toctou_verified,
+                closure_toctou_verified,
+                finish_ms,
+            } => apply_final_card_commit(
+                &hub,
+                &mut guard,
+                &commit_inputs,
+                toctou_mode,
+                toctou_verified,
+                workspace_toctou_verified,
+                closure_toctou_verified,
+                finish_ms,
+            ),
+        }
+    };
     let resp_bytes = serde_json::to_vec(&payload)
         .map(|v| v.len() as u64)
         .unwrap_or(0);
@@ -13590,10 +17893,174 @@ async fn decide_approval_handler(
 }
 
 #[cfg(test)]
+pub(crate) fn test_fixture_android_x509_attestation_envelope(
+    device_id: &str,
+    provenance: &str,
+    hw_root_sk: &[u8; 32],
+    hw_bio_sk: &[u8; 32],
+) -> HardwareBiometricAttestationEnvelope {
+    tests::build_android_x509_test_envelope(device_id, provenance, hw_root_sk, hw_bio_sk)
+}
+
+#[cfg(test)]
+pub(crate) fn test_fixture_ios_app_attest_setup_and_envelope(
+    hub: &DeviceMeshHub,
+    device_id: &str,
+    app_id: &str,
+    apple_root_sk: &[u8; 48],
+    apple_inter_sk: &[u8; 48],
+    cred_sk: &[u8; 32],
+    bio_sk: &[u8; 32],
+) -> HardwareBiometricAttestationEnvelope {
+    tests::setup_ios_app_attest_test_fixture(
+        hub,
+        device_id,
+        app_id,
+        apple_root_sk,
+        apple_inter_sk,
+        cred_sk,
+        bio_sk,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn test_fixture_ios_app_attest_assertion_b64(
+    cred_sk: &[u8; 32],
+    app_id: &str,
+    sign_count: u32,
+    bio_assertion_transcript: &str,
+) -> String {
+    tests::test_build_apple_app_attest_assertion_b64(
+        cred_sk,
+        app_id,
+        sign_count,
+        bio_assertion_transcript,
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use axum::body::Body;
     use tower::ServiceExt;
+
+    pub(super) fn build_android_x509_test_envelope(
+        device_id: &str,
+        provenance: &str,
+        hw_root_sk: &[u8; 32],
+        hw_bio_sk: &[u8; 32],
+    ) -> HardwareBiometricAttestationEnvelope {
+        let bio_p256_pk =
+            p256_public_key_uncompressed(hw_bio_sk).expect("valid hardware P-256 biometric key");
+        let bio_p256_hex = hex::encode(bio_p256_pk);
+        let root_p256_pk =
+            p256_public_key_uncompressed(hw_root_sk).expect("valid hardware P-256 root key");
+        let root_p256_hex = hex::encode(root_p256_pk);
+
+        let nonce_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let chal_tx =
+            build_android_key_attestation_challenge_transcript(device_id, "android", nonce_hex);
+        let chal_sha = sha256_bytes(chal_tx.as_bytes());
+        let sec_lvl = if provenance.trim().eq_ignore_ascii_case("strongbox") {
+            2
+        } else {
+            1
+        };
+        let root_cert = test_build_x509_cert_der(
+            &[0x61, 0x01],
+            "Selfware Test Hardware Attestation Root",
+            "Selfware Test Hardware Attestation Root",
+            "20240101000000Z",
+            "20360101000000Z",
+            &p256_spki_der_from_uncompressed(&root_p256_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P256(hw_root_sk),
+        );
+        let leaf_cert = test_build_x509_cert_der(
+            &[0x61, 0x02],
+            "Selfware Test Hardware Attestation Root",
+            "Selfware Test Biometric Key",
+            "20250101000000Z",
+            "20320101000000Z",
+            &p256_spki_der_from_uncompressed(&bio_p256_pk),
+            &[test_der_android_key_desc_ext(sec_lvl, sec_lvl, &chal_sha)],
+            TestCertSigner::P256(hw_root_sk),
+        );
+
+        HardwareBiometricAttestationEnvelope {
+            algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+            biometric_pubkey_hex: bio_p256_hex,
+            attestation_root_pubkey_hex: root_p256_hex,
+            key_provenance: provenance.to_string(),
+            hardware_backed: true,
+            attestation_format: Some(ATTESTATION_FORMAT_ANDROID_KEY_X509_V1.to_string()),
+            x509_chain_der_hex: vec![hex::encode(&leaf_cert), hex::encode(&root_cert)],
+            challenge_nonce_hex: Some(nonce_hex.to_string()),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn setup_ios_app_attest_test_fixture(
+        hub: &DeviceMeshHub,
+        device_id: &str,
+        app_id: &str,
+        apple_root_sk: &[u8; 48],
+        apple_inter_sk: &[u8; 48],
+        cred_sk: &[u8; 32],
+        bio_sk: &[u8; 32],
+    ) -> HardwareBiometricAttestationEnvelope {
+        let apple_root_pk = p384_public_key_uncompressed(apple_root_sk).expect("p384 root");
+        let apple_root_cert = test_build_x509_cert_der(
+            &[0x89, 0x01],
+            "Apple App Attest Root CA",
+            "Apple App Attest Root CA",
+            "20230101000000Z",
+            "20380101000000Z",
+            &test_der_spki_p384(&apple_root_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P384(apple_root_sk),
+        );
+        let apple_inter_pk = p384_public_key_uncompressed(apple_inter_sk).expect("p384 inter");
+        let apple_inter_cert = test_build_x509_cert_der(
+            &[0x89, 0x02],
+            "Apple App Attest Root CA",
+            "Apple App Attest CA 1",
+            "20240101000000Z",
+            "20350101000000Z",
+            &test_der_spki_p384(&apple_inter_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P384(apple_root_sk),
+        );
+        hub.register_trusted_attestation_root_cert_der("apple_app_attest_root", &apple_root_cert)
+            .expect("register apple root cert");
+        hub.set_expected_apple_app_id(Some(app_id.to_string()))
+            .expect("set expected_apple_app_id");
+
+        let cred_pk = p256_public_key_uncompressed(cred_sk).expect("cred pk");
+        let key_id_hex = sha256_hex(&cred_pk);
+        let bio_pk = p256_public_key_uncompressed(bio_sk).expect("bio pk");
+        let bio_hex = hex::encode(bio_pk);
+        let nonce_hex = "0123456789abcdef0123456789abcdef";
+        let enroll_tx =
+            build_app_attest_key_bind_transcript(device_id, &key_id_hex, &bio_hex, nonce_hex);
+        let enroll_sig_hex = hex::encode(p256_encode_der_signature(
+            &p256_sign_sha256_rfc6979(bio_sk, enroll_tx.as_bytes()).expect("sign enroll"),
+        ));
+        let cd_json = format!(
+            "{{\"app_id\":\"{app_id}\",\"biometric_enrollment_signature_hex\":\"{enroll_sig_hex}\",\"biometric_pubkey_hex\":\"{bio_hex}\",\"challenge_nonce_hex\":\"{nonce_hex}\",\"device_id\":\"{device_id}\",\"platform\":\"ios\"}}"
+        );
+        test_build_apple_app_attest_envelope(
+            apple_inter_sk,
+            &apple_inter_cert,
+            cred_sk,
+            app_id,
+            &bio_hex,
+            &cd_json,
+            nonce_hex,
+            Some(app_id),
+            Some(&enroll_sig_hex),
+        )
+    }
 
     async fn send_json(
         app: Router,
@@ -13644,16 +18111,12 @@ mod tests {
         let transcript = build_pair_transcript(device_id, &pk_hex, &totp, ts_ms);
         let mac = hmac_sha256(secret, transcript.as_bytes());
         let sig = ed25519_sign(device_seed, transcript.as_bytes());
-        let (biometric_pubkey_hex, biometric_key_bind_sig_hex) = match biometric_seed {
-            Some(bseed) => {
-                let bio_pk_hex = hex::encode(ed25519_public_key(bseed));
-                let bind_tx =
-                    build_biometric_key_bind_transcript(device_id, &pk_hex, &bio_pk_hex, ts_ms);
-                let bind_sig = hex::encode(ed25519_sign(device_seed, bind_tx.as_bytes()));
-                (Some(bio_pk_hex), Some(bind_sig))
-            }
-            None => (None, None),
-        };
+        let biometric_key_bind_sig_hex = biometric_seed.map(|bseed| {
+            let bio_pk_hex = hex::encode(ed25519_public_key(bseed));
+            let bind_tx =
+                build_biometric_key_bind_transcript(device_id, &pk_hex, &bio_pk_hex, ts_ms);
+            hex::encode(ed25519_sign(device_seed, bind_tx.as_bytes()))
+        });
         PairDeviceRequest {
             device_id: device_id.to_string(),
             device_name: "Solana Seeker".to_string(),
@@ -13663,8 +18126,6 @@ mod tests {
             timestamp_ms: ts_ms,
             hmac_hex: hex::encode(mac),
             device_signature_hex: hex::encode(sig),
-            biometric_pubkey_hex,
-            biometric_key_algorithm: None,
             biometric_key_bind_sig_hex,
             biometric_hardware_attestation: None,
         }
@@ -13694,15 +18155,35 @@ mod tests {
             p256_public_key_uncompressed(hw_root_sk).expect("valid hardware P-256 root key");
         let root_p256_hex = hex::encode(root_p256_pk);
 
-        let attest_tx = build_hardware_biometric_attestation_transcript(
-            device_id,
-            platform,
-            &bio_p256_hex,
-            true,
+        let nonce_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let chal_tx =
+            build_android_key_attestation_challenge_transcript(device_id, "android", nonce_hex);
+        let chal_sha = sha256_bytes(chal_tx.as_bytes());
+        let sec_lvl = if provenance.trim().eq_ignore_ascii_case("strongbox") {
+            2
+        } else {
+            1
+        };
+        let root_cert = test_build_x509_cert_der(
+            &[0x61, 0x01],
+            "Selfware Test Hardware Attestation Root",
+            "Selfware Test Hardware Attestation Root",
+            "20240101000000Z",
+            "20360101000000Z",
+            &p256_spki_der_from_uncompressed(&root_p256_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P256(hw_root_sk),
         );
-        let attest_sig_raw =
-            p256_sign_sha256_rfc6979(hw_root_sk, attest_tx.as_bytes()).expect("sign attestation");
-        let attest_sig_der_hex = hex::encode(p256_encode_der_signature(&attest_sig_raw));
+        let leaf_cert = test_build_x509_cert_der(
+            &[0x61, 0x02],
+            "Selfware Test Hardware Attestation Root",
+            "Selfware Test Biometric Key",
+            "20250101000000Z",
+            "20320101000000Z",
+            &p256_spki_der_from_uncompressed(&bio_p256_pk),
+            &[test_der_android_key_desc_ext(sec_lvl, sec_lvl, &chal_sha)],
+            TestCertSigner::P256(hw_root_sk),
+        );
 
         let bind_tx = build_biometric_key_bind_transcript(device_id, &pk_hex, &bio_p256_hex, ts_ms);
         let bind_sig = hex::encode(ed25519_sign(device_seed, bind_tx.as_bytes()));
@@ -13716,16 +18197,16 @@ mod tests {
             timestamp_ms: ts_ms,
             hmac_hex: hex::encode(mac),
             device_signature_hex: hex::encode(sig),
-            biometric_pubkey_hex: Some(bio_p256_hex.clone()),
-            biometric_key_algorithm: Some(BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string()),
             biometric_key_bind_sig_hex: Some(bind_sig),
             biometric_hardware_attestation: Some(HardwareBiometricAttestationEnvelope {
                 algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
                 biometric_pubkey_hex: bio_p256_hex,
                 attestation_root_pubkey_hex: root_p256_hex,
-                attestation_cert_signature_hex: attest_sig_der_hex,
                 key_provenance: provenance.to_string(),
                 hardware_backed: true,
+                attestation_format: Some(ATTESTATION_FORMAT_ANDROID_KEY_X509_V1.to_string()),
+                x509_chain_der_hex: vec![hex::encode(&leaf_cert), hex::encode(&root_cert)],
+                challenge_nonce_hex: Some(nonce_hex.to_string()),
                 ..Default::default()
             }),
         }
@@ -13868,7 +18349,21 @@ mod tests {
 
         let now_ms = now_unix_ms();
         let dev_seed = [0x33u8; 32];
-        let pair_req = pair_test_device(&secret, &dev_seed, "seeker-01", now_ms);
+        let hw_root_sk = [0x34u8; 32];
+        let hw_root_pk = p256_public_key_uncompressed(&hw_root_sk).expect("hw_root_pk");
+        hub.register_trusted_attestation_root_p256("seeker_root_v1", &hw_root_pk)
+            .expect("register root");
+        let hw_bio_sk = [0x35u8; 32];
+        let pair_req = pair_test_device_with_p256_hardware_attestation(
+            &secret,
+            &dev_seed,
+            &hw_root_sk,
+            &hw_bio_sk,
+            "seeker-01",
+            "seeker",
+            "strongbox",
+            now_ms,
+        );
 
         // 1. IMDS & public peer IPs are rejected 403 before pairing runs.
         let (imds_status, imds_body) = send_json(
@@ -14027,7 +18522,10 @@ mod tests {
         )
         .await;
         assert_eq!(reuse_pair_st, StatusCode::FORBIDDEN, "{reuse_pair_body}");
-        assert_eq!(reuse_pair_body["error"], "biometric_attestation_unverified");
+        assert_eq!(
+            reuse_pair_body["error"],
+            "biometric_hardware_attestation_required"
+        );
 
         // Pairing with a P-256 hardware attestation envelope BEFORE its root is registered must fail closed (403).
         let pair_req = pair_test_device_with_p256_hardware_attestation(
@@ -14036,8 +18534,8 @@ mod tests {
             &hw_root_sk,
             &hw_bio_sk,
             "iphone-16",
-            "ios",
-            "secure_enclave",
+            "android",
+            "strongbox",
             now_ms,
         );
         let (untrusted_root_st, untrusted_root_body) = send_json(
@@ -14514,8 +19012,43 @@ mod tests {
             Some(serde_json::to_value(&unattested_pair).expect("val")),
         )
         .await;
-        assert_eq!(up_st, StatusCode::OK, "{up_body}");
-        assert_eq!(up_body["biometric_hardware_attested"], false);
+        assert_eq!(up_st, StatusCode::FORBIDDEN, "{up_body}");
+        assert_eq!(up_body["error"], "biometric_hardware_attestation_required");
+        // Also verify that even if a legacy unattested PairedDevice record existed in state,
+        // `mark_paired_device_biometric_hardware_attested` returns `false` and `/decide` rejects it (`403`).
+        {
+            let unattested_pk = ed25519_public_key(&unattested_dev_seed);
+            let mut g = hub.state.lock().expect("lock");
+            g.paired_devices.insert(
+                "unattested-phone".to_string(),
+                PairedDevice {
+                    device_id: "unattested-phone".to_string(),
+                    device_name: "Legacy Unattested Phone".to_string(),
+                    platform: "seeker".to_string(),
+                    public_key_hex: hex::encode(unattested_pk),
+                    fingerprint_hex: ed25519_fingerprint_hex(&unattested_pk),
+                    paired_at_ms: now_unix_ms(),
+                    last_seen_ms: now_unix_ms(),
+                    pairing_generation: 99,
+                    revoked: false,
+                    peer_ip: None,
+                    biometric_key_algorithm: None,
+                    biometric_public_key_hex: None,
+                    biometric_hardware_attested: false,
+                    biometric_key_provenance: None,
+                    biometric_attestation_root_hex: None,
+                    biometric_attestation_root_spki_sha256_hex: None,
+                    biometric_attestation_format: None,
+                    app_attest_cred_p256_pubkey_hex: None,
+                    app_attest_rp_id_hash_hex: None,
+                    app_attest_sign_count: 0,
+                    biometric_attestation_chain_serials_hex: Vec::new(),
+                    ed25519_public_key: unattested_pk,
+                    biometric_public_key: None,
+                    biometric_p256_public_key: None,
+                },
+            );
+        }
         assert!(!hub.mark_paired_device_biometric_hardware_attested(
             "unattested-phone",
             &ed25519_public_key(&bio_seed)
@@ -14670,9 +19203,25 @@ mod tests {
         ));
         let app = standalone_router(hub.clone());
         let dev_seed = [0x22u8; 32];
+        let sync_root_sk = [0x23u8; 32];
+        let sync_root_pk = p256_public_key_uncompressed(&sync_root_sk).expect("sync_root_pk");
+        hub.register_trusted_attestation_root_p256("seeker_sync_root", &sync_root_pk)
+            .expect("register sync root");
+        hub.save_trusted_roots_to_disk()
+            .expect("persist sync trusted roots");
+        let sync_bio_sk = [0x24u8; 32];
         let now_ms = now_unix_ms();
 
-        let pair_req = pair_test_device(&secret, &dev_seed, "seeker-sync", now_ms);
+        let pair_req = pair_test_device_with_p256_hardware_attestation(
+            &secret,
+            &dev_seed,
+            &sync_root_sk,
+            &sync_bio_sk,
+            "seeker-sync",
+            "seeker",
+            "strongbox",
+            now_ms,
+        );
         let (p_st, p_body) = send_json(
             app.clone(),
             "POST",
@@ -14923,13 +19472,21 @@ mod tests {
         // Mobile Ed25519 client pairs against Process B using ONLY Process A's QR bundle!
         let app_b = standalone_router(hub_b.clone());
         let dev_seed = [0x61u8; 32];
-        let bio_seed = [0x62u8; 32];
+        let e2e_root_sk = [0x63u8; 32];
+        let e2e_root_pk = p256_public_key_uncompressed(&e2e_root_sk).expect("e2e_root_pk");
+        hub_b
+            .register_trusted_attestation_root_p256("seeker_prod_root", &e2e_root_pk)
+            .expect("register e2e root");
+        let bio_sk = [0x62u8; 32];
         let now_ms = now_unix_ms();
-        let pair_req = pair_test_device_with_biometric(
+        let pair_req = pair_test_device_with_p256_hardware_attestation(
             &qr_secret,
             &dev_seed,
-            Some(&bio_seed),
+            &e2e_root_sk,
+            &bio_sk,
             "seeker-prod-e2e",
+            "seeker",
+            "strongbox",
             now_ms,
         );
         let lan_peer: SocketAddr = "192.168.1.55:54123".parse().expect("lan peer");
@@ -15350,10 +19907,12 @@ mod tests {
         test_der_tlv(0x30, &ext)
     }
 
-    fn test_der_android_key_desc_ext(
+    fn test_der_android_key_desc_ext_with_auth_lists(
         attest_sec_level: u8,
         keymaster_sec_level: u8,
         challenge: &[u8],
+        sw_enforced_items: &[u8],
+        hw_enforced_items: &[u8],
     ) -> Vec<u8> {
         let mut kd = Vec::new();
         kd.extend_from_slice(&test_der_uint(&300u16.to_be_bytes()));
@@ -15362,12 +19921,107 @@ mod tests {
         kd.extend_from_slice(&test_der_tlv(0x0a, &[keymaster_sec_level]));
         kd.extend_from_slice(&test_der_tlv(0x04, challenge));
         kd.extend_from_slice(&test_der_tlv(0x04, &[]));
-        kd.extend_from_slice(&test_der_tlv(0x30, &[]));
-        kd.extend_from_slice(&test_der_tlv(0x30, &[]));
+        kd.extend_from_slice(&test_der_tlv(0x30, sw_enforced_items));
+        kd.extend_from_slice(&test_der_tlv(0x30, hw_enforced_items));
         let kd_seq = test_der_tlv(0x30, &kd);
         let mut ext = test_der_tlv(0x06, OID_ANDROID_KEY_ATTESTATION);
         ext.extend_from_slice(&test_der_tlv(0x04, &kd_seq));
         test_der_tlv(0x30, &ext)
+    }
+
+    fn test_der_explicit_tag(tag_num: u32, inner: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(inner.len() + 8);
+        if tag_num < 31 {
+            out.push(0xa0 | (tag_num as u8));
+        } else {
+            out.push(0xbf);
+            let mut chunks = Vec::new();
+            let mut n = tag_num;
+            chunks.push((n & 0x7f) as u8);
+            n >>= 7;
+            while n > 0 {
+                chunks.push(((n & 0x7f) as u8) | 0x80);
+                n >>= 7;
+            }
+            chunks.reverse();
+            out.extend_from_slice(&chunks);
+        }
+        let len = inner.len();
+        if len < 128 {
+            out.push(len as u8);
+        } else if len <= 0xff {
+            out.push(0x81);
+            out.push(len as u8);
+        } else {
+            out.push(0x82);
+            out.extend_from_slice(&(len as u16).to_be_bytes());
+        }
+        out.extend_from_slice(inner);
+        out
+    }
+
+    fn test_der_android_attestation_app_id_tag709(
+        package_name: &str,
+        version: u16,
+        sig_digest: &[u8],
+    ) -> Vec<u8> {
+        let mut pkg_info = test_der_tlv(0x04, package_name.as_bytes());
+        pkg_info.extend_from_slice(&test_der_uint(&version.to_be_bytes()));
+        let pkg_info_seq = test_der_tlv(0x30, &pkg_info);
+        let pkg_set = test_der_tlv(0x31, &pkg_info_seq);
+        let sig_oct = test_der_tlv(0x04, sig_digest);
+        let sig_set = test_der_tlv(0x31, &sig_oct);
+        let mut app_id_seq_body = pkg_set;
+        app_id_seq_body.extend_from_slice(&sig_set);
+        let app_id_seq = test_der_tlv(0x30, &app_id_seq_body);
+        let outer_oct = test_der_tlv(0x04, &app_id_seq);
+        test_der_explicit_tag(709, &outer_oct)
+    }
+
+    fn test_der_android_valid_hw_items() -> Vec<u8> {
+        let mut hw = Vec::new();
+        // [1] PURPOSE = { KM_PURPOSE_SIGN(2) }
+        hw.extend_from_slice(&test_der_explicit_tag(
+            1,
+            &test_der_tlv(0x31, &[0x02, 0x01, 0x02]),
+        ));
+        // [2] ALGORITHM = KM_ALGORITHM_EC(3)
+        hw.extend_from_slice(&test_der_explicit_tag(2, &[0x02, 0x01, 0x03]));
+        // [5] DIGEST = { KM_DIGEST_SHA_2_256(4) }
+        hw.extend_from_slice(&test_der_explicit_tag(
+            5,
+            &test_der_tlv(0x31, &[0x02, 0x01, 0x04]),
+        ));
+        // [504] USER_AUTH_TYPE = HW_AUTH_BIOMETRIC(2)
+        hw.extend_from_slice(&test_der_explicit_tag(504, &[0x02, 0x01, 0x02]));
+        // [702] ORIGIN = KM_ORIGIN_GENERATED(0)
+        hw.extend_from_slice(&test_der_explicit_tag(702, &[0x02, 0x01, 0x00]));
+        hw
+    }
+
+    fn test_der_android_key_desc_ext(
+        attest_sec_level: u8,
+        keymaster_sec_level: u8,
+        challenge: &[u8],
+    ) -> Vec<u8> {
+        let sig_digest = sha256_bytes(b"design.selfware.substrate.signing_cert.v1");
+        let sw_items = if keymaster_sec_level >= 1 {
+            test_der_android_attestation_app_id_tag709("design.selfware.substrate", 1, &sig_digest)
+        } else {
+            Vec::new()
+        };
+        let hw_items = if keymaster_sec_level >= 1 {
+            test_der_android_valid_hw_items()
+        } else {
+            Vec::new()
+        };
+        test_der_android_key_desc_ext_with_auth_lists(
+            attest_sec_level,
+            keymaster_sec_level,
+            challenge,
+            &sw_items,
+            &hw_items,
+        )
     }
 
     fn test_der_apple_nonce_ext(nonce32: &[u8; 32]) -> Vec<u8> {
@@ -15663,6 +20317,48 @@ mod tests {
         v
     }
 
+    fn test_cbor_uint(n: u64) -> Vec<u8> {
+        test_cbor_head(0, n as usize)
+    }
+
+    fn test_cbor_neg_int(n: i64) -> Vec<u8> {
+        assert!(n < 0, "test_cbor_neg_int expects negative integer");
+        test_cbor_head(1, (-1 - n) as usize)
+    }
+
+    fn test_cbor_p256_cose_key(cred_pk: &[u8; 65]) -> Vec<u8> {
+        assert_eq!(cred_pk[0], 0x04);
+        let mut v = test_cbor_head(5, 5);
+        // 1 (kty): 2 (EC2)
+        v.extend_from_slice(&test_cbor_uint(1));
+        v.extend_from_slice(&test_cbor_uint(2));
+        // 3 (alg): -7 (ES256)
+        v.extend_from_slice(&test_cbor_uint(3));
+        v.extend_from_slice(&test_cbor_neg_int(-7));
+        // -1 (crv): 1 (P-256)
+        v.extend_from_slice(&test_cbor_neg_int(-1));
+        v.extend_from_slice(&test_cbor_uint(1));
+        // -2 (x): 32B
+        v.extend_from_slice(&test_cbor_neg_int(-2));
+        v.extend_from_slice(&test_cbor_bytes(&cred_pk[1..33]));
+        // -3 (y): 32B
+        v.extend_from_slice(&test_cbor_neg_int(-3));
+        v.extend_from_slice(&test_cbor_bytes(&cred_pk[33..65]));
+        v
+    }
+
+    fn test_der_cms_receipt(payload: &[u8]) -> Vec<u8> {
+        // DER CMS/PKCS#7 ContentInfo (`0x30` SEQUENCE) wrapping `1.2.840.113549.1.7.2` (`signedData`).
+        let oid_pkcs7_signed_data = test_der_tlv(
+            0x06,
+            &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02],
+        );
+        let content = test_der_explicit_tag(0, &test_der_tlv(0x04, payload));
+        let mut body = oid_pkcs7_signed_data;
+        body.extend_from_slice(&content);
+        test_der_tlv(0x30, &body)
+    }
+
     fn test_build_signed_pair_request(
         pairing_secret: &[u8; 32],
         transport_seed: &[u8; 32],
@@ -15690,8 +20386,6 @@ mod tests {
             timestamp_ms: ts_ms,
             hmac_hex,
             device_signature_hex: sig_hex,
-            biometric_pubkey_hex: Some(bio_pk_hex.to_string()),
-            biometric_key_algorithm: Some(BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string()),
             biometric_key_bind_sig_hex: Some(bind_sig_hex),
             biometric_hardware_attestation: Some(attestation),
         }
@@ -15986,17 +20680,28 @@ mod tests {
         let ios_bio_pk = p256_public_key_uncompressed(&ios_bio_sk).expect("ios bio pk");
         let ios_bio_hex = hex::encode(ios_bio_pk);
         let ios_nonce = "fedcba9876543210fedcba9876543210";
+        let key_id_hex = hex::encode(key_id_bytes);
+        let enroll_bind_tx = build_app_attest_key_bind_transcript(
+            "iphone-cbor-01",
+            &key_id_hex,
+            &ios_bio_hex,
+            ios_nonce,
+        );
+        let enroll_sig_raw =
+            p256_sign_sha256_rfc6979(&ios_bio_sk, enroll_bind_tx.as_bytes()).expect("sign enroll");
+        let enroll_sig_hex = hex::encode(p256_encode_der_signature(&enroll_sig_raw));
         let client_data_json = format!(
-            "{{\"biometric_pubkey_hex\":\"{ios_bio_hex}\",\"challenge_nonce_hex\":\"{ios_nonce}\",\"device_id\":\"iphone-cbor-01\",\"platform\":\"ios\"}}"
+            "{{\"app_id\":\"{app_id}\",\"biometric_enrollment_signature_hex\":\"{enroll_sig_hex}\",\"biometric_pubkey_hex\":\"{ios_bio_hex}\",\"challenge_nonce_hex\":\"{ios_nonce}\",\"device_id\":\"iphone-cbor-01\",\"platform\":\"ios\"}}"
         );
 
-        let mut auth_data = Vec::with_capacity(87);
+        let mut auth_data = Vec::with_capacity(165);
         auth_data.extend_from_slice(&sha256_bytes(app_id.as_bytes()));
         auth_data.push(0x40);
         auth_data.extend_from_slice(&0u32.to_be_bytes());
         auth_data.extend_from_slice(b"appattest\0\0\0\0\0\0\0");
         auth_data.extend_from_slice(&32u16.to_be_bytes());
         auth_data.extend_from_slice(&key_id_bytes);
+        auth_data.extend_from_slice(&test_cbor_p256_cose_key(&cred_pk));
 
         let mut nonce_composite = auth_data.clone();
         nonce_composite.extend_from_slice(&sha256_bytes(client_data_json.as_bytes()));
@@ -16013,15 +20718,18 @@ mod tests {
             TestCertSigner::P384(&apple_inter_sk),
         );
 
+        let cms_receipt = test_der_cms_receipt(b"apple-app-attest-cms-receipt-v1");
         let mut cbor = test_cbor_head(5, 3);
         cbor.extend_from_slice(&test_cbor_text("fmt"));
         cbor.extend_from_slice(&test_cbor_text("apple-appattest"));
         cbor.extend_from_slice(&test_cbor_text("attStmt"));
-        cbor.extend_from_slice(&test_cbor_head(5, 1));
+        cbor.extend_from_slice(&test_cbor_head(5, 2));
         cbor.extend_from_slice(&test_cbor_text("x5c"));
         cbor.extend_from_slice(&test_cbor_head(4, 2));
         cbor.extend_from_slice(&test_cbor_bytes(&cred_cert));
         cbor.extend_from_slice(&test_cbor_bytes(&apple_inter_cert));
+        cbor.extend_from_slice(&test_cbor_text("receipt"));
+        cbor.extend_from_slice(&test_cbor_bytes(&cms_receipt));
         cbor.extend_from_slice(&test_cbor_text("authData"));
         cbor.extend_from_slice(&test_cbor_bytes(&auth_data));
 
@@ -16130,8 +20838,8 @@ mod tests {
             &root_sk,
             &bio_sk_1,
             "race-phone-01",
-            "ios",
-            "secure_enclave",
+            "android",
+            "strongbox",
             now_unix_ms(),
         );
         let (p1_st, p1_body) = send_json(
@@ -16256,8 +20964,8 @@ mod tests {
             &root_sk,
             &bio_sk_1,
             "race-phone-02",
-            "ios",
-            "secure_enclave",
+            "android",
+            "strongbox",
             pair_2a_prev_step_ms,
         );
         let (p2a_st, p2a_body) = send_json(
@@ -16347,8 +21055,8 @@ mod tests {
             &root_sk,
             &bio_sk_1,
             "race-phone-02",
-            "ios",
-            "secure_enclave",
+            "android",
+            "strongbox",
             now_unix_ms(),
         );
         let (p2b_st, p2b_body) = send_json(
@@ -16481,8 +21189,8 @@ mod tests {
             &root_sk_1,
             &bio_sk_old,
             "same-phone-id",
-            "ios",
-            "secure_enclave",
+            "android",
+            "strongbox",
             pair_prev_step_ms,
         );
         let (p_old_st, p_old_body) = send_json(
@@ -16588,8 +21296,8 @@ mod tests {
             &root_sk_2,
             &bio_sk_new,
             "same-phone-id",
-            "ios",
-            "secure_enclave",
+            "android",
+            "strongbox",
             now_unix_ms(),
         );
         let (p_new_st, p_new_body) = send_json(
@@ -16753,8 +21461,8 @@ mod tests {
             &root_sk,
             &bio_sk,
             "parity-phone",
-            "ios",
-            "secure_enclave",
+            "android",
+            "strongbox",
             now_unix_ms(),
         );
         let (p_st, p_body) = send_json(
@@ -17301,8 +22009,8 @@ mod tests {
             &root_sk,
             &bio_sk,
             "audit03-phone",
-            "ios",
-            "secure_enclave",
+            "android",
+            "strongbox",
             pair_1_ts,
         );
         // Re-sign pair_1 with fresh timestamp while using step-1 TOTP code.
@@ -17397,8 +22105,8 @@ mod tests {
             &root_sk,
             &bio_sk,
             "audit03-phone",
-            "ios",
-            "secure_enclave",
+            "android",
+            "strongbox",
             repair_now,
         );
         let (p2_st, p2_body) = send_json(
@@ -17549,11 +22257,12 @@ mod tests {
             }
         ));
 
-        // Audit-03 #2: Remove trusted attestation root and perform an unattested re-pair (step + 1):
-        // must downgrade `biometric_hardware_attested = false` and clear root pins!
+        // Audit-03 #2 & Wave 20 P0 #1: Remove trusted attestation root (immediately invalidating
+        // `audit03-phone`) AND verify an unattested re-pair (step + 1) is REJECTED (`403`)!
         assert!(hub
             .remove_trusted_attestation_root("audit03_root")
             .expect("remove root"));
+        assert!(!hub.can_originate_remote_approvals());
         let step_plus_1_totp = totp_6digit(
             &pairing_secret,
             now_unix_ms().saturating_add(30_000),
@@ -17571,8 +22280,6 @@ mod tests {
             timestamp_ms: unatt_ts,
             hmac_hex: hex::encode(hmac_sha256(&pairing_secret, unatt_tx.as_bytes())),
             device_signature_hex: hex::encode(ed25519_sign(&dev_seed, unatt_tx.as_bytes())),
-            biometric_pubkey_hex: None,
-            biometric_key_algorithm: None,
             biometric_key_bind_sig_hex: None,
             biometric_hardware_attestation: None,
         };
@@ -17584,16 +22291,9 @@ mod tests {
             Some(serde_json::to_value(&unatt_req).unwrap()),
         )
         .await;
-        assert_eq!(p3_st, StatusCode::OK, "{p3_body}");
-        let downgraded = &hub.list_paired_devices()[0];
-        assert!(
-            !downgraded.biometric_hardware_attested,
-            "unattested re-pair after root removal must clear biometric_hardware_attested"
-        );
-        assert!(downgraded.biometric_attestation_root_hex.is_none());
-        assert!(downgraded
-            .biometric_attestation_root_spki_sha256_hex
-            .is_none());
+        assert_eq!(p3_st, StatusCode::FORBIDDEN, "{p3_body}");
+        assert_eq!(p3_body["error"], "biometric_hardware_attestation_required");
+        assert!(hub.list_paired_devices().is_empty());
         assert!(!hub.can_originate_remote_approvals());
 
         // P0 #5b: `patch_apply` explicitly rejects unsupported `workdir` / `working_dir` / `path` / `cwd` / `directory` / `root`,
@@ -17635,6 +22335,2955 @@ mod tests {
         assert_eq!(untrimmed_targets, vec![ws_canon.join("note.txt ")]);
     }
 
+    fn test_build_apple_app_attest_envelope(
+        apple_inter_sk: &[u8; 48],
+        apple_inter_cert: &[u8],
+        cred_sk: &[u8; 32],
+        app_id_for_rp_hash: &str,
+        bio_pk_hex: &str,
+        client_data_json: &str,
+        challenge_nonce_hex: &str,
+        app_attest_app_id: Option<&str>,
+        env_enroll_sig_hex: Option<&str>,
+    ) -> HardwareBiometricAttestationEnvelope {
+        let cred_pk = p256_public_key_uncompressed(cred_sk).expect("cred pk");
+        let key_id_bytes = sha256_bytes(&cred_pk);
+        let mut auth_data = Vec::with_capacity(165);
+        auth_data.extend_from_slice(&sha256_bytes(app_id_for_rp_hash.as_bytes()));
+        auth_data.push(0x40);
+        auth_data.extend_from_slice(&0u32.to_be_bytes());
+        auth_data.extend_from_slice(b"appattest\0\0\0\0\0\0\0");
+        auth_data.extend_from_slice(&32u16.to_be_bytes());
+        auth_data.extend_from_slice(&key_id_bytes);
+        auth_data.extend_from_slice(&test_cbor_p256_cose_key(&cred_pk));
+
+        let mut nonce_composite = auth_data.clone();
+        nonce_composite.extend_from_slice(&sha256_bytes(client_data_json.as_bytes()));
+        let apple_nonce = sha256_bytes(&nonce_composite);
+
+        let cred_cert = test_build_x509_cert_der(
+            &[0x55, 0x03],
+            "Apple App Attest CA 1",
+            "Apple App Attest Credential",
+            "20250101000000Z",
+            "20320101000000Z",
+            &p256_spki_der_from_uncompressed(&cred_pk),
+            &[test_der_apple_nonce_ext(&apple_nonce)],
+            TestCertSigner::P384(apple_inter_sk),
+        );
+
+        let cms_receipt = test_der_cms_receipt(b"apple-app-attest-cms-receipt-v1");
+        let mut cbor = test_cbor_head(5, 3);
+        cbor.extend_from_slice(&test_cbor_text("fmt"));
+        cbor.extend_from_slice(&test_cbor_text("apple-appattest"));
+        cbor.extend_from_slice(&test_cbor_text("attStmt"));
+        cbor.extend_from_slice(&test_cbor_head(5, 2));
+        cbor.extend_from_slice(&test_cbor_text("x5c"));
+        cbor.extend_from_slice(&test_cbor_head(4, 2));
+        cbor.extend_from_slice(&test_cbor_bytes(&cred_cert));
+        cbor.extend_from_slice(&test_cbor_bytes(apple_inter_cert));
+        cbor.extend_from_slice(&test_cbor_text("receipt"));
+        cbor.extend_from_slice(&test_cbor_bytes(&cms_receipt));
+        cbor.extend_from_slice(&test_cbor_text("authData"));
+        cbor.extend_from_slice(&test_cbor_bytes(&auth_data));
+
+        HardwareBiometricAttestationEnvelope {
+            algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+            biometric_pubkey_hex: bio_pk_hex.to_string(),
+            key_provenance: "secure_enclave".to_string(),
+            hardware_backed: true,
+            attestation_format: Some(ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1.to_string()),
+            app_attest_object_b64: Some(base64_encode_standard(&cbor)),
+            app_attest_key_id: Some(base64_encode_standard(&key_id_bytes)),
+            app_attest_client_data_json: Some(client_data_json.to_string()),
+            app_attest_app_id: app_attest_app_id.map(str::to_string),
+            biometric_enrollment_signature_hex: env_enroll_sig_hex.map(str::to_string),
+            challenge_nonce_hex: Some(challenge_nonce_hex.to_string()),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn test_build_apple_app_attest_assertion_b64(
+        cred_sk: &[u8; 32],
+        app_id: &str,
+        sign_count: u32,
+        bio_assertion_transcript: &str,
+    ) -> String {
+        let mut auth_data = Vec::with_capacity(37);
+        auth_data.extend_from_slice(&sha256_bytes(app_id.as_bytes()));
+        auth_data.push(0x01); // UP flag
+        auth_data.extend_from_slice(&sign_count.to_be_bytes());
+
+        let client_data_hash = sha256_bytes(bio_assertion_transcript.as_bytes());
+        let mut composite = Vec::with_capacity(auth_data.len() + 32);
+        composite.extend_from_slice(&auth_data);
+        composite.extend_from_slice(&client_data_hash);
+        let nonce = sha256_bytes(&composite);
+        let raw_sig = p256_sign_sha256_rfc6979(cred_sk, &nonce).expect("sign app attest assertion");
+        let der_sig = p256_encode_der_signature(&raw_sig);
+
+        let mut cbor = test_cbor_head(5, 2);
+        cbor.extend_from_slice(&test_cbor_text("authenticatorData"));
+        cbor.extend_from_slice(&test_cbor_bytes(&auth_data));
+        cbor.extend_from_slice(&test_cbor_text("signature"));
+        cbor.extend_from_slice(&test_cbor_bytes(&der_sig));
+        base64_encode_standard(&cbor)
+    }
+
+    #[test]
+    fn p0_2_apple_app_attest_and_android_authorization_list_negative_gates() {
+        // 1. Validate `<TeamID>.<BundleID>` strict format checks.
+        assert_eq!(
+            validate_apple_app_id("A1B2C3D4E5.design.selfware.substrate").unwrap(),
+            "A1B2C3D4E5.design.selfware.substrate"
+        );
+        for invalid_id in [
+            "",
+            "   ",
+            "design.selfware.substrate",
+            "a1b2c3d4e5.design.selfware.substrate",
+            "AB1.design.selfware.substrate",
+            "ABCDEFGHIJKLMNOPQ.design.selfware.substrate",
+            "A1B2C3D4E5.single",
+            "A1B2C3D4E5.design..substrate",
+            "A1B2C3D4E5.-bad.substrate",
+        ] {
+            assert!(
+                validate_apple_app_id(invalid_id).is_err(),
+                "expected validate_apple_app_id to reject '{invalid_id}'"
+            );
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hub = DeviceMeshHub::new(dir.path(), "http://127.0.0.1:8787/v1", "lfm3-1.7b-gsq-1gb");
+        assert!(hub
+            .set_expected_apple_app_id(Some("bad_bundle_only".to_string()))
+            .is_err());
+        assert!(parse_trusted_roots_pem_or_json(
+            r#"{"expected_apple_app_id":"lowercase1.design.selfware"}"#,
+            None
+        )
+        .is_err());
+
+        // 2. Apple App Attest negative policy tests (`require_enrolled_root == true`).
+        let apple_root_sk = [0xe1u8; 48];
+        let apple_root_pk = p384_public_key_uncompressed(&apple_root_sk).expect("p384 root");
+        let apple_root_cert = test_build_x509_cert_der(
+            &[0x55, 0x01],
+            "Apple App Attest Root CA",
+            "Apple App Attest Root CA",
+            "20230101000000Z",
+            "20380101000000Z",
+            &test_der_spki_p384(&apple_root_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P384(&apple_root_sk),
+        );
+        let apple_inter_sk = [0xe2u8; 48];
+        let apple_inter_pk = p384_public_key_uncompressed(&apple_inter_sk).expect("p384 inter");
+        let apple_inter_cert = test_build_x509_cert_der(
+            &[0x55, 0x02],
+            "Apple App Attest Root CA",
+            "Apple App Attest CA 1",
+            "20240101000000Z",
+            "20350101000000Z",
+            &test_der_spki_p384(&apple_inter_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P384(&apple_root_sk),
+        );
+        let cred_sk = [0xe3u8; 32];
+        let separate_bio_sk = [0xe4u8; 32];
+        let separate_bio_pk = p256_public_key_uncompressed(&separate_bio_sk).expect("bio pk");
+        let separate_bio_hex = hex::encode(separate_bio_pk);
+        let wrong_bio_sk = [0xe5u8; 32];
+        let nonce_hex = "0123456789abcdef0123456789abcdef";
+        let expected_app_id = "A1B2C3D4E5.design.selfware.substrate";
+        let root_spki_pin = sha256_bytes(&test_der_spki_p384(&apple_root_pk));
+        let empty_revoked = BTreeSet::new();
+        let now_secs = (now_unix_ms() / 1000) as i64;
+
+        // 2a. Unbound separate `biometric_pubkey_hex` (missing `biometric_enrollment_signature_hex` in clientData) MUST fail closed!
+        let unbound_cd = format!(
+            "{{\"app_id\":\"{expected_app_id}\",\"biometric_pubkey_hex\":\"{separate_bio_hex}\",\"challenge_nonce_hex\":\"{nonce_hex}\",\"device_id\":\"iphone-neg-01\",\"platform\":\"ios\"}}"
+        );
+        let unbound_env = test_build_apple_app_attest_envelope(
+            &apple_inter_sk,
+            &apple_inter_cert,
+            &cred_sk,
+            expected_app_id,
+            &separate_bio_hex,
+            &unbound_cd,
+            nonce_hex,
+            Some(expected_app_id),
+            None,
+        );
+        let policy_with_app_id = AttestationVerificationPolicy {
+            now_unix_secs: now_secs,
+            trusted_roots_p256: &[],
+            trusted_roots_spki_sha256: &[root_spki_pin],
+            trusted_root_certs_der: std::slice::from_ref(&apple_root_cert),
+            require_enrolled_root: true,
+            revoked_serials: &empty_revoked,
+            expected_apple_rp_id_hash: Some(sha256_bytes(expected_app_id.as_bytes())),
+            expected_android_package_name: None,
+        };
+        let unbound_err = unbound_env
+            .verify_for_device_with_policy("iphone-neg-01", "ios", &policy_with_app_id)
+            .expect_err("unbound separate biometric key must fail closed");
+        assert!(
+            unbound_err.contains("biometric_enrollment_signature_hex"),
+            "{unbound_err}"
+        );
+
+        // 2b. Tampered / wrong-key `biometric_enrollment_signature_hex` in clientData MUST fail closed!
+        let enroll_tx = build_platform_biometric_attestation_transcript(
+            "iphone-neg-01",
+            "ios",
+            &separate_bio_hex,
+            Some(nonce_hex),
+        );
+        let forged_sig = p256_sign_sha256_rfc6979(&wrong_bio_sk, enroll_tx.as_bytes()).unwrap();
+        let forged_sig_hex = hex::encode(p256_encode_der_signature(&forged_sig));
+        let forged_cd = format!(
+            "{{\"app_id\":\"{expected_app_id}\",\"biometric_enrollment_signature_hex\":\"{forged_sig_hex}\",\"biometric_pubkey_hex\":\"{separate_bio_hex}\",\"challenge_nonce_hex\":\"{nonce_hex}\",\"device_id\":\"iphone-neg-01\",\"platform\":\"ios\"}}"
+        );
+        let forged_env = test_build_apple_app_attest_envelope(
+            &apple_inter_sk,
+            &apple_inter_cert,
+            &cred_sk,
+            expected_app_id,
+            &separate_bio_hex,
+            &forged_cd,
+            nonce_hex,
+            Some(expected_app_id),
+            Some(&forged_sig_hex),
+        );
+        let forged_err = forged_env
+            .verify_for_device_with_policy("iphone-neg-01", "ios", &policy_with_app_id)
+            .expect_err("forged enrollment signature must fail closed");
+        assert!(
+            forged_err.contains("failed P-256 ECDSA-SHA256 verification"),
+            "{forged_err}"
+        );
+
+        // 2c. Valid `biometric_enrollment_signature_hex` MUST STILL fail closed when `expected_apple_rp_id_hash` is `None` (`require_enrolled_root == true`)!
+        let valid_sig = p256_sign_sha256_rfc6979(&separate_bio_sk, enroll_tx.as_bytes()).unwrap();
+        let valid_sig_hex = hex::encode(p256_encode_der_signature(&valid_sig));
+        let valid_cd = format!(
+            "{{\"app_id\":\"{expected_app_id}\",\"biometric_enrollment_signature_hex\":\"{valid_sig_hex}\",\"biometric_pubkey_hex\":\"{separate_bio_hex}\",\"challenge_nonce_hex\":\"{nonce_hex}\",\"device_id\":\"iphone-neg-01\",\"platform\":\"ios\"}}"
+        );
+        let valid_env = test_build_apple_app_attest_envelope(
+            &apple_inter_sk,
+            &apple_inter_cert,
+            &cred_sk,
+            expected_app_id,
+            &separate_bio_hex,
+            &valid_cd,
+            nonce_hex,
+            Some(expected_app_id),
+            Some(&valid_sig_hex),
+        );
+        let policy_missing_app_id = AttestationVerificationPolicy {
+            expected_apple_rp_id_hash: None,
+            ..policy_with_app_id
+        };
+        let missing_rp_err = valid_env
+            .verify_for_device_with_policy("iphone-neg-01", "ios", &policy_missing_app_id)
+            .expect_err("missing expected_apple_app_id on hub must fail closed");
+        assert!(
+            missing_rp_err.contains("Apple App Attest requires expected_apple_app_id"),
+            "{missing_rp_err}"
+        );
+        // And succeeds when `expected_apple_rp_id_hash` matches!
+        let ok_ios = valid_env
+            .verify_for_device_with_policy("iphone-neg-01", "ios", &policy_with_app_id)
+            .expect("bound Apple App Attest must succeed");
+        assert!(ok_ios.app_attest_cred_p256.is_some());
+        assert_eq!(
+            ok_ios.app_attest_rp_id_hash,
+            Some(sha256_bytes(expected_app_id.as_bytes()))
+        );
+        // Root CA serial (`5501`) must be captured in `chain_serials_hex` even though `x5c` omitted the root cert!
+        assert!(
+            ok_ios.chain_serials_hex.contains(&"5501".to_string()),
+            "expected anchor root serial '5501' in chain_serials_hex, got {:?}",
+            ok_ios.chain_serials_hex
+        );
+
+        // 2d. `appattestdevelop` AAGUID MUST ALWAYS be rejected (both policy and standalone verification)!
+        let build_custom_apple_env =
+            |flags_byte: u8,
+             aaguid_opt: Option<&[u8; 16]>,
+             cd_str: &str,
+             env_app_opt: Option<&str>| {
+                let cred_pk = p256_public_key_uncompressed(&cred_sk).expect("cred pk");
+                let key_id_bytes = sha256_bytes(&cred_pk);
+                let mut auth_data = Vec::with_capacity(165);
+                auth_data.extend_from_slice(&sha256_bytes(expected_app_id.as_bytes()));
+                auth_data.push(flags_byte);
+                auth_data.extend_from_slice(&0u32.to_be_bytes());
+                if let Some(aaguid_bytes) = aaguid_opt {
+                    auth_data.extend_from_slice(aaguid_bytes);
+                    auth_data.extend_from_slice(&32u16.to_be_bytes());
+                    auth_data.extend_from_slice(&key_id_bytes);
+                    auth_data.extend_from_slice(&test_cbor_p256_cose_key(&cred_pk));
+                }
+                let mut nonce_composite = auth_data.clone();
+                nonce_composite.extend_from_slice(&sha256_bytes(cd_str.as_bytes()));
+                let apple_nonce = sha256_bytes(&nonce_composite);
+                let cred_cert = test_build_x509_cert_der(
+                    &[0x55, 0x04],
+                    "Apple App Attest CA 1",
+                    "Apple App Attest Credential",
+                    "20250101000000Z",
+                    "20320101000000Z",
+                    &p256_spki_der_from_uncompressed(&cred_pk),
+                    &[test_der_apple_nonce_ext(&apple_nonce)],
+                    TestCertSigner::P384(&apple_inter_sk),
+                );
+                let cms_receipt = test_der_cms_receipt(b"apple-app-attest-cms-receipt-v1");
+                let mut cbor = test_cbor_head(5, 3);
+                cbor.extend_from_slice(&test_cbor_text("fmt"));
+                cbor.extend_from_slice(&test_cbor_text("apple-appattest"));
+                cbor.extend_from_slice(&test_cbor_text("attStmt"));
+                cbor.extend_from_slice(&test_cbor_head(5, 2));
+                cbor.extend_from_slice(&test_cbor_text("x5c"));
+                cbor.extend_from_slice(&test_cbor_head(4, 2));
+                cbor.extend_from_slice(&test_cbor_bytes(&cred_cert));
+                cbor.extend_from_slice(&test_cbor_bytes(&apple_inter_cert));
+                cbor.extend_from_slice(&test_cbor_text("receipt"));
+                cbor.extend_from_slice(&test_cbor_bytes(&cms_receipt));
+                cbor.extend_from_slice(&test_cbor_text("authData"));
+                cbor.extend_from_slice(&test_cbor_bytes(&auth_data));
+                HardwareBiometricAttestationEnvelope {
+                    algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+                    biometric_pubkey_hex: separate_bio_hex.clone(),
+                    key_provenance: "secure_enclave".to_string(),
+                    hardware_backed: true,
+                    attestation_format: Some(
+                        ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1.to_string(),
+                    ),
+                    app_attest_object_b64: Some(base64_encode_standard(&cbor)),
+                    app_attest_key_id: Some(base64_encode_standard(&key_id_bytes)),
+                    app_attest_client_data_json: Some(cd_str.to_string()),
+                    app_attest_app_id: env_app_opt.map(str::to_string),
+                    biometric_enrollment_signature_hex: Some(valid_sig_hex.clone()),
+                    challenge_nonce_hex: Some(nonce_hex.to_string()),
+                    ..Default::default()
+                }
+            };
+
+        let dev_aaguid_env = build_custom_apple_env(
+            0x40,
+            Some(b"appattestdevelop"),
+            &valid_cd,
+            Some(expected_app_id),
+        );
+        let dev_aaguid_err = dev_aaguid_env
+            .verify_for_device_with_policy("iphone-neg-01", "ios", &policy_with_app_id)
+            .expect_err("appattestdevelop AAGUID must always fail closed");
+        assert!(
+            dev_aaguid_err.contains("appattestdevelop"),
+            "{dev_aaguid_err}"
+        );
+        let dev_aaguid_standalone_err = dev_aaguid_env
+            .verify_for_device("iphone-neg-01", "ios")
+            .expect_err("appattestdevelop AAGUID must fail closed even in verify_for_device");
+        assert!(
+            dev_aaguid_standalone_err.contains("appattestdevelop"),
+            "{dev_aaguid_standalone_err}"
+        );
+
+        // 2e. Missing AT (0x40) attested-credential-data flag MUST fail closed!
+        let missing_at_env = build_custom_apple_env(0x01, None, &valid_cd, Some(expected_app_id));
+        let missing_at_err = missing_at_env
+            .verify_for_device_with_policy("iphone-neg-01", "ios", &policy_with_app_id)
+            .expect_err("missing AT (0x40) flag must fail closed");
+        assert!(missing_at_err.contains("AT (0x40)"), "{missing_at_err}");
+
+        // 2f. Omitting `<TeamID>.<BundleID>` from BOTH `app_attest_app_id` and `clientData.app_id` MUST fail closed!
+        let no_app_id_cd = format!(
+            "{{\"biometric_enrollment_signature_hex\":\"{valid_sig_hex}\",\"biometric_pubkey_hex\":\"{separate_bio_hex}\",\"challenge_nonce_hex\":\"{nonce_hex}\",\"device_id\":\"iphone-neg-01\",\"platform\":\"ios\"}}"
+        );
+        let no_app_id_env =
+            build_custom_apple_env(0x40, Some(b"appattest\0\0\0\0\0\0\0"), &no_app_id_cd, None);
+        let no_app_id_err = no_app_id_env
+            .verify_for_device_with_policy("iphone-neg-01", "ios", &policy_with_app_id)
+            .expect_err(
+                "omitting explicit app_id from both envelope and clientData must fail closed",
+            );
+        assert!(
+            no_app_id_err.contains("app_attest_app_id or clientData.app_id"),
+            "{no_app_id_err}"
+        );
+
+        // 3. Android Key Attestation `AuthorizationList` negative policy tests.
+        let android_root_sk = [0xe6u8; 32];
+        let android_root_pk = p256_public_key_uncompressed(&android_root_sk).unwrap();
+        let android_root_cert = test_build_x509_cert_der(
+            &[0x66, 0x01],
+            "Android HW Root",
+            "Android HW Root",
+            "20230101000000Z",
+            "20380101000000Z",
+            &p256_spki_der_from_uncompressed(&android_root_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P256(&android_root_sk),
+        );
+        let android_bio_sk = [0xe7u8; 32];
+        let android_bio_pk = p256_public_key_uncompressed(&android_bio_sk).unwrap();
+        let android_bio_hex = hex::encode(android_bio_pk);
+        let chal_tx = build_android_key_attestation_challenge_transcript(
+            "seeker-neg-01",
+            "android",
+            nonce_hex,
+        );
+        let chal_sha = sha256_bytes(chal_tx.as_bytes());
+        let android_policy = AttestationVerificationPolicy {
+            now_unix_secs: now_secs,
+            trusted_roots_p256: &[android_root_pk],
+            trusted_roots_spki_sha256: &[sha256_bytes(&p256_spki_der_from_uncompressed(
+                &android_root_pk,
+            ))],
+            trusted_root_certs_der: std::slice::from_ref(&android_root_cert),
+            require_enrolled_root: true,
+            revoked_serials: &empty_revoked,
+            expected_apple_rp_id_hash: None,
+            expected_android_package_name: Some("design.selfware.substrate"),
+        };
+
+        let verify_android_case_with_policy =
+            |sw_items: &[u8],
+             hw_items: &[u8],
+             pol: &AttestationVerificationPolicy<'_>|
+             -> Result<VerifiedPlatformAttestation, String> {
+                let ext = test_der_android_key_desc_ext_with_auth_lists(
+                    2, 2, &chal_sha, sw_items, hw_items,
+                );
+                let leaf = test_build_x509_cert_der(
+                    &[0x66, 0x02],
+                    "Android HW Root",
+                    "Seeker StrongBox Leaf",
+                    "20250101000000Z",
+                    "20320101000000Z",
+                    &p256_spki_der_from_uncompressed(&android_bio_pk),
+                    &[ext],
+                    TestCertSigner::P256(&android_root_sk),
+                );
+                let env = HardwareBiometricAttestationEnvelope {
+                    algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+                    biometric_pubkey_hex: android_bio_hex.clone(),
+                    key_provenance: "strongbox".to_string(),
+                    hardware_backed: true,
+                    attestation_format: Some(ATTESTATION_FORMAT_ANDROID_KEY_X509_V1.to_string()),
+                    x509_chain_der_hex: vec![hex::encode(&leaf)],
+                    challenge_nonce_hex: Some(nonce_hex.to_string()),
+                    ..Default::default()
+                };
+                env.verify_for_device_with_policy("seeker-neg-01", "android", pol)
+            };
+        let verify_android_case = |sw_items: &[u8], hw_items: &[u8]| -> Result<(), String> {
+            verify_android_case_with_policy(sw_items, hw_items, &android_policy).map(|_| ())
+        };
+
+        let valid_sig_digest = sha256_bytes(b"design.selfware.substrate.cert");
+        let valid_sw_app_id = test_der_android_attestation_app_id_tag709(
+            "design.selfware.substrate",
+            1,
+            &valid_sig_digest,
+        );
+        let tag_1_sign = test_der_explicit_tag(1, &test_der_tlv(0x31, &[0x02, 0x01, 0x02]));
+        let tag_2_ec = test_der_explicit_tag(2, &[0x02, 0x01, 0x03]);
+        let tag_5_sha256 = test_der_explicit_tag(5, &test_der_tlv(0x31, &[0x02, 0x01, 0x04]));
+        let tag_503_null = [0xbf, 0x83, 0x77, 0x02, 0x05, 0x00];
+        let tag_504_bio = [0xbf, 0x83, 0x78, 0x03, 0x02, 0x01, 0x02];
+        let tag_702_gen = test_der_explicit_tag(702, &[0x02, 0x01, 0x00]);
+
+        let build_hw = |purpose: &[u8],
+                        alg: &[u8],
+                        digest: &[u8],
+                        auth: &[u8],
+                        origin: &[u8],
+                        extra: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(purpose);
+            v.extend_from_slice(alg);
+            v.extend_from_slice(digest);
+            v.extend_from_slice(auth);
+            v.extend_from_slice(origin);
+            v.extend_from_slice(extra);
+            v
+        };
+
+        // 3a. NO_AUTH_REQUIRED (tag 503 = 0xBF, 0x83, 0x77) in hardwareEnforced or softwareEnforced -> rejected!
+        let hw_with_503 = build_hw(
+            &tag_1_sign,
+            &tag_2_ec,
+            &tag_5_sha256,
+            &tag_504_bio,
+            &tag_702_gen,
+            &tag_503_null,
+        );
+        let err_503_hw = verify_android_case(&valid_sw_app_id, &hw_with_503)
+            .expect_err("NO_AUTH_REQUIRED in hardwareEnforced must fail closed");
+        assert!(err_503_hw.contains("NO_AUTH_REQUIRED"), "{err_503_hw}");
+        let mut sw_with_503 = valid_sw_app_id.clone();
+        sw_with_503.extend_from_slice(&tag_503_null);
+        let hw_clean_base = build_hw(
+            &tag_1_sign,
+            &tag_2_ec,
+            &tag_5_sha256,
+            &tag_504_bio,
+            &tag_702_gen,
+            &[],
+        );
+        let err_503_sw = verify_android_case(&sw_with_503, &hw_clean_base)
+            .expect_err("NO_AUTH_REQUIRED in softwareEnforced must fail closed");
+        assert!(err_503_sw.contains("NO_AUTH_REQUIRED"), "{err_503_sw}");
+
+        // 3b. softwareEnforced-only USER_AUTH_TYPE = 2 (missing from hardwareEnforced) -> rejected!
+        let mut sw_with_504 = valid_sw_app_id.clone();
+        sw_with_504.extend_from_slice(&tag_504_bio);
+        let hw_no_504 = build_hw(
+            &tag_1_sign,
+            &tag_2_ec,
+            &tag_5_sha256,
+            &[],
+            &tag_702_gen,
+            &[],
+        );
+        let err_sw_only = verify_android_case(&sw_with_504, &hw_no_504)
+            .expect_err("softwareEnforced-only USER_AUTH_TYPE must fail closed");
+        assert!(err_sw_only.contains("softwareEnforced"), "{err_sw_only}");
+
+        // 3c. USER_AUTH_TYPE = 1 (PIN/password) or 3 (PIN|biometric) in hardwareEnforced -> rejected!
+        let tag_504_pin = [0xbf, 0x83, 0x78, 0x03, 0x02, 0x01, 0x01];
+        let hw_pin = build_hw(
+            &tag_1_sign,
+            &tag_2_ec,
+            &tag_5_sha256,
+            &tag_504_pin,
+            &tag_702_gen,
+            &[],
+        );
+        let err_pin = verify_android_case(&valid_sw_app_id, &hw_pin)
+            .expect_err("USER_AUTH_TYPE=1 (PIN/password) must fail closed");
+        assert!(err_pin.contains("HW_AUTH_BIOMETRIC == 2"), "{err_pin}");
+        let tag_504_any = [0xbf, 0x83, 0x78, 0x03, 0x02, 0x01, 0x03];
+        let hw_any = build_hw(
+            &tag_1_sign,
+            &tag_2_ec,
+            &tag_5_sha256,
+            &tag_504_any,
+            &tag_702_gen,
+            &[],
+        );
+        assert!(verify_android_case(&valid_sw_app_id, &hw_any).is_err());
+
+        // 3d. Nonzero AUTH_TIMEOUT (tag 505 > 0, including 1s, 15s, and 300s, in hw or sw) -> rejected!
+        for nonzero_timeout in [
+            &[0xbf, 0x83, 0x79, 0x03, 0x02, 0x01, 0x01][..], // 1s
+            &[0xbf, 0x83, 0x79, 0x03, 0x02, 0x01, 0x0f][..], // 15s (previously slipped under 30s!)
+            &[0xbf, 0x83, 0x79, 0x04, 0x02, 0x02, 0x01, 0x2c][..], // 300s
+        ] {
+            let hw_t = build_hw(
+                &tag_1_sign,
+                &tag_2_ec,
+                &tag_5_sha256,
+                &tag_504_bio,
+                &tag_702_gen,
+                nonzero_timeout,
+            );
+            let err_t = verify_android_case(&valid_sw_app_id, &hw_t)
+                .expect_err("nonzero hardwareEnforced AUTH_TIMEOUT must fail closed");
+            assert!(err_t.contains("AUTH_TIMEOUT"), "{err_t}");
+
+            let mut sw_t = valid_sw_app_id.clone();
+            sw_t.extend_from_slice(nonzero_timeout);
+            let err_sw_t = verify_android_case(&sw_t, &hw_clean_base)
+                .expect_err("nonzero softwareEnforced AUTH_TIMEOUT must fail closed");
+            assert!(err_sw_t.contains("AUTH_TIMEOUT"), "{err_sw_t}");
+        }
+
+        // 3e. PURPOSE (tag 1 = 0xA1): missing, without SIGN(2), or containing disallowed purposes (ENCRYPT=0, DECRYPT=1, WRAP=5, AGREE=6, ATTEST=7) -> rejected!
+        let hw_no_purpose = build_hw(
+            &[],
+            &tag_2_ec,
+            &tag_5_sha256,
+            &tag_504_bio,
+            &tag_702_gen,
+            &[],
+        );
+        assert!(verify_android_case(&valid_sw_app_id, &hw_no_purpose)
+            .expect_err("missing PURPOSE must fail closed")
+            .contains("PURPOSE"));
+        let tag_1_encrypt = test_der_explicit_tag(1, &test_der_tlv(0x31, &[0x02, 0x01, 0x00]));
+        let hw_encrypt_only = build_hw(
+            &tag_1_encrypt,
+            &tag_2_ec,
+            &tag_5_sha256,
+            &tag_504_bio,
+            &tag_702_gen,
+            &[],
+        );
+        let err_purpose = verify_android_case(&valid_sw_app_id, &hw_encrypt_only)
+            .expect_err("PURPOSE without KM_PURPOSE_SIGN must fail closed");
+        assert!(err_purpose.contains("KM_PURPOSE_SIGN"), "{err_purpose}");
+        for bad_purpose in [0u8, 1, 5, 6, 7] {
+            let tag_1_mixed = test_der_explicit_tag(
+                1,
+                &test_der_tlv(0x31, &[0x02, 0x01, 0x02, 0x02, 0x01, bad_purpose]),
+            );
+            let hw_mixed = build_hw(
+                &tag_1_mixed,
+                &tag_2_ec,
+                &tag_5_sha256,
+                &tag_504_bio,
+                &tag_702_gen,
+                &[],
+            );
+            assert!(
+                verify_android_case(&valid_sw_app_id, &hw_mixed).is_err(),
+                "disallowed purpose {bad_purpose} alongside SIGN must fail closed"
+            );
+        }
+
+        // 3f. Bad or missing ALGORITHM (tag 2 != 3) -> rejected!
+        let hw_no_alg = build_hw(
+            &tag_1_sign,
+            &[],
+            &tag_5_sha256,
+            &tag_504_bio,
+            &tag_702_gen,
+            &[],
+        );
+        assert!(verify_android_case(&valid_sw_app_id, &hw_no_alg)
+            .expect_err("missing ALGORITHM must fail closed")
+            .contains("ALGORITHM"));
+        let tag_2_rsa = test_der_explicit_tag(2, &[0x02, 0x01, 0x01]); // KM_ALGORITHM_RSA = 1
+        let hw_rsa_alg = build_hw(
+            &tag_1_sign,
+            &tag_2_rsa,
+            &tag_5_sha256,
+            &tag_504_bio,
+            &tag_702_gen,
+            &[],
+        );
+        assert!(verify_android_case(&valid_sw_app_id, &hw_rsa_alg)
+            .expect_err("ALGORITHM != EC(3) must fail closed")
+            .contains("KM_ALGORITHM_EC"));
+
+        // 3g. DIGEST (tag 5): missing SHA_2_256 (4) or permitting DIGEST_NONE (0) in hw or sw -> rejected!
+        let tag_5_sha1_only = test_der_explicit_tag(5, &test_der_tlv(0x31, &[0x02, 0x01, 0x02]));
+        let hw_sha1 = build_hw(
+            &tag_1_sign,
+            &tag_2_ec,
+            &tag_5_sha1_only,
+            &tag_504_bio,
+            &tag_702_gen,
+            &[],
+        );
+        assert!(verify_android_case(&valid_sw_app_id, &hw_sha1)
+            .expect_err("DIGEST without SHA_2_256(4) must fail closed")
+            .contains("KM_DIGEST_SHA_2_256"));
+        let tag_5_with_none = test_der_explicit_tag(
+            5,
+            &test_der_tlv(0x31, &[0x02, 0x01, 0x00, 0x02, 0x01, 0x04]),
+        );
+        let hw_digest_none = build_hw(
+            &tag_1_sign,
+            &tag_2_ec,
+            &tag_5_with_none,
+            &tag_504_bio,
+            &tag_702_gen,
+            &[],
+        );
+        assert!(verify_android_case(&valid_sw_app_id, &hw_digest_none)
+            .expect_err("hardwareEnforced DIGEST_NONE(0) must fail closed")
+            .contains("KM_DIGEST_NONE"));
+        let mut sw_digest_none = valid_sw_app_id.clone();
+        sw_digest_none.extend_from_slice(&test_der_explicit_tag(
+            5,
+            &test_der_tlv(0x31, &[0x02, 0x01, 0x00]),
+        ));
+        assert!(verify_android_case(&sw_digest_none, &hw_clean_base)
+            .expect_err("softwareEnforced DIGEST_NONE(0) must fail closed")
+            .contains("KM_DIGEST_NONE"));
+
+        // 3h. Imported / non-generated ORIGIN (tag 702 != 0) or missing ORIGIN -> rejected!
+        let hw_no_origin = build_hw(
+            &tag_1_sign,
+            &tag_2_ec,
+            &tag_5_sha256,
+            &tag_504_bio,
+            &[],
+            &[],
+        );
+        assert!(verify_android_case(&valid_sw_app_id, &hw_no_origin)
+            .expect_err("missing ORIGIN must fail closed")
+            .contains("ORIGIN"));
+        for imported_origin in [1u8, 2, 3, 4] {
+            let tag_702_imp = test_der_explicit_tag(702, &[0x02, 0x01, imported_origin]);
+            let hw_imp = build_hw(
+                &tag_1_sign,
+                &tag_2_ec,
+                &tag_5_sha256,
+                &tag_504_bio,
+                &tag_702_imp,
+                &[],
+            );
+            assert!(
+                verify_android_case(&valid_sw_app_id, &hw_imp)
+                    .expect_err("non-generated ORIGIN must fail closed")
+                    .contains("KM_ORIGIN_GENERATED"),
+                "origin={imported_origin} must be rejected"
+            );
+        }
+
+        // 3i. Missing, malformed, short-digest, or package-mismatched ATTESTATION_APPLICATION_ID (tag 709) -> rejected!
+        assert!(verify_android_case(&[], &hw_clean_base)
+            .expect_err("missing tag 709 must fail closed")
+            .contains("ATTESTATION_APPLICATION_ID"));
+        let malformed_709 =
+            test_der_explicit_tag(709, &test_der_tlv(0x04, &[0x30, 0x02, 0x05, 0x00]));
+        assert!(verify_android_case(&malformed_709, &hw_clean_base).is_err());
+        let short_digest_709 =
+            test_der_android_attestation_app_id_tag709("design.selfware.substrate", 1, &[0xaa; 16]);
+        assert!(verify_android_case(&short_digest_709, &hw_clean_base)
+            .expect_err("signature_digest < 32 bytes must fail closed")
+            .contains("< 32 bytes"));
+        let wrong_pkg_709 =
+            test_der_android_attestation_app_id_tag709("com.evil.repackaged", 1, &valid_sig_digest);
+        assert!(verify_android_case(&wrong_pkg_709, &hw_clean_base)
+            .expect_err("mismatched package_name must fail closed")
+            .contains("expected_android_package_name"));
+
+        // 3j. Valid StrongBox biometric key (PURPOSE={SIGN,VERIFY}, ALGORITHM=EC, DIGEST={SHA_2_256},
+        //     USER_AUTH_TYPE=2, AUTH_TIMEOUT=0, ORIGIN=GENERATED, tag 709 in sw OR hw) succeeds
+        //     AND records the matched root anchor serial (`6601`)!
+        let tag_1_sign_verify = test_der_explicit_tag(
+            1,
+            &test_der_tlv(0x31, &[0x02, 0x01, 0x02, 0x02, 0x01, 0x03]),
+        );
+        let hw_valid = build_hw(
+            &tag_1_sign_verify,
+            &tag_2_ec,
+            &tag_5_sha256,
+            &tag_504_bio,
+            &tag_702_gen,
+            &[0xbf, 0x83, 0x79, 0x03, 0x02, 0x01, 0x00],
+        );
+        let ok_sw_709 =
+            verify_android_case_with_policy(&valid_sw_app_id, &hw_valid, &android_policy)
+                .expect("valid StrongBox biometric key with sw tag 709 must verify");
+        assert!(ok_sw_709.chain_serials_hex.contains(&"6601".to_string()));
+        let mut hw_valid_with_709 = hw_valid.clone();
+        hw_valid_with_709.extend_from_slice(&valid_sw_app_id);
+        verify_android_case(&[], &hw_valid_with_709)
+            .expect("valid StrongBox biometric key with hw tag 709 must verify");
+    }
+
+    #[tokio::test]
+    async fn desktop_to_mobile_wire_contract_ios_app_attest_assertion_android_x509_multi_edit_patch_apply_and_deny_after_drift(
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+        fs::write(dir.path().join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        fs::write(dir.path().join("src/b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+        fs::write(
+            dir.path().join("src/existing.rs"),
+            "pub fn legacy() -> bool { false }\n",
+        )
+        .unwrap();
+
+        let desktop_seed = [0xf1u8; 32];
+        let pairing_secret = [0xf2u8; 32];
+        let desktop_pk = ed25519_public_key(&desktop_seed);
+        let hub = Arc::new(DeviceMeshHub::with_keys(
+            dir.path(),
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+            desktop_seed,
+            pairing_secret,
+        ));
+        let app_id = "A1B2C3D4E5.design.selfware.substrate";
+        hub.set_expected_apple_app_id(Some(app_id.to_string()))
+            .expect("set expected_apple_app_id");
+
+        // Enroll Apple App Attest P-384 Root CA + Android StrongBox P-256 Root CA.
+        let apple_root_sk = [0xf3u8; 48];
+        let apple_root_pk = p384_public_key_uncompressed(&apple_root_sk).unwrap();
+        let apple_root_cert = test_build_x509_cert_der(
+            &[0x77, 0x01],
+            "Apple App Attest Root CA",
+            "Apple App Attest Root CA",
+            "20230101000000Z",
+            "20380101000000Z",
+            &test_der_spki_p384(&apple_root_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P384(&apple_root_sk),
+        );
+        hub.register_trusted_attestation_root_cert_der("apple_root", &apple_root_cert)
+            .unwrap();
+        let apple_inter_sk = [0xf4u8; 48];
+        let apple_inter_pk = p384_public_key_uncompressed(&apple_inter_sk).unwrap();
+        let apple_inter_cert = test_build_x509_cert_der(
+            &[0x77, 0x02],
+            "Apple App Attest Root CA",
+            "Apple App Attest CA 1",
+            "20240101000000Z",
+            "20350101000000Z",
+            &test_der_spki_p384(&apple_inter_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P384(&apple_root_sk),
+        );
+
+        let android_root_sk = [0xf5u8; 32];
+        let android_root_pk = p256_public_key_uncompressed(&android_root_sk).unwrap();
+        let android_root_cert = test_build_x509_cert_der(
+            &[0x78, 0x01],
+            "Google Hardware Attestation Root",
+            "Google Hardware Attestation Root",
+            "20230101000000Z",
+            "20380101000000Z",
+            &p256_spki_der_from_uncompressed(&android_root_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P256(&android_root_sk),
+        );
+        hub.register_trusted_attestation_root_cert_der("android_root", &android_root_cert)
+            .unwrap();
+
+        let app = standalone_router(hub.clone());
+        let peer: SocketAddr = "192.168.1.90:54000".parse().unwrap();
+
+        // Align away from TOTP step tail so we can pair iOS in step `T - 1` and Android in step `T`.
+        if now_unix_ms() % 30_000 >= 25_000 {
+            let wait_ms = 30_050_u64.saturating_sub(now_unix_ms() % 30_000);
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        }
+        let ios_pair_ts = (now_unix_ms() / 30_000) * 30_000 - 1_000;
+        let android_pair_ts = now_unix_ms();
+
+        // 1. Pair iOS device (`apple_app_attest_cbor_v1` with `<TeamID>.<BundleID>` + `biometric_enrollment_signature_hex` in clientData).
+        let ios_transport_sk = [0x81u8; 32];
+        let ios_cred_sk = [0x82u8; 32];
+        let ios_cred_pk = p256_public_key_uncompressed(&ios_cred_sk).unwrap();
+        let ios_key_id_hex = sha256_hex(&ios_cred_pk);
+        let ios_bio_sk = [0x83u8; 32];
+        let ios_bio_pk = p256_public_key_uncompressed(&ios_bio_sk).unwrap();
+        let ios_bio_hex = hex::encode(ios_bio_pk);
+        let ios_nonce = "aabbccddeeff00112233445566778899";
+        let ios_enroll_tx = build_app_attest_key_bind_transcript(
+            "iphone-wire-01",
+            &ios_key_id_hex,
+            &ios_bio_hex,
+            ios_nonce,
+        );
+        let ios_enroll_sig = hex::encode(p256_encode_der_signature(
+            &p256_sign_sha256_rfc6979(&ios_bio_sk, ios_enroll_tx.as_bytes()).unwrap(),
+        ));
+        let ios_cd = format!(
+            "{{\"app_id\":\"{app_id}\",\"biometric_enrollment_signature_hex\":\"{ios_enroll_sig}\",\"biometric_pubkey_hex\":\"{ios_bio_hex}\",\"challenge_nonce_hex\":\"{ios_nonce}\",\"device_id\":\"iphone-wire-01\",\"platform\":\"ios\"}}"
+        );
+        let ios_env = test_build_apple_app_attest_envelope(
+            &apple_inter_sk,
+            &apple_inter_cert,
+            &ios_cred_sk,
+            app_id,
+            &ios_bio_hex,
+            &ios_cd,
+            ios_nonce,
+            Some(app_id),
+            Some(&ios_enroll_sig),
+        );
+        let ios_pair_req = test_build_signed_pair_request(
+            &pairing_secret,
+            &ios_transport_sk,
+            "iphone-wire-01",
+            "ios",
+            ios_pair_ts,
+            &ios_bio_hex,
+            ios_env,
+        );
+        let (st_ios, ack_ios) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(serde_json::to_value(&ios_pair_req).unwrap()),
+        )
+        .await;
+        assert_eq!(st_ios, StatusCode::OK, "{ack_ios}");
+        assert_eq!(ack_ios["biometric_hardware_attested"], true);
+
+        // 2. Pair Android device (`android_key_attestation_x509_v1` with `hardwareEnforced` `USER_AUTH_TYPE=2`).
+        let android_transport_sk = [0x84u8; 32];
+        let android_bio_sk = [0x85u8; 32];
+        let android_bio_pk = p256_public_key_uncompressed(&android_bio_sk).unwrap();
+        let android_bio_hex = hex::encode(android_bio_pk);
+        let android_nonce = "11223344556677889900aabbccddeeff";
+        let android_chal_sha = sha256_bytes(
+            build_android_key_attestation_challenge_transcript(
+                "seeker-wire-01",
+                "android",
+                android_nonce,
+            )
+            .as_bytes(),
+        );
+        let android_leaf = test_build_x509_cert_der(
+            &[0x78, 0x02],
+            "Google Hardware Attestation Root",
+            "Seeker StrongBox Biometric Key",
+            "20250101000000Z",
+            "20320101000000Z",
+            &p256_spki_der_from_uncompressed(&android_bio_pk),
+            &[test_der_android_key_desc_ext(2, 2, &android_chal_sha)],
+            TestCertSigner::P256(&android_root_sk),
+        );
+        let android_env = HardwareBiometricAttestationEnvelope {
+            algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+            biometric_pubkey_hex: android_bio_hex.clone(),
+            key_provenance: "strongbox".to_string(),
+            hardware_backed: true,
+            attestation_format: Some(ATTESTATION_FORMAT_ANDROID_KEY_X509_V1.to_string()),
+            x509_chain_der_hex: vec![hex::encode(&android_leaf)],
+            challenge_nonce_hex: Some(android_nonce.to_string()),
+            ..Default::default()
+        };
+        let android_pair_req = test_build_signed_pair_request(
+            &pairing_secret,
+            &android_transport_sk,
+            "seeker-wire-01",
+            "android",
+            android_pair_ts,
+            &android_bio_hex,
+            android_env,
+        );
+        let (st_and, ack_and) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(serde_json::to_value(&android_pair_req).unwrap()),
+        )
+        .await;
+        assert_eq!(st_and, StatusCode::OK, "{ack_and}");
+        assert_eq!(ack_and["biometric_hardware_attested"], true);
+        assert!(hub.has_active_attested_paired_devices());
+
+        // 3. Reject unsafe `patch_apply` diffs (`..`, absolute `/etc/passwd`, quoted headers, `120000` symlink mode) fail-closed!
+        for bad_diff in [
+            "diff --git a/../escape.rs b/../escape.rs\n--- a/../escape.rs\n+++ b/../escape.rs\n@@ -1 +1 @@\n-a\n+b\n",
+            "--- /etc/passwd\n+++ /etc/passwd\n@@ -1 +1 @@\n-a\n+b\n",
+            "diff --git \"a/src/a.rs\" \"b/src/a.rs\"\n--- \"a/src/a.rs\"\n+++ \"b/src/a.rs\"\n@@ -1 +1 @@\n-a\n+b\n",
+            "diff --git a/src/link b/src/link\nnew file mode 120000\n--- /dev/null\n+++ b/src/link\n@@ -0,0 +1 @@\n+/etc/shadow\n",
+        ] {
+            assert!(
+                hub.stage_tool_call_approval(
+                    dir.path(),
+                    "patch_apply",
+                    &json!({ "diff": bad_diff }),
+                    "[writes workspace]",
+                    "bad patch",
+                    bad_diff,
+                    60_000,
+                )
+                .is_err(),
+                "unsafe patch_apply diff must fail closed at staging: {bad_diff}"
+            );
+        }
+
+        // 4. Stage real `file_multi_edit`, `patch_apply` (existing + new absent file), and `shell_exec` cards!
+        let (multi_card, multi_rx) = hub
+            .stage_tool_call_approval(
+                dir.path(),
+                "file_multi_edit",
+                &json!({
+                    "edits": [
+                        { "path": "src/a.rs", "old_str": "1", "new_str": "10" },
+                        { "path": "src/b.rs", "old_str": "2", "new_str": "20" }
+                    ]
+                }),
+                "[writes workspace]",
+                "file_multi_edit src/a.rs, src/b.rs",
+                "+pub fn a() -> i32 { 10 }\n+pub fn b() -> i32 { 20 }",
+                60_000,
+            )
+            .expect("stage file_multi_edit");
+
+        let valid_patch = "\
+diff --git a/src/existing.rs b/src/existing.rs
+--- a/src/existing.rs
++++ b/src/existing.rs
+@@ -1 +1 @@
+-pub fn legacy() -> bool { false }
++pub fn legacy() -> bool { true }
+diff --git a/src/added_new.rs b/src/added_new.rs
+new file mode 100644
+--- /dev/null
++++ b/src/added_new.rs
+@@ -0,0 +1 @@
++pub fn brand_new() -> usize { 42 }
+";
+        let (patch_card, patch_rx) = hub
+            .stage_tool_call_approval(
+                dir.path(),
+                "patch_apply",
+                &json!({ "diff": valid_patch }),
+                "[writes workspace]",
+                "patch_apply 2 files",
+                valid_patch,
+                60_000,
+            )
+            .expect("stage patch_apply");
+
+        let (shell_card, shell_rx) = hub
+            .stage_tool_call_approval(
+                dir.path(),
+                "shell_exec",
+                &json!({ "command": "cargo check --lib" }),
+                "[runs command]",
+                "cargo check --lib",
+                "cargo check --lib",
+                60_000,
+            )
+            .expect("stage shell_exec");
+
+        // 5. Signed `GET /api/mesh/approvals` poll + verify `desktop_signature_hex` over `build_poll_approvals_ack_transcript`.
+        let poll_ts = now_unix_ms();
+        let poll_sig = ed25519_sign(
+            &ios_transport_sk,
+            build_poll_approvals_transcript("iphone-wire-01", poll_ts).as_bytes(),
+        );
+        let mut poll_req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/api/mesh/approvals")
+            .header(HEADER_MESH_DEVICE, "iphone-wire-01")
+            .header(HEADER_MESH_TIMESTAMP, poll_ts.to_string())
+            .header(HEADER_MESH_SIGNATURE, hex::encode(poll_sig))
+            .body(Body::empty())
+            .unwrap();
+        poll_req.extensions_mut().insert(ConnectInfo(peer));
+        let poll_resp = app.clone().oneshot(poll_req).await.unwrap();
+        assert_eq!(poll_resp.status(), StatusCode::OK);
+        let poll_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(poll_resp.into_body(), MAX_MESH_BODY_BYTES)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(poll_body["count"], 3);
+        let polled_at = poll_body["polled_at_unix_ms"]
+            .as_u64()
+            .expect("polled_at_unix_ms");
+        let poll_digest = poll_body["approvals_digest_sha256"]
+            .as_str()
+            .expect("approvals_digest_sha256");
+        let poll_desktop_sig = hex_decode_exact::<64>(
+            poll_body["desktop_signature_hex"]
+                .as_str()
+                .expect("desktop_signature_hex"),
+        )
+        .unwrap();
+        assert_eq!(poll_body["desktop_public_key_hex"], hex::encode(desktop_pk));
+        let expected_poll_ack = build_poll_approvals_ack_transcript(
+            "iphone-wire-01",
+            poll_ts,
+            polled_at,
+            3,
+            poll_digest,
+        );
+        assert!(ed25519_verify(
+            &desktop_pk,
+            expected_poll_ack.as_bytes(),
+            &poll_desktop_sig
+        ));
+
+        // 6. iOS approves `file_multi_edit` with `app_attest_assertion_b64` (`signCount = 1`).
+        let dec1_ts = now_unix_ms();
+        let dec1_transport_sig = ed25519_sign(
+            &ios_transport_sk,
+            build_approval_decision_transcript(
+                &multi_card.approval_id,
+                &multi_card.payload_sha256,
+                "once",
+                dec1_ts,
+                "face_id",
+            )
+            .as_bytes(),
+        );
+        let dec1_bio_tx = build_biometric_assertion_transcript(
+            "iphone-wire-01",
+            &multi_card.approval_id,
+            &multi_card.biometric_challenge_nonce,
+            &multi_card.payload_sha256,
+            "once",
+            dec1_ts,
+            "face_id",
+        );
+        let dec1_bio_sig = sign_p256_biometric_assertion_der_hex(
+            &ios_bio_sk,
+            "iphone-wire-01",
+            &multi_card.approval_id,
+            &multi_card.biometric_challenge_nonce,
+            &multi_card.payload_sha256,
+            "once",
+            dec1_ts,
+            "face_id",
+        );
+        let dec1_assertion_b64 =
+            test_build_apple_app_attest_assertion_b64(&ios_cred_sk, app_id, 1, &dec1_bio_tx);
+        let (d1_st, d1_body) = send_json(
+            app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", multi_card.approval_id),
+            Some(peer),
+            Some(json!({
+                "device_id": "iphone-wire-01",
+                "payload_sha256": multi_card.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": dec1_ts,
+                "biometric_modality": "face_id",
+                "signature_hex": hex::encode(dec1_transport_sig),
+                "biometric_pubkey_hex": ios_bio_hex,
+                "biometric_challenge_nonce": multi_card.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": dec1_bio_sig,
+                "app_attest_assertion_b64": dec1_assertion_b64,
+            })),
+        )
+        .await;
+        assert_eq!(d1_st, StatusCode::OK, "{d1_body}");
+        assert_eq!(d1_body["toctou_verified"], true);
+        let d1_decided_at = d1_body["decided_at_unix_ms"]
+            .as_u64()
+            .expect("decided_at_unix_ms");
+        assert_eq!(d1_body["decided_at_ms"], d1_decided_at);
+        let d1_desktop_sig = hex_decode_exact::<64>(
+            d1_body["desktop_signature_hex"]
+                .as_str()
+                .expect("desktop_signature_hex"),
+        )
+        .unwrap();
+        let expected_d1_ack = build_decide_ack_transcript(
+            &multi_card.approval_id,
+            "iphone-wire-01",
+            "once",
+            "once",
+            &multi_card.payload_sha256,
+            "workspace_files",
+            true,
+            true,
+            false,
+            false,
+            true,
+            d1_decided_at,
+            0,
+        );
+        assert!(ed25519_verify(
+            &desktop_pk,
+            expected_d1_ack.as_bytes(),
+            &d1_desktop_sig
+        ));
+        assert_eq!(multi_rx.await.unwrap(), PermissionAnswer::Once);
+        let ios_record = hub
+            .list_paired_devices()
+            .into_iter()
+            .find(|d| d.device_id == "iphone-wire-01")
+            .unwrap();
+        assert_eq!(ios_record.app_attest_sign_count, 1);
+
+        // 7. Replaying `signCount = 1` on `shell_exec` fails closed (`409`), while `signCount = 2` succeeds (`toctou_verified: true`)!
+        let dec2_ts = now_unix_ms();
+        let dec2_transport_sig = ed25519_sign(
+            &ios_transport_sk,
+            build_approval_decision_transcript(
+                &shell_card.approval_id,
+                &shell_card.payload_sha256,
+                "once",
+                dec2_ts,
+                "face_id",
+            )
+            .as_bytes(),
+        );
+        let dec2_bio_tx = build_biometric_assertion_transcript(
+            "iphone-wire-01",
+            &shell_card.approval_id,
+            &shell_card.biometric_challenge_nonce,
+            &shell_card.payload_sha256,
+            "once",
+            dec2_ts,
+            "face_id",
+        );
+        let dec2_bio_sig = sign_p256_biometric_assertion_der_hex(
+            &ios_bio_sk,
+            "iphone-wire-01",
+            &shell_card.approval_id,
+            &shell_card.biometric_challenge_nonce,
+            &shell_card.payload_sha256,
+            "once",
+            dec2_ts,
+            "face_id",
+        );
+        let replay_assertion_b64 =
+            test_build_apple_app_attest_assertion_b64(&ios_cred_sk, app_id, 1, &dec2_bio_tx);
+        let (rep_st, rep_body) = send_json(
+            app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", shell_card.approval_id),
+            Some(peer),
+            Some(json!({
+                "device_id": "iphone-wire-01",
+                "payload_sha256": shell_card.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": dec2_ts,
+                "biometric_modality": "face_id",
+                "signature_hex": hex::encode(dec2_transport_sig),
+                "biometric_pubkey_hex": ios_bio_hex,
+                "biometric_challenge_nonce": shell_card.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": dec2_bio_sig,
+                "app_attest_assertion_b64": replay_assertion_b64,
+            })),
+        )
+        .await;
+        assert_eq!(rep_st, StatusCode::CONFLICT, "{rep_body}");
+        assert_eq!(rep_body["error"], "app_attest_sign_count_replay");
+
+        let fresh_assertion_b64 =
+            test_build_apple_app_attest_assertion_b64(&ios_cred_sk, app_id, 2, &dec2_bio_tx);
+        let (d2_st, d2_body) = send_json(
+            app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", shell_card.approval_id),
+            Some(peer),
+            Some(json!({
+                "device_id": "iphone-wire-01",
+                "payload_sha256": shell_card.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": dec2_ts,
+                "biometric_modality": "face_id",
+                "signature_hex": hex::encode(dec2_transport_sig),
+                "biometric_pubkey_hex": ios_bio_hex,
+                "biometric_challenge_nonce": shell_card.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": dec2_bio_sig,
+                "app_attest_assertion_b64": fresh_assertion_b64,
+            })),
+        )
+        .await;
+        assert_eq!(d2_st, StatusCode::OK, "{d2_body}");
+        assert_eq!(d2_body["toctou_verified"], true);
+        assert_eq!(shell_rx.await.unwrap(), PermissionAnswer::Once);
+
+        // 8. TOCTOU drift on `patch_apply`: create `src/added_new.rs` concurrently AFTER staging!
+        //    - Android `"once"` MUST fail closed (`409 approval_workspace_toctou_mismatch`, `toctou_verified == false`)!
+        //    - Android `"deny"` on that SAME drifted card MUST succeed cleanly with HTTP 200,
+        //      honest `toctou_verified == false`, valid `desktop_signature_hex`, and `PermissionAnswer::Deny`!
+        fs::write(
+            dir.path().join("src/added_new.rs"),
+            "pub fnsneaky_race() {}\n",
+        )
+        .unwrap();
+        let dec3_ts = now_unix_ms();
+        let dec3_once_sig = ed25519_sign(
+            &android_transport_sk,
+            build_approval_decision_transcript(
+                &patch_card.approval_id,
+                &patch_card.payload_sha256,
+                "once",
+                dec3_ts,
+                "fingerprint_strongbox",
+            )
+            .as_bytes(),
+        );
+        let dec3_once_bio = sign_p256_biometric_assertion_der_hex(
+            &android_bio_sk,
+            "seeker-wire-01",
+            &patch_card.approval_id,
+            &patch_card.biometric_challenge_nonce,
+            &patch_card.payload_sha256,
+            "once",
+            dec3_ts,
+            "fingerprint_strongbox",
+        );
+        let (drift_st, drift_body) = send_json(
+            app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", patch_card.approval_id),
+            Some(peer),
+            Some(json!({
+                "device_id": "seeker-wire-01",
+                "payload_sha256": patch_card.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": dec3_ts,
+                "biometric_modality": "fingerprint_strongbox",
+                "signature_hex": hex::encode(dec3_once_sig),
+                "biometric_pubkey_hex": android_bio_hex,
+                "biometric_challenge_nonce": patch_card.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": dec3_once_bio,
+            })),
+        )
+        .await;
+        assert_eq!(drift_st, StatusCode::CONFLICT, "{drift_body}");
+        assert_eq!(drift_body["error"], "approval_workspace_toctou_mismatch");
+        assert_eq!(drift_body["toctou_verified"], false);
+
+        let dec3_deny_sig = ed25519_sign(
+            &android_transport_sk,
+            build_approval_decision_transcript(
+                &patch_card.approval_id,
+                &patch_card.payload_sha256,
+                "deny",
+                dec3_ts,
+                "fingerprint_strongbox",
+            )
+            .as_bytes(),
+        );
+        let dec3_deny_bio = sign_p256_biometric_assertion_der_hex(
+            &android_bio_sk,
+            "seeker-wire-01",
+            &patch_card.approval_id,
+            &patch_card.biometric_challenge_nonce,
+            &patch_card.payload_sha256,
+            "deny",
+            dec3_ts,
+            "fingerprint_strongbox",
+        );
+        let (deny_st, deny_body) = send_json(
+            app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", patch_card.approval_id),
+            Some(peer),
+            Some(json!({
+                "device_id": "seeker-wire-01",
+                "payload_sha256": patch_card.payload_sha256,
+                "decision": "deny",
+                "timestamp_ms": dec3_ts,
+                "biometric_modality": "fingerprint_strongbox",
+                "signature_hex": hex::encode(dec3_deny_sig),
+                "biometric_pubkey_hex": android_bio_hex,
+                "biometric_challenge_nonce": patch_card.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": dec3_deny_bio,
+            })),
+        )
+        .await;
+        assert_eq!(deny_st, StatusCode::OK, "{deny_body}");
+        assert_eq!(deny_body["decision"], "deny");
+        assert_eq!(deny_body["permission_answer"], "deny");
+        assert_eq!(deny_body["toctou_verified"], false);
+        let deny_decided_at = deny_body["decided_at_unix_ms"].as_u64().unwrap();
+        let deny_desktop_sig = hex_decode_exact::<64>(
+            deny_body["desktop_signature_hex"]
+                .as_str()
+                .expect("desktop_signature_hex"),
+        )
+        .unwrap();
+        let expected_deny_ack = build_decide_ack_transcript(
+            &patch_card.approval_id,
+            "seeker-wire-01",
+            "deny",
+            "deny",
+            &patch_card.payload_sha256,
+            "none",
+            false,
+            false,
+            false,
+            false,
+            true,
+            deny_decided_at,
+            0,
+        );
+        assert!(ed25519_verify(
+            &desktop_pk,
+            expected_deny_ack.as_bytes(),
+            &deny_desktop_sig
+        ));
+        assert_eq!(patch_rx.await.unwrap(), PermissionAnswer::Deny);
+
+        // 9. Also verify TOCTOU drift on the 2nd file in `file_multi_edit` blocks `"once"` with `409`
+        //    and clean `patch_apply` (when absent file stays absent) succeeds `"once"` from Android!
+        fs::remove_file(dir.path().join("src/added_new.rs")).unwrap();
+        let (multi_drift_card, mut multi_drift_rx) = hub
+            .stage_tool_call_approval(
+                dir.path(),
+                "file_multi_edit",
+                &json!({
+                    "edits": [
+                        { "path": "src/a.rs", "old_str": "1", "new_str": "11" },
+                        { "path": "src/b.rs", "old_str": "2", "new_str": "22" }
+                    ]
+                }),
+                "[writes workspace]",
+                "file_multi_edit drift test",
+                "drift",
+                60_000,
+            )
+            .unwrap();
+        fs::write(dir.path().join("src/b.rs"), "pub fn b() -> i32 { 999 }\n").unwrap();
+        let md_ts = now_unix_ms();
+        let md_sig = ed25519_sign(
+            &android_transport_sk,
+            build_approval_decision_transcript(
+                &multi_drift_card.approval_id,
+                &multi_drift_card.payload_sha256,
+                "once",
+                md_ts,
+                "fingerprint_strongbox",
+            )
+            .as_bytes(),
+        );
+        let md_bio = sign_p256_biometric_assertion_der_hex(
+            &android_bio_sk,
+            "seeker-wire-01",
+            &multi_drift_card.approval_id,
+            &multi_drift_card.biometric_challenge_nonce,
+            &multi_drift_card.payload_sha256,
+            "once",
+            md_ts,
+            "fingerprint_strongbox",
+        );
+        let (md_st, md_body) = send_json(
+            app.clone(),
+            "POST",
+            &format!(
+                "/api/mesh/approvals/{}/decide",
+                multi_drift_card.approval_id
+            ),
+            Some(peer),
+            Some(json!({
+                "device_id": "seeker-wire-01",
+                "payload_sha256": multi_drift_card.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": md_ts,
+                "biometric_modality": "fingerprint_strongbox",
+                "signature_hex": hex::encode(md_sig),
+                "biometric_pubkey_hex": android_bio_hex,
+                "biometric_challenge_nonce": multi_drift_card.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": md_bio,
+            })),
+        )
+        .await;
+        assert_eq!(md_st, StatusCode::CONFLICT, "{md_body}");
+        assert_eq!(md_body["error"], "approval_workspace_toctou_mismatch");
+        assert!(multi_drift_rx.try_recv().is_err());
+
+        let (patch_clean_card, patch_clean_rx) = hub
+            .stage_tool_call_approval(
+                dir.path(),
+                "patch_apply",
+                &json!({ "diff": valid_patch }),
+                "[writes workspace]",
+                "patch_apply clean",
+                valid_patch,
+                60_000,
+            )
+            .unwrap();
+        let pc_ts = now_unix_ms();
+        let pc_sig = ed25519_sign(
+            &android_transport_sk,
+            build_approval_decision_transcript(
+                &patch_clean_card.approval_id,
+                &patch_clean_card.payload_sha256,
+                "once",
+                pc_ts,
+                "fingerprint_strongbox",
+            )
+            .as_bytes(),
+        );
+        let pc_bio = sign_p256_biometric_assertion_der_hex(
+            &android_bio_sk,
+            "seeker-wire-01",
+            &patch_clean_card.approval_id,
+            &patch_clean_card.biometric_challenge_nonce,
+            &patch_clean_card.payload_sha256,
+            "once",
+            pc_ts,
+            "fingerprint_strongbox",
+        );
+        let (pc_st, pc_body) = send_json(
+            app,
+            "POST",
+            &format!(
+                "/api/mesh/approvals/{}/decide",
+                patch_clean_card.approval_id
+            ),
+            Some(peer),
+            Some(json!({
+                "device_id": "seeker-wire-01",
+                "payload_sha256": patch_clean_card.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": pc_ts,
+                "biometric_modality": "fingerprint_strongbox",
+                "signature_hex": hex::encode(pc_sig),
+                "biometric_pubkey_hex": android_bio_hex,
+                "biometric_challenge_nonce": patch_clean_card.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": pc_bio,
+            })),
+        )
+        .await;
+        assert_eq!(pc_st, StatusCode::OK, "{pc_body}");
+        assert_eq!(pc_body["toctou_verified"], true);
+        assert_eq!(patch_clean_rx.await.unwrap(), PermissionAnswer::Once);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn real_mobile_cdylib_ffi_to_desktop_device_mesh_e2e_pairing_and_approval_contract() {
+        use std::ffi::{c_char, c_void, CStr, CString};
+
+        let Ok(raw_cdylib) = std::env::var("SELFWARE_MOBILE_CDYLIB_PATH") else {
+            return;
+        };
+        let cdylib_path = raw_cdylib.trim();
+        if cdylib_path.is_empty() {
+            return;
+        }
+        assert!(
+            Path::new(cdylib_path).is_file(),
+            "SELFWARE_MOBILE_CDYLIB_PATH set but file does not exist: {cdylib_path}"
+        );
+
+        type FnInit = unsafe extern "C" fn(*const c_char, *const u8, usize, u8) -> *mut c_void;
+        type FnPair = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char;
+        type FnRecord = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char;
+        type FnPoll = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char;
+        type FnDecide = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char;
+        type FnFreeStr = unsafe extern "C" fn(*mut c_char);
+        type FnDestroy = unsafe extern "C" fn(*mut c_void);
+
+        let path_c = CString::new(cdylib_path).expect("cdylib CString");
+        let lib = unsafe { libc::dlopen(path_c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        assert!(!lib.is_null(), "dlopen failed for {cdylib_path}");
+
+        unsafe fn load_sym<T>(lib: *mut c_void, name: &[u8]) -> T {
+            let ptr = unsafe { libc::dlsym(lib, name.as_ptr().cast::<c_char>()) };
+            assert!(
+                !ptr.is_null(),
+                "missing symbol {}",
+                String::from_utf8_lossy(name)
+            );
+            unsafe { std::mem::transmute_copy(&ptr) }
+        }
+        unsafe fn call_json(free_fn: FnFreeStr, raw: *mut c_char) -> serde_json::Value {
+            assert!(!raw.is_null(), "FFI returned null string");
+            let s = unsafe { CStr::from_ptr(raw) }
+                .to_str()
+                .expect("UTF-8 FFI output")
+                .to_owned();
+            unsafe { free_fn(raw) };
+            serde_json::from_str(&s).expect("valid JSON from FFI")
+        }
+
+        let sw_init: FnInit = unsafe { load_sym(lib, b"sw_mobile_init\0") };
+        let sw_pair: FnPair = unsafe { load_sym(lib, b"sw_mobile_pair_lan_node\0") };
+        let sw_record: FnRecord = unsafe { load_sym(lib, b"sw_mobile_record_network_outcome\0") };
+        let sw_poll: FnPoll = unsafe { load_sym(lib, b"sw_mobile_sign_mesh_poll_headers\0") };
+        let sw_decide: FnDecide = unsafe { load_sym(lib, b"sw_mobile_decide_remote_approval\0") };
+        let sw_free: FnFreeStr = unsafe { load_sym(lib, b"sw_mobile_free_string\0") };
+        let sw_destroy: FnDestroy = unsafe { load_sym(lib, b"sw_mobile_destroy\0") };
+
+        let ws_dir = tempfile::tempdir().expect("ws_dir");
+        fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        fs::write(
+            ws_dir.path().join("src/one.rs"),
+            "pub fn one() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_dir.path().join("src/two.rs"),
+            "pub fn two() -> i32 { 2 }\n",
+        )
+        .unwrap();
+
+        let desktop_seed = [0x61u8; 32];
+        let pairing_secret = [0x62u8; 32];
+        let hub = Arc::new(DeviceMeshHub::with_keys(
+            ws_dir.path(),
+            "http://192.168.1.77:8788",
+            "lfm3-1.7b-gsq-1gb",
+            desktop_seed,
+            pairing_secret,
+        ));
+        let app_id = "T9E8A7M6I5.design.selfware.substrate";
+        hub.set_expected_apple_app_id(Some(app_id.to_string()))
+            .unwrap();
+
+        // Enroll Apple P-384 Root + Android P-256 Root on Desktop `DeviceMeshHub`.
+        let apple_root_sk = [0x63u8; 48];
+        let apple_root_pk = p384_public_key_uncompressed(&apple_root_sk).unwrap();
+        let apple_root_cert = test_build_x509_cert_der(
+            &[0x91, 0x01],
+            "Apple App Attest Root CA",
+            "Apple App Attest Root CA",
+            "20230101000000Z",
+            "20380101000000Z",
+            &test_der_spki_p384(&apple_root_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P384(&apple_root_sk),
+        );
+        hub.register_trusted_attestation_root_cert_der("apple_root", &apple_root_cert)
+            .unwrap();
+        let apple_inter_sk = [0x64u8; 48];
+        let apple_inter_pk = p384_public_key_uncompressed(&apple_inter_sk).unwrap();
+        let apple_inter_cert = test_build_x509_cert_der(
+            &[0x91, 0x02],
+            "Apple App Attest Root CA",
+            "Apple App Attest CA 1",
+            "20240101000000Z",
+            "20350101000000Z",
+            &test_der_spki_p384(&apple_inter_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P384(&apple_root_sk),
+        );
+
+        let android_root_sk = [0x65u8; 32];
+        let android_root_pk = p256_public_key_uncompressed(&android_root_sk).unwrap();
+        let android_root_cert = test_build_x509_cert_der(
+            &[0x92, 0x01],
+            "Google Hardware Attestation Root",
+            "Google Hardware Attestation Root",
+            "20230101000000Z",
+            "20380101000000Z",
+            &p256_spki_der_from_uncompressed(&android_root_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P256(&android_root_sk),
+        );
+        hub.register_trusted_attestation_root_cert_der("android_root", &android_root_cert)
+            .unwrap();
+
+        if now_unix_ms() % 30_000 >= 25_000 {
+            let wait_ms = 30_050_u64.saturating_sub(now_unix_ms() % 30_000);
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        }
+        let ios_ts = (now_unix_ms() / 30_000) * 30_000 - 1_000;
+        let android_ts = now_unix_ms();
+
+        let mesh_ep = "http://192.168.1.77:8788";
+        let bootstrap = hub.bootstrap_for_endpoint(mesh_ep);
+        let pairing_uri = (*bootstrap.pairing_uri()).clone();
+        let app = standalone_router(hub.clone());
+        let peer: SocketAddr = "192.168.1.99:55100".parse().unwrap();
+
+        // --- A. Real iOS adapter JSON -> `sw_mobile_pair_lan_node` -> `POST /api/mesh/pair` -> `sw_mobile_record_network_outcome` ---
+        let ios_vault = tempfile::tempdir().expect("ios_vault");
+        let ios_vault_c = CString::new(ios_vault.path().to_str().unwrap()).unwrap();
+        let mut ios_key = [0u8; 32];
+        rand::rng().fill_bytes(&mut ios_key);
+        ios_key[0] = 0x7A;
+        let ios_handle = unsafe { sw_init(ios_vault_c.as_ptr(), ios_key.as_ptr(), 32, 1) };
+        assert!(!ios_handle.is_null());
+
+        let ios_cred_sk = [0x66u8; 32];
+        let ios_bio_sk = [0x67u8; 32];
+        let ios_bio_pk = p256_public_key_uncompressed(&ios_bio_sk).unwrap();
+        let ios_bio_hex = hex::encode(ios_bio_pk);
+        let ios_nonce = "102030405060708090a0b0c0d0e0f011";
+        let ios_enroll_tx = format!(
+            "selfware-mesh-biometric-attestation:v1:iphone-ffi-e2e:ios:{ios_bio_hex}:{ios_nonce}"
+        );
+        let ios_enroll_sig = hex::encode(p256_encode_der_signature(
+            &p256_sign_sha256_rfc6979(&ios_bio_sk, ios_enroll_tx.as_bytes()).unwrap(),
+        ));
+        let ios_cd = format!(
+            "{{\"app_id\":\"{app_id}\",\"biometric_enrollment_signature_hex\":\"{ios_enroll_sig}\",\"biometric_pubkey_hex\":\"{ios_bio_hex}\",\"challenge_nonce_hex\":\"{ios_nonce}\",\"device_id\":\"iphone-ffi-e2e\",\"platform\":\"ios\"}}"
+        );
+        let ios_env = test_build_apple_app_attest_envelope(
+            &apple_inter_sk,
+            &apple_inter_cert,
+            &ios_cred_sk,
+            app_id,
+            &ios_bio_hex,
+            &ios_cd,
+            ios_nonce,
+            Some(app_id),
+            Some(&ios_enroll_sig),
+        );
+        let ios_ffi_in = CString::new(
+            json!({
+                "pairing_uri": pairing_uri,
+                "device_id": "iphone-ffi-e2e",
+                "device_name": "Selfware iOS Real FFI",
+                "platform": "ios",
+                "timestamp_ms": ios_ts,
+                "biometric_p256_pubkey_hex": ios_bio_hex,
+                "hardware_attestation": ios_env,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ios_pair_ffi = unsafe { call_json(sw_free, sw_pair(ios_handle, ios_ffi_in.as_ptr())) };
+        assert_eq!(ios_pair_ffi["ok"], true, "{ios_pair_ffi}");
+        let (ios_http_st, ios_http_ack) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(ios_pair_ffi["request_body"].clone()),
+        )
+        .await;
+        assert_eq!(ios_http_st, StatusCode::OK, "{ios_http_ack}");
+        assert_eq!(ios_http_ack["biometric_hardware_attested"], true);
+
+        let ios_outcome_in = CString::new(
+            json!({
+                "purpose": "mesh_pair_ack_verified",
+                "url": format!("{mesh_ep}/api/mesh/pair"),
+                "resolved_ip": "192.168.1.77",
+                "status_code": 200,
+                "tx_bytes": 700,
+                "rx_bytes": 340,
+                "tx_accounting_basis": "estimated_headers_measured_body",
+                "device_id": "iphone-ffi-e2e",
+                "device_public_key_hex": ios_pair_ffi["device_public_key_hex"],
+                "timestamp_ms": ios_ts,
+                "desktop_public_key_hex": ios_http_ack["desktop_public_key_hex"],
+                "desktop_fingerprint_hex": ios_http_ack["desktop_fingerprint_hex"],
+                "desktop_signature_hex": ios_http_ack["desktop_signature_hex"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ios_rec = unsafe { call_json(sw_free, sw_record(ios_handle, ios_outcome_in.as_ptr())) };
+        assert_eq!(ios_rec["ok"], true, "{ios_rec}");
+        assert_eq!(ios_rec["paired_ack_verified"], true);
+        assert_eq!(
+            ios_rec["tx_accounting_basis"],
+            "estimated_headers_measured_body"
+        );
+
+        // --- B. Real Android adapter JSON -> `sw_mobile_pair_lan_node` -> `POST /api/mesh/pair` -> `sw_mobile_record_network_outcome` ---
+        let and_vault = tempfile::tempdir().expect("and_vault");
+        let and_vault_c = CString::new(and_vault.path().to_str().unwrap()).unwrap();
+        let mut and_key = [0u8; 32];
+        rand::rng().fill_bytes(&mut and_key);
+        and_key[0] = 0x8B;
+        let and_handle = unsafe { sw_init(and_vault_c.as_ptr(), and_key.as_ptr(), 32, 1) };
+        assert!(!and_handle.is_null());
+
+        let and_bio_sk = [0x68u8; 32];
+        let and_bio_pk = p256_public_key_uncompressed(&and_bio_sk).unwrap();
+        let and_bio_hex = hex::encode(and_bio_pk);
+        let and_nonce = "fedcba9876543210fedcba9876543210";
+        let and_chal_sha = sha256_bytes(
+            build_android_key_attestation_challenge_transcript(
+                "seeker-ffi-e2e",
+                "android",
+                and_nonce,
+            )
+            .as_bytes(),
+        );
+        let and_leaf = test_build_x509_cert_der(
+            &[0x92, 0x02],
+            "Google Hardware Attestation Root",
+            "Seeker StrongBox Biometric Key",
+            "20250101000000Z",
+            "20320101000000Z",
+            &p256_spki_der_from_uncompressed(&and_bio_pk),
+            &[test_der_android_key_desc_ext(2, 2, &and_chal_sha)],
+            TestCertSigner::P256(&android_root_sk),
+        );
+        let and_ffi_in = CString::new(
+            json!({
+                "pairing_uri": pairing_uri,
+                "device_id": "seeker-ffi-e2e",
+                "device_name": "Solana Seeker Real FFI",
+                "platform": "android",
+                "timestamp_ms": android_ts,
+                "biometric_p256_pubkey_hex": and_bio_hex,
+                "hardware_attestation": {
+                    "algorithm": "p256_ecdsa_sha256",
+                    "biometric_pubkey_hex": and_bio_hex,
+                    "key_provenance": "strongbox",
+                    "hardware_backed": true,
+                    "attestation_format": "android_key_attestation_x509_v1",
+                    "challenge_nonce_hex": and_nonce,
+                    "x509_chain_der_hex": [
+                        hex::encode(&and_leaf),
+                        hex::encode(&android_root_cert),
+                    ],
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let and_pair_ffi = unsafe { call_json(sw_free, sw_pair(and_handle, and_ffi_in.as_ptr())) };
+        assert_eq!(and_pair_ffi["ok"], true, "{and_pair_ffi}");
+        let (and_http_st, and_http_ack) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(and_pair_ffi["request_body"].clone()),
+        )
+        .await;
+        assert_eq!(and_http_st, StatusCode::OK, "{and_http_ack}");
+        assert_eq!(and_http_ack["biometric_hardware_attested"], true);
+
+        let and_outcome_in = CString::new(
+            json!({
+                "purpose": "mesh_pair_ack_verified",
+                "url": format!("{mesh_ep}/api/mesh/pair"),
+                "resolved_ip": "192.168.1.77",
+                "status_code": 200,
+                "tx_bytes": 680,
+                "rx_bytes": 330,
+                "device_id": "seeker-ffi-e2e",
+                "device_public_key_hex": and_pair_ffi["device_public_key_hex"],
+                "timestamp_ms": android_ts,
+                "desktop_public_key_hex": and_http_ack["desktop_public_key_hex"],
+                "desktop_fingerprint_hex": and_http_ack["desktop_fingerprint_hex"],
+                "desktop_signature_hex": and_http_ack["desktop_signature_hex"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let and_rec = unsafe { call_json(sw_free, sw_record(and_handle, and_outcome_in.as_ptr())) };
+        assert_eq!(and_rec["ok"], true, "{and_rec}");
+        assert_eq!(and_rec["paired_ack_verified"], true);
+
+        // --- C. Stage `file_multi_edit` + `patch_apply`, poll via `sw_mobile_sign_mesh_poll_headers`, decide via `sw_mobile_decide_remote_approval` ---
+        let (me_card, me_rx) = hub
+            .stage_tool_call_approval(
+                ws_dir.path(),
+                "file_multi_edit",
+                &json!({
+                    "path": "src/one.rs",
+                    "edits": [{"old_str": "1", "new_str": "10"}]
+                }),
+                "[writes workspace]",
+                "Multi-edit src/one.rs",
+                "@@ -1 +1 @@\n-pub fn one() -> i32 { 1 }\n+pub fn one() -> i32 { 10 }",
+                60_000,
+            )
+            .unwrap();
+
+        let poll_ts = now_unix_ms();
+        let poll_ffi_in = CString::new(
+            json!({
+                "endpoint": mesh_ep,
+                "device_id": "iphone-ffi-e2e",
+                "timestamp_ms": poll_ts,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let poll_ffi = unsafe { call_json(sw_free, sw_poll(ios_handle, poll_ffi_in.as_ptr())) };
+        assert_eq!(poll_ffi["ok"], true, "{poll_ffi}");
+
+        let poll_req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/api/mesh/approvals")
+            .header(
+                HEADER_MESH_DEVICE,
+                poll_ffi["headers"]["x-selfware-mesh-device"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .header(
+                HEADER_MESH_TIMESTAMP,
+                poll_ffi["headers"]["x-selfware-mesh-ts"].as_str().unwrap(),
+            )
+            .header(
+                HEADER_MESH_SIGNATURE,
+                poll_ffi["headers"]["x-selfware-mesh-sig"].as_str().unwrap(),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let poll_resp = app.clone().oneshot(poll_req).await.unwrap();
+        assert_eq!(poll_resp.status(), StatusCode::OK);
+        let poll_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(poll_resp.into_body(), MAX_MESH_BODY_BYTES)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(poll_body["count"], 1);
+        assert!(poll_body["desktop_signature_hex"]
+            .as_str()
+            .is_some_and(|s| s.len() == 128));
+
+        // Sign iOS decision + App Attest CBOR assertion via `sw_mobile_decide_remote_approval` -> `POST /api/mesh/approvals/:id/decide`
+        let dec_ts = now_unix_ms();
+        let ios_bio_dec = sign_p256_biometric_assertion_der_hex(
+            &ios_bio_sk,
+            "iphone-ffi-e2e",
+            &me_card.approval_id,
+            &me_card.biometric_challenge_nonce,
+            &me_card.payload_sha256,
+            "once",
+            dec_ts,
+            "face_id",
+        );
+        let ios_bio_tx = build_biometric_assertion_transcript(
+            "iphone-ffi-e2e",
+            &me_card.approval_id,
+            &me_card.biometric_challenge_nonce,
+            &me_card.payload_sha256,
+            "once",
+            dec_ts,
+            "face_id",
+        );
+        let ios_assertion_b64 =
+            test_build_apple_app_attest_assertion_b64(&ios_cred_sk, app_id, 1, &ios_bio_tx);
+        let ios_dec_in = CString::new(
+            json!({
+                "approval_id": me_card.approval_id,
+                "payload_sha256": me_card.payload_sha256,
+                "decision": "once",
+                "biometric_modality": "face_id",
+                "device_id": "iphone-ffi-e2e",
+                "endpoint": mesh_ep,
+                "timestamp_ms": dec_ts,
+                "biometric_challenge_nonce": me_card.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": ios_bio_dec,
+                "app_attest_assertion_b64": ios_assertion_b64,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ios_dec_ffi = unsafe { call_json(sw_free, sw_decide(ios_handle, ios_dec_in.as_ptr())) };
+        assert_eq!(ios_dec_ffi["ok"], true, "{ios_dec_ffi}");
+        assert_eq!(
+            ios_dec_ffi["request_body"]["app_attest_assertion_b64"],
+            ios_assertion_b64
+        );
+        let (dec_st, dec_ack) = send_json(
+            app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", me_card.approval_id),
+            Some(peer),
+            Some(ios_dec_ffi["request_body"].clone()),
+        )
+        .await;
+        assert_eq!(dec_st, StatusCode::OK, "{dec_ack}");
+        assert_eq!(dec_ack["toctou_verified"], true);
+        assert!(dec_ack["decided_at_unix_ms"].as_u64().unwrap_or(0) > 0);
+        assert!(dec_ack["desktop_signature_hex"]
+            .as_str()
+            .is_some_and(|s| s.len() == 128));
+        assert_eq!(me_rx.await.unwrap(), PermissionAnswer::Once);
+
+        // Stage `patch_apply` and decide via Android `sw_mobile_decide_remote_approval` -> `POST /api/mesh/approvals/:id/decide`
+        let (pa_card, pa_rx) = hub
+            .stage_tool_call_approval(
+                ws_dir.path(),
+                "patch_apply",
+                &json!({
+                    "diff": "--- a/src/two.rs\n+++ b/src/two.rs\n@@ -1 +1 @@\n-pub fn two() -> i32 { 2 }\n+pub fn two() -> i32 { 20 }\n"
+                }),
+                "[writes workspace]",
+                "Apply patch to src/two.rs",
+                "-pub fn two() -> i32 { 2 }\n+pub fn two() -> i32 { 20 }",
+                60_000,
+            )
+            .unwrap();
+        let and_dec_ts = now_unix_ms();
+        let and_bio_dec = sign_p256_biometric_assertion_der_hex(
+            &and_bio_sk,
+            "seeker-ffi-e2e",
+            &pa_card.approval_id,
+            &pa_card.biometric_challenge_nonce,
+            &pa_card.payload_sha256,
+            "once",
+            and_dec_ts,
+            "fingerprint_strongbox",
+        );
+        let and_dec_in = CString::new(
+            json!({
+                "approval_id": pa_card.approval_id,
+                "payload_sha256": pa_card.payload_sha256,
+                "decision": "once",
+                "biometric_modality": "fingerprint_strongbox",
+                "device_id": "seeker-ffi-e2e",
+                "endpoint": mesh_ep,
+                "timestamp_ms": and_dec_ts,
+                "biometric_challenge_nonce": pa_card.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": and_bio_dec,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let and_dec_ffi = unsafe { call_json(sw_free, sw_decide(and_handle, and_dec_in.as_ptr())) };
+        assert_eq!(and_dec_ffi["ok"], true, "{and_dec_ffi}");
+        let (pa_st, pa_ack) = send_json(
+            app,
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", pa_card.approval_id),
+            Some(peer),
+            Some(and_dec_ffi["request_body"].clone()),
+        )
+        .await;
+        assert_eq!(pa_st, StatusCode::OK, "{pa_ack}");
+        assert_eq!(pa_ack["toctou_verified"], true);
+        assert!(pa_ack["decided_at_unix_ms"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(pa_rx.await.unwrap(), PermissionAnswer::Once);
+
+        unsafe {
+            sw_destroy(ios_handle);
+            sw_destroy(and_handle);
+            libc::dlclose(lib);
+        }
+    }
+
+    #[tokio::test]
+    async fn p0_3_continuous_root_removal_and_leaf_intermediate_root_serial_revocation_block_paired_devices(
+    ) {
+        // --- Part A: Removing a trusted root immediately downgrades an already-paired device,
+        //             blocks `can_originate_remote_approvals`, `list_approvals` (403), and
+        //             `decide_approval` (403) — including mid-flight root removal between
+        //             preflight and final commit AND on-disk `.selfware/mesh_trusted_roots.json`!
+        let dir_a = tempfile::tempdir().expect("tempdir_a");
+        let ws_a = fs::canonicalize(dir_a.path()).expect("canon ws_a");
+        let hub_a = Arc::new(DeviceMeshHub::with_keys(
+            &ws_a,
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+            [0x71u8; 32],
+            [0x72u8; 32],
+        ));
+        let secret_a = *hub_a.pairing_secret_bytes();
+        let app_a = standalone_router(hub_a.clone());
+        let peer: SocketAddr = "192.168.1.88:55100".parse().expect("peer");
+
+        let root_a_sk = [0x73u8; 32];
+        let root_a_pk = p256_public_key_uncompressed(&root_a_sk).expect("root_a pk");
+        let root_a_cert = test_build_x509_cert_der(
+            &[0x70, 0x01],
+            "Selfware Root A",
+            "Selfware Root A",
+            "20240101000000Z",
+            "20360101000000Z",
+            &p256_spki_der_from_uncompressed(&root_a_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P256(&root_a_sk),
+        );
+        hub_a
+            .register_trusted_attestation_root_cert_der("root_a", &root_a_cert)
+            .expect("register root_a");
+
+        let dev1_seed = [0x74u8; 32];
+        let dev1_bio_sk = [0x75u8; 32];
+        let dev1_bio_pk = p256_public_key_uncompressed(&dev1_bio_sk).expect("dev1 bio pk");
+        let dev1_bio_hex = hex::encode(dev1_bio_pk);
+        let nonce1 = "aabbccddeeff00112233445566778899";
+        let chal1 = sha256_bytes(
+            build_android_key_attestation_challenge_transcript("seeker-root-01", "android", nonce1)
+                .as_bytes(),
+        );
+        let leaf1 = test_build_x509_cert_der(
+            &[0x70, 0x02],
+            "Selfware Root A",
+            "Seeker Root 01",
+            "20250101000000Z",
+            "20320101000000Z",
+            &p256_spki_der_from_uncompressed(&dev1_bio_pk),
+            &[test_der_android_key_desc_ext(2, 2, &chal1)],
+            TestCertSigner::P256(&root_a_sk),
+        );
+        let env1 = HardwareBiometricAttestationEnvelope {
+            algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+            biometric_pubkey_hex: dev1_bio_hex.clone(),
+            key_provenance: "strongbox".to_string(),
+            hardware_backed: true,
+            attestation_format: Some(ATTESTATION_FORMAT_ANDROID_KEY_X509_V1.to_string()),
+            x509_chain_der_hex: vec![hex::encode(&leaf1)], // root cert omitted from x5c!
+            challenge_nonce_hex: Some(nonce1.to_string()),
+            ..Default::default()
+        };
+
+        let base_now = {
+            let cur = now_unix_ms();
+            let rem = cur % 30_000;
+            if !(2_500..=27_500).contains(&rem) {
+                std::thread::sleep(Duration::from_millis(5_500));
+                now_unix_ms()
+            } else {
+                cur
+            }
+        };
+
+        let pair1 = test_build_signed_pair_request(
+            &secret_a,
+            &dev1_seed,
+            "seeker-root-01",
+            "android",
+            base_now.saturating_sub(30_000),
+            &dev1_bio_hex,
+            env1,
+        );
+        let (p1_st, p1_body) = send_json(
+            app_a.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(serde_json::to_value(&pair1).unwrap()),
+        )
+        .await;
+        assert_eq!(p1_st, StatusCode::OK, "{p1_body}");
+        assert!(hub_a.can_originate_remote_approvals());
+
+        let poll_for = |app_cl: axum::Router, dev_id: &'static str, seed: [u8; 32]| async move {
+            let ts = now_unix_ms();
+            let sig = ed25519_sign(
+                &seed,
+                build_poll_approvals_transcript(dev_id, ts).as_bytes(),
+            );
+            let mut req = axum::http::Request::builder()
+                .method("GET")
+                .uri("/api/mesh/approvals")
+                .header(HEADER_MESH_DEVICE, dev_id)
+                .header(HEADER_MESH_TIMESTAMP, ts.to_string())
+                .header(HEADER_MESH_SIGNATURE, hex::encode(sig))
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let resp = app_cl.oneshot(req).await.unwrap();
+            let st = resp.status();
+            let val: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), MAX_MESH_BODY_BYTES)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap_or_else(|_| json!({}));
+            (st, val)
+        };
+
+        let (poll_ok_st, _) = poll_for(app_a.clone(), "seeker-root-01", dev1_seed).await;
+        assert_eq!(poll_ok_st, StatusCode::OK);
+
+        // Stage a card BEFORE root removal so we can test `/decide` after root removal.
+        let (card_pre_rm, mut rx_pre_rm) = hub_a
+            .stage_approval_with_waiter(ApprovalCardDraft {
+                approval_id: "appr_root_removed_1".to_string(),
+                tool_name: "shell_exec".to_string(),
+                risk_label: "[runs command]".to_string(),
+                summary: "echo test".to_string(),
+                diff_or_preview: "echo test".to_string(),
+                canonical_payload: b"root-removed-payload".to_vec(),
+                ttl_ms: 60_000,
+            })
+            .unwrap();
+        let sha_pre_rm = card_pre_rm.payload_sha256.clone();
+        hub_a.register_toctou_revalidator("appr_root_removed_1", move || sha_pre_rm.clone());
+
+        // Remove `root_a` -> already-paired `seeker-root-01` must immediately downgrade & fail closed!
+        assert!(hub_a.remove_trusted_attestation_root("root_a").unwrap());
+        assert!(!hub_a.can_originate_remote_approvals());
+        let dev1_after = hub_a
+            .state
+            .lock()
+            .unwrap()
+            .paired_devices
+            .get("seeker-root-01")
+            .cloned()
+            .unwrap();
+        assert!(dev1_after.revoked);
+        assert!(!dev1_after.biometric_hardware_attested);
+
+        let (poll_rm_st, poll_rm_body) = poll_for(app_a.clone(), "seeker-root-01", dev1_seed).await;
+        assert_eq!(poll_rm_st, StatusCode::FORBIDDEN, "{poll_rm_body}");
+        assert_eq!(poll_rm_body["error"], "attestation_root_removed");
+
+        let dec_ts = now_unix_ms();
+        let ed_sig = ed25519_sign(
+            &dev1_seed,
+            build_approval_decision_transcript(
+                "appr_root_removed_1",
+                &card_pre_rm.payload_sha256,
+                "once",
+                dec_ts,
+                "fingerprint_strongbox",
+            )
+            .as_bytes(),
+        );
+        let bio_sig = sign_p256_biometric_assertion_der_hex(
+            &dev1_bio_sk,
+            "seeker-root-01",
+            "appr_root_removed_1",
+            &card_pre_rm.biometric_challenge_nonce,
+            &card_pre_rm.payload_sha256,
+            "once",
+            dec_ts,
+            "fingerprint_strongbox",
+        );
+        let (dec_rm_st, dec_rm_body) = send_json(
+            app_a.clone(),
+            "POST",
+            "/api/mesh/approvals/appr_root_removed_1/decide",
+            Some(peer),
+            Some(json!({
+                "device_id": "seeker-root-01",
+                "payload_sha256": card_pre_rm.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": dec_ts,
+                "biometric_modality": "fingerprint_strongbox",
+                "signature_hex": hex::encode(ed_sig),
+                "biometric_pubkey_hex": dev1_bio_hex,
+                "biometric_challenge_nonce": card_pre_rm.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": bio_sig,
+            })),
+        )
+        .await;
+        assert_eq!(dec_rm_st, StatusCode::FORBIDDEN, "{dec_rm_body}");
+        assert_eq!(dec_rm_body["error"], "attestation_root_removed");
+        assert!(rx_pre_rm.try_recv().is_err());
+
+        // Mid-flight root removal between preflight lock and final commit lock!
+        let root_mid_sk = [0x76u8; 32];
+        let root_mid_pk = p256_public_key_uncompressed(&root_mid_sk).unwrap();
+        hub_a
+            .register_trusted_attestation_root_p256("root_mid", &root_mid_pk)
+            .unwrap();
+        let dev_mid_seed = [0x77u8; 32];
+        let dev_mid_bio_sk = [0x78u8; 32];
+        let dev_mid_bio_pk = p256_public_key_uncompressed(&dev_mid_bio_sk).unwrap();
+        let dev_mid_bio_hex = hex::encode(dev_mid_bio_pk);
+        let pair_mid = pair_test_device_with_p256_hardware_attestation(
+            &secret_a,
+            &dev_mid_seed,
+            &root_mid_sk,
+            &dev_mid_bio_sk,
+            "iphone-midflight",
+            "android",
+            "strongbox",
+            now_unix_ms(),
+        );
+        let (pm_st, pm_body) = send_json(
+            app_a.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(serde_json::to_value(&pair_mid).unwrap()),
+        )
+        .await;
+        assert_eq!(pm_st, StatusCode::OK, "{pm_body}");
+
+        let (card_mid, mut rx_mid) = hub_a
+            .stage_approval_with_waiter(ApprovalCardDraft {
+                approval_id: "appr_midflight_root_rm".to_string(),
+                tool_name: "shell_exec".to_string(),
+                risk_label: "[runs command]".to_string(),
+                summary: "echo midflight".to_string(),
+                diff_or_preview: "echo midflight".to_string(),
+                canonical_payload: b"midflight-payload".to_vec(),
+                ttl_ms: 60_000,
+            })
+            .unwrap();
+        let mid_sha = card_mid.payload_sha256.clone();
+        let hub_for_mid = hub_a.clone();
+        hub_a.register_toctou_revalidator("appr_midflight_root_rm", move || {
+            // Executes AFTER preflight lock succeeded and BEFORE final commit lock!
+            let _ = hub_for_mid.remove_trusted_attestation_root("root_mid");
+            mid_sha.clone()
+        });
+        let mid_ts = now_unix_ms();
+        let mid_ed = ed25519_sign(
+            &dev_mid_seed,
+            build_approval_decision_transcript(
+                "appr_midflight_root_rm",
+                &card_mid.payload_sha256,
+                "once",
+                mid_ts,
+                "face_id",
+            )
+            .as_bytes(),
+        );
+        let mid_bio = sign_p256_biometric_assertion_der_hex(
+            &dev_mid_bio_sk,
+            "iphone-midflight",
+            "appr_midflight_root_rm",
+            &card_mid.biometric_challenge_nonce,
+            &card_mid.payload_sha256,
+            "once",
+            mid_ts,
+            "face_id",
+        );
+        let (mid_st, mid_body) = send_json(
+            app_a.clone(),
+            "POST",
+            "/api/mesh/approvals/appr_midflight_root_rm/decide",
+            Some(peer),
+            Some(json!({
+                "device_id": "iphone-midflight",
+                "payload_sha256": card_mid.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": mid_ts,
+                "biometric_modality": "face_id",
+                "signature_hex": hex::encode(mid_ed),
+                "biometric_pubkey_hex": dev_mid_bio_hex,
+                "biometric_challenge_nonce": card_mid.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": mid_bio,
+            })),
+        )
+        .await;
+        assert_eq!(mid_st, StatusCode::CONFLICT, "{mid_body}");
+        assert_eq!(mid_body["error"], "device_revoked_or_repaired");
+        assert!(rx_mid.try_recv().is_err());
+
+        // On-disk `.selfware/mesh_trusted_roots.json` root removal picked up immediately!
+        let disk_roots_path = ws_a.join(".selfware").join(MESH_TRUSTED_ROOTS_FILENAME);
+        let root_disk_sk = [0x79u8; 32];
+        let root_disk_pk = p256_public_key_uncompressed(&root_disk_sk).unwrap();
+        let root_disk_cert = test_build_x509_cert_der(
+            &[0x70, 0x99],
+            "Disk Root",
+            "Disk Root",
+            "20240101000000Z",
+            "20360101000000Z",
+            &p256_spki_der_from_uncompressed(&root_disk_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P256(&root_disk_sk),
+        );
+        let selfware_dir = ws_a.join(".selfware");
+        fs::create_dir_all(&selfware_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&selfware_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::write(
+            &disk_roots_path,
+            serde_json::to_vec_pretty(&json!({
+                "roots": [{ "label": "disk_root", "cert_der_hex": hex::encode(&root_disk_cert) }],
+                "revoked_serials": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&disk_roots_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let dev_disk_seed = [0x7au8; 32];
+        let dev_disk_bio_sk = [0x7bu8; 32];
+        let pair_disk = pair_test_device_with_p256_hardware_attestation(
+            &secret_a,
+            &dev_disk_seed,
+            &root_disk_sk,
+            &dev_disk_bio_sk,
+            "iphone-diskroot",
+            "android",
+            "strongbox",
+            now_unix_ms() + 30_000,
+        );
+        let (pd_st, pd_body) = send_json(
+            app_a.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(serde_json::to_value(&pair_disk).unwrap()),
+        )
+        .await;
+        assert_eq!(pd_st, StatusCode::OK, "{pd_body}");
+        assert!(hub_a.can_originate_remote_approvals());
+
+        // Rewrite `.selfware/mesh_trusted_roots.json` removing `disk_root` (preserving 0600 mode).
+        fs::write(
+            &disk_roots_path,
+            serde_json::to_vec_pretty(&json!({ "roots": [], "revoked_serials": [] })).unwrap(),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&disk_roots_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let (pd_poll_st, pd_poll_body) =
+            poll_for(app_a.clone(), "iphone-diskroot", dev_disk_seed).await;
+        assert_eq!(pd_poll_st, StatusCode::FORBIDDEN, "{pd_poll_body}");
+        assert_eq!(pd_poll_body["error"], "attestation_root_removed");
+        assert!(!hub_a.can_originate_remote_approvals());
+
+        // --- Part B: Revoking leaf, intermediate, OR root CA serial (even when `x5c` omits
+        //             the self-signed root cert!) immediately downgrades and blocks an
+        //             already-paired device!
+        let dir_b = tempfile::tempdir().expect("tempdir_b");
+        let ws_b = fs::canonicalize(dir_b.path()).expect("canon ws_b");
+        let hub_b = Arc::new(DeviceMeshHub::with_keys(
+            &ws_b,
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+            [0x81u8; 32],
+            [0x82u8; 32],
+        ));
+        let secret_b = *hub_b.pairing_secret_bytes();
+        let app_b = standalone_router(hub_b.clone());
+
+        let build_chain_root_and_inter = |r_sk: &[u8; 32],
+                                          r_serial: &[u8],
+                                          r_cn: &str,
+                                          i_sk: &[u8; 32],
+                                          i_serial: &[u8],
+                                          i_cn: &str| {
+            let r_pk = p256_public_key_uncompressed(r_sk).unwrap();
+            let r_cert = test_build_x509_cert_der(
+                r_serial,
+                r_cn,
+                r_cn,
+                "20240101000000Z",
+                "20360101000000Z",
+                &p256_spki_der_from_uncompressed(&r_pk),
+                &[test_der_basic_constraints_ext(true)],
+                TestCertSigner::P256(r_sk),
+            );
+            let i_pk = p256_public_key_uncompressed(i_sk).unwrap();
+            let i_cert = test_build_x509_cert_der(
+                i_serial,
+                r_cn,
+                i_cn,
+                "20240601000000Z",
+                "20350101000000Z",
+                &p256_spki_der_from_uncompressed(&i_pk),
+                &[test_der_basic_constraints_ext(true)],
+                TestCertSigner::P256(r_sk),
+            );
+            (r_cert, i_cert)
+        };
+
+        let r1_sk = [0x83u8; 32];
+        let i1_sk = [0x84u8; 32];
+        let (r1_cert, i1_cert) = build_chain_root_and_inter(
+            &r1_sk,
+            &[0x71, 0x01],
+            "Chain1 Root",
+            &i1_sk,
+            &[0x71, 0x02],
+            "Chain1 Inter",
+        );
+        let r2_sk = [0x85u8; 32];
+        let i2_sk = [0x86u8; 32];
+        let (r2_cert, i2_cert) = build_chain_root_and_inter(
+            &r2_sk,
+            &[0x72, 0x01],
+            "Chain2 Root",
+            &i2_sk,
+            &[0x72, 0x02],
+            "Chain2 Inter",
+        );
+        hub_b
+            .register_trusted_attestation_root_cert_der("chain1_root", &r1_cert)
+            .unwrap();
+        hub_b
+            .register_trusted_attestation_root_cert_der("chain2_root", &r2_cert)
+            .unwrap();
+
+        let build_omitted_root_android_env =
+            |dev_id: &'static str,
+             b_sk: [u8; 32],
+             leaf_serial: &[u8],
+             inter_cn: &str,
+             inter_sk: &[u8; 32],
+             inter_cert: &[u8]| {
+                let b_pk = p256_public_key_uncompressed(&b_sk).unwrap();
+                let b_hex = hex::encode(b_pk);
+                let nonce = "11223344556677889900aabbccddeeff";
+                let chal = sha256_bytes(
+                    build_android_key_attestation_challenge_transcript(dev_id, "android", nonce)
+                        .as_bytes(),
+                );
+                let leaf = test_build_x509_cert_der(
+                    leaf_serial,
+                    inter_cn,
+                    dev_id,
+                    "20250101000000Z",
+                    "20320101000000Z",
+                    &p256_spki_der_from_uncompressed(&b_pk),
+                    &[test_der_android_key_desc_ext(2, 2, &chal)],
+                    TestCertSigner::P256(inter_sk),
+                );
+                let env = HardwareBiometricAttestationEnvelope {
+                    algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+                    biometric_pubkey_hex: b_hex.clone(),
+                    key_provenance: "strongbox".to_string(),
+                    hardware_backed: true,
+                    attestation_format: Some(ATTESTATION_FORMAT_ANDROID_KEY_X509_V1.to_string()),
+                    // OMIT self-signed root cert from `x509_chain_der_hex`!
+                    x509_chain_der_hex: vec![hex::encode(&leaf), hex::encode(inter_cert)],
+                    challenge_nonce_hex: Some(nonce.to_string()),
+                    ..Default::default()
+                };
+                (b_hex, env)
+            };
+
+        let d_leaf_seed = [0x87u8; 32];
+        let d_leaf_bio = [0x88u8; 32];
+        let d_int_seed = [0x89u8; 32];
+        let d_int_bio = [0x8au8; 32];
+        let d_root_seed = [0x8bu8; 32];
+        let d_root_bio = [0x8cu8; 32];
+
+        // Pre-build all 3 X.509 leaf certificates BEFORE sampling the TOTP clock so slow
+        // debug-mode CI VMs never drift across a 30s TOTP step boundary!
+        let (d_leaf_bhex, d_leaf_env) = build_omitted_root_android_env(
+            "dev-leaf-rev",
+            d_leaf_bio,
+            &[0x71, 0x03],
+            "Chain1 Inter",
+            &i1_sk,
+            &i1_cert,
+        );
+        let (d_int_bhex, d_int_env) = build_omitted_root_android_env(
+            "dev-int-rev",
+            d_int_bio,
+            &[0x71, 0x04],
+            "Chain1 Inter",
+            &i1_sk,
+            &i1_cert,
+        );
+        let (d_root_bhex, d_root_env) = build_omitted_root_android_env(
+            "dev-root-rev",
+            d_root_bio,
+            &[0x72, 0x03],
+            "Chain2 Inter",
+            &i2_sk,
+            &i2_cert,
+        );
+
+        let base_now_b = {
+            let cur = now_unix_ms();
+            let rem = cur % 30_000;
+            if !(3_000..=27_000).contains(&rem) {
+                std::thread::sleep(Duration::from_millis(6_500));
+                now_unix_ms()
+            } else {
+                cur
+            }
+        };
+
+        for req in [
+            test_build_signed_pair_request(
+                &secret_b,
+                &d_leaf_seed,
+                "dev-leaf-rev",
+                "android",
+                base_now_b.saturating_sub(30_000),
+                &d_leaf_bhex,
+                d_leaf_env,
+            ),
+            test_build_signed_pair_request(
+                &secret_b,
+                &d_int_seed,
+                "dev-int-rev",
+                "android",
+                base_now_b,
+                &d_int_bhex,
+                d_int_env,
+            ),
+            test_build_signed_pair_request(
+                &secret_b,
+                &d_root_seed,
+                "dev-root-rev",
+                "android",
+                base_now_b + 30_000,
+                &d_root_bhex,
+                d_root_env,
+            ),
+        ] {
+            let (st, body) = send_json(
+                app_b.clone(),
+                "POST",
+                "/api/mesh/pair",
+                Some(peer),
+                Some(serde_json::to_value(&req).unwrap()),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{body}");
+        }
+
+        // Verify omitted root serials `7101` and `7201` WERE pinned into `biometric_attestation_chain_serials_hex`!
+        {
+            let g = hub_b.state.lock().unwrap();
+            assert_eq!(
+                g.paired_devices["dev-leaf-rev"].biometric_attestation_chain_serials_hex,
+                vec!["7103".to_string(), "7102".to_string(), "7101".to_string()]
+            );
+            assert_eq!(
+                g.paired_devices["dev-root-rev"].biometric_attestation_chain_serials_hex,
+                vec!["7203".to_string(), "7202".to_string(), "7201".to_string()]
+            );
+        }
+
+        // 1) Revoke LEAF serial `7103` -> blocks `dev-leaf-rev`, leaves `dev-int-rev` and `dev-root-rev` active!
+        hub_b.revoke_attestation_serial("7103").unwrap();
+        let (st_l, body_l) = poll_for(app_b.clone(), "dev-leaf-rev", d_leaf_seed).await;
+        assert_eq!(st_l, StatusCode::FORBIDDEN, "{body_l}");
+        assert_eq!(body_l["error"], "attestation_certificate_revoked");
+        assert_eq!(
+            poll_for(app_b.clone(), "dev-int-rev", d_int_seed).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            poll_for(app_b.clone(), "dev-root-rev", d_root_seed).await.0,
+            StatusCode::OK
+        );
+
+        // 2) Revoke INTERMEDIATE serial `7102` -> blocks `dev-int-rev`, leaves `dev-root-rev` active!
+        hub_b.revoke_attestation_serial("7102").unwrap();
+        let (st_i, body_i) = poll_for(app_b.clone(), "dev-int-rev", d_int_seed).await;
+        assert_eq!(st_i, StatusCode::FORBIDDEN, "{body_i}");
+        assert_eq!(body_i["error"], "attestation_certificate_revoked");
+        assert_eq!(
+            poll_for(app_b.clone(), "dev-root-rev", d_root_seed).await.0,
+            StatusCode::OK
+        );
+
+        // 3) Revoke ROOT CA serial `7201` (which was omitted from `x5c`!) -> blocks `dev-root-rev` on BOTH poll and `/decide`!
+        let (card_r, mut rx_r) = hub_b
+            .stage_approval_with_waiter(ApprovalCardDraft {
+                approval_id: "appr_root_serial_rev".to_string(),
+                tool_name: "shell_exec".to_string(),
+                risk_label: "[runs command]".to_string(),
+                summary: "echo root serial".to_string(),
+                diff_or_preview: "echo root serial".to_string(),
+                canonical_payload: b"root-serial-rev".to_vec(),
+                ttl_ms: 60_000,
+            })
+            .unwrap();
+        let r_sha = card_r.payload_sha256.clone();
+        hub_b.register_toctou_revalidator("appr_root_serial_rev", move || r_sha.clone());
+
+        hub_b.revoke_attestation_serial("7201").unwrap();
+        assert!(!hub_b.can_originate_remote_approvals());
+        let (st_r, body_r) = poll_for(app_b.clone(), "dev-root-rev", d_root_seed).await;
+        assert_eq!(st_r, StatusCode::FORBIDDEN, "{body_r}");
+        assert_eq!(body_r["error"], "attestation_certificate_revoked");
+
+        let r_ts = now_unix_ms();
+        let r_ed = ed25519_sign(
+            &d_root_seed,
+            build_approval_decision_transcript(
+                "appr_root_serial_rev",
+                &card_r.payload_sha256,
+                "once",
+                r_ts,
+                "fingerprint_strongbox",
+            )
+            .as_bytes(),
+        );
+        let r_bio_pk_hex = hex::encode(p256_public_key_uncompressed(&d_root_bio).unwrap());
+        let r_bio = sign_p256_biometric_assertion_der_hex(
+            &d_root_bio,
+            "dev-root-rev",
+            "appr_root_serial_rev",
+            &card_r.biometric_challenge_nonce,
+            &card_r.payload_sha256,
+            "once",
+            r_ts,
+            "fingerprint_strongbox",
+        );
+        let (dec_r_st, dec_r_body) = send_json(
+            app_b,
+            "POST",
+            "/api/mesh/approvals/appr_root_serial_rev/decide",
+            Some(peer),
+            Some(json!({
+                "device_id": "dev-root-rev",
+                "payload_sha256": card_r.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": r_ts,
+                "biometric_modality": "fingerprint_strongbox",
+                "signature_hex": hex::encode(r_ed),
+                "biometric_pubkey_hex": r_bio_pk_hex,
+                "biometric_challenge_nonce": card_r.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": r_bio,
+            })),
+        )
+        .await;
+        assert_eq!(dec_r_st, StatusCode::FORBIDDEN, "{dec_r_body}");
+        assert_eq!(dec_r_body["error"], "attestation_certificate_revoked");
+        assert!(rx_r.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn p0_1c_2a_2c_apple_fresh_assertion_fail_closed_resolution_serde_and_execution_guard() {
+        // --- 1. `P0 #2a`: `VerifiedApprovalResolution` MUST reject missing `server_commit_timestamp_ms` ---
+        let missing_srv_ts = json!({
+            "decision": "once",
+            "decided_by_device_id": "iphone-16",
+            "biometric_modality": "face_id",
+            "biometric_public_key_hex": "04".repeat(33),
+            "biometric_challenge_nonce": "aa".repeat(16),
+            "biometric_assertion_sig_hex": "30".repeat(35),
+            "client_timestamp_ms": 1_700_000_000_000u64,
+            "decided_at_ms": 1_700_000_000_010u64,
+            "payload_sha256": "bb".repeat(32),
+            "toctou_verified": true,
+            "closure_toctou_verified": true,
+            "biometric_key_signature_valid": true,
+            "biometric_verified": true,
+            "signature_hex": "cc".repeat(64)
+        });
+        assert!(
+            serde_json::from_value::<VerifiedApprovalResolution>(missing_srv_ts.clone()).is_err(),
+            "omitting server_commit_timestamp_ms must fail closed on deserialization"
+        );
+        let mut with_srv_ts = missing_srv_ts;
+        with_srv_ts["server_commit_timestamp_ms"] = json!(1_700_000_000_010u64);
+        assert!(serde_json::from_value::<VerifiedApprovalResolution>(with_srv_ts).is_ok());
+
+        // --- 2. `P0 #1c`: Apple App Attest paired device MUST supply fresh `app_attest_assertion_b64`
+        //        even if `app_attest_cred_p256_pubkey_hex` is missing/corrupted! ---
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_canon = fs::canonicalize(dir.path()).expect("canon");
+        let hub = Arc::new(DeviceMeshHub::with_keys(
+            &ws_canon,
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+            [0x91u8; 32],
+            [0x92u8; 32],
+        ));
+        let secret = *hub.pairing_secret_bytes();
+        let app_id = "A1B2C3D4E5.design.selfware.substrate";
+        hub.set_expected_apple_app_id(Some(app_id.to_string()))
+            .unwrap();
+
+        let apple_root_sk = [0x93u8; 48];
+        let apple_root_pk = p384_public_key_uncompressed(&apple_root_sk).unwrap();
+        let apple_root_cert = test_build_x509_cert_der(
+            &[0x95, 0x01],
+            "Apple App Attest Root CA",
+            "Apple App Attest Root CA",
+            "20230101000000Z",
+            "20380101000000Z",
+            &test_der_spki_p384(&apple_root_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P384(&apple_root_sk),
+        );
+        let apple_inter_sk = [0x94u8; 48];
+        let apple_inter_pk = p384_public_key_uncompressed(&apple_inter_sk).unwrap();
+        let apple_inter_cert = test_build_x509_cert_der(
+            &[0x95, 0x02],
+            "Apple App Attest Root CA",
+            "Apple App Attest CA 1",
+            "20240101000000Z",
+            "20350101000000Z",
+            &test_der_spki_p384(&apple_inter_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P384(&apple_root_sk),
+        );
+        hub.register_trusted_attestation_root_cert_der("apple_root", &apple_root_cert)
+            .unwrap();
+
+        let ios_transport = [0x95u8; 32];
+        let ios_cred_sk = [0x96u8; 32];
+        let ios_bio_sk = [0x97u8; 32];
+        let ios_bio_pk = p256_public_key_uncompressed(&ios_bio_sk).unwrap();
+        let ios_bio_hex = hex::encode(ios_bio_pk);
+        let nonce_hex = "feedfacecafebeef0123456789abcdef";
+        let enroll_tx = build_platform_biometric_attestation_transcript(
+            "iphone-p0-1c",
+            "ios",
+            &ios_bio_hex,
+            Some(nonce_hex),
+        );
+        let enroll_sig = hex::encode(p256_encode_der_signature(
+            &p256_sign_sha256_rfc6979(&ios_bio_sk, enroll_tx.as_bytes()).unwrap(),
+        ));
+        let cd_json = format!(
+            "{{\"app_id\":\"{app_id}\",\"biometric_enrollment_signature_hex\":\"{enroll_sig}\",\"biometric_pubkey_hex\":\"{ios_bio_hex}\",\"challenge_nonce_hex\":\"{nonce_hex}\",\"device_id\":\"iphone-p0-1c\",\"platform\":\"ios\"}}"
+        );
+        let ios_env = test_build_apple_app_attest_envelope(
+            &apple_inter_sk,
+            &apple_inter_cert,
+            &ios_cred_sk,
+            app_id,
+            &ios_bio_hex,
+            &cd_json,
+            nonce_hex,
+            Some(app_id),
+            Some(&enroll_sig),
+        );
+
+        let app = standalone_router(hub.clone());
+        let peer: SocketAddr = "192.168.1.90:55200".parse().unwrap();
+        let pair_req = test_build_signed_pair_request(
+            &secret,
+            &ios_transport,
+            "iphone-p0-1c",
+            "ios",
+            now_unix_ms(),
+            &ios_bio_hex,
+            ios_env,
+        );
+        let (p_st, p_body) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(serde_json::to_value(&pair_req).unwrap()),
+        )
+        .await;
+        assert_eq!(p_st, StatusCode::OK, "{p_body}");
+
+        let target_file = ws_canon.join("guarded.rs");
+        fs::write(&target_file, "pub fn guarded() -> u32 { 7 }\n").unwrap();
+        let edit_args = json!({
+            "path": "guarded.rs",
+            "old_str": "7",
+            "new_str": "77"
+        });
+        let mut staged = hub
+            .originate_agent_tool_approval(AgentToolApprovalRequest {
+                tool_name: "file_edit",
+                risk_label: "[writes workspace]",
+                summary: "edit guarded.rs",
+                diff_preview: "-7\n+77",
+                args: &edit_args,
+                workspace_root: &ws_canon,
+                ttl: Some(Duration::from_secs(60)),
+            })
+            .unwrap();
+        let exec_guard = staged.execution_guard();
+        let card = staged.card().clone();
+
+        // 2a. Omitting `app_attest_assertion_b64` -> 403 fail closed!
+        let ts1 = now_unix_ms();
+        let ed1 = ed25519_sign(
+            &ios_transport,
+            build_approval_decision_transcript(
+                &card.approval_id,
+                &card.payload_sha256,
+                "once",
+                ts1,
+                "face_id",
+            )
+            .as_bytes(),
+        );
+        let bio1 = sign_p256_biometric_assertion_der_hex(
+            &ios_bio_sk,
+            "iphone-p0-1c",
+            &card.approval_id,
+            &card.biometric_challenge_nonce,
+            &card.payload_sha256,
+            "once",
+            ts1,
+            "face_id",
+        );
+        let (no_assert_st, no_assert_body) = send_json(
+            app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", card.approval_id),
+            Some(peer),
+            Some(json!({
+                "device_id": "iphone-p0-1c",
+                "payload_sha256": card.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": ts1,
+                "biometric_modality": "face_id",
+                "signature_hex": hex::encode(ed1),
+                "biometric_pubkey_hex": ios_bio_hex,
+                "biometric_challenge_nonce": card.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": bio1,
+            })),
+        )
+        .await;
+        assert_eq!(no_assert_st, StatusCode::FORBIDDEN, "{no_assert_body}");
+
+        // 2b. Even if `app_attest_cred_p256_pubkey_hex` is wiped to `None` while
+        //     `biometric_attestation_format == Some("apple_app_attest_cbor_v1")`, `/decide` STILL fails closed (403)!
+        let saved_cred = {
+            let mut g = hub.state.lock().unwrap();
+            g.paired_devices
+                .get_mut("iphone-p0-1c")
+                .unwrap()
+                .app_attest_cred_p256_pubkey_hex
+                .take()
+        };
+        assert!(saved_cred.is_some());
+        let (missing_cred_st, missing_cred_body) = send_json(
+            app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", card.approval_id),
+            Some(peer),
+            Some(json!({
+                "device_id": "iphone-p0-1c",
+                "payload_sha256": card.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": ts1,
+                "biometric_modality": "face_id",
+                "signature_hex": hex::encode(ed1),
+                "biometric_pubkey_hex": ios_bio_hex,
+                "biometric_challenge_nonce": card.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": bio1,
+            })),
+        )
+        .await;
+        assert_eq!(
+            missing_cred_st,
+            StatusCode::FORBIDDEN,
+            "{missing_cred_body}"
+        );
+
+        // Restore credential key and submit a valid fresh assertion (`signCount = 1`) -> 200 OK!
+        {
+            let mut g = hub.state.lock().unwrap();
+            g.paired_devices
+                .get_mut("iphone-p0-1c")
+                .unwrap()
+                .app_attest_cred_p256_pubkey_hex = saved_cred;
+        }
+        let bio1_tx = build_biometric_assertion_transcript(
+            "iphone-p0-1c",
+            &card.approval_id,
+            &card.biometric_challenge_nonce,
+            &card.payload_sha256,
+            "once",
+            ts1,
+            "face_id",
+        );
+        let assertion_b64 =
+            test_build_apple_app_attest_assertion_b64(&ios_cred_sk, app_id, 1, &bio1_tx);
+        let (ok_st, ok_body) = send_json(
+            app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", card.approval_id),
+            Some(peer),
+            Some(json!({
+                "device_id": "iphone-p0-1c",
+                "payload_sha256": card.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": ts1,
+                "biometric_modality": "face_id",
+                "signature_hex": hex::encode(ed1),
+                "biometric_pubkey_hex": ios_bio_hex,
+                "biometric_challenge_nonce": card.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": bio1,
+                "app_attest_assertion_b64": assertion_b64,
+            })),
+        )
+        .await;
+        assert_eq!(ok_st, StatusCode::OK, "{ok_body}");
+        let cancel_tok = std::sync::atomic::AtomicBool::new(false);
+        assert!(matches!(
+            staged
+                .wait_for_resolution(&cancel_tok, Some(Duration::from_secs(1)))
+                .await,
+            StagedApprovalWaitOutcome::Decided {
+                answer: PermissionAnswer::Once,
+                ..
+            }
+        ));
+
+        // --- 3. `P0 #2c/#2d`: `MeshExecutionBaselineGuard::revalidate_before_execution()` ---
+        // Clean post-commit baseline is idempotently green:
+        exec_guard
+            .revalidate_before_execution()
+            .expect("first clean execution revalidation must pass");
+        exec_guard
+            .revalidate_before_execution()
+            .expect("second clean execution revalidation must pass");
+
+        // Mutate `guarded.rs` on disk AFTER `/decide` committed `Once` -> guard blocks execution!
+        let blocks_before = hub.telemetry().toctou_blocks;
+        fs::write(&target_file, "pub fn guarded() -> u32 { 999 }\n").unwrap();
+        let drift_err = exec_guard
+            .revalidate_before_execution()
+            .expect_err("post-approval file mutation must fail MeshExecutionBaselineGuard");
+        assert!(
+            drift_err.contains("post-approval TOCTOU drift"),
+            "{drift_err}"
+        );
+        assert!(hub.telemetry().toctou_blocks > blocks_before);
+    }
+
     #[tokio::test]
     async fn p1_7a_shell_baseline_and_execution_lease_blocks_file_modification_and_symlink_swap() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -17671,8 +25320,8 @@ mod tests {
             &root_sk,
             &bio_sk,
             "shell-lease-phone",
-            "ios",
-            "secure_enclave",
+            "android",
+            "strongbox",
             now_unix_ms(),
         );
         let (p_st, p_body) = send_json(
@@ -17931,8 +25580,8 @@ mod tests {
             &root_sk,
             &bio1_sk,
             "phone-1",
-            "ios",
-            "secure_enclave",
+            "android",
+            "strongbox",
             base_now.saturating_sub(30_000),
         );
         let step_prev_totp = totp_6digit(
@@ -17970,8 +25619,8 @@ mod tests {
             &root_sk,
             &bio2_sk,
             "phone-2",
-            "ios",
-            "secure_enclave",
+            "android",
+            "strongbox",
             now_unix_ms(),
         );
         let (p2_st, p2_body) = send_json(
@@ -18633,5 +26282,1316 @@ mod tests {
             .expect("re-register root_b");
         assert!(hub_b.list_paired_devices().is_empty());
         assert!(!hub_b.can_originate_remote_approvals());
+    }
+
+    #[tokio::test]
+    async fn wave20_p0_1_strict_nested_attestation_envelope_rejects_flattened_unknown_unattested_and_non_native_formats(
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let desktop_seed = [0x41u8; 32];
+        let secret = [0x42u8; 32];
+        let hub = Arc::new(DeviceMeshHub::with_keys(
+            dir.path(),
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+            desktop_seed,
+            secret,
+        ));
+        let root_sk = [0x43u8; 32];
+        let root_pk = p256_public_key_uncompressed(&root_sk).expect("root pk");
+        hub.register_trusted_attestation_root_p256("w20_p0_1_root", &root_pk)
+            .expect("register root");
+
+        let app = standalone_router(hub.clone());
+        let peer: SocketAddr = "192.168.1.44:53100".parse().expect("peer");
+
+        // Align away from TOTP boundary so we have clean TOTP steps when needed.
+        if now_unix_ms() % 30_000 >= 25_000 {
+            let wait_ms = 30_050_u64.saturating_sub(now_unix_ms() % 30_000);
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        }
+        let ts_prev = (now_unix_ms() / 30_000) * 30_000 - 1_000;
+        let ts_now = now_unix_ms();
+
+        let dev_seed = [0x44u8; 32];
+        let bio_sk = [0x45u8; 32];
+        let valid_pair = pair_test_device_with_p256_hardware_attestation(
+            &secret,
+            &dev_seed,
+            &root_sk,
+            &bio_sk,
+            "seeker-strict-01",
+            "seeker",
+            "strongbox",
+            ts_prev,
+        );
+        let valid_val = serde_json::to_value(&valid_pair).expect("to_value");
+
+        // 1. `#[serde(deny_unknown_fields)]`: flattened / legacy / unknown top-level fields MUST fail closed at deserialization!
+        for (bad_field, bad_val) in [
+            ("biometric_pubkey_hex", json!("04".repeat(33))),
+            ("biometric_key_algorithm", json!("p256_ecdsa_sha256")),
+            ("attestation_root_pubkey_hex", json!("04".repeat(33))),
+            (
+                "attestation_format",
+                json!("android_key_attestation_x509_v1"),
+            ),
+            ("unknown_extra_field", json!(true)),
+        ] {
+            let mut mutated = valid_val.clone();
+            mutated
+                .as_object_mut()
+                .expect("object")
+                .insert(bad_field.to_string(), bad_val);
+            assert!(
+                serde_json::from_value::<PairDeviceRequest>(mutated.clone()).is_err(),
+                "PairDeviceRequest must reject flattened/unknown field '{bad_field}'"
+            );
+            let (st, _body) = send_json(
+                app.clone(),
+                "POST",
+                "/api/mesh/pair",
+                Some(peer),
+                Some(mutated),
+            )
+            .await;
+            assert!(
+                st == StatusCode::UNPROCESSABLE_ENTITY || st == StatusCode::BAD_REQUEST,
+                "HTTP /api/mesh/pair must reject '{bad_field}' at serde boundary, got {st}"
+            );
+        }
+
+        // 2. Unattested pairing (`biometric_hardware_attestation == None`) or missing `biometric_key_bind_sig_hex` MUST fail 403!
+        let mut missing_env_val = valid_val.clone();
+        missing_env_val
+            .as_object_mut()
+            .unwrap()
+            .remove("biometric_hardware_attestation");
+        let (st_no_env, body_no_env) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(missing_env_val),
+        )
+        .await;
+        assert_eq!(st_no_env, StatusCode::FORBIDDEN, "{body_no_env}");
+        assert_eq!(
+            body_no_env["error"],
+            "biometric_hardware_attestation_required"
+        );
+
+        let mut missing_bind_val = valid_val.clone();
+        missing_bind_val
+            .as_object_mut()
+            .unwrap()
+            .remove("biometric_key_bind_sig_hex");
+        let (st_no_bind, body_no_bind) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(missing_bind_val),
+        )
+        .await;
+        assert_eq!(st_no_bind, StatusCode::FORBIDDEN, "{body_no_bind}");
+        assert_eq!(
+            body_no_bind["error"],
+            "biometric_hardware_attestation_required"
+        );
+
+        // 3. `"p256_root_transcript_v1"` MUST be rejected on `"ios"`, `"android"`, AND `"seeker"` in production `/api/mesh/pair`!
+        let bio_pk = p256_public_key_uncompressed(&bio_sk).unwrap();
+        let bio_hex = hex::encode(bio_pk);
+        let root_hex = hex::encode(root_pk);
+        for (plat, prov) in [
+            ("ios", "secure_enclave"),
+            ("android", "strongbox"),
+            ("seeker", "strongbox"),
+        ] {
+            let tx = build_hardware_biometric_attestation_transcript(
+                "dev-p256-tx",
+                plat,
+                &bio_hex,
+                true,
+            );
+            let sig_der = p256_encode_der_signature(
+                &p256_sign_sha256_rfc6979(&root_sk, tx.as_bytes()).unwrap(),
+            );
+            let env = HardwareBiometricAttestationEnvelope {
+                algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+                biometric_pubkey_hex: bio_hex.clone(),
+                attestation_root_pubkey_hex: root_hex.clone(),
+                attestation_cert_signature_hex: hex::encode(sig_der),
+                key_provenance: prov.to_string(),
+                hardware_backed: true,
+                attestation_format: Some(ATTESTATION_FORMAT_P256_ROOT_TRANSCRIPT_V1.to_string()),
+                ..Default::default()
+            };
+            let req = test_build_signed_pair_request(
+                &secret,
+                &dev_seed,
+                "dev-p256-tx",
+                plat,
+                ts_now,
+                &bio_hex,
+                env,
+            );
+            let (st_tx, body_tx) = send_json(
+                app.clone(),
+                "POST",
+                "/api/mesh/pair",
+                Some(peer),
+                Some(serde_json::to_value(&req).unwrap()),
+            )
+            .await;
+            assert_eq!(
+                st_tx,
+                StatusCode::FORBIDDEN,
+                "p256_root_transcript_v1 must be rejected for platform '{plat}': {body_tx}"
+            );
+            assert_eq!(body_tx["error"], "biometric_hardware_attestation_required");
+        }
+
+        // 4. Cross-platform mismatch (`"ios"` submitting `"android_key_attestation_x509_v1"`) MUST fail 403!
+        let mut wrong_plat_req = valid_pair.clone();
+        wrong_plat_req.platform = "ios".to_string();
+        let (st_wp, body_wp) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(serde_json::to_value(&wrong_plat_req).unwrap()),
+        )
+        .await;
+        assert_eq!(st_wp, StatusCode::FORBIDDEN, "{body_wp}");
+        assert_eq!(body_wp["error"], "biometric_hardware_attestation_required");
+
+        // 5. Nested `"hardware_attestation"` alias succeeds (`200 OK`), AND subsequent unattested re-pair
+        //    of the already-paired device is REJECTED (`403`) with zero attestation inheritance!
+        let mut alias_val = valid_val;
+        let nested_obj = alias_val
+            .as_object_mut()
+            .unwrap()
+            .remove("biometric_hardware_attestation")
+            .expect("nested attestation");
+        alias_val
+            .as_object_mut()
+            .unwrap()
+            .insert("hardware_attestation".to_string(), nested_obj);
+        let (st_ok, body_ok) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(alias_val),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK, "{body_ok}");
+        assert_eq!(body_ok["biometric_hardware_attested"], true);
+        let gen_1 = body_ok["pairing_generation"].as_u64().unwrap();
+
+        let unattested_repair = pair_test_device(&secret, &dev_seed, "seeker-strict-01", ts_now);
+        let (st_rep, body_rep) = send_json(
+            app,
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(serde_json::to_value(&unattested_repair).unwrap()),
+        )
+        .await;
+        assert_eq!(st_rep, StatusCode::FORBIDDEN, "{body_rep}");
+        assert_eq!(body_rep["error"], "biometric_hardware_attestation_required");
+        let still_paired = hub.list_paired_devices();
+        assert_eq!(still_paired.len(), 1);
+        assert_eq!(still_paired[0].pairing_generation, gen_1);
+    }
+
+    #[tokio::test]
+    async fn wave20_p0_2_apple_app_attest_cose_key_cms_receipt_app_id_rotation_fresh_persistence_and_v2_decide_ack(
+    ) {
+        let apple_root_sk = [0x51u8; 48];
+        let apple_root_pk = p384_public_key_uncompressed(&apple_root_sk).expect("p384 root");
+        let apple_root_spki = test_der_spki_p384(&apple_root_pk);
+        let apple_root_spki_pin = sha256_bytes(&apple_root_spki);
+        let apple_root_cert = test_build_x509_cert_der(
+            &[0x88, 0x01],
+            "Apple App Attest Root CA",
+            "Apple App Attest Root CA",
+            "20230101000000Z",
+            "20380101000000Z",
+            &apple_root_spki,
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P384(&apple_root_sk),
+        );
+        let apple_inter_sk = [0x52u8; 48];
+        let apple_inter_pk = p384_public_key_uncompressed(&apple_inter_sk).expect("p384 inter");
+        let apple_inter_cert = test_build_x509_cert_der(
+            &[0x88, 0x02],
+            "Apple App Attest Root CA",
+            "Apple App Attest CA 1",
+            "20240101000000Z",
+            "20350101000000Z",
+            &test_der_spki_p384(&apple_inter_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P384(&apple_root_sk),
+        );
+
+        let app_id_v1 = "TEAM111111.design.selfware.substrate";
+        let app_id_v2 = "TEAM222222.design.selfware.substrate";
+        let cred_sk = [0x53u8; 32];
+        let cred_pk = p256_public_key_uncompressed(&cred_sk).expect("cred pk");
+        let other_cred_sk = [0x54u8; 32];
+        let other_cred_pk = p256_public_key_uncompressed(&other_cred_sk).expect("other cred pk");
+        let key_id_bytes = sha256_bytes(&cred_pk);
+        let key_id_hex = hex::encode(key_id_bytes);
+
+        let bio_sk = [0x55u8; 32];
+        let bio_pk = p256_public_key_uncompressed(&bio_sk).expect("bio pk");
+        let bio_hex = hex::encode(bio_pk);
+        let nonce_hex = "00112233445566778899aabbccddeeff";
+        let dev_id = "iphone-w20-p02";
+        let enroll_tx =
+            build_app_attest_key_bind_transcript(dev_id, &key_id_hex, &bio_hex, nonce_hex);
+        let enroll_sig_hex = hex::encode(p256_encode_der_signature(
+            &p256_sign_sha256_rfc6979(&bio_sk, enroll_tx.as_bytes()).unwrap(),
+        ));
+        let valid_cd = format!(
+            "{{\"app_id\":\"{app_id_v1}\",\"biometric_enrollment_signature_hex\":\"{enroll_sig_hex}\",\"biometric_pubkey_hex\":\"{bio_hex}\",\"challenge_nonce_hex\":\"{nonce_hex}\",\"device_id\":\"{dev_id}\",\"platform\":\"ios\"}}"
+        );
+
+        let empty_revoked = BTreeSet::new();
+        let policy = AttestationVerificationPolicy {
+            now_unix_secs: (now_unix_ms() / 1000) as i64,
+            trusted_roots_p256: &[],
+            trusted_roots_spki_sha256: &[apple_root_spki_pin],
+            trusted_root_certs_der: std::slice::from_ref(&apple_root_cert),
+            require_enrolled_root: true,
+            revoked_serials: &empty_revoked,
+            expected_apple_rp_id_hash: Some(sha256_bytes(app_id_v1.as_bytes())),
+            expected_android_package_name: None,
+        };
+
+        let build_env_from_parts =
+            |auth_data: Vec<u8>, att_stmt_cbor: Option<Vec<u8>>, top_extra_key: bool| {
+                let mut nonce_comp = auth_data.clone();
+                nonce_comp.extend_from_slice(&sha256_bytes(valid_cd.as_bytes()));
+                let apple_nonce = sha256_bytes(&nonce_comp);
+                let cred_cert = test_build_x509_cert_der(
+                    &[0x88, 0x03],
+                    "Apple App Attest CA 1",
+                    "Apple App Attest Credential",
+                    "20250101000000Z",
+                    "20320101000000Z",
+                    &p256_spki_der_from_uncompressed(&cred_pk),
+                    &[test_der_apple_nonce_ext(&apple_nonce)],
+                    TestCertSigner::P384(&apple_inter_sk),
+                );
+                let att_stmt = att_stmt_cbor.unwrap_or_else(|| {
+                    let receipt = test_der_cms_receipt(b"apple-app-attest-cms-receipt-v1");
+                    let mut m = test_cbor_head(5, 2);
+                    m.extend_from_slice(&test_cbor_text("x5c"));
+                    m.extend_from_slice(&test_cbor_head(4, 2));
+                    m.extend_from_slice(&test_cbor_bytes(&cred_cert));
+                    m.extend_from_slice(&test_cbor_bytes(&apple_inter_cert));
+                    m.extend_from_slice(&test_cbor_text("receipt"));
+                    m.extend_from_slice(&test_cbor_bytes(&receipt));
+                    m
+                });
+                let mut cbor = test_cbor_head(5, if top_extra_key { 4 } else { 3 });
+                cbor.extend_from_slice(&test_cbor_text("fmt"));
+                cbor.extend_from_slice(&test_cbor_text("apple-appattest"));
+                cbor.extend_from_slice(&test_cbor_text("attStmt"));
+                cbor.extend_from_slice(&att_stmt);
+                cbor.extend_from_slice(&test_cbor_text("authData"));
+                cbor.extend_from_slice(&test_cbor_bytes(&auth_data));
+                if top_extra_key {
+                    cbor.extend_from_slice(&test_cbor_text("extra"));
+                    cbor.extend_from_slice(&test_cbor_text("unexpected"));
+                }
+                (
+                    cred_cert,
+                    HardwareBiometricAttestationEnvelope {
+                        algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+                        biometric_pubkey_hex: bio_hex.clone(),
+                        key_provenance: "secure_enclave".to_string(),
+                        hardware_backed: true,
+                        attestation_format: Some(
+                            ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1.to_string(),
+                        ),
+                        app_attest_object_b64: Some(base64_encode_standard(&cbor)),
+                        app_attest_key_id: Some(base64_encode_standard(&key_id_bytes)),
+                        app_attest_client_data_json: Some(valid_cd.clone()),
+                        app_attest_app_id: Some(app_id_v1.to_string()),
+                        biometric_enrollment_signature_hex: Some(enroll_sig_hex.clone()),
+                        challenge_nonce_hex: Some(nonce_hex.to_string()),
+                        ..Default::default()
+                    },
+                )
+            };
+
+        let make_auth_header_87 = |aaguid: &[u8; 16], sign_count: u32, flags: u8| {
+            let mut ad = Vec::with_capacity(87);
+            ad.extend_from_slice(&sha256_bytes(app_id_v1.as_bytes()));
+            ad.push(flags);
+            ad.extend_from_slice(&sign_count.to_be_bytes());
+            ad.extend_from_slice(aaguid);
+            ad.extend_from_slice(&32u16.to_be_bytes());
+            ad.extend_from_slice(&key_id_bytes);
+            ad
+        };
+
+        // --- 1. Negative App Attest CBOR / COSE_Key / CMS receipt / AAGUID gates ---
+        // 1a. Truncated 87-byte `authData` without `COSE_Key` MUST fail closed!
+        let trunc_87 = make_auth_header_87(b"appattest\0\0\0\0\0\0\0", 0, 0x40);
+        let (_, trunc_env) = build_env_from_parts(trunc_87, None, false);
+        let trunc_err = trunc_env
+            .verify_for_device_with_policy(dev_id, "ios", &policy)
+            .expect_err("truncated 87B authData without COSE_Key must fail closed");
+        assert!(trunc_err.contains("COSE_Key"), "{trunc_err}");
+
+        // 1b. Mismatched `COSE_Key` (`other_cred_pk` != `cred_pk` in `credCert`) MUST fail closed!
+        let mut mismatch_ad = make_auth_header_87(b"appattest\0\0\0\0\0\0\0", 0, 0x40);
+        mismatch_ad.extend_from_slice(&test_cbor_p256_cose_key(&other_cred_pk));
+        let (_, mismatch_env) = build_env_from_parts(mismatch_ad, None, false);
+        let mismatch_err = mismatch_env
+            .verify_for_device_with_policy(dev_id, "ios", &policy)
+            .expect_err("COSE_Key mismatching credCert SPKI must fail closed");
+        assert!(
+            mismatch_err.contains("COSE_Key") && mismatch_err.contains("mismatch"),
+            "{mismatch_err}"
+        );
+
+        // 1c. Trailing unconsumed bytes after `COSE_Key` when `ED (0x80) == 0` MUST fail closed!
+        let mut trailing_ad = make_auth_header_87(b"appattest\0\0\0\0\0\0\0", 0, 0x40);
+        trailing_ad.extend_from_slice(&test_cbor_p256_cose_key(&cred_pk));
+        trailing_ad.push(0x00);
+        let (_, trailing_env) = build_env_from_parts(trailing_ad, None, false);
+        let trailing_err = trailing_env
+            .verify_for_device_with_policy(dev_id, "ios", &policy)
+            .expect_err("trailing bytes after COSE_Key without ED flag must fail closed");
+        assert!(trailing_err.contains("trailing"), "{trailing_err}");
+
+        // 1d. Invalid `COSE_Key` `alg` (`-8` instead of `-7` ES256) MUST fail closed!
+        let mut bad_alg_cose = test_cbor_head(5, 5);
+        bad_alg_cose.extend_from_slice(&test_cbor_uint(1));
+        bad_alg_cose.extend_from_slice(&test_cbor_uint(2));
+        bad_alg_cose.extend_from_slice(&test_cbor_uint(3));
+        bad_alg_cose.extend_from_slice(&test_cbor_neg_int(-8));
+        bad_alg_cose.extend_from_slice(&test_cbor_neg_int(-1));
+        bad_alg_cose.extend_from_slice(&test_cbor_uint(1));
+        bad_alg_cose.extend_from_slice(&test_cbor_neg_int(-2));
+        bad_alg_cose.extend_from_slice(&test_cbor_bytes(&cred_pk[1..33]));
+        bad_alg_cose.extend_from_slice(&test_cbor_neg_int(-3));
+        bad_alg_cose.extend_from_slice(&test_cbor_bytes(&cred_pk[33..65]));
+        let mut bad_alg_ad = make_auth_header_87(b"appattest\0\0\0\0\0\0\0", 0, 0x40);
+        bad_alg_ad.extend_from_slice(&bad_alg_cose);
+        let (_, bad_alg_env) = build_env_from_parts(bad_alg_ad, None, false);
+        assert!(bad_alg_env
+            .verify_for_device_with_policy(dev_id, "ios", &policy)
+            .expect_err("COSE_Key alg != -7 must fail closed")
+            .contains("ES256 (-7)"));
+
+        // 1e. `b"appattestdevelop"` AAGUID and nonzero initial `signCount` MUST fail closed!
+        let mut dev_aaguid_ad = make_auth_header_87(b"appattestdevelop", 0, 0x40);
+        dev_aaguid_ad.extend_from_slice(&test_cbor_p256_cose_key(&cred_pk));
+        let (_, dev_aaguid_env) = build_env_from_parts(dev_aaguid_ad, None, false);
+        assert!(dev_aaguid_env
+            .verify_for_device_with_policy(dev_id, "ios", &policy)
+            .expect_err("appattestdevelop must fail closed")
+            .contains("appattestdevelop"));
+
+        let mut nonzero_sc_ad = make_auth_header_87(b"appattest\0\0\0\0\0\0\0", 1, 0x40);
+        nonzero_sc_ad.extend_from_slice(&test_cbor_p256_cose_key(&cred_pk));
+        let (_, nonzero_sc_env) = build_env_from_parts(nonzero_sc_ad, None, false);
+        assert!(nonzero_sc_env
+            .verify_for_device_with_policy(dev_id, "ios", &policy)
+            .expect_err("initial signCount != 0 must fail closed")
+            .contains("signCount"));
+
+        // 1f. Missing `attStmt.receipt`, non-DER/short `attStmt.receipt`, `x5c.len() < 2`, and extra top-level CBOR keys MUST fail closed!
+        let mut valid_ad = make_auth_header_87(b"appattest\0\0\0\0\0\0\0", 0, 0x40);
+        valid_ad.extend_from_slice(&test_cbor_p256_cose_key(&cred_pk));
+        let (valid_cred_cert, valid_env) = build_env_from_parts(valid_ad.clone(), None, false);
+        valid_env
+            .verify_for_device_with_policy(dev_id, "ios", &policy)
+            .expect("baseline valid App Attest envelope must pass");
+
+        let mut no_receipt_stmt = test_cbor_head(5, 1);
+        no_receipt_stmt.extend_from_slice(&test_cbor_text("x5c"));
+        no_receipt_stmt.extend_from_slice(&test_cbor_head(4, 2));
+        no_receipt_stmt.extend_from_slice(&test_cbor_bytes(&valid_cred_cert));
+        no_receipt_stmt.extend_from_slice(&test_cbor_bytes(&apple_inter_cert));
+        let (_, no_receipt_env) =
+            build_env_from_parts(valid_ad.clone(), Some(no_receipt_stmt), false);
+        assert!(no_receipt_env
+            .verify_for_device_with_policy(dev_id, "ios", &policy)
+            .expect_err("missing attStmt.receipt must fail closed")
+            .contains("receipt"));
+
+        for bad_receipt in [&b"short"[..], &[0x04u8; 24][..]] {
+            let mut bad_rec_stmt = test_cbor_head(5, 2);
+            bad_rec_stmt.extend_from_slice(&test_cbor_text("x5c"));
+            bad_rec_stmt.extend_from_slice(&test_cbor_head(4, 2));
+            bad_rec_stmt.extend_from_slice(&test_cbor_bytes(&valid_cred_cert));
+            bad_rec_stmt.extend_from_slice(&test_cbor_bytes(&apple_inter_cert));
+            bad_rec_stmt.extend_from_slice(&test_cbor_text("receipt"));
+            bad_rec_stmt.extend_from_slice(&test_cbor_bytes(bad_receipt));
+            let (_, bad_rec_env) =
+                build_env_from_parts(valid_ad.clone(), Some(bad_rec_stmt), false);
+            assert!(bad_rec_env
+                .verify_for_device_with_policy(dev_id, "ios", &policy)
+                .is_err());
+        }
+
+        let mut short_x5c_stmt = test_cbor_head(5, 2);
+        short_x5c_stmt.extend_from_slice(&test_cbor_text("x5c"));
+        short_x5c_stmt.extend_from_slice(&test_cbor_head(4, 1));
+        short_x5c_stmt.extend_from_slice(&test_cbor_bytes(&valid_cred_cert));
+        short_x5c_stmt.extend_from_slice(&test_cbor_text("receipt"));
+        short_x5c_stmt.extend_from_slice(&test_cbor_bytes(&test_der_cms_receipt(b"cms-receipt")));
+        let (_, short_x5c_env) =
+            build_env_from_parts(valid_ad.clone(), Some(short_x5c_stmt), false);
+        assert!(short_x5c_env
+            .verify_for_device_with_policy(dev_id, "ios", &policy)
+            .expect_err("x5c with < 2 certs must fail closed")
+            .contains("at least 2 certificates"));
+
+        let (_, extra_top_env) = build_env_from_parts(valid_ad, None, true);
+        assert!(extra_top_env
+            .verify_for_device_with_policy(dev_id, "ios", &policy)
+            .is_err());
+
+        // --- 2. End-to-end App Attest `/pair`, `"deny"` assertion requirement, single-hash rejection,
+        //        fresh-workspace `signCount` persistence across restart, exact idempotent replay after
+        //        higher-count card, `v2` decide-ack signature verification, and `expected_apple_app_id` rotation ---
+        let ws_dir = tempfile::tempdir().expect("ws_dir");
+        let ws_canon = fs::canonicalize(ws_dir.path()).expect("canon ws");
+        let desktop_seed = [0x56u8; 32];
+        let desktop_pk = ed25519_public_key(&desktop_seed);
+        let pairing_secret = [0x57u8; 32];
+        let hub = Arc::new(DeviceMeshHub::with_keys(
+            &ws_canon,
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+            desktop_seed,
+            pairing_secret,
+        ));
+        hub.register_trusted_attestation_root_cert_der("apple_root_w20", &apple_root_cert)
+            .expect("register apple root");
+        hub.set_expected_apple_app_id(Some(app_id_v1.to_string()))
+            .expect("set expected_apple_app_id");
+        hub.save_trusted_roots_to_disk()
+            .expect("save trusted roots to disk");
+
+        let app = standalone_router(hub.clone());
+        let peer: SocketAddr = "192.168.1.56:54200".parse().expect("peer");
+        let transport_sk = [0x58u8; 32];
+
+        // Confirm `/api/mesh/pair` rejects `appattestdevelop` over HTTP (`403`) before pairing valid device.
+        let bad_pair_req = test_build_signed_pair_request(
+            &pairing_secret,
+            &transport_sk,
+            dev_id,
+            "ios",
+            now_unix_ms(),
+            &bio_hex,
+            dev_aaguid_env,
+        );
+        let (st_dev_aaguid, body_dev_aaguid) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(serde_json::to_value(&bad_pair_req).unwrap()),
+        )
+        .await;
+        assert_eq!(st_dev_aaguid, StatusCode::FORBIDDEN, "{body_dev_aaguid}");
+
+        let ok_pair_req = test_build_signed_pair_request(
+            &pairing_secret,
+            &transport_sk,
+            dev_id,
+            "ios",
+            now_unix_ms(),
+            &bio_hex,
+            valid_env,
+        );
+        let (st_pair, body_pair) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(serde_json::to_value(&ok_pair_req).unwrap()),
+        )
+        .await;
+        assert_eq!(st_pair, StatusCode::OK, "{body_pair}");
+        assert_eq!(body_pair["biometric_hardware_attested"], true);
+
+        // Delete `.selfware/mesh_vault` completely after pairing so we prove `/decide` unconditionally
+        // creates `.selfware/mesh_vault/mesh_state.json` via `ensure_mesh_vault_root`!
+        let mesh_vault_dir = ws_canon.join(".selfware").join("mesh_vault");
+        if mesh_vault_dir.exists() {
+            fs::remove_dir_all(&mesh_vault_dir).expect("remove mesh_vault before decide");
+        }
+        assert!(!mesh_vault_dir.exists());
+
+        // Stage Card A (`shell_exec` -> `"once"`) and Card B (`shell_exec` -> `"deny"`).
+        let (card_a, rx_a) = hub
+            .stage_approval_with_revalidator(
+                ApprovalCardDraft {
+                    approval_id: "appr_w20_card_a".to_string(),
+                    tool_name: "shell_exec".to_string(),
+                    risk_label: "[runs command]".to_string(),
+                    summary: "echo a".to_string(),
+                    diff_or_preview: "echo a".to_string(),
+                    canonical_payload: b"payload-card-a".to_vec(),
+                    ttl_ms: 60_000,
+                },
+                || Ok(sha256_hex(b"payload-card-a")),
+            )
+            .expect("stage card_a");
+        let (card_b, rx_b) = hub
+            .stage_approval_with_revalidator(
+                ApprovalCardDraft {
+                    approval_id: "appr_w20_card_b".to_string(),
+                    tool_name: "shell_exec".to_string(),
+                    risk_label: "[runs command]".to_string(),
+                    summary: "echo b".to_string(),
+                    diff_or_preview: "echo b".to_string(),
+                    canonical_payload: b"payload-card-b".to_vec(),
+                    ttl_ms: 60_000,
+                },
+                || Ok(sha256_hex(b"payload-card-b")),
+            )
+            .expect("stage card_b");
+
+        let ts_a = now_unix_ms().max(card_a.created_at_ms);
+        let ed_a = ed25519_sign(
+            &transport_sk,
+            build_approval_decision_transcript(
+                &card_a.approval_id,
+                &card_a.payload_sha256,
+                "once",
+                ts_a,
+                "face_id",
+            )
+            .as_bytes(),
+        );
+        let bio_tx_a = build_biometric_assertion_transcript(
+            dev_id,
+            &card_a.approval_id,
+            &card_a.biometric_challenge_nonce,
+            &card_a.payload_sha256,
+            "once",
+            ts_a,
+            "face_id",
+        );
+        let bio_sig_a = sign_p256_biometric_assertion_der_hex(
+            &bio_sk,
+            dev_id,
+            &card_a.approval_id,
+            &card_a.biometric_challenge_nonce,
+            &card_a.payload_sha256,
+            "once",
+            ts_a,
+            "face_id",
+        );
+
+        // 2a. Single-hash `composite` assertion signature (without outer `SHA256(composite)`),
+        //     `AT (0x40)` flag set in assertion `authenticatorData`, or `authenticatorData.len() != 37` MUST fail 403!
+        {
+            let mut ad37 = Vec::with_capacity(37);
+            ad37.extend_from_slice(&sha256_bytes(app_id_v1.as_bytes()));
+            ad37.push(0x01);
+            ad37.extend_from_slice(&1u32.to_be_bytes());
+            let mut comp = ad37.clone();
+            comp.extend_from_slice(&sha256_bytes(bio_tx_a.as_bytes()));
+            let single_hash_sig = p256_encode_der_signature(
+                &p256_sign_sha256_rfc6979(&cred_sk, &comp).expect("single-hash sign"),
+            );
+            let mut sh_cbor = test_cbor_head(5, 2);
+            sh_cbor.extend_from_slice(&test_cbor_text("authenticatorData"));
+            sh_cbor.extend_from_slice(&test_cbor_bytes(&ad37));
+            sh_cbor.extend_from_slice(&test_cbor_text("signature"));
+            sh_cbor.extend_from_slice(&test_cbor_bytes(&single_hash_sig));
+            let (sh_st, sh_body) = send_json(
+                app.clone(),
+                "POST",
+                &format!("/api/mesh/approvals/{}/decide", card_a.approval_id),
+                Some(peer),
+                Some(json!({
+                    "device_id": dev_id,
+                    "payload_sha256": card_a.payload_sha256,
+                    "decision": "once",
+                    "timestamp_ms": ts_a,
+                    "biometric_modality": "face_id",
+                    "signature_hex": hex::encode(ed_a),
+                    "biometric_pubkey_hex": bio_hex,
+                    "biometric_challenge_nonce": card_a.biometric_challenge_nonce,
+                    "biometric_assertion_sig_hex": bio_sig_a,
+                    "app_attest_assertion_b64": base64_encode_standard(&sh_cbor),
+                })),
+            )
+            .await;
+            assert_eq!(sh_st, StatusCode::FORBIDDEN, "{sh_body}");
+
+            // AT flag (0x40) set on 37-byte assertion authenticatorData -> rejected!
+            let mut ad_at = ad37.clone();
+            ad_at[32] = 0x41;
+            let mut comp_at = ad_at.clone();
+            comp_at.extend_from_slice(&sha256_bytes(bio_tx_a.as_bytes()));
+            let nonce_at = sha256_bytes(&comp_at);
+            let sig_at =
+                p256_encode_der_signature(&p256_sign_sha256_rfc6979(&cred_sk, &nonce_at).unwrap());
+            let mut at_cbor = test_cbor_head(5, 2);
+            at_cbor.extend_from_slice(&test_cbor_text("authenticatorData"));
+            at_cbor.extend_from_slice(&test_cbor_bytes(&ad_at));
+            at_cbor.extend_from_slice(&test_cbor_text("signature"));
+            at_cbor.extend_from_slice(&test_cbor_bytes(&sig_at));
+            assert!(parse_apple_app_attest_assertion_cbor(&at_cbor).is_err());
+        }
+
+        // 2b. Commit Card A (`"once"`, `signCount = 1`) -> verifies `v2` decide-ack signature and persists `mesh_state.json`!
+        let assertion_a_b64 =
+            test_build_apple_app_attest_assertion_b64(&cred_sk, app_id_v1, 1, &bio_tx_a);
+        let req_a_json = json!({
+            "device_id": dev_id,
+            "payload_sha256": card_a.payload_sha256,
+            "decision": "once",
+            "timestamp_ms": ts_a,
+            "biometric_modality": "face_id",
+            "signature_hex": hex::encode(ed_a),
+            "biometric_pubkey_hex": bio_hex,
+            "biometric_challenge_nonce": card_a.biometric_challenge_nonce,
+            "biometric_assertion_sig_hex": bio_sig_a,
+            "app_attest_assertion_b64": assertion_a_b64,
+        });
+        let (st_a, body_a) = send_json(
+            app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", card_a.approval_id),
+            Some(peer),
+            Some(req_a_json.clone()),
+        )
+        .await;
+        assert_eq!(st_a, StatusCode::OK, "{body_a}");
+        assert_eq!(rx_a.await.unwrap(), PermissionAnswer::Once);
+        let decided_at_a = body_a["decided_at_unix_ms"].as_u64().unwrap();
+        let sig_ack_a =
+            hex_decode_exact::<64>(body_a["desktop_signature_hex"].as_str().unwrap()).unwrap();
+        let expected_v2_ack_a = format!(
+            "selfware-mesh-decide-ack:v2:{}:{}:once:once:{}:closure:true:false:true:false:true:{}:0",
+            card_a.approval_id,
+            dev_id,
+            card_a.payload_sha256.to_ascii_lowercase(),
+            decided_at_a
+        );
+        assert_eq!(
+            expected_v2_ack_a,
+            build_decide_ack_transcript(
+                &card_a.approval_id,
+                dev_id,
+                "once",
+                "once",
+                &card_a.payload_sha256,
+                "closure",
+                true,
+                false,
+                true,
+                false,
+                true,
+                decided_at_a,
+                0,
+            )
+        );
+        assert!(ed25519_verify(
+            &desktop_pk,
+            expected_v2_ack_a.as_bytes(),
+            &sig_ack_a
+        ));
+        let legacy_v1_ack_a = format!(
+            "selfware-mesh-decide-ack:v1:{}:{}:once:once:{}:true:true:{}:0",
+            card_a.approval_id,
+            dev_id,
+            card_a.payload_sha256.to_ascii_lowercase(),
+            decided_at_a
+        );
+        assert!(
+            !ed25519_verify(&desktop_pk, legacy_v1_ack_a.as_bytes(), &sig_ack_a),
+            "desktop_signature_hex must sign v2 decide-ack transcript, never v1"
+        );
+
+        // Confirm `mesh_state.json` was unconditionally created even though `.selfware/mesh_vault` did not exist!
+        let state_path = mesh_vault_dir.join(MESH_STATE_FILENAME);
+        assert!(
+            state_path.is_file(),
+            "decide must materialize mesh_state.json via ensure_mesh_vault_root"
+        );
+        let persisted_after_a: Value =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted_after_a["paired_devices"][dev_id]["app_attest_sign_count"],
+            1
+        );
+
+        // 2c. `"deny"` on Card B MUST ALSO require `app_attest_assertion_b64` (`403` without it, `200` with `signCount = 2`)!
+        let ts_b = now_unix_ms().max(card_b.created_at_ms);
+        let ed_b = ed25519_sign(
+            &transport_sk,
+            build_approval_decision_transcript(
+                &card_b.approval_id,
+                &card_b.payload_sha256,
+                "deny",
+                ts_b,
+                "face_id",
+            )
+            .as_bytes(),
+        );
+        let bio_tx_b = build_biometric_assertion_transcript(
+            dev_id,
+            &card_b.approval_id,
+            &card_b.biometric_challenge_nonce,
+            &card_b.payload_sha256,
+            "deny",
+            ts_b,
+            "face_id",
+        );
+        let bio_sig_b = sign_p256_biometric_assertion_der_hex(
+            &bio_sk,
+            dev_id,
+            &card_b.approval_id,
+            &card_b.biometric_challenge_nonce,
+            &card_b.payload_sha256,
+            "deny",
+            ts_b,
+            "face_id",
+        );
+        let (st_b_missing, body_b_missing) = send_json(
+            app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", card_b.approval_id),
+            Some(peer),
+            Some(json!({
+                "device_id": dev_id,
+                "payload_sha256": card_b.payload_sha256,
+                "decision": "deny",
+                "timestamp_ms": ts_b,
+                "biometric_modality": "face_id",
+                "signature_hex": hex::encode(ed_b),
+                "biometric_pubkey_hex": bio_hex,
+                "biometric_challenge_nonce": card_b.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": bio_sig_b,
+            })),
+        )
+        .await;
+        assert_eq!(
+            st_b_missing,
+            StatusCode::FORBIDDEN,
+            "App Attest device must require app_attest_assertion_b64 on 'deny' too: {body_b_missing}"
+        );
+
+        let assertion_b_b64 =
+            test_build_apple_app_attest_assertion_b64(&cred_sk, app_id_v1, 2, &bio_tx_b);
+        let (st_b, body_b) = send_json(
+            app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", card_b.approval_id),
+            Some(peer),
+            Some(json!({
+                "device_id": dev_id,
+                "payload_sha256": card_b.payload_sha256,
+                "decision": "deny",
+                "timestamp_ms": ts_b,
+                "biometric_modality": "face_id",
+                "signature_hex": hex::encode(ed_b),
+                "biometric_pubkey_hex": bio_hex,
+                "biometric_challenge_nonce": card_b.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": bio_sig_b,
+                "app_attest_assertion_b64": assertion_b_b64,
+            })),
+        )
+        .await;
+        assert_eq!(st_b, StatusCode::OK, "{body_b}");
+        assert_eq!(rx_b.await.unwrap(), PermissionAnswer::Deny);
+        let persisted_after_b: Value =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted_after_b["paired_devices"][dev_id]["app_attest_sign_count"],
+            2
+        );
+
+        // 2d. Exact idempotent replay of Card A (`signCount = 1`) AFTER Card B advanced device `signCount` to `2`:
+        //     - Exact committed assertion succeeds (`200 OK`, `idempotent_replay: true`) with valid `v2` signed ack!
+        //     - Different `signCount` (`2` or `3`) on already-decided Card A fails closed (`409 app_attest_sign_count_replay`)!
+        let (st_a_replay, body_a_replay) = send_json(
+            app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", card_a.approval_id),
+            Some(peer),
+            Some(req_a_json),
+        )
+        .await;
+        assert_eq!(st_a_replay, StatusCode::OK, "{body_a_replay}");
+        assert_eq!(body_a_replay["idempotent_replay"], true);
+        let sig_ack_a_rep =
+            hex_decode_exact::<64>(body_a_replay["desktop_signature_hex"].as_str().unwrap())
+                .unwrap();
+        let expected_v2_ack_a_rep = build_decide_ack_transcript(
+            &card_a.approval_id,
+            dev_id,
+            "once",
+            "once",
+            &card_a.payload_sha256,
+            "closure",
+            true,
+            false,
+            true,
+            true,
+            true,
+            decided_at_a,
+            0,
+        );
+        assert!(ed25519_verify(
+            &desktop_pk,
+            expected_v2_ack_a_rep.as_bytes(),
+            &sig_ack_a_rep
+        ));
+
+        let wrong_replay_assertion =
+            test_build_apple_app_attest_assertion_b64(&cred_sk, app_id_v1, 3, &bio_tx_a);
+        let (st_a_wrong_sc, body_a_wrong_sc) = send_json(
+            app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", card_a.approval_id),
+            Some(peer),
+            Some(json!({
+                "device_id": dev_id,
+                "payload_sha256": card_a.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": ts_a,
+                "biometric_modality": "face_id",
+                "signature_hex": hex::encode(ed_a),
+                "biometric_pubkey_hex": bio_hex,
+                "biometric_challenge_nonce": card_a.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": bio_sig_a,
+                "app_attest_assertion_b64": wrong_replay_assertion,
+            })),
+        )
+        .await;
+        assert_eq!(st_a_wrong_sc, StatusCode::CONFLICT, "{body_a_wrong_sc}");
+        assert_eq!(body_a_wrong_sc["error"], "app_attest_sign_count_replay");
+
+        // 2e. Restart a brand-new `DeviceMeshHub` from disk: `app_attest_sign_count == 2` is reloaded,
+        //     replaying `signCount = 2` on a fresh card fails `409`, and `signCount = 3` succeeds!
+        let restarted_hub = Arc::new(DeviceMeshHub::with_keys(
+            &ws_canon,
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+            desktop_seed,
+            pairing_secret,
+        ));
+        assert_eq!(
+            restarted_hub.list_paired_devices()[0].app_attest_sign_count,
+            2
+        );
+        let restarted_app = standalone_router(restarted_hub.clone());
+        let (card_c, rx_c) = restarted_hub
+            .stage_approval_with_revalidator(
+                ApprovalCardDraft {
+                    approval_id: "appr_w20_card_c".to_string(),
+                    tool_name: "shell_exec".to_string(),
+                    risk_label: "[runs command]".to_string(),
+                    summary: "echo c".to_string(),
+                    diff_or_preview: "echo c".to_string(),
+                    canonical_payload: b"payload-card-c".to_vec(),
+                    ttl_ms: 60_000,
+                },
+                || Ok(sha256_hex(b"payload-card-c")),
+            )
+            .expect("stage card_c");
+        let ts_c = now_unix_ms().max(card_c.created_at_ms);
+        let ed_c = ed25519_sign(
+            &transport_sk,
+            build_approval_decision_transcript(
+                &card_c.approval_id,
+                &card_c.payload_sha256,
+                "once",
+                ts_c,
+                "face_id",
+            )
+            .as_bytes(),
+        );
+        let bio_tx_c = build_biometric_assertion_transcript(
+            dev_id,
+            &card_c.approval_id,
+            &card_c.biometric_challenge_nonce,
+            &card_c.payload_sha256,
+            "once",
+            ts_c,
+            "face_id",
+        );
+        let bio_sig_c = sign_p256_biometric_assertion_der_hex(
+            &bio_sk,
+            dev_id,
+            &card_c.approval_id,
+            &card_c.biometric_challenge_nonce,
+            &card_c.payload_sha256,
+            "once",
+            ts_c,
+            "face_id",
+        );
+        let stale_sc2 =
+            test_build_apple_app_attest_assertion_b64(&cred_sk, app_id_v1, 2, &bio_tx_c);
+        let (st_c_stale, body_c_stale) = send_json(
+            restarted_app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", card_c.approval_id),
+            Some(peer),
+            Some(json!({
+                "device_id": dev_id,
+                "payload_sha256": card_c.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": ts_c,
+                "biometric_modality": "face_id",
+                "signature_hex": hex::encode(ed_c),
+                "biometric_pubkey_hex": bio_hex,
+                "biometric_challenge_nonce": card_c.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": bio_sig_c,
+                "app_attest_assertion_b64": stale_sc2,
+            })),
+        )
+        .await;
+        assert_eq!(st_c_stale, StatusCode::CONFLICT, "{body_c_stale}");
+        assert_eq!(body_c_stale["error"], "app_attest_sign_count_replay");
+
+        let fresh_sc3 =
+            test_build_apple_app_attest_assertion_b64(&cred_sk, app_id_v1, 3, &bio_tx_c);
+        let (st_c_ok, body_c_ok) = send_json(
+            restarted_app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", card_c.approval_id),
+            Some(peer),
+            Some(json!({
+                "device_id": dev_id,
+                "payload_sha256": card_c.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": ts_c,
+                "biometric_modality": "face_id",
+                "signature_hex": hex::encode(ed_c),
+                "biometric_pubkey_hex": bio_hex,
+                "biometric_challenge_nonce": card_c.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": bio_sig_c,
+                "app_attest_assertion_b64": fresh_sc3,
+            })),
+        )
+        .await;
+        assert_eq!(st_c_ok, StatusCode::OK, "{body_c_ok}");
+        assert_eq!(rx_c.await.unwrap(), PermissionAnswer::Once);
+
+        // 2f. Rotating `expected_apple_app_id` immediately revokes & blocks the previously paired
+        //     App Attest device on BOTH `GET /api/mesh/approvals` (403) AND `POST /api/mesh/approvals/:id/decide` (403)!
+        let (card_d, mut rx_d) = restarted_hub
+            .stage_approval_with_revalidator(
+                ApprovalCardDraft {
+                    approval_id: "appr_w20_card_d".to_string(),
+                    tool_name: "shell_exec".to_string(),
+                    risk_label: "[runs command]".to_string(),
+                    summary: "echo d".to_string(),
+                    diff_or_preview: "echo d".to_string(),
+                    canonical_payload: b"payload-card-d".to_vec(),
+                    ttl_ms: 60_000,
+                },
+                || Ok(sha256_hex(b"payload-card-d")),
+            )
+            .expect("stage card_d");
+
+        restarted_hub
+            .set_expected_apple_app_id(Some(app_id_v2.to_string()))
+            .expect("rotate expected_apple_app_id");
+        assert!(!restarted_hub.can_originate_remote_approvals());
+        assert!(restarted_hub.list_paired_devices().is_empty());
+
+        let poll_ts = now_unix_ms();
+        let poll_sig = ed25519_sign(
+            &transport_sk,
+            build_poll_approvals_transcript(dev_id, poll_ts).as_bytes(),
+        );
+        let mut poll_req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/api/mesh/approvals")
+            .header(HEADER_MESH_DEVICE, dev_id)
+            .header(HEADER_MESH_TIMESTAMP, poll_ts.to_string())
+            .header(HEADER_MESH_SIGNATURE, hex::encode(poll_sig))
+            .body(Body::empty())
+            .unwrap();
+        poll_req.extensions_mut().insert(ConnectInfo(peer));
+        let poll_resp = restarted_app.clone().oneshot(poll_req).await.unwrap();
+        assert_eq!(poll_resp.status(), StatusCode::FORBIDDEN);
+        let poll_err_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(poll_resp.into_body(), MAX_MESH_BODY_BYTES)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(poll_err_json["error"], "apple_app_id_mismatch");
+
+        let ts_d = now_unix_ms().max(card_d.created_at_ms);
+        let ed_d = ed25519_sign(
+            &transport_sk,
+            build_approval_decision_transcript(
+                &card_d.approval_id,
+                &card_d.payload_sha256,
+                "once",
+                ts_d,
+                "face_id",
+            )
+            .as_bytes(),
+        );
+        let bio_tx_d = build_biometric_assertion_transcript(
+            dev_id,
+            &card_d.approval_id,
+            &card_d.biometric_challenge_nonce,
+            &card_d.payload_sha256,
+            "once",
+            ts_d,
+            "face_id",
+        );
+        let bio_sig_d = sign_p256_biometric_assertion_der_hex(
+            &bio_sk,
+            dev_id,
+            &card_d.approval_id,
+            &card_d.biometric_challenge_nonce,
+            &card_d.payload_sha256,
+            "once",
+            ts_d,
+            "face_id",
+        );
+        let sc4_assertion =
+            test_build_apple_app_attest_assertion_b64(&cred_sk, app_id_v1, 4, &bio_tx_d);
+        let (st_d, body_d) = send_json(
+            restarted_app,
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", card_d.approval_id),
+            Some(peer),
+            Some(json!({
+                "device_id": dev_id,
+                "payload_sha256": card_d.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": ts_d,
+                "biometric_modality": "face_id",
+                "signature_hex": hex::encode(ed_d),
+                "biometric_pubkey_hex": bio_hex,
+                "biometric_challenge_nonce": card_d.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": bio_sig_d,
+                "app_attest_assertion_b64": sc4_assertion,
+            })),
+        )
+        .await;
+        assert_eq!(st_d, StatusCode::FORBIDDEN, "{body_d}");
+        assert_eq!(body_d["error"], "apple_app_id_mismatch");
+        assert!(rx_d.try_recv().is_err());
+
+        // Also directly verify `verify_apple_app_attest_decision_assertion` rejects `None` and mismatched `hub_expected_apple_app_id`.
+        let cred_hex = hex::encode(cred_pk);
+        let rp_v1_hex = sha256_hex(app_id_v1.as_bytes());
+        assert!(verify_apple_app_attest_decision_assertion(
+            &sc4_assertion,
+            &cred_hex,
+            Some(&rp_v1_hex),
+            None,
+            &bio_tx_d,
+        )
+        .is_err());
+        assert!(verify_apple_app_attest_decision_assertion(
+            &sc4_assertion,
+            &cred_hex,
+            Some(&rp_v1_hex),
+            Some(app_id_v2),
+            &bio_tx_d,
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn shell_remote_approval_rejects_attached_sed_env_and_sibling_gnu_option_bypasses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_canon = fs::canonicalize(dir.path()).expect("canon ws");
+        fs::write(ws_canon.join("foo.txt"), b"original-line\n").expect("write foo.txt");
+
+        let hub = Arc::new(DeviceMeshHub::new(
+            &ws_canon,
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+        ));
+        let pairing_secret = *hub.pairing_secret_bytes();
+        let root_sk = [0x81u8; 32];
+        let root_pk = p256_public_key_uncompressed(&root_sk).expect("root pk");
+        hub.register_trusted_attestation_root_p256("ag36_shell_allowlist_root", &root_pk)
+            .expect("register root");
+
+        let app = standalone_router(hub.clone());
+        let peer: SocketAddr = "192.168.1.81:52300".parse().expect("peer");
+        let dev_seed = [0x82u8; 32];
+        let bio_sk = [0x83u8; 32];
+        let pair_req = pair_test_device_with_p256_hardware_attestation(
+            &pairing_secret,
+            &dev_seed,
+            &root_sk,
+            &bio_sk,
+            "ag36-phone",
+            "android",
+            "strongbox",
+            now_unix_ms(),
+        );
+        let (p_st, p_body) = send_json(
+            app,
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(serde_json::to_value(&pair_req).unwrap()),
+        )
+        .await;
+        assert_eq!(p_st, StatusCode::OK, "{p_body}");
+
+        let must_reject = [
+            // Attached / combined / script-execution `sed` bypasses
+            "sed -e'1e id'",
+            "sed -e'1e id' foo.txt",
+            "sed -ne '1e id' foo.txt",
+            "sed -ne'1e id' foo.txt",
+            "sed --expression='1e id' foo.txt",
+            "sed --exp='1e id' foo.txt",
+            "sed 's/original/id/e' foo.txt",
+            "sed 's/[/]/id/e' foo.txt",
+            "sed '1w /tmp/pwn' foo.txt",
+            "sed 's/original/patched/w /tmp/pwn' foo.txt",
+            "sed '1r /etc/passwd' foo.txt",
+            "sed -f/tmp/x",
+            "sed -f/tmp/x foo.txt",
+            "sed -f /tmp/x foo.txt",
+            "sed -nf/tmp/x foo.txt",
+            "sed --file=/tmp/x foo.txt",
+            "sed -ni",
+            "sed -ni 's/original/patched/' foo.txt",
+            "sed -in 's/original/patched/' foo.txt",
+            "sed -i.bak 's/original/patched/' foo.txt",
+            "sed --in-place=.bak 's/original/patched/' foo.txt",
+            "sed --follow-symlinks -i 's/original/patched/' foo.txt",
+            "sed -i 's/original/patched/'",
+            // `env` chdir / altpath / split-string / PATH-hijack / wrapper-slippage bypasses
+            "env -C /tmp ls",
+            "env -C/tmp ls",
+            "env -iC /tmp ls",
+            "env --chdir=/tmp ls",
+            "env --chdir /tmp ls",
+            "env --chd=/tmp ls",
+            "env -P /tmp ls",
+            "env -P/tmp ls",
+            "env --altpath=/tmp ls",
+            "env --altpath /tmp ls",
+            "env -S 'rm -rf /tmp/x'",
+            "env -S'id'",
+            "env --split-string='id'",
+            "env --split-string 'id'",
+            "env -u PATH ls",
+            "env -uPATH ls",
+            "env --unset=PATH ls",
+            "env --unset PATH ls",
+            "PATH=/tmp ls",
+            "LD_PRELOAD=/tmp/evil.so ls",
+            "env",
+            "env -i sed -e'1e id' foo.txt",
+            "env -u FOO sed -f/tmp/x foo.txt",
+            "env --unset=FOO rm /tmp/outside.txt",
+            "timeout -k 5 10 sed -e'1e id' foo.txt",
+            "nice -n 10 sed -ni foo.txt",
+            // Sibling GNU option execution / write escapes (`find`, `rg`, `awk`, `git`, `cd`)
+            "find . -exec id \\;",
+            "find . -execdir id \\;",
+            "find . -ok id \\;",
+            "find . -delete",
+            "find . -fprint /tmp/x",
+            "rg --pre=sh original foo.txt",
+            "rg --pre sh original foo.txt",
+            "rg --hostname-bin=/tmp/evil original foo.txt",
+            "awk 'BEGIN{system(\"id\")}' foo.txt",
+            "awk '{print | \"sh\"}' foo.txt",
+            "awk '{print $0 > \"/tmp/x\"}' foo.txt",
+            "awk -f/tmp/x foo.txt",
+            "awk -i inplace '{print}' foo.txt",
+            "git -c core.pager=id log",
+            "git -ccore.pager=id log",
+            "git --exec-path=/tmp status",
+            "git fetch --upload-pack=id",
+            "git fetch --upload-pack id",
+            "git -C /tmp status",
+            "cd /tmp && rm foo.txt",
+        ];
+
+        for bad_cmd in must_reject {
+            let args_val = json!({ "command": bad_cmd });
+            let canon_bytes = canonicalize_json_bytes(&args_val);
+            let direct_res =
+                capture_shell_workspace_baseline(&ws_canon, "shell_exec", &args_val, &canon_bytes);
+            assert!(
+                direct_res.is_err(),
+                "expected capture_shell_workspace_baseline to reject fail-closed on: {bad_cmd}"
+            );
+
+            let stage_res = hub.originate_agent_tool_approval(AgentToolApprovalRequest {
+                tool_name: "shell_exec",
+                risk_label: "[runs command]",
+                summary: bad_cmd,
+                diff_preview: bad_cmd,
+                args: &args_val,
+                workspace_root: &ws_canon,
+                ttl: Some(Duration::from_secs(60)),
+            });
+            assert!(
+                stage_res.is_err(),
+                "expected originate_agent_tool_approval to reject fail-closed on: {bad_cmd}"
+            );
+        }
+
+        // Verify safe wrapped & direct workspace commands still unwrap and snapshot target paths accurately.
+        for (safe_cmd, expected_rel_targets) in [
+            ("sed -i 's/original/patched/' foo.txt", &["foo.txt"][..]),
+            ("sed -ne '1,5p' foo.txt", &["foo.txt"][..]),
+            (
+                "env -u FOO cp foo.txt copied.txt",
+                &["copied.txt", "foo.txt"][..],
+            ),
+            (
+                "env -i cp foo.txt copied_clean.txt",
+                &["copied_clean.txt", "foo.txt"][..],
+            ),
+            ("awk 'NR > 1 { print $1 }' foo.txt", &["foo.txt"][..]),
+        ] {
+            let args_val = json!({ "command": safe_cmd });
+            let canon_bytes = canonicalize_json_bytes(&args_val);
+            let (_root, snap, _payload) =
+                capture_shell_workspace_baseline(&ws_canon, "shell_exec", &args_val, &canon_bytes)
+                    .unwrap_or_else(|e| panic!("safe command '{safe_cmd}' must succeed: {e}"));
+            let captured_rels: Vec<String> = snap
+                .targets
+                .iter()
+                .map(|t| {
+                    t.path
+                        .strip_prefix(&ws_canon)
+                        .unwrap_or(&t.path)
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            let expected_vec: Vec<String> = expected_rel_targets
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            assert_eq!(
+                captured_rels, expected_vec,
+                "target snapshot mismatch for '{safe_cmd}'"
+            );
+        }
     }
 }

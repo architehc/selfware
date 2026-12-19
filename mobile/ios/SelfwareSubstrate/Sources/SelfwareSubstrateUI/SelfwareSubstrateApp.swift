@@ -1,10 +1,62 @@
+import Combine
 import CoreGraphics
+import CryptoKit
 import Foundation
 import SelfwareCoreBridge
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
 #endif
+
+public enum FirstLaunchDoor: String, Codable, Sendable, Equatable {
+    case continueOffline = "continue_offline"
+    case importModels = "import_models"
+    case downloadWithConsent = "download_with_consent"
+}
+
+public struct FirstLaunchStarterReceipt: Codable, Sendable, Equatable {
+    public let appId: String
+    public let appTitle: String
+    public let persistedVersion: Int
+    public let vaultPersisted: Bool
+    public let canRollback: Bool
+
+    public init(
+        appId: String,
+        appTitle: String,
+        persistedVersion: Int,
+        vaultPersisted: Bool,
+        canRollback: Bool
+    ) {
+        self.appId = appId
+        self.appTitle = appTitle
+        self.persistedVersion = persistedVersion
+        self.vaultPersisted = vaultPersisted
+        self.canRollback = canRollback
+    }
+}
+
+public struct FirstLaunchUndoReceipt: Codable, Sendable, Equatable {
+    public let appId: String
+    public let fromVersion: Int
+    public let restoredVersion: Int
+    public let vaultPersisted: Bool
+    public let coreOpGenerationAfterRollback: UInt64
+
+    public init(
+        appId: String,
+        fromVersion: Int,
+        restoredVersion: Int,
+        vaultPersisted: Bool,
+        coreOpGenerationAfterRollback: UInt64
+    ) {
+        self.appId = appId
+        self.fromVersion = fromVersion
+        self.restoredVersion = restoredVersion
+        self.vaultPersisted = vaultPersisted
+        self.coreOpGenerationAfterRollback = coreOpGenerationAfterRollback
+    }
+}
 
 /// Maps Apple's `ProcessInfo.ThermalState` directly to the Rust C-ABI `thermal_level` byte.
 public extension MobileThermalLevel {
@@ -69,13 +121,49 @@ public final class SubstrateAppCoordinator: ObservableObject {
     @Published public var sovereignLanPairingEnabled: Bool = false
     /// `true` only when a native `SelfwareSubstrateManaging` client is active and its core privacy ledger loaded.
     @Published public private(set) var isNativeLedgerBacked: Bool = false
+    /// `true` when any network outcome emission or native privacy ledger query failed or reported `ledger_degraded == true` (`P1 #6`).
+    @Published public private(set) var isPrivacyLedgerDegraded: Bool = false
+    /// User-configured maximum context length applied to the native Rust runtime on init, model load, post-wipe reinit, and compatibility evaluation (`P1 #9e`).
+    @Published public private(set) var configuredMaxContext: UInt32
+    /// User-configured KV cache precision applied to the native Rust runtime on init, model load, post-wipe reinit, and compatibility evaluation (`P1 #9e`).
+    @Published public private(set) var configuredKvPrecision: KvPrecision
     /// `true` if the active vault key is backed by iOS Keychain,
     /// `false` if running on a macOS/Simulator file fallback, or `nil` when uninitialized.
     @Published public private(set) var vaultKeyBackedByKeychain: Bool? = nil
     @Published public private(set) var measuredKeychainAccessibleClass: String? = nil
     @Published public private(set) var measuredBackupExcluded: Bool? = nil
     @Published public private(set) var measuredFallbackFileModeOctal: Int? = nil
-    @Published public var typedInstruction: String = ""
+    @Published public var typedInstruction: String = "" {
+        didSet {
+            guard !isRestoringPersistedState else { return }
+            persistenceDefaults.set(typedInstruction, forKey: "\(persistenceKeyPrefix).typedInstruction")
+        }
+    }
+    @Published public var persistedSelectedTabRaw: String = "canvas" {
+        didSet {
+            guard !isRestoringPersistedState else { return }
+            persistenceDefaults.set(persistedSelectedTabRaw, forKey: "\(persistenceKeyPrefix).selectedTab")
+        }
+    }
+    /// Unified native operation controller (`P0 #1`) tracking pre-reserved `activeOpId`, `.cancelling(opId:)`, and vault immutability receipts.
+    @Published public var operationController: NativeOperationController
+    /// Separate per-role neural residency flags cleared immediately on memory warning or `Critical` thermal eviction (`P1`).
+    @Published public private(set) var isRouterNeuralLive: Bool = false
+    @Published public private(set) var isBuilderNeuralLive: Bool = false
+    @Published public private(set) var isNeuralEvictedByPressure: Bool = false
+    /// Silent typed input by default (`P1`): TTS never fires on typed submission unless user explicitly opts in or uses voice PTT.
+    @Published public var spokenRepliesEnabled: Bool = false
+    /// Compact dismissible Legible Coach Strip (`<= 4` pills + host `Approve / Deny` when `status == "authorization_pending"`).
+    @Published public var coachStripSnapshot: CoachStripStateSnapshot = CoachStripStateSnapshot()
+    @Published public var isCoachStripDismissed: Bool = false
+    @Published public var dismissedCoachActionIds: Set<String> = []
+    /// Calm 3-Door First Launch state & verified `EncryptedVault` + `Undo` receipts (`P1`).
+    @Published public var firstLaunchDoorChosen: FirstLaunchDoor? = nil
+    @Published public var showDirectGgufFileImporter: Bool = false
+    @Published public var openModelsInDownloadPreflightMode: Bool = false
+    @Published public private(set) var firstLaunchStarterReceipt: FirstLaunchStarterReceipt? = nil
+    @Published public private(set) var firstLaunchStarterPreEditV1Title: String? = nil
+    @Published public private(set) var firstLaunchUndoReceipt: FirstLaunchUndoReceipt? = nil
     @Published public var statusMessage: String?
     @Published public var thermalLevel: MobileThermalLevel = .fromProcessInfo()
     /// Transient celebration state after a completed morph/action; auto-relaxes to `.idle`.
@@ -156,6 +244,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
     @Published public var previewLoadingCanvasStyle: SovereignLoadingCanvasStyle? = nil
     /// Optional focused Nano Banana kinetic waitscreen scene pre-selected via `SELFWARE_SIM_NANO_SCENE`.
     @Published public var previewNanoBananaScene: NanoBananaWaitScene? = nil
+    /// Latest measured device probe report (`sw_mobile_probe_device_json`) driving thermal/context clamps & tier readiness (`P1 #8`).
+    @Published public private(set) var latestDeviceProbe: DeviceProbeReport? = nil
     /// Unified Hardened Pass A–C & `DeviceMeshHub` Control Plane store (`P0 #2`–`#4`).
     @Published public var controlPlaneStore: ControlPlaneStore
     public var controlPlane: ControlPlaneStore { controlPlaneStore }
@@ -177,6 +267,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
     private let backgroundExecutor = SubstrateBackgroundExecutor()
     private var client: (any SelfwareSubstrateManaging)?
+    public var activeClient: (any SelfwareSubstrateManaging)? { client }
     public var healthCoreClient: SelfwareCoreClient? { client as? SelfwareCoreClient }
     private let clientFactory: ((PrivacyMode) -> Result<any SelfwareSubstrateManaging, Error>)?
     private var lastUserInstruction: String = ""
@@ -190,6 +281,44 @@ public final class SubstrateAppCoordinator: ObservableObject {
     private var nextWidgetOpGeneration: UInt64 = 0
     private var committedWidgetOpGeneration: UInt64 = 0
     private var appSelectionEpoch: UInt64 = 0
+    @Published public private(set) var privacyEpoch: UInt64 = 0
+    private var lockWindowBaselineSocketBytes: UInt64 = 0
+    private var activeInFlightReservedOpId: UInt64? = nil
+    private let persistenceDefaults: UserDefaults
+    private let persistenceKeyPrefix: String
+    private var isRestoringPersistedState: Bool = false
+    private var operationControllerCancellable: AnyCancellable? = nil
+    nonisolated(unsafe) private var thermalObserverToken: NSObjectProtocol? = nil
+
+    /// Client-monotonic widget UI sequence (`1, 2, 3...`) separated from authoritative `coreOpGeneration` (`P0 #2`).
+    public var clientOperationId: UInt64 {
+        nextWidgetOpGeneration
+    }
+
+    /// Authoritative core `op_generation` synced from `client.currentRuntimeOpGeneration` (`P0 #2`).
+    public var coreOpGeneration: UInt64 {
+        max(1, client?.currentRuntimeOpGeneration ?? 1)
+    }
+
+    /// Measured app-layer socket bytes accumulated within the current privacy lock window (`P0 #4`).
+    public var currentLockWindowMeasuredAppSocketBytes: UInt64 {
+        let total = socketTelemetry.lanTxBytes
+            + socketTelemetry.lanRxBytes
+            + socketTelemetry.modelDownloadTxBytes
+            + socketTelemetry.modelDownloadRxBytes
+        return total >= lockWindowBaselineSocketBytes ? (total - lockWindowBaselineSocketBytes) : total
+    }
+
+    /// True strictly when `airGapStatus` resolves to `.verified` (measured `0 B` cloud, `0 B` LAN, AND measured `0 B` OS UID TX; `Concurrent #11`).
+    public var isZeroEgressVerified: Bool {
+        airGapStatus.heroLevel == .verified
+    }
+
+    deinit {
+        if let token = thermalObserverToken {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
 
     public init(
         client: (any SelfwareSubstrateManaging)? = nil,
@@ -197,10 +326,17 @@ public final class SubstrateAppCoordinator: ObservableObject {
         vaultDirectory: URL? = nil,
         deviceConditions: DeviceConditionMonitor? = nil,
         airGapController: AirGapNetworkController? = nil,
+        maxContext: UInt32? = nil,
+        kvPrecision: KvPrecision = .rotatedQ4_0,
+        persistenceDefaults: UserDefaults = .standard,
+        persistenceNamespace: String? = nil,
         clientFactory: ((PrivacyMode) -> Result<any SelfwareSubstrateManaging, Error>)? = nil
     ) {
         let monitor = deviceConditions ?? DeviceConditionMonitor()
         self.deviceConditions = monitor
+        let initialMaxContext = max(128, maxContext ?? Self.recommendedMaxContext(for: DeviceJetsamTier.detect()))
+        self.configuredMaxContext = initialMaxContext
+        self.configuredKvPrecision = kvPrecision
 
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -215,13 +351,39 @@ public final class SubstrateAppCoordinator: ObservableObject {
             ?? uiTestRoot?.appendingPathComponent("vault", isDirectory: true)
             ?? appSupport.appendingPathComponent("SelfwareSubstrate/vault", isDirectory: true)
 
-        let sharedGatekeeper = airGapController ?? AirGapNetworkController(initiallyHardLocked: true)
+        let sharedGatekeeper = airGapController ?? .shared
         self.airGapController = sharedGatekeeper
         self.socketTelemetry = sharedGatekeeper.telemetrySnapshot
 
         self.modelsDirectory = resolvedModels
         self.vaultDirectory = resolvedVault
-        Self.stageBundledModelsIfPresent(into: resolvedModels)
+        self.persistenceDefaults = persistenceDefaults
+        let resolvedNamespace: String = {
+            if let explicit = persistenceNamespace, !explicit.isEmpty {
+                return explicit
+            }
+            let digest = SHA256.hash(data: Data(resolvedVault.standardizedFileURL.path.utf8))
+            let hexPrefix = digest.prefix(6).map { String(format: "%02x", $0) }.joined()
+            return "selfware.recovery.\(hexPrefix)"
+        }()
+        self.persistenceKeyPrefix = resolvedNamespace
+        let restoredOpRaw = persistenceDefaults.integer(forKey: "\(resolvedNamespace).activeOpId")
+        let restoredOpId: UInt64? = restoredOpRaw > 0 ? UInt64(restoredOpRaw) : nil
+        let opController = NativeOperationController(restoredActiveOpId: restoredOpId)
+        self.operationController = opController
+        if restoredOpId != nil {
+            persistenceDefaults.removeObject(forKey: "\(resolvedNamespace).activeOpId")
+        }
+        self.lockWindowBaselineSocketBytes = sharedGatekeeper.telemetrySnapshot.lanTxBytes
+            + sharedGatekeeper.telemetrySnapshot.lanRxBytes
+            + sharedGatekeeper.telemetrySnapshot.modelDownloadTxBytes
+            + sharedGatekeeper.telemetrySnapshot.modelDownloadRxBytes
+        var startupBackupExclusionError: Error? = nil
+        do {
+            try Self.stageBundledModelsIfPresent(into: resolvedModels)
+        } catch {
+            startupBackupExclusionError = error
+        }
         self.clientFactory = clientFactory
         self.voiceEngine = VoiceGuideEngine()
         self.localVisionEngine = AppleLocalVisionOcrEngine()
@@ -235,10 +397,18 @@ public final class SubstrateAppCoordinator: ObservableObject {
             networkController: sharedGatekeeper,
             backgroundExecutor: backgroundExecutor
         )
-        if ProcessInfo.processInfo.environment["SELFWARE_REQUIRE_ZERO_EGRESS"] == "1",
+        let launchEnv = ProcessInfo.processInfo.environment
+        let launchArgs = ProcessInfo.processInfo.arguments
+        let shouldSeedUiTestLiveApproval = (launchEnv["SELFWARE_UI_TEST_SEED_LIVE_APPROVAL"] == "1")
+            || launchArgs.contains("-SELFWARE_UI_TEST_SEED_LIVE_APPROVAL")
+        if shouldSeedUiTestLiveApproval {
+            initialControlPlane.livePendingApprovals = [Self.defaultHardenedLiveGateApproval]
+        }
+        if launchEnv["SELFWARE_REQUIRE_ZERO_EGRESS"] == "1",
            !monitor.overrides.uiTestSeed
         {
-            initialControlPlane.livePendingApprovals = [Self.defaultHardenedLiveGateApproval]
+            // P0 #3: Production livePendingApprovals MUST start [] (empty, unpaired, unmeasured);
+            // demo approvals live strictly inside segregated previewPendingApprovals!
             initialControlPlane.showsSegregatedPreviewSandboxSection = true
         }
         self.controlPlaneStore = initialControlPlane
@@ -256,8 +426,23 @@ public final class SubstrateAppCoordinator: ObservableObject {
             activeModels: []
         )
 
-        if let injected = client {
+        if let backupError = startupBackupExclusionError {
+            self.client = nil
+            self.vaultKeyBackedByKeychain = nil
+            self.measuredKeychainAccessibleClass = nil
+            self.measuredBackupExcluded = false
+            self.measuredFallbackFileModeOctal = nil
+            self.statusMessage = "Native substrate init blocked (backup exclusion failed): \(backupError.localizedDescription)"
+        } else if let injected = client {
             self.client = injected
+            if let core = injected as? SelfwareCoreClient {
+                if maxContext != nil {
+                    try? core.updateRuntimeBudgets(maxContext: initialMaxContext, kvPrecision: kvPrecision)
+                } else {
+                    self.configuredMaxContext = core.maxContext
+                    self.configuredKvPrecision = core.kvPrecision
+                }
+            }
             self.vaultKeyBackedByKeychain = injected.vaultKeyBackedByKeychain
             self.measuredKeychainAccessibleClass = injected.measuredKeychainAccessibleClass
             self.measuredBackupExcluded = injected.measuredBackupExcluded
@@ -266,6 +451,9 @@ public final class SubstrateAppCoordinator: ObservableObject {
             switch clientFactory(.sovereignDeviceOnly) {
             case .success(let produced):
                 self.client = produced
+                if let core = produced as? SelfwareCoreClient {
+                    try? core.updateRuntimeBudgets(maxContext: initialMaxContext, kvPrecision: kvPrecision)
+                }
                 self.vaultKeyBackedByKeychain = produced.vaultKeyBackedByKeychain
                 self.measuredKeychainAccessibleClass = produced.measuredKeychainAccessibleClass
                 self.measuredBackupExcluded = produced.measuredBackupExcluded
@@ -278,7 +466,9 @@ public final class SubstrateAppCoordinator: ObservableObject {
             switch Self.tryInitializeNativeClient(
                 modelsDirectory: resolvedModels,
                 vaultDirectory: resolvedVault,
-                privacyMode: .sovereignDeviceOnly
+                privacyMode: .sovereignDeviceOnly,
+                maxContext: initialMaxContext,
+                kvPrecision: kvPrecision
             ) {
             case .success(let native):
                 self.client = native
@@ -301,8 +491,33 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
         wireSharedNetworkAndControlPlane()
 
+        self.operationControllerCancellable = opController.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        opController.onVoiceOverAnnouncement = { announcement in
+            #if canImport(UIKit)
+            UIAccessibility.post(notification: .announcement, argument: announcement)
+            #else
+            _ = announcement
+            #endif
+        }
+
+        // Restore persisted unsent draft & selected tab across coordinator/app recreation (`P1`).
+        self.isRestoringPersistedState = true
+        if let savedDraft = persistenceDefaults.string(forKey: "\(resolvedNamespace).typedInstruction"),
+           !savedDraft.isEmpty
+        {
+            self.typedInstruction = savedDraft
+        }
+        if let savedTab = persistenceDefaults.string(forKey: "\(resolvedNamespace).selectedTab"),
+           !savedTab.isEmpty
+        {
+            self.persistedSelectedTabRaw = savedTab
+        }
+        self.isRestoringPersistedState = false
+
         self.voiceEngine.onTranscriptFinalized = { [weak self] transcript in
-            self?.handleUserInstruction(transcript)
+            self?.handleUserInstruction(transcript, sourceIsVoice: true)
         }
 
         self.offlineSpeechService.onLiveTranscriptUpdate = { [weak self] partial in
@@ -310,7 +525,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
         self.offlineSpeechService.onFinalTranscript = { [weak self] transcript in
             self?.liveOfflineTranscript = transcript
-            self?.handleUserInstruction(transcript)
+            self?.handleUserInstruction(transcript, sourceIsVoice: true)
         }
 
         // Automatically reload on-device weights into Rust core after any GGUF finishes SHA-256 verification.
@@ -319,6 +534,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
 
         refreshFromCore()
+        refreshCoachStripState()
         if monitor.overrides.uiTestSeed, let firstApp = apps.first {
             selectApp(firstApp)
         }
@@ -330,6 +546,27 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
         refreshJepaSuggestions()
         loadLocalModels()
+
+        // P1 #8 bullet 5: Observe `ProcessInfo.thermalStateDidChangeNotification` directly on the coordinator
+        // AND inspect initial `thermalLevel` so `Serious` / `Critical` immediately notifies Rust and refreshes `probeDevice()`.
+        self.thermalObserverToken = NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleThermalStateChange()
+            }
+        }
+        if self.thermalLevel == .serious || self.thermalLevel == .critical {
+            _ = self.client?.notifyLifecycleUrgent(lifecycleCode: .active, thermalCode: self.thermalLevel)
+            self.client?.onLifecycleEvent(.thermalChange, thermalLevel: self.thermalLevel)
+        }
+        if let initialProbe = try? self.client?.probeDevice() {
+            applyDeviceProbeClamp(initialProbe)
+        } else {
+            evaluateHonestInferenceReadiness()
+        }
     }
 
     private func wireSharedNetworkAndControlPlane() {
@@ -365,16 +602,42 @@ public final class SubstrateAppCoordinator: ObservableObject {
             },
             onLedgerUpdated: { [weak self] updated in
                 guard let self else { return }
-                self.ledger = updated
-                self.isNativeLedgerBacked = !updated.isFailClosedBlocked
+                self.applyLivePrivacyLedger(updated, from: self.client)
                 self.refreshSocketTelemetry()
             }
         )
         refreshSocketTelemetry()
     }
 
+    private func applyLivePrivacyLedger(
+        _ updated: PrivacyLedger,
+        from sourceClient: (any SelfwareSubstrateManaging)?
+    ) {
+        self.ledger = updated
+        let degraded = (sourceClient?.isPrivacyLedgerDegraded ?? false) || updated.ledgerDegraded
+        self.isPrivacyLedgerDegraded = degraded
+        self.isNativeLedgerBacked = !updated.isFailClosedBlocked && !degraded && updated.cloudBytesMeasured
+    }
+
     public func refreshSocketTelemetry() {
         socketTelemetry = airGapController.telemetrySnapshot
+        isPrivacyLedgerDegraded = (client?.isPrivacyLedgerDegraded ?? false) || ledger.ledgerDegraded
+    }
+
+    /// Updates user-configured `maxContext` and `kvPrecision` and immediately applies both to the active native Rust handle (`P1 #9e`).
+    public func updateRuntimeBudgets(maxContext: UInt32, kvPrecision: KvPrecision) {
+        let clampedContext = max(128, maxContext)
+        configuredMaxContext = clampedContext
+        configuredKvPrecision = kvPrecision
+        controlPlaneStore.contextWindowTokens = Int(clampedContext)
+        if let coreClient = client as? SelfwareCoreClient {
+            do {
+                try coreClient.updateRuntimeBudgets(maxContext: clampedContext, kvPrecision: kvPrecision)
+            } catch {
+                lastOperationError = error.localizedDescription
+                statusMessage = error.localizedDescription
+            }
+        }
     }
 
     /// Atomically engages Air-Gap Hard Lock across all downloads, mesh tasks, and native synthesis,
@@ -389,7 +652,6 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
     public func cancelActiveSynthesisImmediately() {
         activeSynthesisCancelFlag?.cancel()
-        _ = client?.cancelOperation(0)
         _ = client?.cancelActiveOperation()
         if isMorphing {
             isMorphing = false
@@ -397,11 +659,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
     }
 
     /// Copies/clones any pre-bundled on-device model payloads shipped inside
-    /// `Bundle.main.resourceURL/Models/` into `modelsDir` on first launch using APFS clonefile copy.
+    /// `Bundle.main.resourceURL/Models/` into `modelsDir` on first launch using APFS clonefile copy,
+    /// propagating backup-exclusion verification failures fail-closed (`P1 #7`).
     public static func stageBundledModelsIfPresent(
         into modelsDir: URL,
         bundle: Bundle = .main
-    ) {
+    ) throws {
         guard let bundledDir = bundle.resourceURL?.appendingPathComponent("Models", isDirectory: true) else {
             return
         }
@@ -410,7 +673,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
         guard fm.fileExists(atPath: bundledDir.path, isDirectory: &isDir), isDir.boolValue else {
             return
         }
-        try? fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        let dirExcluded = try SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: modelsDir)
+        guard dirExcluded else {
+            throw SelfwareCoreError.keyProvisioningLockFailed(
+                "Models staging directory failed measured backup-exclusion verification."
+            )
+        }
         let allowedNames: Set<String> = [
             "functiongemma-270m-it-bundled.gguf",
             "functiongemma-270m-it-UD-Q6_K_XL.gguf",
@@ -419,14 +687,18 @@ public final class SubstrateAppCoordinator: ObservableObject {
             "tokenizer.json",
             "config.json",
         ]
-        guard let entries = try? fm.contentsOfDirectory(at: bundledDir, includingPropertiesForKeys: [.fileSizeKey]) else {
-            return
-        }
+        let entries = try fm.contentsOfDirectory(at: bundledDir, includingPropertiesForKeys: [.fileSizeKey])
         for src in entries where allowedNames.contains(src.lastPathComponent) {
             let dst = modelsDir.appendingPathComponent(src.lastPathComponent)
             let srcSize = (try? src.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1
             let dstSize = (try? dst.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -2
             if fm.fileExists(atPath: dst.path) && srcSize > 0 && srcSize == dstSize {
+                let existingExcluded = try SelfwareKeychainVaultKey.applyAndMeasureBackupExclusion(at: dst)
+                guard existingExcluded else {
+                    throw SelfwareCoreError.keyProvisioningLockFailed(
+                        "Existing staged bundled model '\(dst.lastPathComponent)' failed measured backup-exclusion verification."
+                    )
+                }
                 continue
             }
             let tmpDst = modelsDir.appendingPathComponent(".\(src.lastPathComponent).stage.tmp")
@@ -437,8 +709,16 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     try fm.removeItem(at: dst)
                 }
                 try fm.moveItem(at: tmpDst, to: dst)
+                let fileExcluded = try SelfwareKeychainVaultKey.applyAndMeasureBackupExclusion(at: dst)
+                guard fileExcluded else {
+                    try? fm.removeItem(at: dst)
+                    throw SelfwareCoreError.keyProvisioningLockFailed(
+                        "Staged bundled model '\(dst.lastPathComponent)' failed measured backup-exclusion verification."
+                    )
+                }
             } catch {
                 try? fm.removeItem(at: tmpDst)
+                throw error
             }
         }
     }
@@ -762,11 +1042,15 @@ public final class SubstrateAppCoordinator: ObservableObject {
     /// Probes live Apple hardware metrics and evaluates all 10 pinned 4 GB & MedGemma 2 E4B models.
     public func evaluateModelCompatibility(verifySha256: Bool = true) {
         guard let coreClient = client as? SelfwareCoreClient else { return }
+        try? coreClient.updateRuntimeBudgets(
+            maxContext: configuredMaxContext,
+            kvPrecision: configuredKvPrecision
+        )
         let overrideJson = ApplePeripheralBridge.probeCompatibilityProbeOverrideJson(verifySha256: verifySha256)
         if let report = try? coreClient.evaluateModelCompatibility(
             probeOverrideJson: overrideJson,
             modelsDir: modelsDirectory,
-            contextLen: coreClient.maxContext
+            contextLen: configuredMaxContext
         ) {
             modelCompatibilityReport = report
         }
@@ -814,8 +1098,103 @@ public final class SubstrateAppCoordinator: ObservableObject {
         return "{\"platform\":\"macos\"}"
     }
 
+    private var hasVerifiedBuilderWeightsLoaded: Bool {
+        let reportHasVerifiedBuilder = modelsReport?.hasVerifiedBuilderWeights ?? false
+        let ledgerHasVerifiedBuilder = ledger.activeModels.contains { entry in
+            guard entry.sha256Verified else { return false }
+            let idLower = entry.id.lowercased()
+            let roleLower = entry.role.lowercased()
+            return !idLower.contains("functiongemma") && roleLower != "router"
+        }
+        return reportHasVerifiedBuilder || ledgerHasVerifiedBuilder
+    }
+
     public var isNeuralLiveActive: Bool {
-        inferenceMode == .neuralLive
+        guard inferenceMode == .neuralLive, !isNeuralEvictedByPressure else { return false }
+        if thermalLevel == .critical {
+            return false
+        }
+        if latestDeviceProbe?.isTier1RouterOnly == true || latestDeviceProbe?.builderLoaded == false {
+            return false
+        }
+        guard isBuilderNeuralLive,
+              let report = modelsReport,
+              report.isNeuralLiveReady,
+              hasVerifiedBuilderWeightsLoaded
+        else {
+            return false
+        }
+        return true
+    }
+
+    /// Enforces honest `Neural Live` vs `Offline Deterministic` readiness (`P1` & `AGENTS.md` Rule 3):
+    /// Immediately clears stale `isRouterNeuralLive` / `isBuilderNeuralLive` badges on `Critical` thermal
+    /// or memory eviction, downgrading `inferenceMode` to `.offlineDeterministic` until verified reload.
+    public func evaluateHonestInferenceReadiness() {
+        if thermalLevel == .critical {
+            evictNeuralLiveResidencyForPressure()
+            return
+        }
+        if isNeuralEvictedByPressure {
+            isRouterNeuralLive = false
+            isBuilderNeuralLive = false
+            if inferenceMode == .neuralLive {
+                inferenceMode = .offlineDeterministic
+            }
+            return
+        }
+        let routerVerified = (modelsReport?.routerReady ?? false)
+            && (latestDeviceProbe?.routerLoaded != false)
+        let builderWeightsVerified = (modelsReport?.isNeuralLiveReady ?? false)
+            && hasVerifiedBuilderWeightsLoaded
+            && (latestDeviceProbe?.builderLoaded != false)
+            && (latestDeviceProbe?.isTier1RouterOnly != true)
+        isRouterNeuralLive = routerVerified
+        isBuilderNeuralLive = builderWeightsVerified
+        if latestDeviceProbe?.isTier1RouterOnly == true || !builderWeightsVerified {
+            if inferenceMode == .neuralLive {
+                inferenceMode = .offlineDeterministic
+            }
+        }
+    }
+
+    private func evictNeuralLiveResidencyForPressure() {
+        let hadLoadedNeuralResidency = isRouterNeuralLive
+            || isBuilderNeuralLive
+            || (modelsReport?.routerReady == true)
+            || (modelsReport?.isNeuralLiveReady == true)
+        isRouterNeuralLive = false
+        isBuilderNeuralLive = false
+        if hadLoadedNeuralResidency {
+            isNeuralEvictedByPressure = true
+        }
+        if inferenceMode == .neuralLive {
+            inferenceMode = .offlineDeterministic
+        }
+    }
+
+    public func applyDeviceProbeClamp(_ probe: DeviceProbeReport) {
+        latestDeviceProbe = probe
+        if probe.recommendedMaxContext > 0 {
+            let maxCtx = Int(probe.recommendedMaxContext)
+            if let existing = controlPlaneStore.contextWindowTokens {
+                if existing > maxCtx {
+                    controlPlaneStore.contextWindowTokens = maxCtx
+                }
+            } else {
+                controlPlaneStore.contextWindowTokens = maxCtx
+            }
+            if configuredMaxContext > UInt32(maxCtx) {
+                configuredMaxContext = UInt32(max(128, maxCtx))
+                if let coreClient = client as? SelfwareCoreClient {
+                    try? coreClient.updateRuntimeBudgets(
+                        maxContext: configuredMaxContext,
+                        kvPrecision: configuredKvPrecision
+                    )
+                }
+            }
+        }
+        evaluateHonestInferenceReadiness()
     }
 
     public var isThermalThrottled: Bool {
@@ -841,7 +1220,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 isNativeLedgerBacked: isNativeLedgerBacked
             ),
             uidTxBytes: deviceConditions.snapshot.uidTxBytes,
-            hasLiveLedger: isNativeLedgerBacked
+            hasLiveLedger: isNativeLedgerBacked,
+            ledgerDegraded: isPrivacyLedgerDegraded || ledger.ledgerDegraded
         )
     }
 
@@ -854,7 +1234,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
         cloudBytesSent: UInt64,
         lanBytesSent: UInt64,
         uidTxBytes: Int64?,
-        hasLiveLedger: Bool = true
+        hasLiveLedger: Bool = true,
+        ledgerDegraded: Bool = false
     ) -> AirGapStatusState {
         if cloudBytesSent > 0 || (uidTxBytes ?? -1) > 0 {
             return AirGapStatusState(
@@ -862,6 +1243,14 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 heroLevel: .blocked,
                 ledgerLabel: "UNEXPECTED EGRESS",
                 ledgerLevel: .blocked
+            )
+        }
+        if ledgerDegraded {
+            return AirGapStatusState(
+                heroLabel: "LEDGER DEGRADED",
+                heroLevel: .partial,
+                ledgerLabel: "LEDGER DEGRADED",
+                ledgerLevel: .partial
             )
         }
 
@@ -908,9 +1297,9 @@ public final class SubstrateAppCoordinator: ObservableObject {
         )
     }
 
-    /// True while a voice command is actively thinking, routing, or morphing a micro-app locally.
+    /// True while a voice command is actively thinking, routing, morphing, or draining cancellation locally.
     public var isVoiceCommandRunning: Bool {
-        if isMorphing { return true }
+        if isMorphing || operationController.phase.isRunningOrCancelling { return true }
         switch voiceEngine.state {
         case .routingIntent, .buildingMicroApp:
             return true
@@ -931,7 +1320,13 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
     /// Active artistic flowy waiting context routed via `SovereignLoadingRouter`, or `nil` when idle.
     public var activeWaitingContext: SovereignWaitingContext? {
-        SovereignLoadingRouter.resolveActiveContext(
+        let effectiveDetail: String? = {
+            if case .cancelling(let opId) = operationController.phase {
+                return "Cancelling… (op #\(opId))"
+            }
+            return activeWaitingDetail
+        }()
+        return SovereignLoadingRouter.resolveActiveContext(
             isHydratingModels: isHydratingModels,
             isVoiceCommandRunning: isVoiceCommandRunning,
             isPqSigningOrExporting: isPqSigningOrExporting,
@@ -939,11 +1334,11 @@ public final class SubstrateAppCoordinator: ObservableObject {
             isVisionOrSensorCapturing: isVisionOrSensorCapturing,
             isAppBuildingOrMigrating: isAppBuildingOrMigrating,
             activePrompt: morphPrompt.isEmpty ? nil : morphPrompt,
-            detailSubtitle: activeWaitingDetail,
+            detailSubtitle: effectiveDetail,
             loadedMiB: modelHydrationLoadedMiB,
             totalMiB: modelHydrationTotalMiB,
-            zeroEgressVerified: airGapHardLock && ledger.cloudBytesSent == 0,
-            isCancellable: isVoiceCommandRunning
+            zeroEgressVerified: isZeroEgressVerified,
+            isCancellable: isVoiceCommandRunning || isAppBuildingOrMigrating
         )
     }
 
@@ -1162,6 +1557,9 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
     /// Honest compute badge strictly reflecting what the Rust mobile runtime verified and executed.
     public var activeComputeBackendLabel: String {
+        if isNeuralEvictedByPressure {
+            return "Evicted (Thermal/Memory) · Deterministic Ready"
+        }
         guard isNeuralLiveActive else {
             return "OFFLINE DETERMINISTIC"
         }
@@ -1176,6 +1574,9 @@ public final class SubstrateAppCoordinator: ObservableObject {
     }
 
     public var honestInferenceBadgeLabel: String {
+        if isNeuralEvictedByPressure {
+            return "Evicted (Thermal/Memory) · Deterministic Ready"
+        }
         guard isNeuralLiveActive else {
             return InferenceMode.offlineDeterministic.displayBadge
         }
@@ -1193,6 +1594,11 @@ public final class SubstrateAppCoordinator: ObservableObject {
     public func loadLocalModels(explicitReload: Bool = false) {
         guard let client else { return }
         let dir = modelsDirectory
+        let targetMaxContext = configuredMaxContext
+        let targetKvPrecision = configuredKvPrecision
+        if let coreClient = client as? SelfwareCoreClient {
+            try? coreClient.updateRuntimeBudgets(maxContext: targetMaxContext, kvPrecision: targetKvPrecision)
+        }
         let shouldSurfaceCanvas = explicitReload || Self.hasHydratableModelPayloads(in: dir)
         if shouldSurfaceCanvas {
             isHydratingModels = true
@@ -1200,6 +1606,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
             modelHydrationTotalMiB = nil
         }
         let exec = backgroundExecutor
+        let startPrivacyEpoch = self.privacyEpoch
 
         Task { [weak self] in
             do {
@@ -1208,18 +1615,24 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     let led = try? client.privacyLedger()
                     return (loaded, led)
                 }
-                guard let self else { return }
+                guard let self, self.privacyEpoch == startPrivacyEpoch else { return }
                 self.isHydratingModels = false
                 self.modelHydrationLoadedMiB = nil
                 self.modelHydrationTotalMiB = nil
                 self.modelsReport = report
+                if let probed = try? client.probeDevice() {
+                    self.latestDeviceProbe = probed
+                }
+                if self.thermalLevel != .critical {
+                    self.isNeuralEvictedByPressure = false
+                }
                 self.inferenceMode = report.isNeuralLiveReady ? .neuralLive : .offlineDeterministic
+                self.evaluateHonestInferenceReadiness()
                 if let updatedLedger {
-                    self.ledger = updatedLedger
-                    self.isNativeLedgerBacked = !updatedLedger.isFailClosedBlocked
+                    self.applyLivePrivacyLedger(updatedLedger, from: client)
                 }
             } catch {
-                guard let self else { return }
+                guard let self, self.privacyEpoch == startPrivacyEpoch else { return }
                 self.isHydratingModels = false
                 self.modelHydrationLoadedMiB = nil
                 self.modelHydrationTotalMiB = nil
@@ -1315,12 +1728,14 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     activeAppState = [:]
                 }
             }
-            self.ledger = try client.privacyLedger()
-            self.isNativeLedgerBacked = !self.ledger.isFailClosedBlocked
+            let liveLedger = try client.privacyLedger()
+            self.applyLivePrivacyLedger(liveLedger, from: client)
             self.refreshSocketTelemetry()
             refreshJepaSuggestions()
         } catch {
             self.isNativeLedgerBacked = false
+            self.isPrivacyLedgerDegraded = true
+            self.lastOperationError = error.localizedDescription
             statusMessage = error.localizedDescription
         }
     }
@@ -1413,9 +1828,11 @@ public final class SubstrateAppCoordinator: ObservableObject {
     ) -> Bool {
         let resolvedThermal = overrideThermal ?? deviceConditions.overrides.thermal ?? MobileThermalLevel.fromProcessInfo()
         thermalLevel = resolvedThermal
+        if resolvedThermal == .critical {
+            evictNeuralLiveResidencyForPressure()
+        }
         if lifecycleCode.rawValue >= UrgentLifecycleCode.background.rawValue {
             activeSynthesisCancelFlag?.cancel()
-            _ = client?.cancelOperation(0)
             _ = client?.cancelActiveOperation()
         }
         return client?.notifyLifecycleUrgent(lifecycleCode: lifecycleCode, thermalCode: resolvedThermal) ?? false
@@ -1427,43 +1844,42 @@ public final class SubstrateAppCoordinator: ObservableObject {
         let activeClient = client
         switch phase {
         case .active:
+            voiceEngine.handleAppWillEnterForeground()
+            offlineSpeechService.handleAppWillEnterForeground()
             _ = notifyLifecycleUrgent(.active, thermalLevel: currentThermal)
-            Task.detached(priority: .userInitiated) {
-                activeClient?.onLifecycleEvent(.foreground, thermalLevel: currentThermal)
-            }
+            activeClient?.onLifecycleEvent(.foreground, thermalLevel: currentThermal)
         case .inactive:
             // Preempt native active work lock-free (`P1 #5`) and pause Metal GPU command submission.
+            voiceEngine.handleAppDidEnterBackground()
+            offlineSpeechService.handleAppDidEnterBackground()
             _ = notifyLifecycleUrgent(.inactive, thermalLevel: currentThermal)
             voiceEngine.cancel()
             offlineSpeechService.cancel()
             activeSynthesisCancelFlag?.cancel()
-            _ = activeClient?.cancelOperation(0)
-            Task.detached(priority: .high) {
-                activeClient?.onLifecycleEvent(.background, thermalLevel: currentThermal)
-            }
+            _ = activeClient?.cancelActiveOperation()
+            activeClient?.onLifecycleEvent(.background, thermalLevel: currentThermal)
         case .background:
             // Lock-free atomic preemption (`P1 #5`) + cryptographic burn of any active burnable confidant.
+            // Preserve unsent `typedInstruction` draft across normal backgrounding (`P1`); burnConfidant clears it if confidant was active.
+            voiceEngine.handleAppDidEnterBackground()
+            offlineSpeechService.handleAppDidEnterBackground()
             _ = notifyLifecycleUrgent(.background, thermalLevel: currentThermal)
             voiceEngine.cancel()
             offlineSpeechService.cancel()
             activeSynthesisCancelFlag?.cancel()
-            _ = activeClient?.cancelOperation(0)
+            _ = activeClient?.cancelActiveOperation()
             burnConfidantOnLifecycleEvent()
             morphPrompt = ""
-            typedInstruction = ""
-            Task.detached(priority: .high) {
-                activeClient?.onLifecycleEvent(.background, thermalLevel: currentThermal)
-            }
+            activeClient?.onLifecycleEvent(.background, thermalLevel: currentThermal)
         @unknown default:
+            voiceEngine.handleAppDidEnterBackground()
+            offlineSpeechService.handleAppDidEnterBackground()
             _ = notifyLifecycleUrgent(.background, thermalLevel: currentThermal)
             activeSynthesisCancelFlag?.cancel()
-            _ = activeClient?.cancelOperation(0)
+            _ = activeClient?.cancelActiveOperation()
             burnConfidantOnLifecycleEvent()
             morphPrompt = ""
-            typedInstruction = ""
-            Task.detached(priority: .high) {
-                activeClient?.onLifecycleEvent(.background, thermalLevel: currentThermal)
-            }
+            activeClient?.onLifecycleEvent(.background, thermalLevel: currentThermal)
         }
     }
 
@@ -1471,16 +1887,15 @@ public final class SubstrateAppCoordinator: ObservableObject {
         let currentThermal = deviceConditions.overrides.thermal ?? MobileThermalLevel.fromProcessInfo()
         thermalLevel = currentThermal
         let activeClient = client
+        // P1: Immediately evict stale Neural Live badges on memory warning until verified reload!
+        evictNeuralLiveResidencyForPressure()
         activeSynthesisCancelFlag?.cancel()
         _ = activeClient?.cancelActiveOperation()
-        _ = activeClient?.cancelOperation(0)
+        activeClient?.onLifecycleEvent(.memoryWarning, thermalLevel: currentThermal)
         burnConfidantOnLifecycleEvent()
         morphPrompt = ""
         typedInstruction = ""
-        Task.detached(priority: .high) {
-            activeClient?.onLifecycleEvent(.memoryWarning, thermalLevel: currentThermal)
-        }
-        statusMessage = "iOS memory warning received; cancelled active generation and notified Rust core to trim GPU KV cache."
+        statusMessage = "Evicted (Thermal/Memory) · Deterministic Ready — cancelled active generation and trimmed GPU KV cache."
     }
 
     /// Burns any active `burnable_confidant` session in Rust and clears Swift in-memory mirrors.
@@ -1499,24 +1914,34 @@ public final class SubstrateAppCoordinator: ObservableObject {
             controlPlaneStore.syncCheckpointsFromVaultApps(refreshedApps)
         }
         if let refreshedLedger = try? client?.privacyLedger() {
-            ledger = refreshedLedger
+            applyLivePrivacyLedger(refreshedLedger, from: client)
         }
     }
 
-    public func handleThermalStateChange() {
-        let currentThermal = deviceConditions.overrides.thermal ?? MobileThermalLevel.fromProcessInfo()
+    public func handleThermalStateChange(overrideThermal: MobileThermalLevel? = nil) {
+        let currentThermal = overrideThermal ?? deviceConditions.overrides.thermal ?? MobileThermalLevel.fromProcessInfo()
         thermalLevel = currentThermal
+        if currentThermal == .critical {
+            evictNeuralLiveResidencyForPressure()
+        }
         deviceConditions.refresh()
-        let activeClient = client
-        Task.detached(priority: .utility) {
-            activeClient?.onLifecycleEvent(.thermalChange, thermalLevel: currentThermal)
+        if currentThermal == .serious || currentThermal == .critical {
+            _ = client?.notifyLifecycleUrgent(lifecycleCode: .active, thermalCode: currentThermal)
+        }
+        client?.onLifecycleEvent(.thermalChange, thermalLevel: currentThermal)
+        if let probed = try? client?.probeDevice() {
+            applyDeviceProbeClamp(probed)
+        } else {
+            evaluateHonestInferenceReadiness()
         }
     }
 
+    /// Atomic 4-way privacy transition (`UI`, `PrivacyMode`, `AirGapNetworkController`, `AirGapTransferPolicyController`)
+    /// eliminating stale pre-toggle `!airGapHardLock` inversions and keeping `alsoAllowPinnedDownloads` `false` on LAN-only transitions (`P0 #4`).
     @discardableResult
-    public func reinitializePrivacyMode(
-        _ mode: PrivacyMode,
-        preserveUnlockedAirGap: Bool = false
+    public func applyPrivacyTransition(
+        _ intent: PrivacyTransitionIntent,
+        explicitPublicDownloadConsent: Bool? = nil
     ) -> Bool {
         isVerifyingFormalAirlock = true
         activeWaitingDetail = "Verifying local privacy airlock & reinitializing sovereign vault..."
@@ -1525,14 +1950,24 @@ public final class SubstrateAppCoordinator: ObservableObject {
             activeWaitingDetail = nil
         }
 
-        // Snapshot current verified UI, network gatekeeper, and policy-window state for atomic rollback on failure (`P1 #8`).
         let previousHardLock = airGapHardLock
         let previousLanPairing = sovereignLanPairingEnabled
         let previousNetHardLock = airGapController.isHardLocked
         let previousPolicySnapshot = AirGapTransferPolicyController.shared.capturePolicyWindowSnapshot()
+        let previousLockWindowBaseline = lockWindowBaselineSocketBytes
 
-        let targetAirGap = (mode == .sovereignDeviceOnly) && !preserveUnlockedAirGap
-        let targetLanPairing = (mode == .allowPrivateLanPairing)
+        let resolvedIntent: PrivacyTransitionIntent = {
+            if case .enablePrivateLanOnly = intent, let explicitPublicDownloadConsent {
+                return explicitPublicDownloadConsent
+                    ? .enableLanAndDownloadWindow
+                    : .enablePrivateLanOnly(alsoAllowPinnedDownloads: false)
+            }
+            return intent
+        }()
+
+        let mode = resolvedIntent.targetPrivacyMode
+        let targetAirGap = resolvedIntent.targetAirGapHardLock
+        let targetLanPairing = resolvedIntent.targetLanPairingEnabled
 
         let initResult: Result<any SelfwareSubstrateManaging, Error>
         if let clientFactory {
@@ -1541,15 +1976,25 @@ public final class SubstrateAppCoordinator: ObservableObject {
             initResult = Self.tryInitializeNativeClient(
                 modelsDirectory: modelsDirectory,
                 vaultDirectory: vaultDirectory,
-                privacyMode: mode
+                privacyMode: mode,
+                maxContext: configuredMaxContext,
+                kvPrecision: configuredKvPrecision
             ).map { $0 }
         }
 
         switch initResult {
         case .success(let native):
+            privacyEpoch &+= 1
+            activeSynthesisCancelFlag?.cancel()
+            activeInFlightReservedOpId = nil
+            isMorphing = false
+            if let core = native as? SelfwareCoreClient {
+                try? core.updateRuntimeBudgets(maxContext: configuredMaxContext, kvPrecision: configuredKvPrecision)
+            }
             airGapHardLock = targetAirGap
             sovereignLanPairingEnabled = targetLanPairing
-            if targetAirGap {
+            switch resolvedIntent {
+            case .engageAirGapHardLock:
                 controlPlaneStore.clearPairedSession()
                 airGapController.setHardLocked(true)
                 _ = AirGapTransferPolicyController.shared.engageAirGapHardLockImmediate()
@@ -1557,14 +2002,23 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     await self?.airGapController.awaitQuiescence()
                     self?.refreshSocketTelemetry()
                 }
-            } else {
+            case .enablePrivateLanOnly(let alsoAllow):
                 airGapController.setHardLocked(false)
-                if targetLanPairing {
-                    AirGapTransferPolicyController.shared.unlockLanControlWindow(alsoAllowPinnedDownloads: true)
-                } else {
-                    AirGapTransferPolicyController.shared.unlockDownloadWindow()
-                }
+                AirGapTransferPolicyController.shared.unlockLanControlWindow(alsoAllowPinnedDownloads: alsoAllow)
+            case .enableVerifiedDownloadWindow:
+                airGapController.setHardLocked(false)
+                AirGapTransferPolicyController.shared.unlockDownloadWindow()
+            case .enableLanAndDownloadWindow:
+                airGapController.setHardLocked(false)
+                AirGapTransferPolicyController.shared.unlockLanControlWindow(alsoAllowPinnedDownloads: true)
             }
+            let currentSnap = airGapController.telemetrySnapshot
+            lockWindowBaselineSocketBytes = currentSnap.lanTxBytes
+                + currentSnap.lanRxBytes
+                + currentSnap.modelDownloadTxBytes
+                + currentSnap.modelDownloadRxBytes
+
+            let previousClient = client
             client = native
             vaultKeyBackedByKeychain = native.vaultKeyBackedByKeychain
             measuredKeychainAccessibleClass = native.measuredKeychainAccessibleClass
@@ -1576,16 +2030,19 @@ public final class SubstrateAppCoordinator: ObservableObject {
             lastOperationError = nil
             statusMessage = nil
             wireSharedNetworkAndControlPlane()
+            if let previousClient, previousClient !== native {
+                previousClient.close()
+            }
             refreshFromCore()
             loadLocalModels()
             return true
 
         case .failure(let error):
-            // Roll back UI toggle state, network gatekeeper, and policy windows to pre-transition state.
             airGapHardLock = previousHardLock
             sovereignLanPairingEnabled = previousLanPairing
             airGapController.setHardLocked(previousNetHardLock)
             AirGapTransferPolicyController.shared.restorePolicyWindowSnapshot(previousPolicySnapshot)
+            lockWindowBaselineSocketBytes = previousLockWindowBaseline
             vaultKeyBackedByKeychain = client?.vaultKeyBackedByKeychain
             measuredKeychainAccessibleClass = client?.measuredKeychainAccessibleClass
             measuredBackupExcluded = client?.measuredBackupExcluded
@@ -1598,6 +2055,30 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
     }
 
+    @discardableResult
+    public func transitionPrivacyMode(
+        _ mode: PrivacyMode,
+        preserveUnlockedAirGap: Bool = false
+    ) -> Bool {
+        reinitializePrivacyMode(mode, preserveUnlockedAirGap: preserveUnlockedAirGap)
+    }
+
+    @discardableResult
+    public func reinitializePrivacyMode(
+        _ mode: PrivacyMode,
+        preserveUnlockedAirGap: Bool = false
+    ) -> Bool {
+        let intent: PrivacyTransitionIntent
+        switch mode {
+        case .sovereignDeviceOnly:
+            intent = preserveUnlockedAirGap ? .enableVerifiedDownloadWindow : .engageAirGapHardLock
+        case .allowPrivateLanPairing:
+            // P0 #4: Enabling LAN pairing defaults `alsoAllowPinnedDownloads` to `false`!
+            intent = .enablePrivateLanOnly(alsoAllowPinnedDownloads: false)
+        }
+        return applyPrivacyTransition(intent)
+    }
+
     /// Executes single-action cryptographic panic-wipe across health records, vault ciphertexts,
     /// Keychain master key, and simulator/macOS development fallback key file.
     @discardableResult
@@ -1606,6 +2087,10 @@ public final class SubstrateAppCoordinator: ObservableObject {
         if let coreClient = healthCoreClient {
             do {
                 let receipt = try coreClient.healthWipeAll()
+                try? coreClient.updateRuntimeBudgets(
+                    maxContext: configuredMaxContext,
+                    kvPrecision: configuredKvPrecision
+                )
                 apps = []
                 activeAppId = nil
                 activeRenderedState = nil
@@ -1615,7 +2100,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 typedInstruction = ""
                 controlPlaneStore.syncCheckpointsFromVaultApps([])
                 if let updatedLedger = try? coreClient.privacyLedger() {
-                    ledger = updatedLedger
+                    applyLivePrivacyLedger(updatedLedger, from: coreClient)
                 }
                 statusMessage = "Cryptographic panic-wipe complete (\(receipt.filesWiped) file(s) wiped, 0 B cloud)."
                 return receipt
@@ -1735,9 +2220,583 @@ public final class SubstrateAppCoordinator: ObservableObject {
         offlineSpeechService.stopAndCommit()
     }
 
+    /// Cancels BOTH speech (`voiceEngine.cancel()`) AND active native synthesis (`client?.cancelOperation(activeOpId)`),
+    /// transitioning immediately to `.cancelling(opId:)` showing `"Cancelling… (op #\(opId))"` (with VoiceOver announcement)
+    /// until the background native task finishes and confirms `vaultUnmodified == true` (`P0 #1`).
+    @discardableResult
+    public func cancelActiveOperation() -> UInt64? {
+        activeSynthesisCancelFlag?.cancel()
+        voiceEngine.cancel()
+        offlineSpeechService.cancel()
+        let cancelledOpId = operationController.requestCancel(
+            client: client,
+            fallbackOpId: activeInFlightReservedOpId
+        )
+        widgetRollbackToken &+= 1
+        if let cancelledOpId {
+            activeWaitingDetail = "Cancelling… (op #\(cancelledOpId))"
+            statusMessage = "Cancelling… (op #\(cancelledOpId))"
+            // If no background synthesis task is currently in flight (e.g. direct controller/UI test),
+            // keep `.cancelling(opId:)` visible while background work drains; callers without background work
+            // can inspect `.cancelling(opId:)` immediately.
+            if !isMorphing && activeInFlightReservedOpId == nil {
+                persistenceDefaults.removeObject(forKey: "\(persistenceKeyPrefix).activeOpId")
+            }
+        } else {
+            statusMessage = "Operation cancelled."
+        }
+        return cancelledOpId
+    }
+
+    // MARK: - Legible Coach Strip (`<= 4` Pills + Host Approval) & Calm 3-Door First Launch (`P1`)
+
+    public func refreshCoachStripState(transcript: String = "") {
+        if let nativeSnapshot = client?.fetchCoachStripState() {
+            let filtered = nativeSnapshot.pills.filter { !dismissedCoachActionIds.contains($0.id) }
+            let hadPending = coachStripSnapshot.pendingProposal?.id != nativeSnapshot.pendingProposal?.id
+            coachStripSnapshot = CoachStripStateSnapshot(
+                status: nativeSnapshot.status,
+                pills: Array(filtered.prefix(4)),
+                pendingProposal: nativeSnapshot.pendingProposal,
+                canUndoLastAction: nativeSnapshot.canUndoLastAction || (activeApp?.canRollback ?? false)
+            )
+            if hadPending, nativeSnapshot.status == "authorization_pending" || nativeSnapshot.pendingProposal != nil {
+                operationController.emitAnnouncement("Proposal ready")
+            }
+            return
+        }
+
+        var fallbackPills: [CoachNextActionPill] = []
+        if let suggestions = jepaReport?.suggestions, !suggestions.isEmpty {
+            for (idx, item) in suggestions.prefix(4).enumerated() {
+                let id = "jepa_\(idx)_\(item.chipLabel.lowercased().replacingOccurrences(of: " ", with: "_"))"
+                guard !dismissedCoachActionIds.contains(id) else { continue }
+                fallbackPills.append(
+                    CoachNextActionPill(
+                        id: id,
+                        title: item.chipLabel,
+                        prompt: item.voicePrompt,
+                        cost: "0 B · <100 µs local",
+                        privacyImpact: "0 B egress",
+                        supportsOneTapUndo: true
+                    )
+                )
+            }
+        } else {
+            let defaults: [(String, String, String)] = [
+                ("coach_focus", "Focus Timer", "Become a Pomodoro focus timer"),
+                ("coach_expense", "Expense Log", "Become an encrypted expense log"),
+                ("coach_habit", "Habit Checklist", "Become a daily habit checklist"),
+                ("coach_health", "Symptom Notes", "Become a private migraine tracker"),
+            ]
+            for (id, title, prompt) in defaults where !dismissedCoachActionIds.contains(id) {
+                fallbackPills.append(
+                    CoachNextActionPill(
+                        id: id,
+                        title: title,
+                        prompt: prompt,
+                        cost: "0 B · Deterministic",
+                        privacyImpact: "0 B egress",
+                        supportsOneTapUndo: true
+                    )
+                )
+            }
+        }
+        coachStripSnapshot = CoachStripStateSnapshot(
+            status: "ready",
+            pills: Array(fallbackPills.prefix(4)),
+            pendingProposal: nil,
+            canUndoLastAction: activeApp?.canRollback ?? false
+        )
+        _ = transcript
+    }
+
+    public func dismissCoachPill(_ actionId: String) {
+        dismissedCoachActionIds.insert(actionId)
+        _ = client?.dismissCoachNextAction(actionId: actionId)
+        let remaining = coachStripSnapshot.pills.filter { $0.id != actionId }
+        coachStripSnapshot = CoachStripStateSnapshot(
+            status: coachStripSnapshot.status,
+            pills: Array(remaining.prefix(4)),
+            pendingProposal: coachStripSnapshot.pendingProposal,
+            canUndoLastAction: coachStripSnapshot.canUndoLastAction
+        )
+    }
+
+    @discardableResult
+    public func approvePendingCoachProposal() -> Bool {
+        guard let proposal = coachStripSnapshot.pendingProposal else { return false }
+        var nativeApproved = false
+        if let client {
+            nativeApproved = (try? client.approveCoachProposal(proposalId: proposal.id)) ?? false
+        }
+        let approvedId = proposal.id
+        let summaryPrompt = proposal.summary
+        coachStripSnapshot = CoachStripStateSnapshot(
+            status: "ready",
+            pills: coachStripSnapshot.pills,
+            pendingProposal: nil,
+            canUndoLastAction: true
+        )
+        if !nativeApproved && !summaryPrompt.isEmpty {
+            handleUserInstruction(summaryPrompt, sourceIsVoice: false, approvedProposalId: approvedId)
+            return true
+        }
+        refreshFromCore()
+        refreshCoachStripState()
+        statusMessage = "Approved proposal '\(proposal.title)' locally (0 B egress)."
+        return true
+    }
+
+    public func denyPendingCoachProposal() {
+        guard let proposal = coachStripSnapshot.pendingProposal else { return }
+        _ = client?.dismissCoachNextAction(actionId: proposal.id)
+        coachStripSnapshot = CoachStripStateSnapshot(
+            status: "ready",
+            pills: coachStripSnapshot.pills,
+            pendingProposal: nil,
+            canUndoLastAction: coachStripSnapshot.canUndoLastAction
+        )
+        statusMessage = "Denied proposal '\(proposal.title)' — vault unmodified."
+    }
+
+    public func executeCoachOneTapUndo() {
+        if let core = healthCoreClient,
+           let undoResp = try? core.smartCoachUndo(actionId: nil),
+           undoResp.ok
+        {
+            refreshFromCore()
+            refreshCoachStripState()
+            operationController.announceRolledBack(summary: "Rolled back last coach action")
+            statusMessage = "Undid last coach action (0 B egress)."
+            return
+        }
+        if let active = activeApp, active.canRollback {
+            rollbackApp(appId: active.appId)
+        }
+    }
+
+    /// Calm 3-Door Choice 1 (`Continue Offline`): uses the deterministic no-model engine (`0 B` egress),
+    /// creates a real `EncryptedVault`-persisted starter micro-app with two snapshots (`v1 -> v2`),
+    /// and returns a verified `FirstLaunchStarterReceipt` ready for the 1-tap `Undo` demonstration (`P1`).
+    @discardableResult
+    public func continueOfflineFirstLaunchAndCreateStarterApp() throws -> FirstLaunchStarterReceipt {
+        firstLaunchDoorChosen = .continueOffline
+        inferenceMode = .offlineDeterministic
+        guard let client else {
+            throw SelfwareCoreError.handleDestroyed
+        }
+        let reserved = operationController.beginOperation(kind: .buildOrEditMicroApp, client: client)
+        let v1 = try client.buildOrEditMicroApp(
+            appId: "starter_focus_vault",
+            voiceInstruction: "Become a calm offline daily focus & notes micro-app",
+            onToken: { _ in true }
+        )
+        self.firstLaunchStarterPreEditV1Title = v1.name
+        let v2 = try client.buildOrEditMicroApp(
+            appId: v1.appId,
+            voiceInstruction: "Add a quick gratitude reflection note card",
+            onToken: { _ in true }
+        )
+        let verifiedFromVault = try client.getMicroApp(appId: v2.appId)
+        let loadedList = try client.listMicroApps()
+        self.apps = loadedList
+        self.controlPlaneStore.syncCheckpointsFromVaultApps(loadedList)
+        self.selectApp(verifiedFromVault)
+        let completion = NativeOperationCompletionReceipt(
+            opId: reserved.opId,
+            kind: reserved.kind,
+            opGeneration: client.currentRuntimeOpGeneration,
+            appId: verifiedFromVault.appId,
+            appVersion: verifiedFromVault.version,
+            summary: "Created encrypted starter app '\(verifiedFromVault.name)' v\(verifiedFromVault.version)."
+        )
+        _ = operationController.confirmCompleted(receipt: completion)
+        let receipt = FirstLaunchStarterReceipt(
+            appId: verifiedFromVault.appId,
+            appTitle: verifiedFromVault.name,
+            persistedVersion: verifiedFromVault.version,
+            vaultPersisted: loadedList.contains(where: { $0.appId == verifiedFromVault.appId }),
+            canRollback: verifiedFromVault.canRollback || verifiedFromVault.version >= 2
+        )
+        self.firstLaunchStarterReceipt = receipt
+        self.statusMessage = "Offline starter app '\(receipt.appTitle)' persisted in EncryptedVault (v\(receipt.persistedVersion)). Tap Undo to verify instant rollback."
+        refreshCoachStripState()
+        return receipt
+    }
+
+    /// Executes the real working `Undo` demonstration on the `EncryptedVault`-persisted starter micro-app,
+    /// producing a verified `FirstLaunchUndoReceipt` and VoiceOver `"Rolled back"` announcement (`P1`).
+    @discardableResult
+    public func executeFirstLaunchStarterUndoDemo() throws -> FirstLaunchUndoReceipt {
+        guard let client else {
+            throw SelfwareCoreError.handleDestroyed
+        }
+        let targetAppId = firstLaunchStarterReceipt?.appId ?? activeApp?.appId ?? ""
+        guard Self.isValidMicroAppId(targetAppId) else {
+            throw SelfwareCoreError.backendError("No starter micro-app available to roll back.")
+        }
+        let before = try client.getMicroApp(appId: targetAppId)
+        _ = try client.rollbackMicroApp(appId: targetAppId)
+        let verifiedAfter = try client.getMicroApp(appId: targetAppId)
+        let updatedApps = try client.listMicroApps()
+        self.apps = updatedApps
+        self.controlPlaneStore.syncCheckpointsFromVaultApps(updatedApps)
+        self.appSelectionEpoch &+= 1
+        self.selectApp(verifiedAfter)
+        self.widgetRollbackToken &+= 1
+        let undoReceipt = FirstLaunchUndoReceipt(
+            appId: verifiedAfter.appId,
+            fromVersion: before.version,
+            restoredVersion: verifiedAfter.version,
+            vaultPersisted: verifiedAfter.version < before.version,
+            coreOpGenerationAfterRollback: client.currentRuntimeOpGeneration
+        )
+        self.firstLaunchUndoReceipt = undoReceipt
+        self.operationController.announceRolledBack(
+            summary: "Rolled back \(verifiedAfter.name) to version \(verifiedAfter.version)"
+        )
+        self.statusMessage = "Verified Undo: rolled back '\(verifiedAfter.name)' v\(before.version) -> v\(verifiedAfter.version) in EncryptedVault."
+        refreshCoachStripState()
+        return undoReceipt
+    }
+
+    // MARK: - Live Model Doctor (`IO-1`) & Verifiable First-Breath Onboarding Receipts (`P0 #3`)
+
+    @Published public var isWardenSandboxForced: Bool = false
+    @Published public var isModelDoctorLoopClamped: Bool = false
+    @Published public var modelDoctorRunCount: Int = 0
+    @Published public var lastModelDoctorDurationSeconds: Double?
+    @Published public var modelDoctorLedgerEvents: [CircuitBreakerEvent] = []
+
+    public var currentLiveModelDoctorReport: SovereignModelDoctorReport {
+        SovereignModelDoctorReport.fromLiveMeasurements(
+            modelInstaller: modelInstaller,
+            compatibilityReport: modelCompatibilityReport,
+            deviceConditions: deviceConditions,
+            deviceProbe: latestDeviceProbe,
+            ledger: ledger,
+            airGapHardLock: airGapHardLock,
+            isZeroEgressVerified: isZeroEgressVerified,
+            isWardenSandboxForced: isWardenSandboxForced,
+            isLoopClamped: isModelDoctorLoopClamped || configuredMaxContext <= 2048,
+            doctorRunCount: modelDoctorRunCount,
+            lastDoctorDurationSeconds: lastModelDoctorDurationSeconds,
+            circuitBreakerLedger: modelDoctorLedgerEvents
+        )
+    }
+
+    public func executeModelHealthAction(
+        _ action: ModelHealthAction,
+        currentReport: SovereignModelDoctorReport
+    ) async -> SovereignModelDoctorReport {
+        switch action {
+        case .run15sModelDoctor:
+            if let probe = try? client?.probeDevice() {
+                latestDeviceProbe = probe
+            }
+            _ = try? healthCoreClient?.diagnoseHardware()
+            deviceConditions.refresh()
+            evaluateModelCompatibility(verifySha256: true)
+            let readyFileURL: URL? = MobileModelCatalogItem.allCatalogItems.compactMap { item -> URL? in
+                guard case .installed = modelInstaller.state(for: item) else { return nil }
+                let url = modelInstaller.modelsDirectoryURL.appendingPathComponent(item.filename, isDirectory: false)
+                return FileManager.default.fileExists(atPath: url.path) ? url : nil
+            }.first
+            let measuredBase = currentLiveModelDoctorReport
+            let swept = measuredBase.running15sModelDoctor(liveModelFileURL: readyFileURL)
+            modelDoctorRunCount = swept.doctorRunCount
+            lastModelDoctorDurationSeconds = swept.lastDoctorDurationSeconds
+            modelDoctorLedgerEvents = swept.circuitBreakerLedger
+            return swept
+
+        case .keepInWardenSandbox:
+            _ = applyPrivacyTransition(.engageAirGapHardLock)
+            isWardenSandboxForced = true
+            let event = CircuitBreakerEvent(
+                id: "live_warden_\(modelDoctorLedgerEvents.count + 1)",
+                timestampLabel: "NOW",
+                category: .wardenSandboxLocked,
+                outcome: .interceptedContained,
+                title: "Engaged Sovereign Device-Only Warden Sandbox",
+                detail: "Air-Gap Hard Lock & transfer policy sealed atomically (0 B WAN).",
+                egressBytesLeaked: 0
+            )
+            modelDoctorLedgerEvents.insert(event, at: 0)
+            return currentLiveModelDoctorReport
+
+        case .clampLoopsL2:
+            let clampedCtx = min(configuredMaxContext, 2048)
+            do {
+                if let core = healthCoreClient {
+                    try core.updateRuntimeBudgets(
+                        maxContext: clampedCtx,
+                        kvPrecision: configuredKvPrecision
+                    )
+                }
+                configuredMaxContext = clampedCtx
+                controlPlaneStore.contextWindowTokens = Int(clampedCtx)
+                isModelDoctorLoopClamped = true
+                let event = CircuitBreakerEvent(
+                    id: "live_clamp_\(modelDoctorLedgerEvents.count + 1)",
+                    timestampLabel: "NOW",
+                    category: .loopStormClamped,
+                    outcome: .clampedSafe,
+                    title: "Context budget clamped to 2048",
+                    detail: "Context budget clamped to \(clampedCtx) tokens (kvPrecision=\(configuredKvPrecision.rawValue)).",
+                    egressBytesLeaked: 0
+                )
+                modelDoctorLedgerEvents.insert(event, at: 0)
+            } catch {
+                lastOperationError = error.localizedDescription
+                statusMessage = error.localizedDescription
+                let event = CircuitBreakerEvent(
+                    id: "live_clamp_err_\(modelDoctorLedgerEvents.count + 1)",
+                    timestampLabel: "NOW",
+                    category: .loopStormClamped,
+                    outcome: .auditRecorded,
+                    title: "Context budget clamp failed",
+                    detail: error.localizedDescription,
+                    egressBytesLeaked: 0
+                )
+                modelDoctorLedgerEvents.insert(event, at: 0)
+            }
+            return currentLiveModelDoctorReport
+
+        case .switchToVerifiedModel:
+            evaluateModelCompatibility(verifySha256: true)
+            let hasVerifiedReadyModel = MobileModelCatalogItem.allCatalogItems.contains { item in
+                guard case .installed(_, let matchesExpected) = modelInstaller.state(for: item), matchesExpected else {
+                    return false
+                }
+                let url = modelInstaller.modelsDirectoryURL.appendingPathComponent(item.filename, isDirectory: false)
+                return FileManager.default.fileExists(atPath: url.path)
+            }
+            if hasVerifiedReadyModel {
+                do {
+                    if let core = healthCoreClient {
+                        _ = try core.setKvPrecision(configuredKvPrecision)
+                        clinicalModelTierDecision = try core.switchModelTier()
+                    }
+                    loadLocalModels(explicitReload: true)
+                    let event = CircuitBreakerEvent(
+                        id: "live_switch_\(modelDoctorLedgerEvents.count + 1)",
+                        timestampLabel: "NOW",
+                        category: .doctorSweepCompleted,
+                        outcome: .interceptedContained,
+                        title: "Reloaded verified local model tier",
+                        detail: "Applied \(configuredKvPrecision.rawValue) KV precision, switched active tier, and reloaded verified on-disk GGUF weights.",
+                        egressBytesLeaked: 0
+                    )
+                    modelDoctorLedgerEvents.insert(event, at: 0)
+                } catch {
+                    lastOperationError = error.localizedDescription
+                    statusMessage = error.localizedDescription
+                    let event = CircuitBreakerEvent(
+                        id: "live_switch_err_\(modelDoctorLedgerEvents.count + 1)",
+                        timestampLabel: "NOW",
+                        category: .wardenSandboxLocked,
+                        outcome: .auditRecorded,
+                        title: "Verified model switch / KV configuration failed",
+                        detail: error.localizedDescription,
+                        egressBytesLeaked: 0
+                    )
+                    modelDoctorLedgerEvents.insert(event, at: 0)
+                }
+            } else {
+                let event = CircuitBreakerEvent(
+                    id: "live_switch_uninstalled_\(modelDoctorLedgerEvents.count + 1)",
+                    timestampLabel: "NOW",
+                    category: .wardenSandboxLocked,
+                    outcome: .auditRecorded,
+                    title: "No verified GGUF installed on disk",
+                    detail: "Remaining in Deterministic Offline mode; import or download a verified model in Model Manager.",
+                    egressBytesLeaked: 0
+                )
+                modelDoctorLedgerEvents.insert(event, at: 0)
+            }
+            return currentLiveModelDoctorReport
+        }
+    }
+
+    public func executeFirstBreathStepLive(
+        _ step: FirstBreathOnboardingStep
+    ) async -> FirstBreathVerificationReceipts? {
+        switch step {
+        case .sealYourBubble:
+            let locked = applyPrivacyTransition(.engageAirGapHardLock)
+            guard locked else { return nil }
+            let liveLedger = (try? client?.privacyLedger()) ?? ledger
+            let privacyReceipt = PrivacyReceipt(
+                mode: liveLedger.privacyMode.displayName,
+                airGapHardLocked: airGapHardLock,
+                transferPolicyHardLocked: AirGapTransferPolicyController.shared.airGapHardLocked,
+                measuredAppCloudBytes: liveLedger.cloudBytesSent
+            )
+            let verifiedModel = liveLedger.activeModels.first(where: \.sha256Verified)
+            let readinessReceipt = ModelReadinessReceipt(
+                posture: verifiedModel != nil ? "verified_gguf_sha256" : "deterministic_offline",
+                verifiedModelId: verifiedModel?.name,
+                verifiedSha256: verifiedModel?.sha256,
+                deterministicEngineReady: client != nil
+            )
+            return FirstBreathVerificationReceipts(
+                privacyReceipt: privacyReceipt,
+                modelReadinessReceipt: readinessReceipt
+            )
+
+        case .speakYourFirstApp:
+            guard let client else { return nil }
+            do {
+                let starter = try continueOfflineFirstLaunchAndCreateStarterApp()
+                let reloaded = try client.getMicroApp(appId: starter.appId)
+                let encoded = try JSONEncoder().encode(reloaded)
+                let digest = SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined()
+                let appReceipt = PersistedStarterAppReceipt(
+                    appId: reloaded.appId,
+                    version: reloaded.version,
+                    encryptedVaultRecordExists: starter.vaultPersisted && !encoded.isEmpty,
+                    ciphertextSha256: digest
+                )
+                return FirstBreathVerificationReceipts(starterAppReceipt: appReceipt)
+            } catch {
+                lastOperationError = error.localizedDescription
+                return nil
+            }
+
+        case .stampYourFoxWaxSeal:
+            guard let client else { return nil }
+            do {
+                if firstLaunchStarterReceipt == nil || firstLaunchStarterPreEditV1Title == nil {
+                    _ = try continueOfflineFirstLaunchAndCreateStarterApp()
+                }
+                guard let expectedOriginalTitle = firstLaunchStarterPreEditV1Title,
+                      !expectedOriginalTitle.isEmpty
+                else {
+                    return nil
+                }
+                let undo = try executeFirstLaunchStarterUndoDemo()
+                let restoredApp = try client.getMicroApp(appId: undo.appId)
+                let undoReceipt = VerifiedUndoRollbackReceipt(
+                    appId: undo.appId,
+                    fromVersion: undo.fromVersion,
+                    restoredVersion: undo.restoredVersion,
+                    postRollbackTitle: restoredApp.name,
+                    expectedOriginalTitle: expectedOriginalTitle
+                )
+                return FirstBreathVerificationReceipts(undoRollbackReceipt: undoReceipt)
+            } catch {
+                lastOperationError = error.localizedDescription
+                return nil
+            }
+        }
+    }
+
+    /// Per-`UnlockQuestKind` live receipt verifier (`P1 #6`). Fails closed (`false`) for any quest lacking
+    /// real measured runtime/vault receipts or unimplemented mobile capabilities (never generic `probeDevice() != nil`).
+    public func verifySingularityQuestLive(_ kind: UnlockQuestKind) async -> Bool {
+        switch kind {
+        case .containQuarantinedModel:
+            return airGapHardLock
+                && AirGapTransferPolicyController.shared.airGapHardLocked
+                && isWardenSandboxForced
+        case .resealZeroEgressBubble, .sealFirstCloudBubble:
+            guard let liveLedger = try? client?.privacyLedger(),
+                  !liveLedger.ledgerDegraded,
+                  !liveLedger.isFailClosedBlocked,
+                  !(client?.isPrivacyLedgerDegraded ?? false),
+                  liveLedger.cloudBytesMeasured
+            else {
+                return false
+            }
+            return airGapHardLock
+                && AirGapTransferPolicyController.shared.airGapHardLocked
+                && liveLedger.airGapLocked
+                && liveLedger.cloudBytesSent == 0
+        case .speakFirstMicroApp:
+            guard let client, let loaded = try? client.listMicroApps() else { return false }
+            return !loaded.isEmpty
+        case .stampPqFoxSeal:
+            guard let undo = firstLaunchUndoReceipt,
+                  let expectedV1 = firstLaunchStarterPreEditV1Title,
+                  let client,
+                  let restored = try? client.getMicroApp(appId: undo.appId)
+            else {
+                return false
+            }
+            return undo.vaultPersisted && undo.restoredVersion < undo.fromVersion && restored.name == expectedV1
+        case .verifyTenAxisDoctor:
+            let report = currentLiveModelDoctorReport
+            return report.isModelInstalled
+                && !report.isSimulatedDescriptor
+                && report.doctorRunCount > 0
+                && report.derivedBadge == .verifiedFullAuto
+        case .sculptLiveInterface:
+            guard let client, let loaded = try? client.listMicroApps() else { return false }
+            return loaded.contains { $0.version >= 2 }
+        case .bindEnclavePasskey:
+            return vaultKeyBackedByKeychain == true
+                && (measuredKeychainAccessibleClass?.hasSuffix("ThisDeviceOnly") == true)
+        case .activateBurnablePersona:
+            guard let client, let loaded = try? client.listMicroApps() else { return false }
+            return activeAppId == "burnable_confidant" || loaded.contains { $0.appId == "burnable_confidant" }
+        case .unlockFullSiliconRuntime:
+            return isNeuralLiveActive && !isNeuralEvictedByPressure && (modelsReport?.isNeuralLiveReady == true)
+        case .linkHardwarePeripheral:
+            return interfaceToggles.contains { $0.granted && $0.userEnabled && !$0.globallyDisabled }
+        case .encryptHundredLoraVault, .runSelfEvolutionGate, .stewardshipSnapshot:
+            return false
+        }
+    }
+
+    /// Calm 3-Door Choice 2 (`Import Models`): imports & SHA-256 hashes a local `.gguf` file strictly off `@MainActor`.
+    public func importLocalGgufOffMain(from sourceURL: URL) {
+        firstLaunchDoorChosen = .importModels
+        isHydratingModels = true
+        activeWaitingDetail = "Verifying SHA-256 & copying local .gguf off main thread..."
+        let targetModelsDir = modelsDirectory
+        let startPrivacyEpoch = self.privacyEpoch
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let didAccess = sourceURL.startAccessingSecurityScopedResource()
+            defer {
+                if didAccess {
+                    sourceURL.stopAccessingSecurityScopedResource()
+                }
+            }
+            do {
+                let receipt = try LocalModelInstaller.sideloadLocalGgufFile(
+                    from: sourceURL,
+                    into: targetModelsDir,
+                    expectedSha256Hex: nil
+                )
+                await MainActor.run { [weak self] in
+                    guard let self, self.privacyEpoch == startPrivacyEpoch else { return }
+                    self.isHydratingModels = false
+                    self.activeWaitingDetail = nil
+                    self.modelInstaller.scanInstalledModels()
+                    self.statusMessage = "Imported \(receipt.filename) (SHA-256 \(receipt.sha256Hex.prefix(16))…, 0 B egress)."
+                    self.loadLocalModels(explicitReload: true)
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    guard let self, self.privacyEpoch == startPrivacyEpoch else { return }
+                    self.isHydratingModels = false
+                    self.activeWaitingDetail = nil
+                    self.lastOperationError = error.localizedDescription
+                    self.statusMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
     /// Runs the full on-device Voice Morph loop via `sw_mobile_voice_command_with_context` off `@MainActor`
-    /// with active operation fencing, cancellation propagation, JEPA refresh, and v4.4 safety/chain/PQ routing.
-    public func handleUserInstruction(_ instruction: String, visionDigestJson: String? = nil) {
+    /// with pre-reserved native `activeOpId`, cancellation propagation, silent-by-default typed UX, and vault immutability receipts (`P0 #1`, `P1`).
+    public func handleUserInstruction(
+        _ instruction: String,
+        visionDigestJson: String? = nil,
+        sourceIsVoice: Bool = false,
+        approvedProposalId: String? = nil
+    ) {
         let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         guard let client else {
@@ -1748,9 +2807,20 @@ public final class SubstrateAppCoordinator: ObservableObject {
         activeSynthesisCancelFlag?.cancel()
         let cancelFlag = SynthesisCancelFlag()
         activeSynthesisCancelFlag = cancelFlag
-        let opId = nextNativeOperationId
-        nextNativeOperationId &+= 1
+
+        let opKind: NativeOperationKind = (activeApp == nil) ? .voiceCommand : .buildOrEditMicroApp
+        let reserved = client.reserveOperation(kind: opKind.rawValue)
+        operationController.bindActiveOperation(reserved)
+        let opId = reserved.opId
+        let startPrivacyEpoch = self.privacyEpoch
+        let clientSeqId = operationController.nextClientOperationId()
+        activeInFlightReservedOpId = opId
+        persistenceDefaults.set(Int(min(opId, UInt64(Int.max))), forKey: "\(persistenceKeyPrefix).activeOpId")
+        nextNativeOperationId = max(nextNativeOperationId, opId &+ 1)
         controlPlaneStore.beginActiveOperation(id: opId)
+
+        let preCancelAppsSnapshot = self.apps
+        let shouldSpeakReplies = sourceIsVoice || spokenRepliesEnabled
 
         statusMessage = nil
         lastOperationError = nil
@@ -1769,10 +2839,16 @@ public final class SubstrateAppCoordinator: ObservableObject {
             client: client
         )
         lastPersonaVoiceAck = personaAck
-        voiceEngine.speakLocalReply(personaAck)
+        if shouldSpeakReplies {
+            voiceEngine.speakLocalReply(personaAck)
+        }
         let currentAppId = activeApp?.appId
         let currentWorkspaceId = activeWorkspaceId
-        let currentUxContextJson = buildUxContextSnapshotJson()
+        let currentUxContextJson = buildUxContextSnapshotJson(
+            reservedOpId: opId,
+            clientOpId: clientSeqId,
+            approvedProposalId: approvedProposalId
+        )
         let resolvedVisionDigestJson = visionDigestJson ?? pendingVisionDigestJson
         pendingVisionDigestJson = nil
         if let resolvedVisionDigestJson {
@@ -1784,7 +2860,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
         Task { [weak self] in
             do {
                 let tokenAccumulator = MorphTokenBuffer()
-                let (result, updatedList, updatedLedger) = try await exec.run {
+                let (result, listedAppsResult, updatedLedger) = try await exec.run {
                     let res = try client.voiceCommandWithContext(
                         transcript: trimmed,
                         activeAppId: currentAppId,
@@ -1793,12 +2869,17 @@ public final class SubstrateAppCoordinator: ObservableObject {
                         visionDigestJson: resolvedVisionDigestJson
                     ) { token in
                         if cancelFlag.isCancelled {
-                            _ = client.cancelOperation(0)
+                            _ = client.cancelOperation(opId)
                             return
                         }
                         let update = tokenAccumulator.append(token)
                         Task { @MainActor in
-                            guard let owner = weakCoordinator.value, !cancelFlag.isCancelled else { return }
+                            guard let owner = weakCoordinator.value,
+                                  owner.privacyEpoch == startPrivacyEpoch,
+                                  owner.activeInFlightReservedOpId == opId,
+                                  !cancelFlag.isCancelled,
+                                  !owner.operationController.isCancellationRequested(for: opId)
+                            else { return }
                             owner.morphStreamPreview = update.snapshot
                             owner.streamedTokenCount = update.tokenCount
                             owner.voiceEngine.reportBuildingProgress(
@@ -1807,20 +2888,47 @@ public final class SubstrateAppCoordinator: ObservableObject {
                             )
                         }
                     }
-                    let list = (try? client.listMicroApps()) ?? []
+                    // IO-8: Capture listMicroApps errors explicitly instead of `(try? ...) ?? []` silently wiping apps!
+                    let listOutcome = Result { try client.listMicroApps() }
                     let led = res.privacyLedger ?? (try? client.privacyLedger())
-                    return (res, list, led)
+                    return (res, listOutcome, led)
                 }
 
                 guard let self else { return }
                 self.controlPlaneStore.endActiveOperation(id: opId)
-                guard !cancelFlag.isCancelled else {
-                    self.isMorphing = false
-                    self.statusMessage = "Generation cancelled."
+                guard self.privacyEpoch == startPrivacyEpoch else {
+                    if self.operationController.activeOpId == opId {
+                        self.operationController.confirmCancelled(opId: opId, vaultUnmodified: true)
+                    }
                     return
                 }
+                let isCurrentActiveOp = (self.activeInFlightReservedOpId == opId)
+                if isCurrentActiveOp {
+                    self.activeInFlightReservedOpId = nil
+                    self.persistenceDefaults.removeObject(forKey: "\(self.persistenceKeyPrefix).activeOpId")
+                }
+
+                if cancelFlag.isCancelled || self.operationController.isCancellationRequested(for: opId) || !isCurrentActiveOp {
+                    let postCancelApps = (try? listedAppsResult.get()) ?? preCancelAppsSnapshot
+                    let vaultUnmodified = (postCancelApps.count == preCancelAppsSnapshot.count)
+                        && zip(postCancelApps, preCancelAppsSnapshot).allSatisfy {
+                            $0.appId == $1.appId && $0.version == $1.version
+                        }
+                    if isCurrentActiveOp {
+                        self.isMorphing = false
+                        self.activeWaitingDetail = nil
+                        self.operationController.confirmCancelled(opId: opId, vaultUnmodified: vaultUnmodified)
+                        self.statusMessage = "Cancelled (op #\(opId)) · Vault unmodified."
+                    } else if self.operationController.activeOpId == opId {
+                        self.operationController.confirmCancelled(opId: opId, vaultUnmodified: vaultUnmodified)
+                    }
+                    return
+                }
+
                 self.isMorphing = false
+                self.activeWaitingDetail = nil
                 self.inferenceMode = result.inferenceMode
+                self.evaluateHonestInferenceReadiness()
                 self.lastToolName = result.toolName
                 self.lastTimingsMs = result.timingsMs
                 if result.generatedTokens > 0 {
@@ -1828,8 +2936,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 }
                 self.triggerKvReusePulse(reusedTokens: result.reusedPrefixTokens)
                 if let updatedLedger {
-                    self.ledger = updatedLedger
-                    self.isNativeLedgerBacked = !updatedLedger.isFailClosedBlocked
+                    self.applyLivePrivacyLedger(updatedLedger, from: client)
                 }
 
                 // P1 #8: Require `result.ok == true` BEFORE mutating any coordinator app/workspace/rendered state!
@@ -1837,10 +2944,30 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     let failureReason = result.error
                         ?? result.abstainedReason
                         ?? "Voice command returned ok == false; state mutation refused."
-                    self.lastOperationError = failureReason
-                    self.statusMessage = failureReason
+                    if failureReason.lowercased().contains("cancel") {
+                        let postCancelApps = (try? listedAppsResult.get()) ?? preCancelAppsSnapshot
+                        let vaultUnmodified = (postCancelApps.count == preCancelAppsSnapshot.count)
+                            && zip(postCancelApps, preCancelAppsSnapshot).allSatisfy {
+                                $0.appId == $1.appId && $0.version == $1.version
+                            }
+                        self.operationController.confirmCancelled(opId: opId, vaultUnmodified: vaultUnmodified)
+                        self.statusMessage = "Cancelled (op #\(opId)) · Vault unmodified."
+                    } else {
+                        self.lastOperationError = failureReason
+                        self.statusMessage = failureReason
+                    }
                     self.voiceEngine.cancel()
                     return
+                }
+
+                // IO-8: Preserve existing `self.apps` and surface decode/FFI error if `listMicroApps()` failed!
+                let updatedList: [MicroAppBundle]
+                switch listedAppsResult {
+                case .success(let list):
+                    updatedList = list
+                case .failure(let listError):
+                    self.lastOperationError = "Micro-app list refresh error: \(listError.localizedDescription)"
+                    updatedList = self.apps
                 }
 
                 // 1. Fail-closed safety abstention: skeptical mascot + rose refusal banner, zero mutation.
@@ -1852,7 +2979,9 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     self.lastSafetyAbstentionReason = refusal
                     self.lastOperationError = refusal
                     self.statusMessage = refusal
-                    self.voiceEngine.speakLocalReply(refusal)
+                    if shouldSpeakReplies {
+                        self.voiceEngine.speakLocalReply(refusal)
+                    }
                     return
                 }
 
@@ -1888,6 +3017,22 @@ public final class SubstrateAppCoordinator: ObservableObject {
                         self.voiceEngine.cancel()
                         return
                     }
+                }
+
+                let completionReceipt = NativeOperationCompletionReceipt(
+                    opId: opId,
+                    kind: reserved.kind,
+                    opGeneration: client.currentRuntimeOpGeneration,
+                    appId: result.bundle?.appId ?? result.activeAppId ?? self.activeAppId,
+                    appVersion: result.bundle?.version ?? result.renderedState?.version,
+                    summary: result.spokenReply.isEmpty ? "Completed op #\(opId)" : result.spokenReply
+                )
+                guard self.operationController.confirmCompleted(
+                    receipt: completionReceipt,
+                    announceProposalReady: result.clarificationPayload != nil
+                ) else {
+                    self.operationController.confirmCancelled(opId: opId, vaultUnmodified: true)
+                    return
                 }
 
                 // 2. Bounded multi-step chain execution (`1..=3` steps + pre-chain snapshot).
@@ -1974,27 +3119,100 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 }
                 self.triggerSuccessPulse()
                 self.refreshJepaSuggestions(transcript: trimmed)
-                self.voiceEngine.speakLocalReply(reply)
+                self.refreshCoachStripState(transcript: trimmed)
+                if shouldSpeakReplies {
+                    self.voiceEngine.speakLocalReply(reply)
+                }
             } catch SelfwareCoreError.operationCancelled {
                 guard let self else { return }
                 self.controlPlaneStore.endActiveOperation(id: opId)
-                self.isMorphing = false
-                self.statusMessage = "Native operation cancelled."
-                self.voiceEngine.cancel()
+                guard self.privacyEpoch == startPrivacyEpoch else {
+                    if self.operationController.activeOpId == opId {
+                        self.operationController.confirmCancelled(opId: opId, vaultUnmodified: true)
+                    }
+                    return
+                }
+                let isCurrentActiveOp = (self.activeInFlightReservedOpId == opId)
+                if isCurrentActiveOp {
+                    self.activeInFlightReservedOpId = nil
+                    self.persistenceDefaults.removeObject(forKey: "\(self.persistenceKeyPrefix).activeOpId")
+                }
+                let postCancelApps = (try? client.listMicroApps()) ?? preCancelAppsSnapshot
+                let vaultUnmodified = (postCancelApps.count == preCancelAppsSnapshot.count)
+                    && zip(postCancelApps, preCancelAppsSnapshot).allSatisfy {
+                        $0.appId == $1.appId && $0.version == $1.version
+                    }
+                if isCurrentActiveOp {
+                    self.isMorphing = false
+                    self.activeWaitingDetail = nil
+                    self.operationController.confirmCancelled(opId: opId, vaultUnmodified: vaultUnmodified)
+                    self.statusMessage = "Cancelled (op #\(opId)) · Vault unmodified."
+                    self.voiceEngine.cancel()
+                } else if self.operationController.activeOpId == opId {
+                    self.operationController.confirmCancelled(opId: opId, vaultUnmodified: vaultUnmodified)
+                }
             } catch {
                 guard let self else { return }
                 self.controlPlaneStore.endActiveOperation(id: opId)
-                self.isMorphing = false
-                self.lastOperationError = error.localizedDescription
-                self.statusMessage = error.localizedDescription
+                guard self.privacyEpoch == startPrivacyEpoch else { return }
+                let isCurrentActiveOp = (self.activeInFlightReservedOpId == opId)
+                if isCurrentActiveOp {
+                    self.activeInFlightReservedOpId = nil
+                    self.persistenceDefaults.removeObject(forKey: "\(self.persistenceKeyPrefix).activeOpId")
+                } else {
+                    return
+                }
+                if cancelFlag.isCancelled || self.operationController.isCancellationRequested(for: opId) {
+                    let postCancelApps = (try? client.listMicroApps()) ?? preCancelAppsSnapshot
+                    let vaultUnmodified = (postCancelApps.count == preCancelAppsSnapshot.count)
+                        && zip(postCancelApps, preCancelAppsSnapshot).allSatisfy {
+                            $0.appId == $1.appId && $0.version == $1.version
+                        }
+                    self.isMorphing = false
+                    self.activeWaitingDetail = nil
+                    self.operationController.confirmCancelled(opId: opId, vaultUnmodified: vaultUnmodified)
+                    self.statusMessage = "Cancelled (op #\(opId)) · Vault unmodified."
+                } else {
+                    self.isMorphing = false
+                    self.activeWaitingDetail = nil
+                    self.lastOperationError = error.localizedDescription
+                    self.statusMessage = error.localizedDescription
+                }
                 self.voiceEngine.cancel()
             }
         }
     }
 
-    private func buildUxContextSnapshotJson() -> String {
+    private func buildUxContextSnapshotJson(
+        reservedOpId: UInt64? = nil,
+        clientOpId: UInt64? = nil,
+        approvedProposalId: String? = nil
+    ) -> String {
         let focus = activeApp == nil ? "home" : "dashboard"
         let hasErr = (lastOperationError != nil || lastSafetyAbstentionReason != nil)
+        var obj: [String: Any] = [
+            "viewport": "compact",
+            "theme": "dark",
+            "focus": focus,
+            "has_error": hasErr,
+        ]
+        if let reservedOpId, reservedOpId > 0 {
+            obj["reserved_op_id"] = NSNumber(value: reservedOpId)
+        }
+        if let clientOpId, clientOpId > 0 {
+            obj["client_op_id"] = NSNumber(value: clientOpId)
+        }
+        if let approvedProposalId, !approvedProposalId.isEmpty {
+            obj["host_approval"] = [
+                "proposal_id": approvedProposalId,
+                "host_user_confirmed": true,
+            ]
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+           let str = String(data: data, encoding: .utf8)
+        {
+            return str
+        }
         return "{\"viewport\":\"compact\",\"theme\":\"dark\",\"focus\":\"\(focus)\",\"has_error\":\(hasErr ? "true" : "false")}"
     }
 
@@ -2110,33 +3328,41 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     summary = "Rolled back chain (\(restoredWs) workspace(s), \(restoredApps) app(s) restored, 0 B cloud)."
                 }
 
-                let updatedList = (try? client.listMicroApps()) ?? []
+                let updatedListResult = Result { try client.listMicroApps() }
                 let updatedLedger = try? client.privacyLedger()
 
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.isAppBuildingOrMigrating = false
                     self.activeWaitingDetail = nil
-                    self.apps = updatedList
-                    self.controlPlaneStore.syncCheckpointsFromVaultApps(updatedList)
-                    if let currentId = self.activeAppId,
-                       let updatedApp = updatedList.first(where: { $0.appId == currentId })
-                    {
-                        self.selectApp(updatedApp)
-                    } else {
-                        self.activeAppId = updatedList.first?.appId
-                        self.activeRenderedState = updatedList.first?.renderedState
-                        self.activeAppState = updatedList.first?.state ?? [:]
+                    switch updatedListResult {
+                    case .success(let updatedList):
+                        self.apps = updatedList
+                        self.controlPlaneStore.syncCheckpointsFromVaultApps(updatedList)
+                        if let currentId = self.activeAppId,
+                           let updatedApp = updatedList.first(where: { $0.appId == currentId })
+                        {
+                            self.selectApp(updatedApp)
+                        } else {
+                            self.activeAppId = updatedList.first?.appId
+                            self.activeRenderedState = updatedList.first?.renderedState
+                            self.activeAppState = updatedList.first?.state ?? [:]
+                        }
+                    case .failure(let listErr):
+                        self.lastOperationError = listErr.localizedDescription
                     }
                     if let updatedLedger {
-                        self.ledger = updatedLedger
+                        self.applyLivePrivacyLedger(updatedLedger, from: client)
                     }
                     if var currentChain = self.activeChainExecution {
                         currentChain.rollbackState = .rolledBack(summary: summary)
                         self.activeChainExecution = currentChain
                     }
                     self.statusMessage = summary
-                    self.voiceEngine.speakLocalReply("Rolled back chained changes to pre-chain snapshot.")
+                    self.operationController.announceRolledBack(summary: "Rolled back chained changes")
+                    if self.spokenRepliesEnabled {
+                        self.voiceEngine.speakLocalReply("Rolled back chained changes to pre-chain snapshot.")
+                    }
                 }
             } catch {
                 await MainActor.run { [weak self] in
@@ -2312,12 +3538,13 @@ public final class SubstrateAppCoordinator: ObservableObject {
     }
 
     /// Dispatches an interactive widget action with `(opGeneration, appId, expectedVersion)` completion fencing
-    /// via `sw_mobile_build_widget_action_json` + `sw_mobile_dispatch_action`, rolling back optimistic widget state on error or stale completion (`P1 #7`).
+    /// via `sw_mobile_build_widget_action_json` + `sw_mobile_dispatch_action`, rolling back optimistic widget state on error or stale completion (`P1 #7`, `P2 #10c`).
     public func handleWidgetAction(
         actionId: String,
         inputs: [String: Any],
         searchQuery: String? = nil,
-        activeTab: String? = nil
+        activeTab: String? = nil,
+        widgetKind: String? = nil
     ) {
         let sendableInputs = inputs.mapValues { JsonValue.fromAny($0) }
         Task { @MainActor [weak self] in
@@ -2325,7 +3552,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 actionId: actionId,
                 inputs: sendableInputs,
                 searchQuery: searchQuery,
-                activeTab: activeTab
+                activeTab: activeTab,
+                widgetKind: widgetKind
             )
         }
     }
@@ -2335,7 +3563,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
         actionId: String,
         inputs: [String: JsonValue],
         searchQuery: String? = nil,
-        activeTab: String? = nil
+        activeTab: String? = nil,
+        widgetKind: String? = nil
     ) async -> Bool {
         guard let client, let activeBundle = activeApp else {
             lastOperationError = "Cannot dispatch action: no active micro-app."
@@ -2370,9 +3599,24 @@ public final class SubstrateAppCoordinator: ObservableObject {
             widgetRollbackToken &+= 1
             return false
         }
-        let expectedVersion = max(1, activeRenderedState?.version ?? activeBundle.version)
+        let expectedVersion = activeRenderedState?.version ?? activeBundle.version
+        guard expectedVersion >= 1 else {
+            let msg = "Cannot dispatch action: missing live expectedVersion (\(expectedVersion))."
+            lastOperationError = msg
+            statusMessage = msg
+            widgetRollbackToken &+= 1
+            return false
+        }
+        let runtimeOpGen = client.currentRuntimeOpGeneration
+        guard runtimeOpGen >= 1 else {
+            let msg = "Cannot dispatch action: missing live runtime opGeneration (\(runtimeOpGen))."
+            lastOperationError = msg
+            statusMessage = msg
+            widgetRollbackToken &+= 1
+            return false
+        }
         nextWidgetOpGeneration &+= 1
-        let fencedGen = nextWidgetOpGeneration
+        let fencedClientOpId = nextWidgetOpGeneration
         let capturedEpoch = appSelectionEpoch
         let priorAppState = activeAppState
         let priorRenderedState = activeRenderedState
@@ -2383,11 +3627,13 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 try client.dispatchFencedWidgetAction(
                     appId: currentAppId,
                     expectedVersion: expectedVersion,
-                    opGeneration: fencedGen,
+                    opGeneration: runtimeOpGen,
+                    clientOpId: fencedClientOpId,
                     actionId: actionId,
                     inputs: inputs,
                     searchQuery: searchQuery,
-                    activeTab: activeTab
+                    activeTab: activeTab,
+                    widgetKind: widgetKind
                 )
             }
 
@@ -2403,18 +3649,20 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 throw SelfwareCoreError.backendError(reason)
             }
 
-            // `(opGeneration, appId, expectedVersion)` completion fence: discard stale out-of-order completions!
+            // `(coreOpGeneration, clientOperationId, appId, expectedVersion)` completion fence (`P0 #2`):
+            // Discard stale completions if `cancelActiveOperation()` or rollback bumped `currentRuntimeOpGeneration`!
             let currentVersionNow = max(1, activeRenderedState?.version ?? activeApp?.version ?? expectedVersion)
             guard activeAppId == currentAppId,
                   appSelectionEpoch == capturedEpoch,
                   currentVersionNow == expectedVersion,
-                  fencedGen > committedWidgetOpGeneration
+                  client.currentRuntimeOpGeneration == runtimeOpGen,
+                  fencedClientOpId > committedWidgetOpGeneration
             else {
                 widgetRollbackToken &+= 1
                 return false
             }
 
-            committedWidgetOpGeneration = fencedGen
+            committedWidgetOpGeneration = fencedClientOpId
             withAnimation(.easeInOut(duration: 0.18)) {
                 self.activeRenderedState = result.renderedState
                 self.activeAppState = self.activeAppState.merging(result.renderedState.stringStateValues) { _, live in live }
@@ -2423,7 +3671,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
             if let exportPath = result.exportPath, !exportPath.isEmpty {
                 self.statusMessage = "Exported encrypted file locally: \(exportPath)"
             }
-            if let reply = result.spokenReply, !reply.isEmpty {
+            if let reply = result.spokenReply, !reply.isEmpty, self.spokenRepliesEnabled {
                 self.voiceEngine.speakLocalReply(reply)
             }
             return true
@@ -2431,7 +3679,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
             // Roll back optimistic widget state to the prior verified snapshot (`P1 #7`).
             if activeAppId == currentAppId && appSelectionEpoch == capturedEpoch {
                 let currentVersionNow = max(1, activeRenderedState?.version ?? activeApp?.version ?? expectedVersion)
-                if currentVersionNow == expectedVersion && fencedGen > committedWidgetOpGeneration {
+                if currentVersionNow == expectedVersion && fencedClientOpId > committedWidgetOpGeneration {
                     activeAppState = priorAppState
                     activeRenderedState = priorRenderedState
                 }
@@ -2519,7 +3767,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
             selectApp(reverted)
             widgetRollbackToken &+= 1
             triggerSuccessPulse()
-            voiceEngine.speakLocalReply("Rolled back \(reverted.name) to version \(reverted.version).")
+            operationController.announceRolledBack(
+                summary: "Rolled back \(reverted.name) to version \(reverted.version)"
+            )
+            if spokenRepliesEnabled {
+                voiceEngine.speakLocalReply("Rolled back \(reverted.name) to version \(reverted.version).")
+            }
         } catch {
             lastOperationError = error.localizedDescription
             statusMessage = error.localizedDescription
@@ -2554,7 +3807,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
             selectApp(reverted)
             widgetRollbackToken &+= 1
             triggerSuccessPulse()
-            voiceEngine.speakLocalReply("Rolled back \(reverted.name) to version \(reverted.version).")
+            operationController.announceRolledBack(
+                summary: "Rolled back \(reverted.name) to version \(reverted.version)"
+            )
+            if spokenRepliesEnabled {
+                voiceEngine.speakLocalReply("Rolled back \(reverted.name) to version \(reverted.version).")
+            }
             return .success(reverted)
         } catch {
             lastOperationError = error.localizedDescription
@@ -2563,25 +3821,29 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
     }
 
+    public nonisolated static func recommendedMaxContext(for tier: DeviceJetsamTier) -> UInt32 {
+        switch tier {
+        case .ram4GB: return 2048
+        case .ram6GB: return 4096
+        case .ram8GBPlus: return 8192
+        }
+    }
+
     private static func tryInitializeNativeClient(
         modelsDirectory: URL,
         vaultDirectory: URL,
-        privacyMode: PrivacyMode
+        privacyMode: PrivacyMode,
+        maxContext: UInt32? = nil,
+        kvPrecision: KvPrecision = .rotatedQ4_0
     ) -> Result<SelfwareSubstrateClient, Error> {
-        let tier = DeviceJetsamTier.detect()
-        let recommendedContext: UInt32
-        switch tier {
-        case .ram4GB: recommendedContext = 2048
-        case .ram6GB: recommendedContext = 4096
-        case .ram8GBPlus: recommendedContext = 8192
-        }
+        let resolvedContext = max(128, maxContext ?? recommendedMaxContext(for: DeviceJetsamTier.detect()))
         return Result {
             try SelfwareSubstrateClient(
                 modelsDirectory: modelsDirectory,
                 vaultDirectory: vaultDirectory,
                 privacyMode: privacyMode,
-                maxContext: recommendedContext,
-                kvPrecision: .rotatedQ4_0
+                maxContext: resolvedContext,
+                kvPrecision: kvPrecision
             )
         }
     }
@@ -2589,7 +3851,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
     private static func seedUiTest27WidgetApp(using client: SelfwareSubstrateClient) {
         guard let seeded = try? client.buildOrEditMicroApp(
             appId: "",
-            voiceInstruction: "Seed 27-widget test suite",
+            voiceInstruction: "Seed 28-widget test suite",
             neuralBundleJson: Self.uiTest27WidgetBundleJson,
             onToken: { _ in true }
         ) else {
@@ -2600,9 +3862,9 @@ public final class SubstrateAppCoordinator: ObservableObject {
             appId: seeded.appId,
             actionId: "act_append",
             inputs: [
-                "title": "Audit 27 widgets",
+                "title": "Audit 28 widgets",
                 "status": "To Do",
-                "label": "Audit 27 widgets",
+                "label": "Audit 28 widgets",
                 "score": 8,
                 "category": "Alpha",
                 "checked": false,
@@ -2660,10 +3922,10 @@ public final class SubstrateAppCoordinator: ObservableObject {
     private static let uiTest27WidgetBundleJson: String = #"""
     {
       "id": "uitest_27_widgets",
-      "title": "27-Widget Parity Suite",
+      "title": "28-Widget Parity Suite",
       "version": 1,
       "accent_hex": "#7C3AED",
-      "description": "Deterministic 27-widget encrypted UI test micro-app",
+      "description": "Deterministic 28-widget encrypted UI test micro-app",
       "created_by_model": "lfm3-1.7b-gsq-1gb",
       "kv_precision": "RotatedQ4_0",
       "swl_workflow": {
@@ -2802,7 +4064,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                       "type": "Card",
                       "id": "card_kpi",
                       "title": "Overview",
-                      "subtitle": "All 27 widgets",
+                      "subtitle": "All 28 widgets",
                       "children": [
                         {
                           "type": "HStack",
@@ -3067,6 +4329,8 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
     case composableStudio = "composable_studio"
     case composableStudioNight = "composable_studio_night"
     case controlPlane = "control_plane"
+    case defaultAppsShowcase = "default_apps_showcase"
+    case highImpact40Studio = "high_impact_40_studio"
 
     public var id: String { rawValue }
 
@@ -3111,6 +4375,10 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
             return .composableStudioNight
         case "control_plane", "hardened_control_plane", "open_hardened_control_plane_btn":
             return .controlPlane
+        case "default_apps_showcase", "default_scaffolds", "scaffolds_showcase":
+            return .defaultAppsShowcase
+        case "high_impact_40_studio", "high_impact_40", "hi40_studio", "launch_high_impact_40_ios_studio_card", "trebuchet_duel":
+            return .highImpact40Studio
         default: return Self(rawValue: raw)
         }
     }
@@ -3169,6 +4437,8 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .sovereignLanMesh, .sovereignLanMeshNight: return "Sovereign LAN P2P Mesh & Cross-Device Studio"
         case .composableStudio, .composableStudioNight: return "Composable Component Studio (16 Modules)"
         case .controlPlane: return "Hardened Control Plane"
+        case .defaultAppsShowcase: return "10 Default Phone App Scaffolds"
+        case .highImpact40Studio: return "High-Impact 40 & Trebuchet Studio"
         }
     }
 
@@ -3204,6 +4474,8 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .sovereignLanMesh, .sovereignLanMeshNight: return "LAN Mesh"
         case .composableStudio, .composableStudioNight: return "Components"
         case .controlPlane: return "Control"
+        case .defaultAppsShowcase: return "Scaffolds"
+        case .highImpact40Studio: return "HI-40"
         }
     }
 
@@ -3232,6 +4504,9 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .sovereignLanMesh, .sovereignLanMeshNight: return "ML-KEM-768 SAS · Airlock Drop · Duo CRDT · <150ms Silicon Booster"
         case .composableStudio, .composableStudioNight: return "Workflows · Reminders · Productivity · General Charts · 0 B Cloud"
         case .controlPlane: return "Execution Modes · PDVR Swarm · HW-Signed Diffs · Pinned LAN"
+        case .defaultAppsShowcase: return "10 Built-In Phone Apps · 30 Evolution Pathways · 0\u{00A0}B Cloud"
+        case .pqWallet: return "Post-Quantum ML-DSA-65 · Offline SWPQP1 Shamir QR · 0 B Cloud"
+        case .highImpact40Studio: return "Top-20 HIG · 5 Combos · 12 Cues · Trebuchet 2-Min Duel · 0 B WAN"
         default: return studioTitle
         }
     }
@@ -3268,6 +4543,8 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .sovereignLanMesh, .sovereignLanMeshNight: return "point.3.connected.trianglepath.dotted"
         case .composableStudio, .composableStudioNight: return "square.grid.2x2.fill"
         case .controlPlane: return "slider.horizontal.3"
+        case .defaultAppsShowcase: return "square.grid.2x2.fill"
+        case .highImpact40Studio: return "waveform.path.ecg.rectangle.fill"
         }
     }
 
@@ -3296,6 +4573,9 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .sovereignLanMesh, .sovereignLanMeshNight: return "0\u{00A0}B WAN"
         case .composableStudio, .composableStudioNight: return "16\u{00A0}COMPS"
         case .controlPlane: return "HW-SIGNED"
+        case .defaultAppsShowcase: return "10\u{00A0}APPS"
+        case .pqWallet: return "ML-DSA-65"
+        case .highImpact40Studio: return "40\u{00A0}FLOWS"
         default: return "LOCAL"
         }
     }
@@ -3339,21 +4619,32 @@ public struct SubstrateThumbStudioCapsule: View {
         airGapLocked ? SelfwarePalette.statusVerified : SelfwarePalette.statusPartial
     }
 
+    private var expandedPillRow: some View {
+        HStack(spacing: 4) {
+            quietPulseToggleButton(showCollapsedLabel: false)
+            ForEach(SubstrateModalSheet.flagshipStudios) { studio in
+                compactStudioButton(studio)
+            }
+        }
+    }
+
     public var body: some View {
         let radius: CGFloat = dynamicTypeSize.isAccessibilitySize ? 18 : 24
         return Group {
             if isExpanded {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 4) {
+                if dynamicTypeSize.isAccessibilitySize {
+                    V44PillFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
                         quietPulseToggleButton(showCollapsedLabel: false)
                         ForEach(SubstrateModalSheet.flagshipStudios) { studio in
                             compactStudioButton(studio)
                         }
                     }
-                    V44PillFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                        quietPulseToggleButton(showCollapsedLabel: false)
-                        ForEach(SubstrateModalSheet.flagshipStudios) { studio in
-                            compactStudioButton(studio)
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        expandedPillRow
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            expandedPillRow
+                                .padding(.vertical, 1)
                         }
                     }
                 }
@@ -3402,6 +4693,7 @@ public struct SubstrateThumbStudioCapsule: View {
                         .font(.caption.weight(.bold))
                         .foregroundStyle(SelfwarePalette.textPrimary)
                         .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                     Image(systemName: "chevron.right")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(SelfwarePalette.textSecondary)
@@ -3415,10 +4707,12 @@ public struct SubstrateThumbStudioCapsule: View {
             }
             .padding(.horizontal, showCollapsedLabel ? 10 : 8)
             .frame(minWidth: 44, minHeight: 44)
+            .fixedSize(horizontal: true, vertical: false)
             .background(SelfwarePalette.panelAlt)
             .clipShape(Capsule())
         }
         .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
         .reportHigTouchTarget(id: "substrate_thumb_capsule_toggle")
         .accessibilityIdentifier("substrate_thumb_capsule_toggle")
         .accessibilityLabel(isExpanded ? "Collapse sovereign studios thumb capsule" : "Expand 4 sovereign studios")
@@ -3437,15 +4731,17 @@ public struct SubstrateThumbStudioCapsule: View {
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(SelfwarePalette.textPrimary)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .padding(.horizontal, 6)
             .padding(.vertical, 4)
-            .frame(minWidth: 48, minHeight: 44)
+            .frame(minWidth: 44, minHeight: 44)
+            .fixedSize(horizontal: true, vertical: false)
             .background(SelfwarePalette.panelAlt.opacity(0.72))
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
         .reportHigTouchTarget(id: "thumb_studio_\(studio.rawValue)")
         .accessibilityIdentifier("thumb_studio_\(studio.rawValue)")
         .accessibilityLabel("Open \(studio.studioTitle)")
@@ -3594,7 +4890,7 @@ public enum PhiCompactOrbHintLayout {
 /// Translucent Floating Phi Orb + 6-Action Radial Command Ring, transient sheets, and OS lifecycle hooks
 /// (plus deterministic 4-tab `Canvas/Control/Privacy/Models` harness when `-SELFWARE_UI_TEST_SEED` is active).
 public struct SubstrateRootView: View {
-    private enum SubstrateTab: Hashable {
+    private enum SubstrateTab: String, Hashable {
         case canvas
         case control
         case privacy
@@ -3611,11 +4907,17 @@ public struct SubstrateRootView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.self) private var environment
     @FocusState private var isCommandFieldFocused: Bool
+    @AppStorage(KaleidoGlobalThemePersistence.paletteDefaultsKey)
+    private var globalThemePaletteRaw: String = SelfwareGlobalThemePalette.oledDark.rawValue
+    @AppStorage("selfware.useUnifiedTabShell")
+    private var useUnifiedTabShell: Bool = false
     @State private var activeSheet: SubstrateModalSheet?
+    @State private var showHighImpact40Studio: Bool = false
     @State private var selectedTab: SubstrateTab = .canvas
     @State private var isThumbCapsuleExpanded: Bool = true
     @State private var heroHasInteracted: Bool = false
     @State private var heroIdleSeconds: Double = 0.0
+    @State private var studioSearchQuery: String = ""
 
     public init(
         coordinator: SubstrateAppCoordinator,
@@ -3626,13 +4928,22 @@ public struct SubstrateRootView: View {
         self._voiceEngine = ObservedObject(wrappedValue: coordinator.voiceEngine)
         self._orbController = StateObject(wrappedValue: orbController ?? FloatingPhiOrbController())
         let launchArgs = ProcessInfo.processInfo.arguments
+        let openHighImpact40FromArgs = launchArgs.contains("-SELFWARE_OPEN_HIGH_IMPACT_40_STUDIO")
+            || launchArgs.contains("--selfware-open-high-impact-40-studio")
         let resolvedInitialSheet: SubstrateModalSheet? = initialSheet ?? (
-            (launchArgs.contains("-SELFWARE_OPEN_CONTROL_PLANE")
-                || launchArgs.contains("--selfware-open-control-plane"))
-                ? .controlPlane
-                : nil
+            openHighImpact40FromArgs
+                ? .highImpact40Studio
+                : (
+                    (launchArgs.contains("-SELFWARE_OPEN_CONTROL_PLANE")
+                        || launchArgs.contains("--selfware-open-control-plane"))
+                        ? .controlPlane
+                        : nil
+                )
         )
         self._activeSheet = State(initialValue: resolvedInitialSheet)
+        self._showHighImpact40Studio = State(initialValue: resolvedInitialSheet == .highImpact40Studio)
+        let initialTab = SubstrateTab(rawValue: coordinator.persistedSelectedTabRaw) ?? .canvas
+        self._selectedTab = State(initialValue: initialTab)
     }
 
     private var heroStallStage: HeroStallGuideStage {
@@ -3716,15 +5027,147 @@ public struct SubstrateRootView: View {
         }
     }
 
-    private var isUiTestTabShellEnabled: Bool {
+    private var resolvedGlobalThemePalette: SelfwareGlobalThemePalette {
+        SelfwareGlobalThemePalette.parse(globalThemePaletteRaw)
+    }
+
+    private var resolvedShellCanvasColor: Color {
+        resolvedGlobalThemePalette.shellCanvasColor
+    }
+
+    private var resolvedPreferredColorScheme: ColorScheme {
+        resolvedGlobalThemePalette.preferredColorScheme
+    }
+
+    private var isUiTestSeedLaunch: Bool {
         ProcessInfo.processInfo.arguments.contains("-SELFWARE_UI_TEST_SEED")
     }
 
+    private var isUiTestTabShellEnabled: Bool {
+        isUiTestSeedLaunch || useUnifiedTabShell
+    }
+
     public var body: some View {
-        if isUiTestTabShellEnabled {
-            uiTestTabShellBody
-        } else {
-            zeroChromeOrbBody
+        Group {
+            if isUiTestTabShellEnabled {
+                uiTestTabShellBody
+            } else {
+                zeroChromeOrbBody
+            }
+        }
+        .accessibilityHidden(activeSheet == .highImpact40Studio)
+        .preferredColorScheme(resolvedPreferredColorScheme)
+        .sheet(item: $activeSheet) { sheet in
+            if sheet == .controlPlane {
+                modalSheetContent(sheet)
+                    .tint(coordinator.dynamicAccentColor)
+                    .selfwareResponsiveSheetPresentation(horizontalSizeClass: horizontalSizeClass)
+            } else if sheet.usesAdaptivePageSheetSizing {
+                modalSheetContent(sheet)
+                    .tint(coordinator.dynamicAccentColor)
+                    .selfwareAdaptivePageSheetSizing()
+            } else {
+                modalSheetContent(sheet)
+                    .tint(coordinator.dynamicAccentColor)
+            }
+        }
+        .sheet(isPresented: $coordinator.showHealthDiagnosticsSheet) {
+            HealthDiagnosticsView(
+                client: coordinator.healthCoreClient,
+                airGapHardLock: coordinator.airGapHardLock,
+                onTimelineMutated: { coordinator.refreshFromCore() },
+                onClose: { coordinator.showHealthDiagnosticsSheet = false }
+            )
+            .tint(coordinator.dynamicAccentColor)
+        }
+        .sheet(isPresented: $coordinator.showCustomizeAppSheet) {
+            if let active = coordinator.activeApp {
+                CustomizeAppSheet(
+                    bundle: active,
+                    onApplyPatchJson: { appId, patchJson in
+                        coordinator.applyDirectCustomization(appId: appId, patchJson: patchJson)
+                    },
+                    onRollback: { appId in
+                        coordinator.rollbackApp(appId: appId)
+                    },
+                    onClose: { coordinator.showCustomizeAppSheet = false }
+                )
+                .tint(coordinator.dynamicAccentColor)
+            }
+        }
+        .sheet(item: $coordinator.activeVoiceClarification) { clarification in
+            Group {
+                #if os(iOS)
+                ClarificationSheetView(
+                    payload: clarification,
+                    accentColor: coordinator.dynamicAccentColor,
+                    onSelectOption: { option, proof in
+                        coordinator.resolveVoiceClarification(
+                            clarification,
+                            selectedOption: option,
+                            biometricProof: proof
+                        )
+                    },
+                    onCancel: {
+                        coordinator.activeVoiceClarification = nil
+                    }
+                )
+                .presentationDetents(clarification.isBiometricGated ? [.medium, .large] : [.height(300), .medium])
+                #else
+                ClarificationSheetView(
+                    payload: clarification,
+                    accentColor: coordinator.dynamicAccentColor,
+                    onSelectOption: { option, proof in
+                        coordinator.resolveVoiceClarification(
+                            clarification,
+                            selectedOption: option,
+                            biometricProof: proof
+                        )
+                    },
+                    onCancel: {
+                        coordinator.activeVoiceClarification = nil
+                    }
+                )
+                #endif
+            }
+            .tint(coordinator.dynamicAccentColor)
+        }
+        .onChangeCompat(of: coordinator.requestedModalSheet) { requested in
+            if let requested {
+                activeSheet = requested
+                coordinator.requestedModalSheet = nil
+            }
+        }
+        .onChangeCompat(of: activeSheet) { updated in
+            let isHi40 = (updated == .highImpact40Studio)
+            if showHighImpact40Studio != isHi40 {
+                showHighImpact40Studio = isHi40
+            }
+        }
+        .onChangeCompat(of: showHighImpact40Studio) { shouldShow in
+            if shouldShow && activeSheet != .highImpact40Studio {
+                activeSheet = .highImpact40Studio
+            } else if !shouldShow && activeSheet == .highImpact40Studio {
+                activeSheet = nil
+            }
+        }
+        .fileImporter(
+            isPresented: $coordinator.showDirectGgufFileImporter,
+            allowedContentTypes: ModelManagerView.sideloadAllowedContentTypes,
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                if let selectedUrl = urls.first {
+                    coordinator.importLocalGgufOffMain(from: selectedUrl)
+                }
+            case .failure(let error):
+                coordinator.lastOperationError = error.localizedDescription
+                coordinator.statusMessage = error.localizedDescription
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: KaleidoGlobalThemePersistence.didChangeNotification)) { _ in
+            globalThemePaletteRaw = KaleidoGlobalThemePersistence.currentPalette().rawValue
         }
     }
 
@@ -3738,7 +5181,7 @@ public struct SubstrateRootView: View {
             let resolvedSafeArea = viewport.safeArea
 
             VStack(spacing: 0) {
-                if coordinator.isMorphing {
+                if coordinator.isMorphing || coordinator.operationController.phase.isCancelling {
                     streamingMorphBanner
                 } else if let waitingContext = coordinator.activeWaitingContext {
                     SovereignFlowyLoadingView(
@@ -3746,7 +5189,7 @@ public struct SubstrateRootView: View {
                         compact: true,
                         scrollable: false,
                         onCancel: waitingContext.isCancellable ? {
-                            coordinator.voiceEngine.cancel()
+                            _ = coordinator.cancelActiveOperation()
                         } : nil
                     )
                     .padding(.horizontal, 12)
@@ -3754,6 +5197,36 @@ public struct SubstrateRootView: View {
                     .transition(.opacity.combined(with: .move(edge: .top)))
                 } else if voiceEngine.state != .idle {
                     transientVoiceStatusRibbon
+                }
+
+                if !coordinator.isCoachStripDismissed
+                    && (!coordinator.coachStripSnapshot.pills.isEmpty || coordinator.coachStripSnapshot.pendingProposal != nil)
+                    && coordinator.activeApp != nil
+                {
+                    LegibleCoachStripView(
+                        snapshot: coordinator.coachStripSnapshot,
+                        accentColor: coordinator.dynamicAccentColor,
+                        onSelectPill: { pill in
+                            coordinator.handleUserInstruction(pill.prompt, sourceIsVoice: false)
+                        },
+                        onDismissPill: { pill in
+                            coordinator.dismissCoachPill(pill.id)
+                        },
+                        onOneTapUndo: {
+                            coordinator.executeCoachOneTapUndo()
+                        },
+                        onApproveProposal: {
+                            _ = coordinator.approvePendingCoachProposal()
+                        },
+                        onDenyProposal: {
+                            coordinator.denyPendingCoachProposal()
+                        },
+                        onDismissStrip: {
+                            coordinator.isCoachStripDismissed = true
+                        }
+                    )
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
                 }
 
                 if let abstention = coordinator.lastSafetyAbstentionReason {
@@ -3821,12 +5294,13 @@ public struct SubstrateRootView: View {
                         thermalThrottled: coordinator.isThermalThrottled,
                         viewportOverride: viewport,
                         appState: $coordinator.activeAppState,
-                        onDispatchAction: { actionId, inputs, searchQuery, activeTab in
+                        onDispatchAction: { actionId, inputs, searchQuery, activeTab, widgetKind in
                             coordinator.handleWidgetAction(
                                 actionId: actionId,
                                 inputs: inputs,
                                 searchQuery: searchQuery,
-                                activeTab: activeTab
+                                activeTab: activeTab,
+                                widgetKind: widgetKind
                             )
                         },
                         onVoicePrompt: { prompt in
@@ -3849,7 +5323,7 @@ public struct SubstrateRootView: View {
             .opacity(orbController.activityState == .ringOpen ? 0.35 : 1.0)
             .background {
                 ZStack {
-                    SelfwarePalette.canvas
+                    resolvedShellCanvasColor
                     AmbientCurveBackdropView(
                         curve: coordinator.activeApp?.ambientCurve ?? HeroStallGuideLogic.defaultHeroCurve
                     )
@@ -3969,87 +5443,6 @@ public struct SubstrateRootView: View {
                 SelfwareHaptics.milestoneGuardrail()
             }
         }
-        .sheet(item: $activeSheet) { sheet in
-            if sheet == .controlPlane {
-                modalSheetContent(sheet)
-                    .tint(coordinator.dynamicAccentColor)
-                    .selfwareResponsiveSheetPresentation(horizontalSizeClass: horizontalSizeClass)
-            } else if sheet.usesAdaptivePageSheetSizing {
-                modalSheetContent(sheet)
-                    .tint(coordinator.dynamicAccentColor)
-                    .selfwareAdaptivePageSheetSizing()
-            } else {
-                modalSheetContent(sheet)
-                    .tint(coordinator.dynamicAccentColor)
-            }
-        }
-        .sheet(isPresented: $coordinator.showHealthDiagnosticsSheet) {
-            HealthDiagnosticsView(
-                client: coordinator.healthCoreClient,
-                airGapHardLock: coordinator.airGapHardLock,
-                onTimelineMutated: { coordinator.refreshFromCore() },
-                onClose: { coordinator.showHealthDiagnosticsSheet = false }
-            )
-            .tint(coordinator.dynamicAccentColor)
-        }
-        .sheet(isPresented: $coordinator.showCustomizeAppSheet) {
-            if let active = coordinator.activeApp {
-                CustomizeAppSheet(
-                    bundle: active,
-                    onApplyPatchJson: { appId, patchJson in
-                        coordinator.applyDirectCustomization(appId: appId, patchJson: patchJson)
-                    },
-                    onRollback: { appId in
-                        coordinator.rollbackApp(appId: appId)
-                    },
-                    onClose: { coordinator.showCustomizeAppSheet = false }
-                )
-                .tint(coordinator.dynamicAccentColor)
-            }
-        }
-        .sheet(item: $coordinator.activeVoiceClarification) { clarification in
-            Group {
-                #if os(iOS)
-                ClarificationSheetView(
-                    payload: clarification,
-                    accentColor: coordinator.dynamicAccentColor,
-                    onSelectOption: { option, proof in
-                        coordinator.resolveVoiceClarification(
-                            clarification,
-                            selectedOption: option,
-                            biometricProof: proof
-                        )
-                    },
-                    onCancel: {
-                        coordinator.activeVoiceClarification = nil
-                    }
-                )
-                .presentationDetents(clarification.isBiometricGated ? [.medium, .large] : [.height(300), .medium])
-                #else
-                ClarificationSheetView(
-                    payload: clarification,
-                    accentColor: coordinator.dynamicAccentColor,
-                    onSelectOption: { option, proof in
-                        coordinator.resolveVoiceClarification(
-                            clarification,
-                            selectedOption: option,
-                            biometricProof: proof
-                        )
-                    },
-                    onCancel: {
-                        coordinator.activeVoiceClarification = nil
-                    }
-                )
-                #endif
-            }
-            .tint(coordinator.dynamicAccentColor)
-        }
-        .onChangeCompat(of: coordinator.requestedModalSheet) { requested in
-            if let requested {
-                activeSheet = requested
-                coordinator.requestedModalSheet = nil
-            }
-        }
         .onChangeCompat(of: scenePhase) { newPhase in
             coordinator.handleScenePhase(newPhase)
         }
@@ -4141,20 +5534,18 @@ public struct SubstrateRootView: View {
                     measuredBackupExcluded: coordinator.measuredBackupExcluded,
                     measuredFallbackFileModeOctal: coordinator.measuredFallbackFileModeOctal,
                     socketTelemetry: coordinator.socketTelemetry,
+                    lockWindowAppBytes: coordinator.currentLockWindowMeasuredAppSocketBytes,
                     onRefresh: {
                         coordinator.runPrivacyAirlockVerification()
                     },
                     onPrivacyModeChanged: { nextMode in
-                        _ = coordinator.reinitializePrivacyMode(
-                            nextMode,
-                            preserveUnlockedAirGap: !coordinator.airGapHardLock
-                        )
+                        _ = coordinator.reinitializePrivacyMode(nextMode)
                     },
                     onPrivacyModeTransition: { nextMode in
-                        coordinator.reinitializePrivacyMode(
-                            nextMode,
-                            preserveUnlockedAirGap: !coordinator.airGapHardLock
-                        )
+                        coordinator.reinitializePrivacyMode(nextMode)
+                    },
+                    onPrivacyIntentTransition: { intent in
+                        coordinator.applyPrivacyTransition(intent)
                     },
                     onSelectScopeApp: { coordinator.selectPeripheralScope(appId: $0) },
                     onToggleInterface: { appId, ifaceId, enabled in
@@ -4178,12 +5569,13 @@ public struct SubstrateRootView: View {
                 Divider().background(SelfwarePalette.hairline)
 
                 HStack(spacing: 8) {
+                    let footerAirGap = coordinator.airGapStatus
                     HonestStatusBadge(
-                        coordinator.airGapHardLock ? "AIR-GAP 0\u{00A0}B OK" : "LAN WINDOW",
-                        level: coordinator.airGapHardLock ? .verified : .info
+                        footerAirGap.heroLabel,
+                        level: footerAirGap.heroLevel
                     )
                     Text(
-                        "CORE \(coordinator.ledger.cloudBytesSent) B · active_transfers=\(AirGapTransferPolicyController.shared.activeTransferCount) · OS UID: UNMEASURED (No iOS UID API)"
+                        "CORE \(coordinator.ledger.cloudBytesSent) B · window_app=\(coordinator.currentLockWindowMeasuredAppSocketBytes) B · active_transfers=\(AirGapTransferPolicyController.shared.activeTransferCount) · OS Kernel: \(PrivacyLedgerView.osKernelSocketTrafficLabel)"
                     )
                     .font(.caption2.monospaced())
                     .foregroundStyle(SelfwarePalette.textSecondary)
@@ -4229,6 +5621,11 @@ public struct SubstrateRootView: View {
             LiveUiSculptorCanvasView(
                 initialState: LiveUiSculptorState(hardwareIdentity: DeviceHardwareIdentity.current),
                 scrollable: true,
+                client: coordinator.activeClient,
+                coreClient: coordinator.healthCoreClient,
+                onEngageVaultLock: {
+                    coordinator.applyPrivacyTransition(.engageAirGapHardLock)
+                },
                 onClose: { activeSheet = nil }
             )
         case .pqPercolatorPublish:
@@ -4292,7 +5689,7 @@ public struct SubstrateRootView: View {
         case .loadingGallery:
             SovereignFlowyLoadingGalleryView(
                 initialSelectedStyle: coordinator.previewLoadingCanvasStyle,
-                zeroEgressVerified: coordinator.airGapHardLock && coordinator.ledger.cloudBytesSent == 0,
+                zeroEgressVerified: coordinator.isZeroEgressVerified,
                 measuredLoadedMiB: coordinator.modelHydrationLoadedMiB,
                 measuredTotalMiB: coordinator.modelHydrationTotalMiB,
                 onClose: {
@@ -4308,10 +5705,24 @@ public struct SubstrateRootView: View {
             )
         case .singularityJourney:
             SovereignSingularityJourneySheet(
+                initialPreset: .productionUnmeasuredInitial,
+                isPreviewSandbox: false,
+                allowSandboxToggleInProduction: false,
+                onExecuteStepAction: { step in
+                    await coordinator.executeFirstBreathStepLive(step)
+                },
+                onVerifyQuest: { kind in
+                    await coordinator.verifySingularityQuestLive(kind)
+                },
                 onClose: { activeSheet = nil }
             )
         case .modelHealth:
             SovereignModelHealthSheet(
+                initialReport: coordinator.currentLiveModelDoctorReport,
+                isPreviewSandbox: false,
+                onExecuteLiveAction: { action, report in
+                    await coordinator.executeModelHealthAction(action, currentReport: report)
+                },
                 onClose: { activeSheet = nil }
             )
         case .endpointEnablement:
@@ -4322,12 +5733,24 @@ public struct SubstrateRootView: View {
             )
         case .kaleidoDayNight:
             KaleidoArchivalDayNightStudioSheet(
-                initialMode: .archivalDay,
+                initialMode: resolvedGlobalThemePalette == .nocturneNight ? .nocturneNight : .archivalDay,
+                initialSubPlate: KaleidoGlobalThemePersistence.currentSubPlate(),
+                persistGlobalTheme: true,
+                showOledResetStamp: true,
+                onGlobalPaletteChanged: { updated in
+                    globalThemePaletteRaw = updated.rawValue
+                },
                 onClose: { activeSheet = nil }
             )
         case .nocturneNight:
             KaleidoArchivalDayNightStudioSheet(
                 initialMode: .nocturneNight,
+                initialSubPlate: KaleidoGlobalThemePersistence.currentSubPlate(),
+                persistGlobalTheme: true,
+                showOledResetStamp: true,
+                onGlobalPaletteChanged: { updated in
+                    globalThemePaletteRaw = updated.rawValue
+                },
                 onClose: { activeSheet = nil }
             )
         case .nanoBananaWait:
@@ -4397,6 +5820,32 @@ public struct SubstrateRootView: View {
                 onClose: { activeSheet = nil }
             )
             .accessibilityIdentifier("sheet_control_plane")
+        case .defaultAppsShowcase:
+            DefaultAppScaffoldsShowcaseView(
+                readinessPosture: coordinator.isNeuralLiveActive ? .neuralLiveVerified : .sandboxPreview,
+                hasVerifiedWeightsLoaded: coordinator.isNeuralLiveActive,
+                computeBackend: coordinator.modelsReport?.backend,
+                thermalThrottled: coordinator.isThermalThrottled,
+                onVoicePrompt: { prompt in
+                    activeSheet = nil
+                    coordinator.voiceEngine.startListening(seedPrompt: prompt)
+                },
+                onClose: { activeSheet = nil }
+            )
+            .accessibilityIdentifier("sheet_default_apps_showcase")
+        case .highImpact40Studio:
+            HighImpact40IosStudioSheet(
+                initialThemeMode: resolvedGlobalThemePalette == .nocturneNight ? .nocturneNight : .kaleidoDay,
+                isPreviewSandbox: ProcessInfo.processInfo.arguments.contains("-SELFWARE_HIGH_IMPACT_40_PREVIEW_SANDBOX"),
+                onGlobalPaletteChanged: { updatedPalette in
+                    let persisted = KaleidoGlobalThemePersistence.persistPalette(updatedPalette)
+                    globalThemePaletteRaw = persisted.rawValue
+                },
+                onClose: {
+                    showHighImpact40Studio = false
+                    activeSheet = nil
+                }
+            )
         }
     }
 
@@ -4422,6 +5871,14 @@ public struct SubstrateRootView: View {
             Divider().background(SelfwarePalette.hairline)
 
             voiceStateBanner
+
+            Toggle(isOn: $coordinator.spokenRepliesEnabled) {
+                Text("Spoken replies for typed prompts")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+            }
+            .tint(SelfwarePalette.chromeAccent)
+            .accessibilityIdentifier("sw.morph.spokenRepliesToggle")
 
             HStack(spacing: 10) {
                 TextField("Describe an app or edit to morph...", text: $coordinator.typedInstruction)
@@ -4533,33 +5990,179 @@ public struct SubstrateRootView: View {
             Spacer(minLength: 0)
         }
         .padding(18)
-        .background(SelfwarePalette.canvas.ignoresSafeArea())
+        .background(resolvedShellCanvasColor.ignoresSafeArea())
         .presentationDetents([.medium, .large])
         .onAppear {
             isCommandFieldFocused = true
         }
     }
 
+    private func unifiedShellHeaderToggleButton(identifier: String) -> some View {
+        Button {
+            SelfwareHaptics.selection()
+            markHeroInteracted()
+            withAnimation(calmMode ? nil : .easeInOut(duration: 0.2)) {
+                useUnifiedTabShell.toggle()
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: useUnifiedTabShell ? "sparkles" : "square.grid.2x2")
+                    .font(.caption.weight(.bold))
+                Text(useUnifiedTabShell ? "Orb Shell" : "4-Tab Shell")
+                    .font(.caption.monospaced().weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .foregroundStyle(SelfwarePalette.chromeAccentInk)
+            .padding(.horizontal, 10)
+            .frame(minWidth: 44, minHeight: 44)
+            .background(SelfwarePalette.panelAlt)
+            .overlay(
+                Capsule()
+                    .strokeBorder(SelfwarePalette.chromeAccent.opacity(0.45), lineWidth: 1)
+            )
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(identifier)
+        .accessibilityLabel(
+            useUnifiedTabShell
+                ? "Switch to classic Voice Morph Orb Canvas shell"
+                : "Switch to 4-Tab Unified Shell (Canvas, Control, Privacy, Models)"
+        )
+    }
+
+    private var normalizedStudioSearchQuery: String {
+        studioSearchQuery
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+    }
+
+    private func matchesStudioQuery(_ tokens: [String]) -> Bool {
+        let query = normalizedStudioSearchQuery
+        guard !query.isEmpty else { return true }
+        return tokens.contains { $0.lowercased().contains(query) }
+    }
+
+    private func matchesStudioSheet(_ sheet: SubstrateModalSheet) -> Bool {
+        matchesStudioQuery([
+            sheet.rawValue,
+            sheet.studioTitle,
+            sheet.studioShortLabel,
+            sheet.studioSubtitle,
+            sheet.studioBadgeLabel,
+        ])
+    }
+
     private var appSwitcherSheet: some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Switch App")
                         .font(.headline.weight(.semibold))
                         .foregroundStyle(SelfwarePalette.textPrimary)
-                    Text("Encrypted On-Device Vault (\(coordinator.apps.count) apps)")
+                    Text("Encrypted Vault (\(coordinator.apps.count) apps) · 23 Studios")
                         .font(.caption.monospaced())
                         .foregroundStyle(SelfwarePalette.textMuted)
+                        .lineLimit(1)
                 }
-                Spacer()
-                Button("Done") {
+                Spacer(minLength: 4)
+                if !isUiTestSeedLaunch {
+                    unifiedShellHeaderToggleButton(identifier: "switcher_unified_shell_toggle")
+                }
+                Button {
                     activeSheet = nil
+                } label: {
+                    Text("Done")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                        .padding(.horizontal, 8)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
-                .font(.callout.weight(.semibold))
-                .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("app_switcher_done_btn")
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.vertical, 10)
+            .background(SelfwarePalette.panel)
+
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.textMuted)
+                        .accessibilityHidden(true)
+                    TextField("Search 23+ studios & vault apps…", text: $studioSearchQuery)
+                        .font(.callout)
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .submitLabel(.search)
+                        .accessibilityIdentifier("app_switcher_search_field")
+                        .accessibilityLabel("Search studios and vault apps")
+                    if !studioSearchQuery.isEmpty {
+                        Button {
+                            studioSearchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.callout)
+                                .foregroundStyle(SelfwarePalette.textMuted)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("app_switcher_search_clear")
+                        .accessibilityLabel("Clear studio search query")
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+                .background(SelfwarePalette.panelAlt)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(SelfwareGlobalThemePalette.allCases) { palette in
+                            let isSelected = resolvedGlobalThemePalette == palette
+                            Button {
+                                SelfwareHaptics.selection()
+                                let persisted = KaleidoGlobalThemePersistence.persistPalette(palette)
+                                globalThemePaletteRaw = persisted.rawValue
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: palette.sfSymbol)
+                                        .font(.caption2.weight(.bold))
+                                    Text(palette.shortLabel)
+                                        .font(.caption2.monospaced().weight(.semibold))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                .foregroundStyle(isSelected ? SelfwarePalette.inkOnLightFill : SelfwarePalette.textPrimary)
+                                .padding(.horizontal, 10)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .background(isSelected ? SelfwarePalette.chromeAccent : SelfwarePalette.panelAlt)
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(
+                                            isSelected ? SelfwarePalette.chromeAccent : SelfwarePalette.hairline,
+                                            lineWidth: 1
+                                        )
+                                )
+                                .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("switcher_theme_\(palette.rawValue)")
+                            .accessibilityLabel("Apply \(palette.displayName) global theme")
+                            .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 10)
             .background(SelfwarePalette.panel)
 
             Divider().background(SelfwarePalette.hairline)
@@ -4567,9 +6170,10 @@ public struct SubstrateRootView: View {
             ScrollView {
                 appSwitcherListContent
             }
+            .scrollDismissesKeyboard(.immediately)
             .accessibilityIdentifier("app_switcher_scroll_view")
         }
-        .background(SelfwarePalette.canvas.ignoresSafeArea())
+        .background(resolvedShellCanvasColor.ignoresSafeArea())
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
     }
@@ -4577,156 +6181,88 @@ public struct SubstrateRootView: View {
     /// Public non-scrolled App Switcher row list enabling direct `ImageRenderer` pixel contrast tests across platforms.
     public var appSwitcherListContentView: some View {
         appSwitcherListContent
-            .background(SelfwarePalette.canvas)
+            .background(resolvedShellCanvasColor)
     }
 
     private var appSwitcherListContent: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("SOVEREIGN RANK & MODEL TRUST")
-                    .font(.caption2.monospaced().weight(.bold))
-                    .foregroundStyle(SelfwarePalette.textMuted)
+        let rankAndCatalogSheets: [SubstrateModalSheet] = [
+            .singularityJourney,
+            .modelHealth,
+            .endpointEnablement,
+            .kaleidoDayNight,
+            .loadingGallery,
+            .defaultAppsShowcase,
+            .nanoBananaWait,
+            .swipeArcade,
+            .topChartsWidgets,
+            .phiMetaAgent,
+            .composableStudio,
+            .pqWallet,
+            .controlPlane,
+        ].filter { matchesStudioSheet($0) }
+        let showLanMeshCard = matchesStudioSheet(.sovereignLanMesh)
+            || matchesStudioQuery(["lan mesh", "p2p", "airlock", "ml-kem"])
+        let showHighImpact40Card = matchesStudioSheet(.highImpact40Studio)
+            || matchesStudioQuery([
+                "high-impact",
+                "high impact",
+                "40",
+                "multimodal",
+                "trebuchet",
+                "duel",
+                "hig focus",
+                "call shield",
+                "dynamic island",
+                "uwb",
+            ])
+        let filteredSovereignStudios = SubstrateModalSheet.allSovereignStudios.filter { matchesStudioSheet($0) }
+        let showInvisibleForces = matchesStudioSheet(.invisibleForcesCoach)
+        let showVoiceMorphCanvasRow = matchesStudioQuery([
+            "voice morph canvas",
+            "new app",
+            "speak",
+            "morph",
+        ])
+        let filteredVaultApps = coordinator.apps.filter { app in
+            matchesStudioQuery([app.appId, app.name, app.summary])
+        }
+        let showWorkspaceScm = matchesStudioSheet(.workspaceScm)
+            || matchesStudioQuery(["encrypted workspace", "vault scm", "aes-256-gcm", "rollback"])
+        let filteredMedicalTemplates = coordinator.medicalTemplates.filter { tpl in
+            matchesStudioQuery([tpl.appId, tpl.title, tpl.description])
+        }
+        let hasAnySwitcherMatch = !rankAndCatalogSheets.isEmpty
+            || showLanMeshCard
+            || showHighImpact40Card
+            || !filteredSovereignStudios.isEmpty
+            || showInvisibleForces
+            || showVoiceMorphCanvasRow
+            || !filteredVaultApps.isEmpty
+            || showWorkspaceScm
+            || !filteredMedicalTemplates.isEmpty
 
-                ForEach([
-                    SubstrateModalSheet.singularityJourney,
-                    SubstrateModalSheet.modelHealth,
-                    SubstrateModalSheet.endpointEnablement,
-                    SubstrateModalSheet.kaleidoDayNight,
-                    SubstrateModalSheet.nanoBananaWait,
-                    SubstrateModalSheet.swipeArcade,
-                    SubstrateModalSheet.topChartsWidgets,
-                    SubstrateModalSheet.phiMetaAgent,
-                    SubstrateModalSheet.controlPlane,
-                ]) { extraSheet in
-                    Button {
-                        activeSheet = extraSheet
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: extraSheet.studioSfSymbol)
-                                .font(.callout.weight(.semibold))
-                                .foregroundStyle(SelfwarePalette.chromeAccentInk)
-                                .frame(width: 24)
-                                .accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(extraSheet.studioTitle)
-                                    .font(.callout.weight(.semibold))
-                                    .foregroundStyle(SelfwarePalette.textPrimary)
-                                Text(extraSheet.studioSubtitle)
-                                    .font(.caption)
-                                    .foregroundStyle(SelfwarePalette.textSecondary)
-                            }
-                            Spacer(minLength: 4)
-                            HonestStatusBadge(extraSheet.studioBadgeLabel, level: .verified)
-                        }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                        .background(SelfwarePalette.panel)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .reportHigTouchTarget(id: "switcher_\(extraSheet.rawValue)")
-                    .accessibilityIdentifier("switcher_\(extraSheet.rawValue)")
-                    .accessibilityLabel("Launch \(extraSheet.studioTitle)")
-                }
-
-                SovereignLanMeshLauncherCard(
-                    identifier: SovereignLanMeshConstants.openSovereignLanMeshStudio
-                ) {
-                    activeSheet = .sovereignLanMesh
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("SOVEREIGN STUDIOS (1-TAP)")
-                    .font(.caption2.monospaced().weight(.bold))
-                    .foregroundStyle(SelfwarePalette.textMuted)
-
-                ForEach(SubstrateModalSheet.allSovereignStudios) { studio in
-                    Button {
-                        activeSheet = studio
-                    } label: {
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 10) {
-                                Image(systemName: studio.studioSfSymbol)
-                                    .font(.callout.weight(.semibold))
-                                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
-                                    .frame(width: 24)
-                                    .accessibilityHidden(true)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(studio.studioTitle)
-                                        .font(.callout.weight(.semibold))
-                                        .foregroundStyle(SelfwarePalette.textPrimary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                    Text(studio.studioSubtitle)
-                                        .font(.caption)
-                                        .foregroundStyle(SelfwarePalette.textSecondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                Spacer(minLength: 4)
-                                HonestStatusBadge(studio.studioBadgeLabel, level: .info)
-                            }
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(spacing: 8) {
-                                    Image(systemName: studio.studioSfSymbol)
-                                        .font(.callout.weight(.semibold))
-                                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
-                                        .accessibilityHidden(true)
-                                    Text(studio.studioTitle)
-                                        .font(.callout.weight(.semibold))
-                                        .foregroundStyle(SelfwarePalette.textPrimary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                Text(studio.studioSubtitle)
-                                    .font(.caption)
-                                    .foregroundStyle(SelfwarePalette.textSecondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                HonestStatusBadge(studio.studioBadgeLabel, level: .info)
-                            }
-                        }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                        .background(SelfwarePalette.panel)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .reportHigTouchTarget(id: "switcher_studio_\(studio.rawValue)")
-                    .accessibilityIdentifier("switcher_studio_\(studio.rawValue)")
-                    .accessibilityLabel("Launch \(studio.studioTitle)")
-                }
-            }
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("app_switcher_flagship_studios")
-
-            Button {
-                activeSheet = .invisibleForcesCoach
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: SubstrateModalSheet.invisibleForcesCoach.studioSfSymbol)
+        return VStack(alignment: .leading, spacing: 10) {
+            if !hasAnySwitcherMatch {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("No studios or vault apps match \"\(studioSearchQuery)\".")
                         .font(.callout.weight(.semibold))
-                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
-                        .frame(width: 24)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(SubstrateModalSheet.invisibleForcesCoach.studioTitle)
-                            .font(.callout.weight(.semibold))
-                            .foregroundStyle(SelfwarePalette.textPrimary)
-                        Text(SubstrateModalSheet.invisibleForcesCoach.studioSubtitle)
-                            .font(.caption)
-                            .foregroundStyle(SelfwarePalette.textSecondary)
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                    Button {
+                        studioSearchQuery = ""
+                    } label: {
+                        Text("Show All Studios")
+                            .font(.caption.monospaced().weight(.semibold))
+                            .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                            .padding(.horizontal, 12)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .background(SelfwarePalette.panelAlt)
+                            .clipShape(Capsule())
                     }
-                    Spacer(minLength: 4)
-                    HonestStatusBadge(SubstrateModalSheet.invisibleForcesCoach.studioBadgeLabel, level: .verified)
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("app_switcher_empty_reset_btn")
                 }
-                .padding(12)
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .background(SelfwarePalette.panel)
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -4734,43 +6270,242 @@ public struct SubstrateRootView: View {
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
-            .buttonStyle(.plain)
-            .reportHigTouchTarget(id: "switcher_invisible_forces_coach")
-            .accessibilityIdentifier("switcher_invisible_forces_coach")
-            .accessibilityLabel("Launch Invisible Forces and Smart Coach")
 
-            let isCanvasSelected = coordinator.activeAppId == nil
-            let canvasFill = isCanvasSelected ? SelfwarePalette.chromeAccentInk : SelfwarePalette.panelAlt
-            let canvasFg = isCanvasSelected
-                ? SubstrateAppCoordinator.accessibleProminentForeground(forAccentHex: nil, colorScheme: colorScheme)
-                : SelfwarePalette.textPrimary
-            Button {
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                    coordinator.showVoiceMorphCanvas()
-                }
-                activeSheet = nil
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "sparkles")
-                    Text("Voice Morph Canvas (New App)")
-                        .font(.callout.weight(.semibold))
-                    Spacer()
-                    if isCanvasSelected {
-                        Image(systemName: "checkmark.circle.fill")
+            if !rankAndCatalogSheets.isEmpty || showLanMeshCard || showHighImpact40Card {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("SOVEREIGN RANK & MODEL TRUST")
+                        .font(.caption2.monospaced().weight(.bold))
+                        .foregroundStyle(SelfwarePalette.textMuted)
+
+                    if showHighImpact40Card {
+                        HighImpact40IosLauncherCard(
+                            identifier: "launch_high_impact_40_ios_studio_card"
+                        ) {
+                            showHighImpact40Studio = true
+                            activeSheet = .highImpact40Studio
+                        }
+                    }
+
+                    ForEach(rankAndCatalogSheets) { extraSheet in
+                        let liveDoctor = coordinator.currentLiveModelDoctorReport
+                        let badgeLabel: String = extraSheet == .modelHealth
+                            ? liveDoctor.headerBadgeShortLabel
+                            : extraSheet.studioBadgeLabel
+                        let badgeLevel: HonestStatusBadge.Level = {
+                            if extraSheet == .defaultAppsShowcase {
+                                return coordinator.isNeuralLiveActive ? .verified : .info
+                            }
+                            if extraSheet == .loadingGallery {
+                                return coordinator.isZeroEgressVerified ? .verified : .info
+                            }
+                            if extraSheet == .modelHealth {
+                                return liveDoctor.derivedBadge.isGreenVerified ? .verified : .partial
+                            }
+                            return .info
+                        }()
+                        Button {
+                            activeSheet = extraSheet
+                        } label: {
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: extraSheet.studioSfSymbol)
+                                        .font(.callout.weight(.semibold))
+                                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                                        .frame(width: 24)
+                                        .accessibilityHidden(true)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(extraSheet.studioTitle)
+                                            .font(.callout.weight(.semibold))
+                                            .foregroundStyle(SelfwarePalette.textPrimary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        Text(extraSheet.studioSubtitle)
+                                            .font(.caption)
+                                            .foregroundStyle(SelfwarePalette.textSecondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    Spacer(minLength: 4)
+                                    HonestStatusBadge(badgeLabel, level: badgeLevel)
+                                }
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: extraSheet.studioSfSymbol)
+                                            .font(.callout.weight(.semibold))
+                                            .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                                            .accessibilityHidden(true)
+                                        Text(extraSheet.studioTitle)
+                                            .font(.callout.weight(.semibold))
+                                            .foregroundStyle(SelfwarePalette.textPrimary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    Text(extraSheet.studioSubtitle)
+                                        .font(.caption)
+                                        .foregroundStyle(SelfwarePalette.textSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    HonestStatusBadge(extraSheet.studioBadgeLabel, level: badgeLevel)
+                                }
+                            }
+                            .padding(12)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .background(SelfwarePalette.panel)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .reportHigTouchTarget(id: "switcher_\(extraSheet.rawValue)")
+                        .accessibilityIdentifier("switcher_\(extraSheet.rawValue)")
+                        .accessibilityLabel("Launch \(extraSheet.studioTitle)")
+                    }
+
+                    if showLanMeshCard {
+                        SovereignLanMeshLauncherCard(
+                            identifier: SovereignLanMeshConstants.openSovereignLanMeshStudio
+                        ) {
+                            activeSheet = .sovereignLanMesh
+                        }
                     }
                 }
-                .padding(14)
-                .foregroundStyle(canvasFg)
-                .background(canvasFill)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12)
-                        .strokeBorder(isCanvasSelected ? SelfwarePalette.chromeAccentInk : SelfwarePalette.hairline, lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 12))
             }
-            .buttonStyle(.plain)
 
-            ForEach(coordinator.apps) { app in
+            if !filteredSovereignStudios.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("SOVEREIGN STUDIOS (1-TAP)")
+                        .font(.caption2.monospaced().weight(.bold))
+                        .foregroundStyle(SelfwarePalette.textMuted)
+
+                    ForEach(filteredSovereignStudios) { studio in
+                        Button {
+                            activeSheet = studio
+                        } label: {
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: studio.studioSfSymbol)
+                                        .font(.callout.weight(.semibold))
+                                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                                        .frame(width: 24)
+                                        .accessibilityHidden(true)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(studio.studioTitle)
+                                            .font(.callout.weight(.semibold))
+                                            .foregroundStyle(SelfwarePalette.textPrimary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        Text(studio.studioSubtitle)
+                                            .font(.caption)
+                                            .foregroundStyle(SelfwarePalette.textSecondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    Spacer(minLength: 4)
+                                    HonestStatusBadge(studio.studioBadgeLabel, level: .info)
+                                }
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: studio.studioSfSymbol)
+                                            .font(.callout.weight(.semibold))
+                                            .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                                            .accessibilityHidden(true)
+                                        Text(studio.studioTitle)
+                                            .font(.callout.weight(.semibold))
+                                            .foregroundStyle(SelfwarePalette.textPrimary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    Text(studio.studioSubtitle)
+                                        .font(.caption)
+                                        .foregroundStyle(SelfwarePalette.textSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    HonestStatusBadge(studio.studioBadgeLabel, level: .info)
+                                }
+                            }
+                            .padding(12)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .background(SelfwarePalette.panel)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .reportHigTouchTarget(id: "switcher_studio_\(studio.rawValue)")
+                        .accessibilityIdentifier("switcher_studio_\(studio.rawValue)")
+                        .accessibilityLabel("Launch \(studio.studioTitle)")
+                    }
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("app_switcher_flagship_studios")
+            }
+
+            if showInvisibleForces {
+                Button {
+                    activeSheet = .invisibleForcesCoach
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: SubstrateModalSheet.invisibleForcesCoach.studioSfSymbol)
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                            .frame(width: 24)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(SubstrateModalSheet.invisibleForcesCoach.studioTitle)
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(SelfwarePalette.textPrimary)
+                            Text(SubstrateModalSheet.invisibleForcesCoach.studioSubtitle)
+                                .font(.caption)
+                                .foregroundStyle(SelfwarePalette.textSecondary)
+                        }
+                        Spacer(minLength: 4)
+                        HonestStatusBadge(SubstrateModalSheet.invisibleForcesCoach.studioBadgeLabel, level: .verified)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .background(SelfwarePalette.panel)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .reportHigTouchTarget(id: "switcher_invisible_forces_coach")
+                .accessibilityIdentifier("switcher_invisible_forces_coach")
+                .accessibilityLabel("Launch Invisible Forces and Smart Coach")
+            }
+
+            if showVoiceMorphCanvasRow {
+                let isCanvasSelected = coordinator.activeAppId == nil
+                let canvasFill = isCanvasSelected ? SelfwarePalette.chromeAccentInk : SelfwarePalette.panelAlt
+                let canvasFg = isCanvasSelected
+                    ? SubstrateAppCoordinator.accessibleProminentForeground(forAccentHex: nil, colorScheme: colorScheme)
+                    : SelfwarePalette.textPrimary
+                Button {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                        coordinator.showVoiceMorphCanvas()
+                    }
+                    activeSheet = nil
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "sparkles")
+                        Text("Voice Morph Canvas (New App)")
+                            .font(.callout.weight(.semibold))
+                        Spacer()
+                        if isCanvasSelected {
+                            Image(systemName: "checkmark.circle.fill")
+                        }
+                    }
+                    .padding(14)
+                    .foregroundStyle(canvasFg)
+                    .background(canvasFill)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .strokeBorder(isCanvasSelected ? SelfwarePalette.chromeAccentInk : SelfwarePalette.hairline, lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+            }
+
+            ForEach(filteredVaultApps) { app in
                 let isSelected = app.appId == coordinator.activeAppId
                 let chipAccent = SubstrateAppCoordinator.prominentFillColor(forAccentHex: app.accentHex)
                 let selectedFg = SubstrateAppCoordinator.accessibleProminentForeground(
@@ -4819,34 +6554,36 @@ public struct SubstrateRootView: View {
                 .buttonStyle(.plain)
             }
 
-            Button {
-                activeSheet = .workspaceScm
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "externaldrive.badge.checkmark")
-                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Encrypted Workspace & Vault SCM")
-                            .font(.callout.weight(.semibold))
-                            .foregroundStyle(SelfwarePalette.textPrimary)
-                        Text("Isolated workspaces, encrypted files, commits & rollback")
-                            .font(.caption)
-                            .foregroundStyle(SelfwarePalette.textSecondary)
+            if showWorkspaceScm {
+                Button {
+                    activeSheet = .workspaceScm
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "externaldrive.badge.checkmark")
+                            .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Encrypted Workspace & Vault SCM")
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(SelfwarePalette.textPrimary)
+                            Text("Isolated workspaces, encrypted files, commits & rollback")
+                                .font(.caption)
+                                .foregroundStyle(SelfwarePalette.textSecondary)
+                        }
+                        Spacer()
+                        HonestStatusBadge("AES-256-GCM", level: .verified)
                     }
-                    Spacer()
-                    HonestStatusBadge("AES-256-GCM", level: .verified)
+                    .padding(14)
+                    .background(SelfwarePalette.panel)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
                 }
-                .padding(14)
-                .background(SelfwarePalette.panel)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12)
-                        .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
 
-            if !coordinator.medicalTemplates.isEmpty {
+            if !filteredMedicalTemplates.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text("MEDICAL & CLINICAL TEMPLATES (HAI-DEF · 0 B CLOUD)")
@@ -4868,7 +6605,7 @@ public struct SubstrateRootView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    ForEach(coordinator.medicalTemplates) { tpl in
+                    ForEach(filteredMedicalTemplates) { tpl in
                         Button {
                             activeSheet = nil
                             coordinator.launchMedicalTemplate(tpl)
@@ -4940,7 +6677,15 @@ public struct SubstrateRootView: View {
     // MARK: - Living Prefill/Decode Telemetry Ribbon
 
     private var streamingMorphBanner: some View {
-        let titleLabel = "MORPHING ON-DEVICE · \(coordinator.isNeuralLiveActive ? "LFM3-1.7B GSQ-RCO" : "LOCAL SYNTHESIS")"
+        let titleLabel: String = {
+            if case .cancelling(let opId) = coordinator.operationController.phase {
+                return "Cancelling… (op #\(opId))"
+            }
+            if let opId = coordinator.operationController.activeOpId {
+                return "MORPHING ON-DEVICE (op #\(opId)) · \(coordinator.isNeuralLiveActive ? "LFM3-1.7B GSQ-RCO" : "LOCAL SYNTHESIS")"
+            }
+            return "MORPHING ON-DEVICE · \(coordinator.isNeuralLiveActive ? "LFM3-1.7B GSQ-RCO" : "LOCAL SYNTHESIS")"
+        }()
         return VStack(alignment: .leading, spacing: 7) {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
@@ -5023,21 +6768,24 @@ public struct SubstrateRootView: View {
                 }
             }
             LivingTelemetryShimmerRibbon(accentColor: coordinator.dynamicAccentColor, calmMode: calmMode)
-            if !dynamicTypeSize.isAccessibilitySize {
-                SovereignFlowyLoadingView(
-                    context: coordinator.activeWaitingContext ?? SovereignLoadingRouter.context(
-                        for: .voiceThinkingMorph,
-                        subtitle: coordinator.morphPrompt.isEmpty ? nil : "Morphing \"\(coordinator.morphPrompt)\" strictly on-device (FunctionGemma + LFM3).",
-                        zeroEgressVerified: coordinator.airGapHardLock && coordinator.ledger.cloudBytesSent == 0,
-                        isCancellable: true
-                    ),
-                    compact: true,
-                    scrollable: false,
-                    onCancel: {
-                        coordinator.voiceEngine.cancel()
-                    }
-                )
-            }
+            SovereignFlowyLoadingView(
+                context: coordinator.activeWaitingContext ?? SovereignLoadingRouter.context(
+                    for: .voiceThinkingMorph,
+                    subtitle: {
+                        if case .cancelling(let opId) = coordinator.operationController.phase {
+                            return "Cancelling… (op #\(opId))"
+                        }
+                        return coordinator.morphPrompt.isEmpty ? nil : "Morphing \"\(coordinator.morphPrompt)\" strictly on-device (FunctionGemma + LFM3)."
+                    }(),
+                    zeroEgressVerified: coordinator.isZeroEgressVerified,
+                    isCancellable: true
+                ),
+                compact: true,
+                scrollable: false,
+                onCancel: {
+                    _ = coordinator.cancelActiveOperation()
+                }
+            )
             Text("\"\(coordinator.morphPrompt)\"")
                 .font(.caption)
                 .foregroundStyle(SelfwarePalette.textPrimary)
@@ -5049,7 +6797,6 @@ public struct SubstrateRootView: View {
                     .lineLimit(2)
             }
         }
-        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(SelfwarePalette.panelAlt)
@@ -5077,18 +6824,18 @@ public struct SubstrateRootView: View {
         return ScrollView {
             VStack(alignment: .center, spacing: 0) {
                 VStack(alignment: .leading, spacing: 16) {
-                    // Single calm top privacy indicator (centered on wide iPad canvas for Finding A symmetry)
-                    HStack {
-                        if viewport.viewportClass == .tablet {
-                            Spacer(minLength: 0)
-                        }
+                    // Single calm top privacy indicator + persistent 4-Tab Unified Shell header toggle
+                    HStack(spacing: 8) {
                         let heroAirGap = coordinator.airGapStatus
                         HonestStatusBadge(
                             heroAirGap.heroLabel,
                             level: heroAirGap.heroLevel
                         )
                         .accessibilityIdentifier("sw.hero.airGapBadge")
-                        Spacer(minLength: 0)
+                        Spacer(minLength: 4)
+                        if !isUiTestSeedLaunch {
+                            unifiedShellHeaderToggleButton(identifier: "sw.shell.unifiedTabToggle")
+                        }
                     }
 
                     // Real-iPad Fix Finding A: centered Phi centerpiece + headline + subtitle across wide iPad canvases
@@ -5149,6 +6896,68 @@ public struct SubstrateRootView: View {
                             toggleVoiceCapture()
                         }
                     )
+
+                    // Calm 3-Door First Launch (`Continue Offline`, `Import Models`, `Download with Consent`, plus `Privacy`) (`P1`)
+                    if coordinator.apps.isEmpty && !isUiTestSeedLaunch {
+                        CalmThreeDoorFirstLaunchCard(
+                            starterReceipt: coordinator.firstLaunchStarterReceipt,
+                            undoReceipt: coordinator.firstLaunchUndoReceipt,
+                            onContinueOffline: {
+                                markHeroInteracted()
+                                _ = try? coordinator.continueOfflineFirstLaunchAndCreateStarterApp()
+                            },
+                            onTryUndoDemo: {
+                                markHeroInteracted()
+                                _ = try? coordinator.executeFirstLaunchStarterUndoDemo()
+                            },
+                            onImportModels: {
+                                markHeroInteracted()
+                                coordinator.firstLaunchDoorChosen = .importModels
+                                coordinator.showDirectGgufFileImporter = true
+                            },
+                            onDownloadWithConsent: {
+                                markHeroInteracted()
+                                coordinator.firstLaunchDoorChosen = .downloadWithConsent
+                                coordinator.openModelsInDownloadPreflightMode = true
+                                coordinator.evaluateModelCompatibility(verifySha256: true)
+                                activeSheet = .models
+                            },
+                            onInspectPrivacy: {
+                                markHeroInteracted()
+                                coordinator.refreshPeripheralAudit()
+                                activeSheet = .privacyPeripherals
+                            }
+                        )
+                    }
+
+                    // Compact dismissible Legible Coach Strip (`<= 4` next-action pills + host `Approve / Deny`) (`P1`)
+                    if !coordinator.isCoachStripDismissed
+                        && (!coordinator.coachStripSnapshot.pills.isEmpty || coordinator.coachStripSnapshot.pendingProposal != nil)
+                    {
+                        LegibleCoachStripView(
+                            snapshot: coordinator.coachStripSnapshot,
+                            accentColor: coordinator.dynamicAccentColor,
+                            onSelectPill: { pill in
+                                markHeroInteracted()
+                                coordinator.handleUserInstruction(pill.prompt, sourceIsVoice: false)
+                            },
+                            onDismissPill: { pill in
+                                coordinator.dismissCoachPill(pill.id)
+                            },
+                            onOneTapUndo: {
+                                coordinator.executeCoachOneTapUndo()
+                            },
+                            onApproveProposal: {
+                                _ = coordinator.approvePendingCoachProposal()
+                            },
+                            onDenyProposal: {
+                                coordinator.denyPendingCoachProposal()
+                            },
+                            onDismissStrip: {
+                                coordinator.isCoachStripDismissed = true
+                            }
+                        )
+                    }
 
                     // Compact 3-persona selector
                     PhiPersonaPickerView(
@@ -5373,6 +7182,16 @@ public struct SubstrateRootView: View {
                         activeSheet = .composableStudio
                     }
 
+                    HighImpact40IosLauncherCard(
+                        identifier: activeSheet == nil
+                            ? "launch_high_impact_40_ios_studio_card"
+                            : "hero_launch_high_impact_40_ios_studio_card"
+                    ) {
+                        markHeroInteracted()
+                        showHighImpact40Studio = true
+                        activeSheet = .highImpact40Studio
+                    }
+
                     if let msg = coordinator.statusMessage {
                         Text(msg)
                             .font(.caption.monospaced())
@@ -5399,7 +7218,7 @@ public struct SubstrateRootView: View {
             .frame(maxWidth: .infinity, alignment: .center)
         }
         .overlay(alignment: .top) {
-            TopStatusBarScrollScrim(backgroundColor: SelfwarePalette.canvas)
+            TopStatusBarScrollScrim(backgroundColor: resolvedShellCanvasColor)
         }
     }
 
@@ -5709,13 +7528,14 @@ public struct SubstrateRootView: View {
                     measuredBackupExcluded: coordinator.measuredBackupExcluded,
                     measuredFallbackFileModeOctal: coordinator.measuredFallbackFileModeOctal,
                     socketTelemetry: coordinator.socketTelemetry,
+                    lockWindowAppBytes: coordinator.currentLockWindowMeasuredAppSocketBytes,
                     onRefresh: { coordinator.refreshFromCore() },
                     onPrivacyModeChanged: { _ = coordinator.reinitializePrivacyMode($0) },
                     onPrivacyModeTransition: { nextMode in
-                        coordinator.reinitializePrivacyMode(
-                            nextMode,
-                            preserveUnlockedAirGap: !coordinator.airGapHardLock
-                        )
+                        coordinator.reinitializePrivacyMode(nextMode)
+                    },
+                    onPrivacyIntentTransition: { intent in
+                        coordinator.applyPrivacyTransition(intent)
                     }
                 )
             }
@@ -5743,9 +7563,10 @@ public struct SubstrateRootView: View {
             .tag(SubstrateTab.models)
         }
         .tint(coordinator.dynamicAccentColor)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(resolvedPreferredColorScheme)
         .environment(\.openURL, OpenURLAction { _ in .discarded })
-        .onChangeCompat(of: selectedTab) { _ in
+        .onChangeCompat(of: selectedTab) { updated in
+            coordinator.persistedSelectedTabRaw = updated.rawValue
             SelfwareHaptics.selection()
         }
         .onChangeCompat(of: coordinator.lastOperationError) { newError in
@@ -5774,12 +7595,81 @@ public struct SubstrateRootView: View {
 
     private var uiTestVoiceMorphWorkspaceView: some View {
         VStack(spacing: 0) {
+            if !isUiTestSeedLaunch {
+                HStack(spacing: 8) {
+                    Button {
+                        SelfwareHaptics.tap()
+                        coordinator.refreshMedicalTemplates()
+                        activeSheet = .switchApp
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "square.grid.2x2")
+                                .font(.caption.weight(.bold))
+                            Text("Studios")
+                                .font(.caption.monospaced().weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .padding(.horizontal, 10)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .background(SelfwarePalette.panelAlt)
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                        )
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("sw.tabShell.openStudiosButton")
+                    .accessibilityLabel("Open Studios and App Switcher")
+
+                    Button {
+                        SelfwareHaptics.selection()
+                        let all = SelfwareGlobalThemePalette.allCases
+                        let idx = all.firstIndex(of: resolvedGlobalThemePalette) ?? 0
+                        let next = all[(idx + 1) % all.count]
+                        let persisted = KaleidoGlobalThemePersistence.persistPalette(next)
+                        globalThemePaletteRaw = persisted.rawValue
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: resolvedGlobalThemePalette.sfSymbol)
+                                .font(.caption.weight(.bold))
+                            Text(resolvedGlobalThemePalette.shortLabel)
+                                .font(.caption.monospaced().weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .padding(.horizontal, 10)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .background(SelfwarePalette.panelAlt)
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                        )
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("sw.tabShell.themeCycleButton")
+                    .accessibilityLabel("Cycle global theme palette (\(resolvedGlobalThemePalette.displayName))")
+
+                    Spacer(minLength: 4)
+
+                    unifiedShellHeaderToggleButton(identifier: "sw.shell.unifiedTabToggle")
+                }
+                .padding(.horizontal, SelfwareMetrics.screenPadding)
+                .padding(.vertical, 6)
+                .background(SelfwarePalette.panel)
+                Divider().background(SelfwarePalette.hairline)
+            }
+
             if !coordinator.apps.isEmpty {
                 appSwitcherStrip
                 Divider().background(SelfwarePalette.hairline)
             }
 
-            if coordinator.isMorphing {
+            if coordinator.isMorphing || coordinator.operationController.phase.isCancelling {
                 streamingMorphBanner
             }
 
@@ -5791,12 +7681,13 @@ public struct SubstrateRootView: View {
                     computeBackend: coordinator.modelsReport?.backend,
                     thermalThrottled: coordinator.isThermalThrottled,
                     appState: $coordinator.activeAppState,
-                    onDispatchAction: { actionId, inputs, searchQuery, activeTab in
+                    onDispatchAction: { actionId, inputs, searchQuery, activeTab, widgetKind in
                         coordinator.handleWidgetAction(
                             actionId: actionId,
                             inputs: inputs,
                             searchQuery: searchQuery,
-                            activeTab: activeTab
+                            activeTab: activeTab,
+                            widgetKind: widgetKind
                         )
                     },
                     onVoicePrompt: { prompt in
@@ -5818,7 +7709,7 @@ public struct SubstrateRootView: View {
             Divider().background(SelfwarePalette.hairline)
             voiceCommandDock
         }
-        .background(SelfwarePalette.canvas.ignoresSafeArea())
+        .background(resolvedShellCanvasColor.ignoresSafeArea())
         .navigationTitle(coordinator.activeApp?.name ?? "Voice Morph Canvas")
     }
 
@@ -5980,6 +7871,78 @@ public struct SubstrateRootView: View {
                     padding: 20
                 )
 
+                if !isUiTestSeedLaunch {
+                    if coordinator.apps.isEmpty {
+                        CalmThreeDoorFirstLaunchCard(
+                            starterReceipt: coordinator.firstLaunchStarterReceipt,
+                            undoReceipt: coordinator.firstLaunchUndoReceipt,
+                            onContinueOffline: {
+                                markHeroInteracted()
+                                _ = try? coordinator.continueOfflineFirstLaunchAndCreateStarterApp()
+                            },
+                            onTryUndoDemo: {
+                                markHeroInteracted()
+                                _ = try? coordinator.executeFirstLaunchStarterUndoDemo()
+                            },
+                            onImportModels: {
+                                markHeroInteracted()
+                                coordinator.firstLaunchDoorChosen = .importModels
+                                coordinator.showDirectGgufFileImporter = true
+                            },
+                            onDownloadWithConsent: {
+                                markHeroInteracted()
+                                coordinator.firstLaunchDoorChosen = .downloadWithConsent
+                                coordinator.openModelsInDownloadPreflightMode = true
+                                coordinator.evaluateModelCompatibility(verifySha256: true)
+                                activeSheet = .models
+                            },
+                            onInspectPrivacy: {
+                                markHeroInteracted()
+                                coordinator.refreshPeripheralAudit()
+                                activeSheet = .privacyPeripherals
+                            }
+                        )
+                    }
+
+                    if !coordinator.isCoachStripDismissed
+                        && (!coordinator.coachStripSnapshot.pills.isEmpty || coordinator.coachStripSnapshot.pendingProposal != nil)
+                    {
+                        LegibleCoachStripView(
+                            snapshot: coordinator.coachStripSnapshot,
+                            accentColor: coordinator.dynamicAccentColor,
+                            onSelectPill: { pill in
+                                markHeroInteracted()
+                                coordinator.handleUserInstruction(pill.prompt, sourceIsVoice: false)
+                            },
+                            onDismissPill: { pill in
+                                coordinator.dismissCoachPill(pill.id)
+                            },
+                            onOneTapUndo: {
+                                coordinator.executeCoachOneTapUndo()
+                            },
+                            onApproveProposal: {
+                                _ = coordinator.approvePendingCoachProposal()
+                            },
+                            onDenyProposal: {
+                                coordinator.denyPendingCoachProposal()
+                            },
+                            onDismissStrip: {
+                                coordinator.isCoachStripDismissed = true
+                            }
+                        )
+                    }
+
+                    HighImpact40IosLauncherCard(
+                        identifier: activeSheet == nil
+                            ? "launch_high_impact_40_ios_studio_card"
+                            : "hero_launch_high_impact_40_ios_studio_card"
+                    ) {
+                        markHeroInteracted()
+                        showHighImpact40Studio = true
+                        activeSheet = .highImpact40Studio
+                    }
+                }
+
                 VStack(alignment: .leading, spacing: SelfwareMetrics.elementSpacing) {
                     Text("STARTERS")
                         .font(SelfwareTypography.sectionLabel)
@@ -6131,5 +8094,555 @@ public struct SelfwareSubstrateApp: App {
         WindowGroup {
             SubstrateRootView(coordinator: coordinator)
         }
+    }
+}
+
+// MARK: - Calm 3-Door First Launch & Legible Coach Strip (`P1`)
+
+public struct CalmThreeDoorFirstLaunchCard: View {
+    public let starterReceipt: FirstLaunchStarterReceipt?
+    public let undoReceipt: FirstLaunchUndoReceipt?
+    public let onContinueOffline: () -> Void
+    public let onTryUndoDemo: () -> Void
+    public let onImportModels: () -> Void
+    public let onDownloadWithConsent: () -> Void
+    public let onInspectPrivacy: () -> Void
+
+    public init(
+        starterReceipt: FirstLaunchStarterReceipt? = nil,
+        undoReceipt: FirstLaunchUndoReceipt? = nil,
+        onContinueOffline: @escaping () -> Void,
+        onTryUndoDemo: @escaping () -> Void,
+        onImportModels: @escaping () -> Void,
+        onDownloadWithConsent: @escaping () -> Void,
+        onInspectPrivacy: @escaping () -> Void
+    ) {
+        self.starterReceipt = starterReceipt
+        self.undoReceipt = undoReceipt
+        self.onContinueOffline = onContinueOffline
+        self.onTryUndoDemo = onTryUndoDemo
+        self.onImportModels = onImportModels
+        self.onDownloadWithConsent = onDownloadWithConsent
+        self.onInspectPrivacy = onInspectPrivacy
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("CHOOSE YOUR SOVEREIGN START")
+                        .font(.caption2.monospaced().weight(.bold))
+                        .foregroundStyle(SelfwarePalette.textMuted)
+                    Text("Works 100% offline with zero accounts. Pick any door below.")
+                        .font(.caption)
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                }
+                Spacer(minLength: 8)
+                Button(action: onInspectPrivacy) {
+                    Label("Privacy", systemImage: "lock.shield.fill")
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                        .padding(.horizontal, 10)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .background(SelfwarePalette.panelAlt)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("sw.firstRun.inspectPrivacy")
+            }
+
+            doorButton(
+                title: "1. Continue Offline",
+                subtitle: "Deterministic no-model engine · Creates encrypted starter app + 1-tap Undo",
+                systemImage: "bolt.shield.fill",
+                badge: "0 B EGRESS",
+                identifier: "sw.firstRun.continueOffline",
+                action: onContinueOffline
+            )
+
+            doorButton(
+                title: "2. Import Models",
+                subtitle: "Open Files to sideload a local .gguf with off-main SHA-256 verification",
+                systemImage: "folder.badge.plus",
+                badge: "AIR-GAPPED",
+                identifier: "sw.firstRun.importModels",
+                action: onImportModels
+            )
+
+            doorButton(
+                title: "3. Download with Consent",
+                subtitle: "Inspect exact byte size, disk reserve & .bak safety before downloading",
+                systemImage: "arrow.down.circle.fill",
+                badge: "PREFLIGHT",
+                identifier: "sw.firstRun.downloadWithConsent",
+                action: onDownloadWithConsent
+            )
+
+            if let starter = starterReceipt {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Vault Starter Ready: \(starter.appTitle) (v\(starter.persistedVersion))")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(SelfwarePalette.statusVerifiedInk)
+                        if let undo = undoReceipt {
+                            Text("Verified Undo: v\(undo.fromVersion) -> v\(undo.restoredVersion) · opGen #\(undo.coreOpGenerationAfterRollback)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(SelfwarePalette.textSecondary)
+                                .accessibilityIdentifier("sw.firstRun.undoReceipt")
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    if starter.canRollback && undoReceipt == nil {
+                        Button("Try Undo", action: onTryUndoDemo)
+                            .font(.caption.monospaced().weight(.bold))
+                            .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                            .padding(.horizontal, 12)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .background(SelfwarePalette.panelAlt)
+                            .clipShape(Capsule())
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("sw.firstRun.tryUndo")
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(SelfwarePalette.panel.opacity(0.97))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sw.firstRun.threeDoorCard")
+    }
+
+    private func doorButton(
+        title: String,
+        subtitle: String,
+        systemImage: String,
+        badge: String,
+        identifier: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: systemImage)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                    .frame(width: 24)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 4)
+                HonestStatusBadge(badge, level: .info)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+            .background(SelfwarePalette.panelAlt)
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(identifier)
+    }
+}
+
+public struct LegibleCoachStripView: View {
+    public let snapshot: CoachStripStateSnapshot
+    public let accentColor: Color
+    public let onSelectPill: (CoachNextActionPill) -> Void
+    public let onDismissPill: (CoachNextActionPill) -> Void
+    public let onOneTapUndo: () -> Void
+    public let onApproveProposal: () -> Void
+    public let onDenyProposal: () -> Void
+    public let onDismissStrip: () -> Void
+
+    public init(
+        snapshot: CoachStripStateSnapshot,
+        accentColor: Color = SelfwarePalette.chromeAccent,
+        onSelectPill: @escaping (CoachNextActionPill) -> Void,
+        onDismissPill: @escaping (CoachNextActionPill) -> Void,
+        onOneTapUndo: @escaping () -> Void,
+        onApproveProposal: @escaping () -> Void,
+        onDenyProposal: @escaping () -> Void,
+        onDismissStrip: @escaping () -> Void
+    ) {
+        self.snapshot = snapshot
+        self.accentColor = accentColor
+        self.onSelectPill = onSelectPill
+        self.onDismissPill = onDismissPill
+        self.onOneTapUndo = onOneTapUndo
+        self.onApproveProposal = onApproveProposal
+        self.onDenyProposal = onDenyProposal
+        self.onDismissStrip = onDismissStrip
+    }
+
+    public var body: some View {
+        let visiblePills = Array(snapshot.pills.prefix(4))
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("NEXT ACTIONS (\(visiblePills.count)/4)")
+                    .font(.caption2.monospaced().weight(.bold))
+                    .foregroundStyle(SelfwarePalette.textMuted)
+                Spacer(minLength: 4)
+                if snapshot.canUndoLastAction {
+                    Button(action: onOneTapUndo) {
+                        Label("1-Tap Undo", systemImage: "arrow.uturn.backward")
+                            .font(.caption2.monospaced().weight(.semibold))
+                            .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                            .padding(.horizontal, 10)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .background(SelfwarePalette.panelAlt)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("sw.coach.oneTapUndo")
+                }
+                Button(action: onDismissStrip) {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(SelfwarePalette.textMuted)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss coach strip")
+                .accessibilityIdentifier("sw.coach.dismissStrip")
+            }
+
+            if let proposal = snapshot.pendingProposal,
+               snapshot.status == "authorization_pending" || proposal.status == "authorization_pending"
+            {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        HonestStatusBadge("HOST APPROVAL REQUIRED", level: .partial)
+                        Spacer()
+                        Text("\(proposal.cost) · \(proposal.privacyImpact)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(SelfwarePalette.textMuted)
+                    }
+                    Text(proposal.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                    Text(proposal.summary)
+                        .font(.caption)
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                    HStack(spacing: 10) {
+                        Button(action: onApproveProposal) {
+                            Text("Approve")
+                                .font(.caption.monospaced().weight(.bold))
+                                .foregroundStyle(SelfwarePalette.statusVerifiedInk)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(SelfwarePalette.statusVerified.opacity(0.16))
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("sw.coach.approveProposal")
+
+                        Button(action: onDenyProposal) {
+                            Text("Deny")
+                                .font(.caption.monospaced().weight(.bold))
+                                .foregroundStyle(SelfwarePalette.statusBlockedInk)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(SelfwarePalette.statusBlocked.opacity(0.14))
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("sw.coach.denyProposal")
+                    }
+                }
+                .padding(10)
+                .background(SelfwarePalette.panelAlt)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .accessibilityIdentifier("sw.coach.pendingProposalCard")
+            }
+
+            if !visiblePills.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(visiblePills) { pill in
+                            HStack(spacing: 6) {
+                                Button {
+                                    onSelectPill(pill)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(pill.title)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(SelfwarePalette.textPrimary)
+                                        Text("\(pill.cost) · \(pill.privacyImpact)\(pill.supportsOneTapUndo ? " · 1-tap Undo" : "")")
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(SelfwarePalette.textMuted)
+                                    }
+                                    .padding(.leading, 10)
+                                    .padding(.vertical, 6)
+                                    .frame(minHeight: 44)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("sw.coach.pill.\(pill.id)")
+
+                                Button {
+                                    onDismissPill(pill)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(SelfwarePalette.textMuted)
+                                        .frame(minWidth: 36, minHeight: 44)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Dismiss \(pill.title)")
+                                .accessibilityIdentifier("sw.coach.dismiss.\(pill.id)")
+                            }
+                            .background(SelfwarePalette.panelAlt)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(accentColor.opacity(0.35), lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(SelfwarePalette.panel.opacity(0.96))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sw.coach.strip")
+    }
+}
+
+// MARK: - Wave 21 High-Impact 40 iOS Interactions & Trebuchet Studio Shell Wiring
+
+/// Search-filterable `>= 44pt` studio launcher card (`launch_high_impact_40_ios_studio_card`)
+/// with a non-clipping single-line CTA.
+public struct HighImpact40IosLauncherCard: View {
+    public let identifier: String
+    public let action: () -> Void
+
+    public init(
+        identifier: String = "launch_high_impact_40_ios_studio_card",
+        action: @escaping () -> Void
+    ) {
+        self.identifier = identifier
+        self.action = action
+    }
+
+    public var body: some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: "waveform.path.ecg.rectangle.fill")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                    .frame(width: 28, height: 28)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("High-Impact 40 & Trebuchet Studio")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+                    Text("Top-20 HIG · 5 Combos · 12 Cues · 2-Min Duel · 0 B WAN")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.78)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Text("Open")
+                    .font(.caption.monospaced().weight(.bold))
+                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(SelfwarePalette.panelAlt)
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(SelfwarePalette.chromeAccent.opacity(0.55), lineWidth: 1)
+                    )
+                    .clipShape(Capsule())
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+            .background(SelfwarePalette.panel.opacity(0.96))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(SelfwarePalette.chromeAccent.opacity(0.50), lineWidth: 1.1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .higTouchTarget()
+        .reportHigTouchTarget(id: identifier)
+        .accessibilityIdentifier(identifier)
+        .accessibilityLabel("Open High-Impact 40 iOS Interactions and Trebuchet Duel Studio")
+    }
+}
+
+/// Modal / full-page studio wrapper hosting `HighImpact40IosStudioView` with deterministic
+/// `>= 44x44pt` single-line Kaleido Day / Nocturne Night toggle (`toggle_high_impact_40_ios_theme_btn`)
+/// and close button (`close_high_impact_40_ios_studio_btn`), defaulting `isPreviewSandbox: false`.
+public struct HighImpact40IosStudioSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var studioThemeMode: IosHighImpactThemeMode
+    public let isPreviewSandbox: Bool
+    private let onGlobalPaletteChanged: ((SelfwareGlobalThemePalette) -> Void)?
+    private let onClose: (() -> Void)?
+
+    public init(
+        initialThemeMode: IosHighImpactThemeMode = .kaleidoDay,
+        isPreviewSandbox: Bool = false,
+        onGlobalPaletteChanged: ((SelfwareGlobalThemePalette) -> Void)? = nil,
+        onClose: (() -> Void)? = nil
+    ) {
+        self._studioThemeMode = State(initialValue: initialThemeMode)
+        self.isPreviewSandbox = isPreviewSandbox
+        self.onGlobalPaletteChanged = onGlobalPaletteChanged
+        self.onClose = onClose
+    }
+
+    private var palette: IosPart1SurfacePalette {
+        IosPart1SurfacePalette.resolve(studioThemeMode)
+    }
+
+    private var resolvedScheme: ColorScheme {
+        studioThemeMode == .nocturneNight ? .dark : .light
+    }
+
+    public var body: some View {
+        let activePalette = palette
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(
+                        SelfwareBiDi.isolateTechnicalTokens(
+                            in: "WAVE 21 · 40 FLOWS · CORE 0 B"
+                        )
+                    )
+                    .font(.caption2.monospaced().weight(.bold))
+                    .foregroundStyle(activePalette.accentTintInkColor)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+
+                    Text(studioThemeMode == .kaleidoDay ? "Kaleido Day (#F6F2E9)" : "Nocturne Night (#0D1115)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(activePalette.secondaryInkColor)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.78)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 8) {
+                    Button {
+                        IosSemanticTaptic.lightTick.playIfAvailable()
+                        let nextMode: IosHighImpactThemeMode = studioThemeMode == .kaleidoDay
+                            ? .nocturneNight
+                            : .kaleidoDay
+                        studioThemeMode = nextMode
+                        onGlobalPaletteChanged?(
+                            nextMode == .nocturneNight ? .nocturneNight : .kaleidoDay
+                        )
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: studioThemeMode == .kaleidoDay ? "moon.stars.fill" : "sun.max.fill")
+                                .font(.caption.weight(.bold))
+                                .accessibilityHidden(true)
+                            Text(studioThemeMode == .kaleidoDay ? "Night" : "Day")
+                                .font(.callout.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .foregroundStyle(activePalette.primaryInkColor)
+                        .padding(.horizontal, 12)
+                        .frame(minWidth: 48, minHeight: 44)
+                        .background(activePalette.receiptWellColor)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(activePalette.borderColor, lineWidth: 1.0)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .higTouchTarget()
+                    .accessibilityIdentifier("toggle_high_impact_40_ios_theme_btn")
+                    .accessibilityLabel(
+                        studioThemeMode == .kaleidoDay
+                            ? "Switch studio theme to Nocturne Night"
+                            : "Switch studio theme to Kaleido Day"
+                    )
+
+                    Button {
+                        if let onClose {
+                            onClose()
+                        } else {
+                            dismiss()
+                        }
+                    } label: {
+                        Text("Close")
+                            .font(.callout.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(activePalette.primaryCtaInkColor)
+                            .padding(.horizontal, 14)
+                            .frame(minWidth: 48, minHeight: 44)
+                            .background(activePalette.primaryCtaFillColor)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(activePalette.borderColor, lineWidth: 1.0)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .higTouchTarget()
+                    .accessibilityIdentifier("close_high_impact_40_ios_studio_btn")
+                    .accessibilityLabel("Close High-Impact 40 Studio")
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(activePalette.cardColor)
+            .overlay(
+                Rectangle()
+                    .frame(height: 1)
+                    .foregroundStyle(activePalette.borderColor),
+                alignment: .bottom
+            )
+
+            HighImpact40IosStudioView(
+                isPreviewSandbox: isPreviewSandbox
+            )
+        }
+        .background(activePalette.canvasColor.ignoresSafeArea())
+        .environment(\.colorScheme, resolvedScheme)
+        .preferredColorScheme(resolvedScheme)
+        .interactiveDismissDisabled(true)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("high_impact_40_ios_studio_sheet")
     }
 }

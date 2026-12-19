@@ -1,5 +1,7 @@
 package design.selfware.substrate.ui
 
+import android.content.Context
+import android.content.SharedPreferences
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -12,15 +14,22 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -64,14 +73,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import design.selfware.substrate.bridge.AirGapNetworkController
 import design.selfware.substrate.bridge.AirGapTransferPolicyController
+import design.selfware.substrate.bridge.DeviceConditionBridge
 import design.selfware.substrate.bridge.HardwareApprovalAssertion
+import design.selfware.substrate.bridge.LanTlsServerPin
 import design.selfware.substrate.bridge.MeshRemoteApprovalCard
+import design.selfware.substrate.bridge.NetworkSocketOutcome
 import design.selfware.substrate.bridge.SelfwareJsonParser
 import design.selfware.substrate.bridge.SovereignLanChannelValidator
 import design.selfware.substrate.bridge.StrongBoxKeystoreManager
@@ -278,7 +293,9 @@ enum class LiveApprovalLifecycleState {
     PENDING,
     SUBMITTING,
     APPROVED,
-    DENIED
+    DENIED,
+    ALREADY_DECIDED,
+    EXPIRED
 }
 
 /** Structured outcome of a remote or preview approval interaction (`P0 #3`, `AGENTS.md` Rule 3). */
@@ -301,6 +318,393 @@ sealed class ApprovalTransactionOutcome {
     ) : ApprovalTransactionOutcome()
 }
 
+const val MAX_BLOCKED_APPROVE_CTA_ALPHA: Float = 0.38f
+
+/**
+ * Honest presentation & fail-closed enablement state for the `Approve` (`Approve Once`) CTA (`P0-1`, `AGENTS.md` Rule 3).
+ * Guarantees `enabled == false` with a desaturated neutral surface container (`alpha <= 0.38f`, NEVER solid bright green)
+ * and displays `"Blocked (Air-Gap)"` or `"Signing Blocked"` whenever release is blocked.
+ */
+data class ApprovalReleaseCtaState(
+    val enabled: Boolean,
+    val label: String,
+    val containerColor: Color,
+    val contentColor: Color,
+    val disabledContainerColor: Color,
+    val disabledContentColor: Color,
+    val blockedReason: String? = null
+) {
+    val effectiveContainerColor: Color
+        get() = if (enabled) containerColor else disabledContainerColor
+
+    val effectiveContentColor: Color
+        get() = if (enabled) contentColor else disabledContentColor
+}
+
+fun resolveApprovalReleaseCtaState(
+    approval: MobilePendingApproval,
+    airGapHardLock: Boolean,
+    policyHardLocked: Boolean = false,
+    isPreviewSandbox: Boolean = false,
+    pairedEndpoint: String? = null,
+    hasVerifiedQrPinnedDesktopAck: Boolean = false,
+    keyProvenance: StrongBoxKeystoreManager.KeyProvenance? = null,
+    signingBlocked: Boolean = false,
+    isSubmitting: Boolean = false,
+    nowUnixMs: Long = System.currentTimeMillis()
+): ApprovalReleaseCtaState {
+    val mutedDisabledContainer = SelfwareColors.SurfaceElevated.copy(alpha = MAX_BLOCKED_APPROVE_CTA_ALPHA)
+    val mutedDisabledContent = SelfwareColors.OledTextMuted
+    val isPreviewCard = isPreviewSandbox || approval.isLocalPreview
+
+    if (isPreviewCard) {
+        val previewLabel = when {
+            isSubmitting -> "Simulating…"
+            !isPreviewSandbox -> "Simulate"
+            else -> "Simulate Demo"
+        }
+        return ApprovalReleaseCtaState(
+            enabled = !isSubmitting,
+            label = previewLabel,
+            containerColor = SelfwareColors.StateRunning,
+            contentColor = SelfwareColors.OledCanvas,
+            disabledContainerColor = mutedDisabledContainer,
+            disabledContentColor = mutedDisabledContent,
+            blockedReason = null
+        )
+    }
+
+    if (airGapHardLock || policyHardLocked) {
+        return ApprovalReleaseCtaState(
+            enabled = false,
+            label = "Blocked (Air-Gap)",
+            containerColor = mutedDisabledContainer,
+            contentColor = mutedDisabledContent,
+            disabledContainerColor = mutedDisabledContainer,
+            disabledContentColor = mutedDisabledContent,
+            blockedReason = "BLOCKED: Air-Gap Hard Lock active — remote approval release disabled (0 B egress)."
+        )
+    }
+
+    val validLanEndpoint = !pairedEndpoint.isNullOrBlank() && isSovereignLanEndpoint(pairedEndpoint)
+    if (!validLanEndpoint || !hasVerifiedQrPinnedDesktopAck) {
+        return ApprovalReleaseCtaState(
+            enabled = false,
+            label = "Signing Blocked",
+            containerColor = mutedDisabledContainer,
+            contentColor = mutedDisabledContent,
+            disabledContainerColor = mutedDisabledContainer,
+            disabledContentColor = mutedDisabledContent,
+            blockedReason = "BLOCKED: Missing verified QR-pinned desktop ack — pair a desktop LAN node first."
+        )
+    }
+
+    if (keyProvenance != null && !keyProvenance.isHardwareBacked) {
+        return ApprovalReleaseCtaState(
+            enabled = false,
+            label = "Signing Blocked",
+            containerColor = mutedDisabledContainer,
+            contentColor = mutedDisabledContent,
+            disabledContainerColor = mutedDisabledContainer,
+            disabledContentColor = mutedDisabledContent,
+            blockedReason = "BLOCKED: Untrusted non-hardware key provenance (${keyProvenance.name}) cannot sign approvals."
+        )
+    }
+
+    if (signingBlocked ||
+        approval.isExpired(nowUnixMs) ||
+        !approval.hasValidNonce() ||
+        !approval.matchesCanonicalPayloadSha256()
+    ) {
+        val detail = when {
+            approval.isExpired(nowUnixMs) -> "approval card expired"
+            !approval.hasValidNonce() -> "server nonce missing or < 16 chars"
+            !approval.matchesCanonicalPayloadSha256() -> "payload SHA-256 mismatch against diff"
+            else -> "hardware biometric signer unavailable or blocked"
+        }
+        return ApprovalReleaseCtaState(
+            enabled = false,
+            label = "Signing Blocked",
+            containerColor = mutedDisabledContainer,
+            contentColor = mutedDisabledContent,
+            disabledContainerColor = mutedDisabledContainer,
+            disabledContentColor = mutedDisabledContent,
+            blockedReason = "BLOCKED: Signing blocked ($detail)."
+        )
+    }
+
+    if (isSubmitting) {
+        return ApprovalReleaseCtaState(
+            enabled = false,
+            label = "Signing…",
+            containerColor = mutedDisabledContainer,
+            contentColor = mutedDisabledContent,
+            disabledContainerColor = mutedDisabledContainer,
+            disabledContentColor = mutedDisabledContent,
+            blockedReason = null
+        )
+    }
+
+    return ApprovalReleaseCtaState(
+        enabled = true,
+        label = "Approve Once",
+        containerColor = SelfwareColors.StateVerified,
+        contentColor = SelfwareColors.OledCanvas,
+        disabledContainerColor = mutedDisabledContainer,
+        disabledContentColor = mutedDisabledContent,
+        blockedReason = null
+    )
+}
+
+const val PAIRED_DESKTOP_NODES_PREFS_NAME: String = "selfware_paired_desktop_nodes_prefs"
+const val PAIRED_DESKTOP_NODES_KEY_RECENT_JSON: String = "recent_paired_desktop_nodes_v1"
+const val PAIRED_DESKTOP_NODES_KEY_ACTIVE_ENDPOINT: String = "active_paired_desktop_endpoint_v1"
+const val MAX_RECENT_PAIRED_DESKTOP_NODES: Int = 6
+
+private val FORBIDDEN_PAIRED_NODE_SECRET_MARKERS = listOf(
+    "selfware://",
+    "sec=",
+    "secret=",
+    "token=",
+    "totp=",
+    "password=",
+    "passwd=",
+    "session_key",
+    "sessionkey",
+    "bearer ",
+    "authorization"
+)
+
+/**
+ * Non-secret summary of a recently paired sovereign LAN desktop node (`P1-2`).
+ * Persisted in `SharedPreferences` strictly WITHOUT pairing secrets, TOTP codes,
+ * session keys, bearer tokens, or query parameters.
+ */
+data class PairedDesktopNodeSummary(
+    val nodeId: String,
+    val displayName: String,
+    val endpoint: String,
+    val desktopFingerprintPrefix: String = "",
+    val lastSelectedAtUnixMs: Long = 0L
+) {
+    companion object {
+        fun fromEndpoint(
+            endpoint: String,
+            displayName: String? = null,
+            nodeId: String? = null,
+            desktopFingerprintPrefix: String = "",
+            lastSelectedAtUnixMs: Long = System.currentTimeMillis()
+        ): PairedDesktopNodeSummary? {
+            val cleanEndpoint = sanitizePairedDesktopEndpointOrNull(endpoint) ?: return null
+            val hostLabel = cleanEndpoint
+                .removePrefix("https://")
+                .removePrefix("http://")
+            val resolvedName = displayName?.trim()?.takeIf { it.isNotEmpty() } ?: "Desktop $hostLabel"
+            val resolvedId = nodeId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: "node_${hostLabel.lowercase(Locale.US).replace(Regex("[^a-z0-9]+"), "_").trim('_')}"
+            return sanitizePairedDesktopNodeSummaryOrNull(
+                PairedDesktopNodeSummary(
+                    nodeId = resolvedId,
+                    displayName = resolvedName,
+                    endpoint = cleanEndpoint,
+                    desktopFingerprintPrefix = desktopFingerprintPrefix,
+                    lastSelectedAtUnixMs = lastSelectedAtUnixMs
+                )
+            )
+        }
+    }
+}
+
+private fun containsForbiddenPairedNodeSecret(raw: String): Boolean {
+    val lower = raw.lowercase(Locale.US)
+    if (FORBIDDEN_PAIRED_NODE_SECRET_MARKERS.any { lower.contains(it) }) {
+        return true
+    }
+    // Reject 64+ contiguous hex characters in display/id metadata to prevent accidental raw key/secret persistence.
+    return Regex("[0-9a-fA-F]{64,}").containsMatchIn(raw)
+}
+
+fun sanitizePairedDesktopEndpointOrNull(rawEndpoint: String?): String? {
+    val trimmed = rawEndpoint?.trim()?.trimEnd('/') ?: return null
+    if (trimmed.isEmpty()) return null
+    if (trimmed.any { it.isWhitespace() || it.code < 0x20 }) return null
+    if (trimmed.contains('?') || trimmed.contains('#') || trimmed.contains('@')) return null
+    if (containsForbiddenPairedNodeSecret(trimmed)) return null
+
+    val parsed = runCatching { URL(trimmed) }.getOrNull() ?: return null
+    val protocol = parsed.protocol?.lowercase(Locale.US) ?: return null
+    if (protocol != "https") return null
+    if (!parsed.userInfo.isNullOrEmpty() || !parsed.query.isNullOrEmpty() || !parsed.ref.isNullOrEmpty()) {
+        return null
+    }
+    val rawPath = parsed.path.orEmpty()
+    if (rawPath.isNotEmpty() && rawPath != "/") {
+        return null
+    }
+    val host = parsed.host?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val formattedHost = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+    val portPart = if (parsed.port > 0) ":${parsed.port}" else ""
+    val canonicalOrigin = "$protocol://$formattedHost$portPart"
+    return if (isSovereignLanEndpoint(canonicalOrigin)) canonicalOrigin else null
+}
+
+fun sanitizePairedDesktopNodeSummaryOrNull(node: PairedDesktopNodeSummary): PairedDesktopNodeSummary? {
+    val cleanEndpoint = sanitizePairedDesktopEndpointOrNull(node.endpoint) ?: return null
+    if (containsForbiddenPairedNodeSecret(node.displayName) || containsForbiddenPairedNodeSecret(node.nodeId)) {
+        return null
+    }
+    val hostLabel = cleanEndpoint.removePrefix("https://").removePrefix("http://")
+    val cleanId = node.nodeId.trim()
+        .replace(Regex("[^A-Za-z0-9._-]"), "_")
+        .trim('_')
+        .take(48)
+        .ifEmpty {
+            "node_${hostLabel.lowercase(Locale.US).replace(Regex("[^a-z0-9]+"), "_").trim('_').take(40)}"
+        }
+    val cleanDisplayName = node.displayName.trim()
+        .filter { it.code >= 0x20 }
+        .take(48)
+        .ifEmpty { "Desktop $hostLabel" }
+    val cleanFpPrefix = node.desktopFingerprintPrefix.trim()
+        .lowercase(Locale.US)
+        .filter { it in '0'..'9' || it in 'a'..'f' }
+        .take(16)
+    return PairedDesktopNodeSummary(
+        nodeId = cleanId,
+        displayName = cleanDisplayName,
+        endpoint = cleanEndpoint,
+        desktopFingerprintPrefix = cleanFpPrefix,
+        lastSelectedAtUnixMs = node.lastSelectedAtUnixMs.coerceAtLeast(0L)
+    )
+}
+
+fun upsertRecentPairedDesktopNode(
+    existing: List<PairedDesktopNodeSummary>,
+    candidate: PairedDesktopNodeSummary,
+    maxNodes: Int = MAX_RECENT_PAIRED_DESKTOP_NODES
+): List<PairedDesktopNodeSummary> {
+    val sanitizedCandidate = sanitizePairedDesktopNodeSummaryOrNull(candidate)
+        ?: throw SecurityException("Rejected PairedDesktopNodeSummary with non-LAN endpoint or secret metadata.")
+    val cap = maxNodes.coerceIn(1, 16)
+    val sanitizedExisting = existing.mapNotNull(::sanitizePairedDesktopNodeSummaryOrNull)
+    val priorMatch = sanitizedExisting.firstOrNull {
+        it.endpoint.equals(sanitizedCandidate.endpoint, ignoreCase = true) ||
+            it.nodeId.equals(sanitizedCandidate.nodeId, ignoreCase = true)
+    }
+    val mergedCandidate = sanitizedCandidate.copy(
+        desktopFingerprintPrefix = sanitizedCandidate.desktopFingerprintPrefix.ifEmpty {
+            priorMatch?.desktopFingerprintPrefix.orEmpty()
+        },
+        displayName = if (sanitizedCandidate.displayName.startsWith("Desktop ") &&
+            priorMatch != null &&
+            !priorMatch.displayName.startsWith("Desktop ")
+        ) {
+            priorMatch.displayName
+        } else {
+            sanitizedCandidate.displayName
+        }
+    )
+    val remaining = sanitizedExisting.filterNot {
+        it.endpoint.equals(mergedCandidate.endpoint, ignoreCase = true) ||
+            it.nodeId.equals(mergedCandidate.nodeId, ignoreCase = true)
+    }
+    return (listOf(mergedCandidate) + remaining).take(cap)
+}
+
+fun serializePairedDesktopNodesJson(nodes: List<PairedDesktopNodeSummary>): String {
+    val arr = JSONArray()
+    nodes.mapNotNull(::sanitizePairedDesktopNodeSummaryOrNull)
+        .distinctBy { it.endpoint.lowercase(Locale.US) }
+        .take(MAX_RECENT_PAIRED_DESKTOP_NODES)
+        .forEach { item ->
+            arr.put(
+                JSONObject().apply {
+                    put("node_id", item.nodeId)
+                    put("display_name", item.displayName)
+                    put("endpoint", item.endpoint)
+                    put("desktop_fingerprint_prefix", item.desktopFingerprintPrefix)
+                    put("last_selected_at_unix_ms", item.lastSelectedAtUnixMs)
+                }
+            )
+        }
+    return arr.toString()
+}
+
+fun parsePairedDesktopNodesJson(rawJson: String?): List<PairedDesktopNodeSummary> {
+    val trimmed = rawJson?.trim().orEmpty()
+    if (trimmed.isEmpty()) return emptyList()
+    val arr = runCatching { JSONArray(trimmed) }.getOrNull() ?: return emptyList()
+    val results = mutableListOf<PairedDesktopNodeSummary>()
+    for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: continue
+        // Refuse any tampered JSON object containing secret-bearing keys
+        val hasSecretKey = obj.keys().asSequence().any { key ->
+            val k = key.lowercase(Locale.US)
+            k.contains("secret") || k.contains("token") || k.contains("totp") || k.contains("session_key") || k == "sec"
+        }
+        if (hasSecretKey) continue
+        val candidate = PairedDesktopNodeSummary(
+            nodeId = obj.optString("node_id", ""),
+            displayName = obj.optString("display_name", ""),
+            endpoint = obj.optString("endpoint", ""),
+            desktopFingerprintPrefix = obj.optString("desktop_fingerprint_prefix", ""),
+            lastSelectedAtUnixMs = obj.optLong("last_selected_at_unix_ms", 0L)
+        )
+        sanitizePairedDesktopNodeSummaryOrNull(candidate)?.let { clean ->
+            if (results.none { it.endpoint.equals(clean.endpoint, ignoreCase = true) }) {
+                results.add(clean)
+            }
+        }
+    }
+    return results.take(MAX_RECENT_PAIRED_DESKTOP_NODES)
+}
+
+fun loadRecentPairedDesktopNodes(prefs: SharedPreferences): List<PairedDesktopNodeSummary> =
+    parsePairedDesktopNodesJson(prefs.getString(PAIRED_DESKTOP_NODES_KEY_RECENT_JSON, null))
+
+fun loadActivePairedDesktopEndpoint(prefs: SharedPreferences): String? =
+    sanitizePairedDesktopEndpointOrNull(prefs.getString(PAIRED_DESKTOP_NODES_KEY_ACTIVE_ENDPOINT, null))
+
+fun persistRecentPairedDesktopNodes(
+    prefs: SharedPreferences,
+    nodes: List<PairedDesktopNodeSummary>,
+    activeEndpoint: String? = null
+) {
+    val serialized = serializePairedDesktopNodesJson(nodes)
+    val cleanActive = sanitizePairedDesktopEndpointOrNull(activeEndpoint)
+    prefs.edit().apply {
+        putString(PAIRED_DESKTOP_NODES_KEY_RECENT_JSON, serialized)
+        if (cleanActive != null) {
+            putString(PAIRED_DESKTOP_NODES_KEY_ACTIVE_ENDPOINT, cleanActive)
+        } else {
+            remove(PAIRED_DESKTOP_NODES_KEY_ACTIVE_ENDPOINT)
+        }
+    }.apply()
+}
+
+fun clearActivePairedDesktopEndpointInPrefs(prefs: SharedPreferences) {
+    prefs.edit().remove(PAIRED_DESKTOP_NODES_KEY_ACTIVE_ENDPOINT).apply()
+}
+
+fun recordPairedDesktopNodeInPrefs(
+    prefs: SharedPreferences,
+    candidate: PairedDesktopNodeSummary,
+    desktopAckVerified: Boolean = true
+): List<PairedDesktopNodeSummary> {
+    val existing = loadRecentPairedDesktopNodes(prefs)
+    if (!desktopAckVerified) {
+        clearActivePairedDesktopEndpointInPrefs(prefs)
+        return existing
+    }
+    val updated = upsertRecentPairedDesktopNode(existing, candidate)
+    persistRecentPairedDesktopNodes(
+        prefs = prefs,
+        nodes = updated,
+        activeEndpoint = updated.firstOrNull()?.endpoint
+    )
+    return updated
+}
+
 /**
  * Validates whether [rawUrl] is a syntactically valid sovereign LAN endpoint (`P0 #4`),
  * and when an explicit [dnsResolver] is provided, also performs DNS resolved-IP pinning validation.
@@ -317,28 +721,56 @@ internal fun isSovereignLanEndpoint(
 }
 
 /**
- * Authenticated, zero-redirect, resolved-IP pinned LAN control-plane HTTP client (`P0 #4`).
+ * Authenticated, zero-redirect, resolved-IP + TLS-pinned LAN control-plane HTTPS client (`P0 #4`, `P1 #5`, `P1 #6`).
  */
 class SovereignLanControlClient(
     private val policyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global,
     private val dnsResolver: (String) -> Array<InetAddress> = SovereignLanChannelValidator.defaultDnsResolver,
-    private val connectionFactory: (URL) -> HttpURLConnection = { url -> url.openConnection() as HttpURLConnection }
+    private val connectionFactory: (URL) -> HttpURLConnection = { url -> url.openConnection() as HttpURLConnection },
+    private val lanTlsPin: LanTlsServerPin? = null,
+    private val networkController: AirGapNetworkController = AirGapNetworkController.shared,
+    private val onRecordNetworkOutcome: ((NetworkSocketOutcome) -> Unit)? = null
 ) {
+    fun executeAuthenticatedLanRequest(
+        endpointUrl: String,
+        method: String,
+        requestNonce: String,
+        sessionKey: ByteArray,
+        requestBodyUtf8: String? = null,
+        lanTlsPin: LanTlsServerPin? = this.lanTlsPin
+    ): VerifiedLanHttpResponse = SovereignLanChannelValidator.executeAuthenticatedLanRequest(
+        endpointUrl = endpointUrl,
+        method = method,
+        requestNonce = requestNonce,
+        sessionKey = sessionKey,
+        requestBodyUtf8 = requestBodyUtf8,
+        policyController = policyController,
+        dnsResolver = dnsResolver,
+        connectionFactory = connectionFactory,
+        lanTlsPin = lanTlsPin,
+        onRecordNetworkOutcome = { outcome ->
+            if (onRecordNetworkOutcome != null) {
+                onRecordNetworkOutcome.invoke(outcome)
+            } else {
+                networkController.emitOutcome(outcome)
+            }
+        }
+    )
+
     fun fetchVerifiedPendingApprovals(
         pairedEndpoint: String,
         sessionKey: ByteArray,
-        requestNonce: String = generateFreshNonceHex()
+        requestNonce: String = generateFreshNonceHex(),
+        lanTlsPin: LanTlsServerPin? = this.lanTlsPin
     ): List<MobilePendingApproval> {
         val base = pairedEndpoint.trim().trimEnd('/')
-        val resp = SovereignLanChannelValidator.executeAuthenticatedLanRequest(
+        val resp = executeAuthenticatedLanRequest(
             endpointUrl = "$base/api/mesh/approvals",
             method = "GET",
             requestNonce = requestNonce,
             sessionKey = sessionKey,
             requestBodyUtf8 = null,
-            policyController = policyController,
-            dnsResolver = dnsResolver,
-            connectionFactory = connectionFactory
+            lanTlsPin = lanTlsPin
         )
         if (!resp.is2xx) {
             throw SecurityException("LAN approvals poll failed with HTTP ${resp.statusCode}.")
@@ -352,7 +784,8 @@ class SovereignLanControlClient(
         approval: MobilePendingApproval,
         decision: String,
         assertion: HardwareApprovalAssertion,
-        modifyNote: String? = null
+        modifyNote: String? = null,
+        lanTlsPin: LanTlsServerPin? = this.lanTlsPin
     ): VerifiedLanHttpResponse {
         val base = pairedEndpoint.trim().trimEnd('/')
         val nonce = approval.effectiveNonce.trim()
@@ -371,15 +804,13 @@ class SovereignLanControlClient(
             }
         }.toString()
 
-        return SovereignLanChannelValidator.executeAuthenticatedLanRequest(
+        return executeAuthenticatedLanRequest(
             endpointUrl = "$base/api/mesh/approvals/${approval.approvalId}/decide",
             method = "POST",
             requestNonce = nonce,
             sessionKey = sessionKey,
             requestBodyUtf8 = bodyJson,
-            policyController = policyController,
-            dnsResolver = dnsResolver,
-            connectionFactory = connectionFactory
+            lanTlsPin = lanTlsPin
         )
     }
 
@@ -390,8 +821,34 @@ class SovereignLanControlClient(
             return bytes.joinToString("") { b -> String.format(Locale.US, "%02x", b.toInt() and 0xFF) }
         }
 
-        fun parseAndVerifyRemoteApprovalsJson(rawJson: String): List<MobilePendingApproval> {
+        fun parseAndVerifyRemoteApprovalsJson(
+            rawJson: String,
+            expectedDeviceId: String? = null,
+            requestTimestampMs: Long? = null,
+            expectedDesktopPublicKeyHex: String? = null,
+            nowUnixMs: Long = System.currentTimeMillis()
+        ): List<MobilePendingApproval> {
             val trimmed = rawJson.trim()
+            if (!expectedDesktopPublicKeyHex.isNullOrBlank() &&
+                !expectedDeviceId.isNullOrBlank() &&
+                requestTimestampMs != null &&
+                requestTimestampMs > 0L
+            ) {
+                try {
+                    SelfwareJsonParser.parseAndVerifyMeshPollApprovalsEnvelope(
+                        json = trimmed,
+                        expectedDeviceId = expectedDeviceId,
+                        requestTimestampMs = requestTimestampMs,
+                        expectedDesktopPublicKeyHex = expectedDesktopPublicKeyHex,
+                        nowUnixMs = nowUnixMs
+                    )
+                } catch (err: Exception) {
+                    throw SecurityException(
+                        "Remote approvals poll-ack Ed25519 signature verification failed: ${err.message}",
+                        err
+                    )
+                }
+            }
             val arr: JSONArray = try {
                 when {
                     trimmed.startsWith("[") -> JSONArray(trimmed)
@@ -477,7 +934,9 @@ class SovereignLanControlClient(
 class RemoteApprovalTransactionCoordinator(
     initialPreviewApprovals: List<MobilePendingApproval> = listOf(PreviewApprovalCard),
     initialLiveApprovals: List<MobilePendingApproval> = emptyList(),
-    private val policyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global
+    private val policyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global,
+    private val pinnedDeviceId: String? = null,
+    private val pinnedDesktopPublicKeyHex: String? = null
 ) {
     val previewApprovals: MutableList<MobilePendingApproval> =
         initialPreviewApprovals.filter { it.isLocalPreview }.toMutableList()
@@ -534,7 +993,9 @@ class RemoteApprovalTransactionCoordinator(
         onSubmitRemoteDecision: ((MobilePendingApproval, String, HardwareApprovalAssertion, String?) -> VerifiedLanHttpResponse?)? = null,
         onGuardrailHaptic: () -> Unit = {},
         onVerifiedHaptic: () -> Unit = {},
-        nowUnixMs: Long = System.currentTimeMillis()
+        nowUnixMs: Long = System.currentTimeMillis(),
+        expectedDeviceId: String? = pinnedDeviceId,
+        expectedDesktopPublicKeyHex: String? = pinnedDesktopPublicKeyHex
     ): ApprovalTransactionOutcome {
         val cleanDecision = decision.trim().lowercase(Locale.US)
 
@@ -638,13 +1099,16 @@ class RemoteApprovalTransactionCoordinator(
                 requestedDecision = cleanDecision,
                 approvalExpiresAtUnixMs = approval.expiresAtUnixMs,
                 approvalCreatedAtUnixMs = approval.createdAtMs.takeIf { it > 0L },
-                nowUnixMs = nowUnixMs
+                nowUnixMs = maxOf(nowUnixMs, System.currentTimeMillis()),
+                expectedDeviceId = expectedDeviceId,
+                expectedDesktopPublicKeyHex = expectedDesktopPublicKeyHex,
+                requireDesktopSignature = !expectedDesktopPublicKeyHex.isNullOrBlank()
             )
         } catch (err: Throwable) {
             return failClosed("desktop MeshDecideAckEnvelope verification failed: ${err.message ?: err.javaClass.simpleName}")
         }
 
-        if (!verifiedAck.toctouVerified) {
+        if (cleanDecision != "deny" && cleanDecision != "reject" && !verifiedAck.toctouVerified) {
             return failClosed("desktop reported toctou_verified == false; keeping approval pending")
         }
 
@@ -837,6 +1301,11 @@ class ControlPlaneCoordinator(
     val displayedIsPaused: Boolean
         get() = if (previewSandboxMode) previewIsPaused else liveIsPaused
 
+    private val reconciledTerminalStates = mutableMapOf<String, LiveApprovalLifecycleState>()
+
+    fun reconciledLifecycleStateFor(approvalId: String): LiveApprovalLifecycleState? =
+        reconciledTerminalStates[approvalId]
+
     fun setPreviewMode(enabled: Boolean) {
         previewSandboxMode = enabled
         if (enabled && _previewApprovals.isEmpty()) {
@@ -912,7 +1381,9 @@ class ControlPlaneCoordinator(
         approval: MobilePendingApproval,
         decision: String,
         onDecideLiveApproval: (suspend (MobilePendingApproval, String) -> TransactionalDecisionOutcome)?,
-        nowUnixMs: Long = clockMs()
+        nowUnixMs: Long = clockMs(),
+        expectedDeviceId: String? = null,
+        expectedDesktopPublicKeyHex: String? = null
     ): Boolean {
         val canonical = decision.trim().lowercase(Locale.US)
         if (previewSandboxMode || approval.isLocalPreview) {
@@ -942,6 +1413,27 @@ class ControlPlaneCoordinator(
                     errorMessage = err.message ?: "Remote approval failed; approval kept pending."
                 )
             }
+            if (!outcome.keepPending && outcome.reconciledViaSignedPoll && outcome.reconciledTerminalState != null) {
+                val terminalLifecycle = if (outcome.reconciledTerminalState.equals("EXPIRED", ignoreCase = true)) {
+                    LiveApprovalLifecycleState.EXPIRED
+                } else {
+                    LiveApprovalLifecycleState.ALREADY_DECIDED
+                }
+                reconciledTerminalStates[approval.approvalId] = terminalLifecycle
+                val syncedRemaining = outcome.reconciledRemainingApprovals?.map(MobilePendingApproval::fromRemoteCard)
+                if (syncedRemaining != null) {
+                    _liveApprovals.clear()
+                    _liveApprovals.addAll(syncedRemaining.filter { !it.isLocalPreview })
+                } else {
+                    _liveApprovals.removeAll { it.approvalId == approval.approvalId }
+                }
+                if (!outcome.committed) {
+                    liveErrorNote = null
+                    liveLastReceipt =
+                        "RECONCILED (${terminalLifecycle.name}): ${approval.toolName} confirmed no longer pending via signed desktop poll."
+                    return false
+                }
+            }
             if (!outcome.committed || outcome.keepPending) {
                 liveLastReceipt = null
                 val rawErr = outcome.errorMessage
@@ -960,12 +1452,14 @@ class ControlPlaneCoordinator(
                     "BLOCKED: Missing verified desktop MeshDecideAckEnvelope; approval kept pending."
                 return false
             }
-            if (!ack.toctouVerified) {
+            if (canonical == "once" && !ack.toctouVerified) {
                 liveLastReceipt = null
                 liveErrorNote =
                     "BLOCKED: Desktop hub reported toctou_verified == false; approval kept pending."
                 return false
             }
+            val resolvedExpectedDeviceId = expectedDeviceId ?: outcome.verifiedDeviceId ?: ack.deviceId
+            val resolvedExpectedDesktopPk = expectedDesktopPublicKeyHex ?: outcome.verifiedDesktopPublicKeyHex
             val commitCheck = runCatching {
                 ack.verifyForCommit(
                     expectedApprovalId = approval.approvalId,
@@ -973,7 +1467,9 @@ class ControlPlaneCoordinator(
                     requestedDecision = canonical,
                     approvalExpiresAtUnixMs = approval.expiresAtUnixMs,
                     approvalCreatedAtUnixMs = approval.createdAtMs.takeIf { it > 0L },
-                    nowUnixMs = nowUnixMs
+                    nowUnixMs = maxOf(nowUnixMs, clockMs()),
+                    expectedDeviceId = resolvedExpectedDeviceId,
+                    expectedDesktopPublicKeyHex = resolvedExpectedDesktopPk
                 )
             }
             if (commitCheck.isFailure) {
@@ -988,8 +1484,16 @@ class ControlPlaneCoordinator(
                 return false
             }
             _liveApprovals.removeAll { it.approvalId == approval.approvalId }
-            liveLastReceipt =
-                "Desktop committed ${canonical.uppercase(Locale.US)}: ${approval.toolName} (sha256 ${approval.payloadSha256.take(12)}…)"
+            if (ack.idempotentReplay) {
+                reconciledTerminalStates[approval.approvalId] = LiveApprovalLifecycleState.ALREADY_DECIDED
+                liveLastReceipt =
+                    "RECONCILED (ALREADY_DECIDED · IDEMPOTENT REPLAY): ${approval.toolName} (sha256 ${approval.payloadSha256.take(12)}…)"
+            } else {
+                reconciledTerminalStates[approval.approvalId] =
+                    if (canonical == "deny") LiveApprovalLifecycleState.DENIED else LiveApprovalLifecycleState.APPROVED
+                liveLastReceipt =
+                    "Desktop committed ${canonical.uppercase(Locale.US)}: ${approval.toolName} (sha256 ${approval.payloadSha256.take(12)}…)"
+            }
             return true
         }
 
@@ -1057,6 +1561,12 @@ class ControlPlaneCoordinator(
  * Turnkey modal overlay wrapper so `MainActivity.kt` can mount the hardened Control Plane
  * with both `DeviceMeshHubClient` live callbacks and segregated preview sandbox support.
  */
+internal fun shouldRenderControlPreviewModeToggle(
+    allowDebugPreviewToggle: Boolean?,
+    isContextDebuggable: Boolean,
+    initialPreviewSandboxMode: Boolean = false
+): Boolean = allowDebugPreviewToggle ?: (isContextDebuggable || initialPreviewSandboxMode)
+
 @Composable
 fun ControlPlaneModalOverlay(
     visible: Boolean,
@@ -1066,28 +1576,44 @@ fun ControlPlaneModalOverlay(
     lanSessionKey: ByteArray? = null,
     initialPreviewSandboxMode: Boolean = false,
     initialLiveApprovals: List<MobilePendingApproval> = emptyList(),
-    livePdvrCards: List<PdvrTraceCardModel> = PreviewPdvrCards,
+    livePdvrCards: List<PdvrTraceCardModel> = emptyList(),
     liveCheckpoints: List<FrostCheckpointEntry> = emptyList(),
     liveBudget: ControlPlaneBudgetTelemetry = ControlPlaneBudgetTelemetry(),
-    showLocalPreviewSandbox: Boolean = true,
+    showLocalPreviewSandbox: Boolean = false,
+    allowDebugPreviewToggle: Boolean? = null,
     onPollLiveApprovals: (suspend () -> Result<List<MobilePendingApproval>>)? = null,
     onDecideLiveApproval: (suspend (MobilePendingApproval, String) -> TransactionalDecisionOutcome)? = null,
     onAbortActiveOperation: (() -> Int)? = null,
     onResumeCheckpoint: (suspend (FrostCheckpointEntry) -> Result<String>)? = null,
     onSignHardwareApproval: ((MobilePendingApproval, String) -> HardwareApprovalAssertion?)? = null,
+    desktopAckVerified: Boolean? = null,
+    keyProvenance: StrongBoxKeystoreManager.KeyProvenance? = null,
+    signingBlocked: Boolean = false,
+    recentPairedNodes: List<PairedDesktopNodeSummary> = emptyList(),
+    onSelectPairedNode: ((PairedDesktopNodeSummary) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     if (!visible) return
+    val opaqueOledCanvas = SelfwareColors.OledCanvas.copy(alpha = 1f)
     ProvidePassAOledDarkPalette {
         Surface(
-            color = SelfwareColors.OledCanvas,
+            color = opaqueOledCanvas,
             contentColor = SelfwareColors.OledTextPrimary,
             modifier = modifier
                 .fillMaxSize()
-                .safeDrawingPadding()
+                .background(opaqueOledCanvas)
                 .testTag("sheet_control_plane")
         ) {
-            Column(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(opaqueOledCanvas)
+                    .windowInsetsPadding(
+                        WindowInsets.systemBars
+                            .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                            .union(WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                    )
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1113,6 +1639,7 @@ fun ControlPlaneModalOverlay(
                         )
                     }
                 }
+                HorizontalDivider(color = SelfwareColors.OledHairline)
                 ControlPlaneScreen(
                     airGapHardLock = airGapHardLock,
                     pairedEndpoint = pairedEndpoint,
@@ -1122,13 +1649,21 @@ fun ControlPlaneModalOverlay(
                     liveCheckpoints = liveCheckpoints,
                     liveBudget = liveBudget,
                     showLocalPreviewSandbox = showLocalPreviewSandbox,
+                    allowDebugPreviewToggle = allowDebugPreviewToggle,
                     lanSessionKey = lanSessionKey,
                     onPollLiveApprovals = onPollLiveApprovals,
                     onDecideLiveApproval = onDecideLiveApproval,
                     onAbortActiveOperation = onAbortActiveOperation,
                     onResumeCheckpoint = onResumeCheckpoint,
                     onSignHardwareApproval = onSignHardwareApproval,
-                    modifier = Modifier.weight(1f)
+                    desktopAckVerified = desktopAckVerified,
+                    keyProvenance = keyProvenance,
+                    signingBlocked = signingBlocked,
+                    recentPairedNodes = recentPairedNodes,
+                    onSelectPairedNode = onSelectPairedNode,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
                 )
             }
         }
@@ -1146,7 +1681,8 @@ fun ControlPlaneScreen(
     livePdvrCards: List<PdvrTraceCardModel> = emptyList(),
     liveCheckpoints: List<FrostCheckpointEntry> = emptyList(),
     liveBudget: ControlPlaneBudgetTelemetry = ControlPlaneBudgetTelemetry(),
-    showLocalPreviewSandbox: Boolean = true,
+    showLocalPreviewSandbox: Boolean = false,
+    allowDebugPreviewToggle: Boolean? = null,
     lanSessionKey: ByteArray? = null,
     onPollLiveApprovals: (suspend () -> Result<List<MobilePendingApproval>>)? = null,
     onDecideLiveApproval: (suspend (MobilePendingApproval, String) -> TransactionalDecisionOutcome)? = null,
@@ -1156,11 +1692,96 @@ fun ControlPlaneScreen(
     lanControlClient: SovereignLanControlClient = remember { SovereignLanControlClient() },
     policyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global,
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    desktopAckVerified: Boolean? = null,
+    keyProvenance: StrongBoxKeystoreManager.KeyProvenance? = null,
+    signingBlocked: Boolean = false,
+    recentPairedNodes: List<PairedDesktopNodeSummary> = emptyList(),
+    onSelectPairedNode: ((PairedDesktopNodeSummary) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     ProvidePassAOledDarkPalette {
+        val context = LocalContext.current
         val view = LocalView.current
         val scope = rememberCoroutineScope()
+        val pairedNodePrefs = remember(context) {
+            runCatching {
+                context.getSharedPreferences(PAIRED_DESKTOP_NODES_PREFS_NAME, Context.MODE_PRIVATE)
+            }.getOrNull()
+        }
+        var persistedPairedNodes by remember(pairedNodePrefs) {
+            mutableStateOf(
+                pairedNodePrefs?.let { prefs ->
+                    runCatching { loadRecentPairedDesktopNodes(prefs) }.getOrDefault(emptyList())
+                } ?: emptyList()
+            )
+        }
+        val sanitizedPropPairedEndpoint = sanitizePairedDesktopEndpointOrNull(pairedEndpoint)
+        val propEndpointIsVerified = when (desktopAckVerified) {
+            true -> sanitizedPropPairedEndpoint != null
+            false -> false
+            null -> sanitizedPropPairedEndpoint != null &&
+                (onDecideLiveApproval != null || (lanSessionKey != null && onSignHardwareApproval != null))
+        }
+        var selectedPairedEndpoint by remember(pairedEndpoint, desktopAckVerified) {
+            mutableStateOf(if (propEndpointIsVerified) sanitizedPropPairedEndpoint else null)
+        }
+        var nodeSwitchNotice by remember { mutableStateOf<String?>(null) }
+
+        LaunchedEffect(pairedEndpoint, desktopAckVerified, pairedNodePrefs) {
+            val cleanPropEndpoint = sanitizePairedDesktopEndpointOrNull(pairedEndpoint)
+            if (cleanPropEndpoint != null && propEndpointIsVerified) {
+                selectedPairedEndpoint = cleanPropEndpoint
+                val candidate = PairedDesktopNodeSummary.fromEndpoint(
+                    endpoint = cleanPropEndpoint,
+                    lastSelectedAtUnixMs = System.currentTimeMillis()
+                )
+                if (candidate != null) {
+                    val updated = if (pairedNodePrefs != null) {
+                        runCatching {
+                            recordPairedDesktopNodeInPrefs(
+                                prefs = pairedNodePrefs,
+                                candidate = candidate,
+                                desktopAckVerified = true
+                            )
+                        }.getOrElse { upsertRecentPairedDesktopNode(persistedPairedNodes, candidate) }
+                    } else {
+                        upsertRecentPairedDesktopNode(persistedPairedNodes, candidate)
+                    }
+                    persistedPairedNodes = updated
+                }
+            } else {
+                selectedPairedEndpoint = null
+                if (pairedNodePrefs != null && desktopAckVerified == false) {
+                    runCatching { clearActivePairedDesktopEndpointInPrefs(pairedNodePrefs) }
+                }
+            }
+        }
+
+        val effectivePairedNodes = remember(recentPairedNodes, persistedPairedNodes, pairedEndpoint, propEndpointIsVerified) {
+            val merged = mutableListOf<PairedDesktopNodeSummary>()
+            val propSummary = if (propEndpointIsVerified) {
+                sanitizedPropPairedEndpoint?.let { ep ->
+                    PairedDesktopNodeSummary.fromEndpoint(endpoint = ep, lastSelectedAtUnixMs = 0L)
+                }
+            } else {
+                null
+            }
+            for (item in (recentPairedNodes + persistedPairedNodes + listOfNotNull(propSummary))) {
+                val clean = sanitizePairedDesktopNodeSummaryOrNull(item) ?: continue
+                if (merged.none { it.endpoint.equals(clean.endpoint, ignoreCase = true) }) {
+                    merged.add(clean)
+                }
+            }
+            merged.take(MAX_RECENT_PAIRED_DESKTOP_NODES)
+        }
+
+        val effectivePairedEndpoint = selectedPairedEndpoint
+            ?: if (propEndpointIsVerified) sanitizedPropPairedEndpoint else null
+        val hasActiveVerifiedDesktopSession = !effectivePairedEndpoint.isNullOrBlank() &&
+            propEndpointIsVerified &&
+            sanitizedPropPairedEndpoint != null &&
+            effectivePairedEndpoint.equals(sanitizedPropPairedEndpoint, ignoreCase = true)
+
         val effectiveInitialLive = if (liveApprovals.isNotEmpty()) liveApprovals else initialLiveApprovals
         val coordinator = remember {
             ControlPlaneCoordinator(
@@ -1202,8 +1823,13 @@ fun ControlPlaneScreen(
         var isSubmittingDecision by remember { mutableStateOf(false) }
         var blockedBanner by remember { mutableStateOf<String?>(null) }
         var previewSandboxBanner by remember { mutableStateOf<String?>(null) }
-        var expandedCards by remember { mutableStateOf(setOf("pdvr-2")) }
+        var expandedCards by remember { mutableStateOf(emptySet<String>()) }
         var showCheckpoints by remember { mutableStateOf(false) }
+        val effectiveAllowDebugPreviewToggle = shouldRenderControlPreviewModeToggle(
+            allowDebugPreviewToggle = allowDebugPreviewToggle,
+            isContextDebuggable = DeviceConditionBridge.isContextDebuggable(context),
+            initialPreviewSandboxMode = initialPreviewSandboxMode
+        )
 
         val liveLifecycleStates = remember {
             mutableStateMapOf<String, LiveApprovalLifecycleState>().apply {
@@ -1214,7 +1840,10 @@ fun ControlPlaneScreen(
         }
 
         val previewMode = coordinator.previewSandboxMode
-        val isPaired = !airGapHardLock && !pairedEndpoint.isNullOrBlank() && isSovereignLanEndpoint(pairedEndpoint)
+        val isPaired = !airGapHardLock &&
+            !effectivePairedEndpoint.isNullOrBlank() &&
+            isSovereignLanEndpoint(effectivePairedEndpoint) &&
+            hasActiveVerifiedDesktopSession
         val displayedApprovals = coordinator.displayedApprovals
         val displayedLiveApprovals = displayedApprovals.filter { !it.isLocalPreview }
         val displayedPdvr = coordinator.displayedPdvrCards
@@ -1258,9 +1887,15 @@ fun ControlPlaneScreen(
                     decision = cleanDecision,
                     onDecideLiveApproval = onDecideLiveApproval
                 )
+                val reconciledTerminal = coordinator.reconciledLifecycleStateFor(approval.approvalId)
                 if (committed) {
-                    liveLifecycleStates[approval.approvalId] =
-                        if (cleanDecision == "deny") LiveApprovalLifecycleState.DENIED else LiveApprovalLifecycleState.APPROVED
+                    liveLifecycleStates[approval.approvalId] = reconciledTerminal
+                        ?: if (cleanDecision == "deny") LiveApprovalLifecycleState.DENIED else LiveApprovalLifecycleState.APPROVED
+                    blockedBanner = null
+                } else if (reconciledTerminal == LiveApprovalLifecycleState.ALREADY_DECIDED ||
+                    reconciledTerminal == LiveApprovalLifecycleState.EXPIRED
+                ) {
+                    liveLifecycleStates[approval.approvalId] = reconciledTerminal
                     blockedBanner = null
                 } else {
                     liveLifecycleStates[approval.approvalId] = LiveApprovalLifecycleState.PENDING
@@ -1283,10 +1918,10 @@ fun ControlPlaneScreen(
                     airGapHardLock = airGapHardLock,
                     modifyNote = modifyNote,
                     onSignHardwareApproval = onSignHardwareApproval,
-                    onSubmitRemoteDecision = if (!pairedEndpoint.isNullOrBlank() && lanSessionKey != null) {
+                    onSubmitRemoteDecision = if (!effectivePairedEndpoint.isNullOrBlank() && lanSessionKey != null) {
                         { item, dec, assertion, note ->
                             lanControlClient.submitSignedApprovalDecision(
-                                pairedEndpoint = pairedEndpoint,
+                                pairedEndpoint = effectivePairedEndpoint,
                                 sessionKey = lanSessionKey,
                                 approval = item,
                                 decision = dec,
@@ -1321,11 +1956,22 @@ fun ControlPlaneScreen(
             }
         }
 
-        Column(
+        val opaqueOledCanvas = SelfwareColors.OledCanvas.copy(alpha = 1f)
+        Surface(
+            color = opaqueOledCanvas,
+            contentColor = SelfwareColors.OledTextPrimary,
             modifier = modifier
-                .background(SelfwareColors.OledCanvas)
+                .fillMaxSize()
+                .background(opaqueOledCanvas)
+        ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(opaqueOledCanvas)
                 .testTag("control_plane_screen")
                 .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .imePadding()
                 .padding(SelfwareMetrics.ScreenPadding),
             verticalArrangement = Arrangement.spacedBy(SelfwareMetrics.SectionSpacing)
         ) {
@@ -1444,36 +2090,38 @@ fun ControlPlaneScreen(
                             }
                         )
 
-                        FilterChip(
-                            selected = previewMode,
-                            onClick = {
-                                SelfwareHaptics.selection(view)
-                                activeSheetApproval = null
-                                coordinator.setPreviewMode(!previewMode)
-                                bumpUi()
-                            },
-                            label = {
-                                Text(
-                                    if (previewMode) "Exit Preview" else "Preview Mode",
-                                    style = SelfwareTypography.MonoBadge
-                                )
-                            },
-                            colors = FilterChipDefaults.filterChipColors(
-                                containerColor = SelfwareColors.SurfaceElevated,
-                                labelColor = SelfwareColors.OledTextSecondary,
-                                selectedContainerColor = SelfwareColors.StateApproval.copy(alpha = 0.20f),
-                                selectedLabelColor = SelfwareColors.StateApproval
-                            ),
-                            border = FilterChipDefaults.filterChipBorder(
-                                enabled = true,
+                        if (effectiveAllowDebugPreviewToggle) {
+                            FilterChip(
                                 selected = previewMode,
-                                borderColor = SelfwareColors.OledHairline,
-                                selectedBorderColor = SelfwareColors.StateApproval
-                            ),
-                            modifier = Modifier
-                                .m3TouchTarget()
-                                .testTag("control_preview_mode_toggle")
-                        )
+                                onClick = {
+                                    SelfwareHaptics.selection(view)
+                                    activeSheetApproval = null
+                                    coordinator.setPreviewMode(!previewMode)
+                                    bumpUi()
+                                },
+                                label = {
+                                    Text(
+                                        if (previewMode) "Exit Preview" else "Preview Mode",
+                                        style = SelfwareTypography.MonoBadge
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = SelfwareColors.SurfaceElevated,
+                                    labelColor = SelfwareColors.OledTextSecondary,
+                                    selectedContainerColor = SelfwareColors.StateApproval.copy(alpha = 0.20f),
+                                    selectedLabelColor = SelfwareColors.StateApproval
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = previewMode,
+                                    borderColor = SelfwareColors.OledHairline,
+                                    selectedBorderColor = SelfwareColors.StateApproval
+                                ),
+                                modifier = Modifier
+                                    .m3TouchTarget()
+                                    .testTag("control_preview_mode_toggle")
+                            )
+                        }
                     }
 
                     Text(
@@ -1527,11 +2175,11 @@ fun ControlPlaneScreen(
                             onClick = {
                                 SelfwareHaptics.tap(view)
                                 scope.launch {
-                                    if (!previewMode && onPollLiveApprovals == null && !airGapHardLock && !pairedEndpoint.isNullOrBlank() && lanSessionKey != null) {
+                                    if (!previewMode && onPollLiveApprovals == null && !airGapHardLock && !effectivePairedEndpoint.isNullOrBlank() && lanSessionKey != null) {
                                         val fetched = runCatching {
                                             withContext(ioDispatcher) {
                                                 lanControlClient.fetchVerifiedPendingApprovals(
-                                                    pairedEndpoint = pairedEndpoint,
+                                                    pairedEndpoint = effectivePairedEndpoint,
                                                     sessionKey = lanSessionKey
                                                 )
                                             }
@@ -1539,7 +2187,7 @@ fun ControlPlaneScreen(
                                         coordinator.pollApprovals(
                                             airGapHardLock = airGapHardLock,
                                             isPaired = isPaired,
-                                            pairedEndpoint = pairedEndpoint,
+                                            pairedEndpoint = effectivePairedEndpoint,
                                             onPollLiveApprovals = { fetched }
                                         )
                                         fetched.onFailure { err ->
@@ -1552,7 +2200,7 @@ fun ControlPlaneScreen(
                                         coordinator.pollApprovals(
                                             airGapHardLock = airGapHardLock,
                                             isPaired = isPaired,
-                                            pairedEndpoint = pairedEndpoint,
+                                            pairedEndpoint = effectivePairedEndpoint,
                                             onPollLiveApprovals = onPollLiveApprovals
                                         )
                                     }
@@ -1567,6 +2215,109 @@ fun ControlPlaneScreen(
                                 imageVector = Icons.Default.Refresh,
                                 contentDescription = "Sync desktop approvals",
                                 tint = SelfwareColors.OledTextPrimary
+                            )
+                        }
+                    }
+
+                    // P1-2: Recent Paired Desktop Nodes Switcher (persisted in SharedPreferences without secrets)
+                    HorizontalDivider(color = SelfwareColors.OledHairline)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("control_paired_node_switcher"),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "PAIRED DESKTOP NODES (${effectivePairedNodes.size})",
+                            style = SelfwareTypography.SectionLabel,
+                            color = SelfwareColors.OledTextMuted
+                        )
+                        if (effectivePairedNodes.isEmpty()) {
+                            Text(
+                                text = "No recent desktop nodes saved · Pair QR in Models tab (0 secrets stored).",
+                                style = SelfwareTypography.MonoCode,
+                                color = SelfwareColors.OledTextSecondary
+                            )
+                        } else {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                effectivePairedNodes.forEach { node ->
+                                    val isNodeVerifiedActive = isPaired &&
+                                        effectivePairedEndpoint != null &&
+                                        node.endpoint.equals(effectivePairedEndpoint, ignoreCase = true)
+                                    val fpBadge = if (node.desktopFingerprintPrefix.isNotEmpty()) {
+                                        " · ${node.desktopFingerprintPrefix.take(8)}"
+                                    } else {
+                                        ""
+                                    }
+                                    FilterChip(
+                                        selected = isNodeVerifiedActive,
+                                        onClick = {
+                                            SelfwareHaptics.selection(view)
+                                            val selectedNode = node.copy(
+                                                lastSelectedAtUnixMs = System.currentTimeMillis()
+                                            )
+                                            val matchesVerifiedActive = propEndpointIsVerified &&
+                                                sanitizedPropPairedEndpoint != null &&
+                                                selectedNode.endpoint.equals(sanitizedPropPairedEndpoint, ignoreCase = true)
+                                            selectedPairedEndpoint = selectedNode.endpoint
+                                            if (matchesVerifiedActive && pairedNodePrefs != null) {
+                                                persistedPairedNodes = runCatching {
+                                                    recordPairedDesktopNodeInPrefs(
+                                                        prefs = pairedNodePrefs,
+                                                        candidate = selectedNode,
+                                                        desktopAckVerified = true
+                                                    )
+                                                }.getOrDefault(persistedPairedNodes)
+                                            } else if (!matchesVerifiedActive && pairedNodePrefs != null) {
+                                                runCatching { clearActivePairedDesktopEndpointInPrefs(pairedNodePrefs) }
+                                            }
+                                            nodeSwitchNotice = when {
+                                                airGapHardLock ->
+                                                    "Selected ${selectedNode.displayName} (${selectedNode.endpoint}) — unlock Air-Gap Hard Lock to pair/poll LAN."
+                                                matchesVerifiedActive ->
+                                                    "Active verified desktop node: ${selectedNode.displayName} (${selectedNode.endpoint})."
+                                                else ->
+                                                    "${selectedNode.displayName} (${selectedNode.endpoint}) is UNPAIRED — scan QR in Models tab to verify desktop ack."
+                                            }
+                                            onSelectPairedNode?.invoke(selectedNode)
+                                        },
+                                        label = {
+                                            Text(
+                                                text = "${node.displayName}$fpBadge",
+                                                style = SelfwareTypography.MonoBadge,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            containerColor = SelfwareColors.SurfaceElevated,
+                                            labelColor = SelfwareColors.OledTextSecondary,
+                                            selectedContainerColor = SelfwareColors.StateRunning.copy(alpha = 0.20f),
+                                            selectedLabelColor = SelfwareColors.StateRunning
+                                        ),
+                                        border = FilterChipDefaults.filterChipBorder(
+                                            enabled = true,
+                                            selected = isNodeVerifiedActive,
+                                            borderColor = SelfwareColors.OledHairline,
+                                            selectedBorderColor = SelfwareColors.StateRunning
+                                        ),
+                                        modifier = Modifier
+                                            .m3TouchTarget()
+                                            .testTag("control_paired_node_chip_${node.nodeId}")
+                                    )
+                                }
+                            }
+                        }
+                        nodeSwitchNotice?.let { switchMsg ->
+                            Text(
+                                text = switchMsg,
+                                style = SelfwareTypography.MonoCode,
+                                color = SelfwareColors.OledTextMuted
                             )
                         }
                     }
@@ -1695,7 +2446,7 @@ fun ControlPlaneScreen(
                             previewMode -> "No sandbox demo approvals remaining."
                             airGapHardLock -> "0 pending remote approvals (Air-Gap Hard Lock enabled)."
                             !isPaired -> "0 pending remote approvals. Pair a desktop node in Models tab and tap Sync."
-                            else -> "0 pending remote approvals from $pairedEndpoint. Tap Sync to poll /api/mesh/approvals."
+                            else -> "0 pending remote approvals from $effectivePairedEndpoint. Tap Sync to poll /api/mesh/approvals."
                         },
                         style = MaterialTheme.typography.bodyLarge,
                         color = SelfwareColors.OledTextSecondary,
@@ -2041,6 +2792,7 @@ fun ControlPlaneScreen(
                 }
             }
         }
+        }
 
         // Draggable 50% / 90% Detent Approval & Single-Column Unified Diff ModalBottomSheet
         activeSheetApproval?.let { approval ->
@@ -2048,13 +2800,34 @@ fun ControlPlaneScreen(
             var showModifyInput by remember(approval.approvalId) { mutableStateOf(false) }
             var modifyNote by remember(approval.approvalId) { mutableStateOf("") }
             var sheetError by remember(approval.approvalId) { mutableStateOf<String?>(null) }
+            var sheetSigningHardBlocked by remember(approval.approvalId) { mutableStateOf(false) }
             val isPreviewCard = previewMode || approval.isLocalPreview
+            val approveCtaState = resolveApprovalReleaseCtaState(
+                approval = approval,
+                airGapHardLock = airGapHardLock,
+                policyHardLocked = policyController.isHardLocked,
+                isPreviewSandbox = previewMode,
+                pairedEndpoint = effectivePairedEndpoint,
+                hasVerifiedQrPinnedDesktopAck = hasActiveVerifiedDesktopSession,
+                keyProvenance = keyProvenance,
+                signingBlocked = signingBlocked || sheetSigningHardBlocked,
+                isSubmitting = isSubmittingDecision
+            )
+            val opaqueSheetSurface = SelfwareColors.Surface.copy(alpha = 1f)
 
             ModalBottomSheet(
                 onDismissRequest = { if (!isSubmittingDecision) activeSheetApproval = null },
                 sheetState = sheetState,
-                containerColor = SelfwareColors.Surface
+                containerColor = opaqueSheetSurface,
+                scrimColor = SelfwareColors.OledCanvas.copy(alpha = 0.88f)
             ) {
+                Surface(
+                    color = opaqueSheetSurface,
+                    contentColor = SelfwareColors.OledTextPrimary,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(opaqueSheetSurface)
+                ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2076,6 +2849,11 @@ fun ControlPlaneScreen(
                         )
                         if (isPreviewCard) {
                             HonestStatusBadge("[PREVIEW SANDBOX]", HonestStatusLevel.INFO)
+                        } else if (!approveCtaState.enabled && !isSubmittingDecision) {
+                            HonestStatusBadge(
+                                approveCtaState.label.uppercase(Locale.US),
+                                HonestStatusLevel.BLOCKED
+                            )
                         } else {
                             HonestStatusBadge(
                                 if (isSubmittingDecision) "SUBMITTING" else "HARDWARE BIOMETRIC REQUIRED",
@@ -2147,7 +2925,7 @@ fun ControlPlaneScreen(
                         )
                     }
 
-                    (sheetError ?: if (!isPreviewCard) blockedBanner else null)?.let { errText ->
+                    (sheetError ?: if (!isPreviewCard) (blockedBanner ?: approveCtaState.blockedReason) else null)?.let { errText ->
                         Text(
                             text = errText,
                             style = SelfwareTypography.MonoCode,
@@ -2181,18 +2959,19 @@ fun ControlPlaneScreen(
                                 }
                             },
                             border = BorderStroke(1.dp, SelfwareColors.StateGuardrail),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
                             modifier = Modifier
-                                .weight(1f)
+                                .weight(0.8f)
                                 .m3TouchTarget()
                                 .testTag("approval_sheet_reject")
                         ) {
                             Text(
                                 "Reject",
                                 color = SelfwareColors.StateGuardrail,
-                                style = MaterialTheme.typography.labelLarge,
+                                style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.5.sp),
                                 maxLines = 1,
-                                softWrap = false
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
 
@@ -2220,24 +2999,26 @@ fun ControlPlaneScreen(
                                 }
                             },
                             border = BorderStroke(1.dp, SelfwareColors.StateApproval),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
                             modifier = Modifier
-                                .weight(1f)
+                                .weight(0.85f)
                                 .m3TouchTarget()
                                 .testTag("approval_sheet_modify")
                         ) {
                             Text(
                                 if (showModifyInput) "Send" else "Modify",
                                 color = SelfwareColors.StateApproval,
-                                style = MaterialTheme.typography.labelLarge,
+                                style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.5.sp),
                                 maxLines = 1,
-                                softWrap = false
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
 
                         Button(
-                            enabled = !isSubmittingDecision,
+                            enabled = approveCtaState.enabled,
                             onClick = {
+                                if (!approveCtaState.enabled) return@Button
                                 isSubmittingDecision = true
                                 sheetError = null
                                 scope.launch {
@@ -2249,28 +3030,44 @@ fun ControlPlaneScreen(
                                         activeSheetApproval = null
                                     } else {
                                         SelfwareHaptics.milestoneGuardrail(view)
-                                        sheetError = blockedBanner ?: coordinator.displayedErrorNote
+                                        val errDetail = blockedBanner ?: coordinator.displayedErrorNote
+                                        sheetError = errDetail
+                                        if (errDetail != null && (
+                                                errDetail.contains("provenance", ignoreCase = true) ||
+                                                    errDetail.contains("hardware", ignoreCase = true) ||
+                                                    errDetail.contains("attestation", ignoreCase = true) ||
+                                                    errDetail.contains("Air-Gap", ignoreCase = true) ||
+                                                    errDetail.contains("unpaired", ignoreCase = true) ||
+                                                    errDetail.contains("expired", ignoreCase = true)
+                                                )
+                                        ) {
+                                            sheetSigningHardBlocked = true
+                                        }
                                     }
                                 }
                             },
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = SelfwareColors.StateVerified,
-                                contentColor = SelfwareColors.OledCanvas
+                                containerColor = approveCtaState.containerColor,
+                                contentColor = approveCtaState.contentColor,
+                                disabledContainerColor = approveCtaState.disabledContainerColor,
+                                disabledContentColor = approveCtaState.disabledContentColor
                             ),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
                             modifier = Modifier
-                                .weight(1f)
+                                .weight(1.45f)
                                 .m3TouchTarget()
                                 .testTag("approval_sheet_approve")
                         ) {
                             Text(
-                                if (isPreviewCard && !previewMode) "Simulate" else "Approve",
-                                style = MaterialTheme.typography.labelLarge,
+                                approveCtaState.label,
+                                style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.5.sp),
                                 maxLines = 1,
-                                softWrap = false
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
+                }
                 }
             }
         }

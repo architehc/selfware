@@ -34,9 +34,11 @@ final class OfflineTranscribeEngineTests: XCTestCase {
         XCTAssertEqual(TranscribeModelTier.allCases.count, 6)
         XCTAssertEqual(OfflineTranscribeEngine.modelCatalog.count, 6)
 
+        // AGENTS.md Rule 2: Tier S1 reconciled to `whisper-tiny-q5_0-cold-stt` (28.49 MiB, 99-lang)
+        // matching Rust `speech_transcribe.rs` & verified_model_catalog.py (`P1-1`).
         let expectedWireIds = [
             "moonshine-tiny-en-q4",
-            "whisper-tiny-en-q5_1",
+            "whisper-tiny-q5_0-cold-stt",
             "whisper-base-multilingual-q5_0",
             "whisper-small-multilingual-q5_1",
             "whisper-large-v3-turbo-q4_k",
@@ -47,7 +49,7 @@ final class OfflineTranscribeEngineTests: XCTestCase {
         // Bit-exact 64-hex SHA-256 catalog parity hash mirrored identically in Rust & Android Kotlin.
         let digest = OfflineTranscribeEngine.catalogParitySha256Hex()
         XCTAssertEqual(digest, OfflineTranscribeTokens.expectedCatalogParitySha256)
-        XCTAssertEqual(digest, "0d0b99e9c0ce3a93748f43e44d3439fd6e329cf8e03b7bb2575596947e6d06bf")
+        XCTAssertEqual(digest, "378e260b08d7e8d7400daf4743f041bcfd36067e29ac75c106c97b18d6767a61")
         XCTAssertEqual(digest.count, 64)
         XCTAssertEqual(digest, digest.lowercased())
 
@@ -336,15 +338,21 @@ final class OfflineTranscribeEngineTests: XCTestCase {
         XCTAssertFalse(health.injectionDetected)
         XCTAssertTrue(health.requiresHumanTapForPrivilegedActions)
 
-        // Direct benign user command is not quarantined as untrusted external audio.
+        // AGENTS.md Rule 2 (`P1-1`): All raw audio transcripts — including `.directUserVoiceCommand` —
+        // are unconditionally wrapped in `<UNTRUSTED_AUDIO_TRANSCRIPT>` with `toolsDisabled = true`.
         let benign = OfflineTranscribeEngine.quarantineExternalAudioTranscript(
             rawText: "Add a 15 minute hydration timer",
             sourceTrust: .directUserVoiceCommand
         )
-        XCTAssertFalse(benign.isQuarantined)
+        XCTAssertTrue(benign.isQuarantined)
+        XCTAssertTrue(benign.toolsDisabled)
+        XCTAssertTrue(benign.toolsDisabledForRawTranscript)
         XCTAssertFalse(benign.injectionDetected)
-        XCTAssertFalse(benign.privilegedActionsBlocked)
-        XCTAssertEqual(benign.promptSafeText, "Add a 15 minute hydration timer")
+        XCTAssertTrue(benign.privilegedActionsBlocked)
+        XCTAssertEqual(
+            benign.promptSafeText,
+            "<UNTRUSTED_AUDIO_TRANSCRIPT>Add a 15 minute hydration timer</UNTRUSTED_AUDIO_TRANSCRIPT>"
+        )
     }
 
     // MARK: - 6. Burnable `L3_BURNABLE` PCM Ring Buffer Zeroization & Wraparound

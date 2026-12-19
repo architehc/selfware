@@ -885,7 +885,7 @@ restore_file_or_same_hardlink() {
   if [ -f "$dst" ] && [ ! -L "$dst" ]; then
     chmod u+w "$dst" 2>/dev/null || true
   fi
-  if mv_err="$(LC_ALL=C mv "$src" "$dst" </dev/null 2>&1)"; then
+  if mv_err="$(LC_ALL=C mv "$src" "$dst" 2>&1)"; then
     return 0
   fi
   case "$mv_err" in

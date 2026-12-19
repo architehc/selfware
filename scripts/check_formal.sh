@@ -241,6 +241,7 @@ check_mobile_formal_model MultiModelCoResidencyAndSoupBounds.lean "${FORMAL}/mul
 check_mobile_formal_model PhiPolicyMetaAgentSimplexBounds.lean "${FORMAL}/phi_policy_meta_agent_simplex_table.json" 4
 check_mobile_formal_model SovereignLanMeshAndCrdtBounds.lean "${FORMAL}/sovereign_lan_mesh_crdt_table.json" 4
 check_mobile_formal_model MobileSubstrateP0P1SafetyInvariants.lean "${FORMAL}/mobile_substrate_p0p1_safety_table.json" 4
+check_mobile_formal_model ClosedLoopPreferenceLearningBounds.lean "${FORMAL}/closed_loop_preference_learning_table.json" 4
 
 if [ "${WRITE}" -eq 0 ]; then
     echo "check_formal: OK — all models check and every exported table matches."

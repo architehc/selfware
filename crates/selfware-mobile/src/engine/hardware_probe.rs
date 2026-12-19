@@ -557,6 +557,23 @@ pub fn assess_medgemma_e4b_capability(
         };
     }
 
+    if !ram_available_measured {
+        return MedGemmaE4bCapability {
+            supported: false,
+            tier: MedGemmaE4bResidencyTier::UnsupportedInsufficientRam,
+            total_ram_mb,
+            available_ram_mb,
+            ram_available_measured,
+            recommended_context: 0,
+            kv_precision: KvPrecision::RotatedQ4_0,
+            allow_multimodal_encoders: false,
+            requires_single_resident_swap: false,
+            reason: format!(
+                "MedGemma 2 E4B requires OS-measured available RAM headroom (ram_available_measured=false; total={total_ram_mb} MiB, avail={available_ram_mb} MiB)"
+            ),
+        };
+    }
+
     if total_ram_mb <= MEDGEMMA_E4B_REJECT_TOTAL_RAM_CEILING_MB
         || total_ram_mb < MEDGEMMA_E4B_MIN_TOTAL_RAM_MB
         || available_ram_mb < MEDGEMMA_E4B_MIN_AVAILABLE_RAM_MB
@@ -946,6 +963,17 @@ mod tests {
             MedGemmaE4bResidencyTier::UnsupportedThermalCritical
         );
         assert_eq!(critical.recommended_context, 0);
+
+        // Unmeasured available RAM (`ram_available_measured == false`) must fail closed even on 16 GB.
+        let unmeasured =
+            assess_medgemma_e4b_capability(16_384, 10_000, false, MobileThermalLevel::Nominal);
+        assert!(!unmeasured.supported);
+        assert!(!unmeasured.ram_available_measured);
+        assert_eq!(
+            unmeasured.tier,
+            MedGemmaE4bResidencyTier::UnsupportedInsufficientRam
+        );
+        assert_eq!(unmeasured.recommended_context, 0);
     }
 
     #[test]

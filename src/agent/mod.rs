@@ -5734,7 +5734,7 @@ impl Agent {
         entry: crate::session::device_journal::DeviceTxEntry,
     ) -> std::result::Result<
         DeviceTxApplyCommitted,
-        (crate::session::device_journal::DeviceTxEntry, String),
+        (Box<crate::session::device_journal::DeviceTxEntry>, String),
     > {
         self.apply_device_tx_entry_with_boot_ops(
             verb,
@@ -5757,7 +5757,7 @@ impl Agent {
         mut restore_boot: R,
     ) -> std::result::Result<
         DeviceTxApplyCommitted,
-        (crate::session::device_journal::DeviceTxEntry, String),
+        (Box<crate::session::device_journal::DeviceTxEntry>, String),
     >
     where
         S: FnMut() -> crate::boot::model::BootServerRuntimeSnapshot,
@@ -5775,7 +5775,7 @@ impl Agent {
                     Ok(p) => p,
                     Err(e) => {
                         return Err((
-                            entry.clone(),
+                            Box::new(entry.clone()),
                             format!("Refused {verb} ({}): {e}", entry.description),
                         ))
                     }
@@ -5784,7 +5784,7 @@ impl Agent {
                     Ok(msg) => msg,
                     Err(e) => {
                         return Err((
-                            entry.clone(),
+                            Box::new(entry.clone()),
                             format!("Refused {verb} ({}): {e}", entry.description),
                         ))
                     }
@@ -5816,7 +5816,7 @@ impl Agent {
                     Ok(v) => v,
                     Err(e) => {
                         return Err((
-                            entry.clone(),
+                            Box::new(entry.clone()),
                             format!("Refused {verb} ({}): {e}", entry.description),
                         ))
                     }
@@ -5829,7 +5829,7 @@ impl Agent {
                     Ok(v) => v,
                     Err(e) => {
                         return Err((
-                            entry.clone(),
+                            Box::new(entry.clone()),
                             format!("Refused {verb} ({}): {e}", entry.description),
                         ))
                     }
@@ -5850,7 +5850,7 @@ impl Agent {
                         }
                         Ok(_) => {
                             return Err((
-                                entry.clone(),
+                                Box::new(entry.clone()),
                                 format!(
                                     "Refused {verb} ({}): `{}` is a symlink",
                                     entry.description,
@@ -5860,7 +5860,7 @@ impl Agent {
                         }
                         Err(e) => {
                             return Err((
-                                entry.clone(),
+                                Box::new(entry.clone()),
                                 format!("Refused {verb} ({}): {e}", entry.description),
                             ))
                         }
@@ -5869,7 +5869,7 @@ impl Agent {
                 if let Some(ref cf) = config_file {
                     if let Err(e) = cf.restore_guarded() {
                         return Err((
-                            entry.clone(),
+                            Box::new(entry.clone()),
                             format!("Refused {verb} ({}): {e}", entry.description),
                         ));
                     }
@@ -5887,7 +5887,7 @@ impl Agent {
                             }
                         }
                         return Err((
-                            entry.clone(),
+                            Box::new(entry.clone()),
                             format!("Refused {verb} ({}): {e}", entry.description),
                         ));
                     }
@@ -5951,7 +5951,7 @@ impl Agent {
                         Ok(v) => v,
                         Err(e) => {
                             return Err((
-                                entry.clone(),
+                                Box::new(entry.clone()),
                                 format!("Refused {verb} ({}): {e}", entry.description),
                             ))
                         }
@@ -5990,7 +5990,7 @@ impl Agent {
                 preflight_cfg.sync_default_model_profile();
                 if let Err(e) = Self::prevalidate_config_install(&preflight_cfg) {
                     return Err((
-                        entry.clone(),
+                        Box::new(entry.clone()),
                         format!("Refused {verb} ({}): {e}", entry.description),
                     ));
                 }
@@ -6064,7 +6064,7 @@ impl Agent {
                                     })
                                 }
                                 BootCompensationOutcome::Unchanged { note } => Err((
-                                    entry.clone(),
+                                    Box::new(entry.clone()),
                                     format!("Refused {verb} ({}): {e}{note}", entry.description),
                                 )),
                             };
@@ -6132,7 +6132,7 @@ impl Agent {
                             })
                         }
                         BootCompensationOutcome::Unchanged { note } => Err((
-                            entry.clone(),
+                            Box::new(entry.clone()),
                             format!("Refused {verb} ({}): {e}{note}", entry.description),
                         )),
                     };
@@ -6195,7 +6195,7 @@ impl Agent {
                         summary
                     }
                     Err((original, err_msg)) => {
-                        self.device_journal.push_undo(original);
+                        self.device_journal.push_undo(*original);
                         err_msg
                     }
                 };
@@ -6276,7 +6276,7 @@ impl Agent {
                         summary
                     }
                     Err((original, err_msg)) => {
-                        self.device_journal.push_redo(original);
+                        self.device_journal.push_redo(*original);
                         err_msg
                     }
                 };

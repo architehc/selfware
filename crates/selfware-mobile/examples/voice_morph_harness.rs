@@ -643,9 +643,12 @@ fn render_ui_node_ascii(node: &UiNode, prefix: &str, is_last: bool, rendered_sta
 }
 
 fn init_and_load_runtime(models_dir: &Path, vault_dir: &Path) -> (*mut SwMobileHandle, Value) {
+    use rand::Rng;
+
     fs::create_dir_all(vault_dir).expect("create vault dir");
     let vault_c = CString::new(vault_dir.to_str().unwrap()).unwrap();
-    let device_key = [0xA7u8; 32];
+    let mut device_key = [0u8; 32];
+    rand::rng().fill_bytes(&mut device_key);
     let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), device_key.as_ptr(), 32, 0) };
     assert!(!handle.is_null(), "sw_mobile_init failed");
 

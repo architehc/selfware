@@ -1,8 +1,8 @@
 # Sovereign Native Background Scheduler (`BGTaskScheduler` & `WorkManager`)
 
-**Status:** Canonical Permanent Substrate Architecture (`release/v0.9.17-mobile`)  
+**Status:** Policy Engine & OS Driver Library Verified (`v0.9.22`; explicit app-shell registration required for unattended OS wakes — see §1.1)  
 **Formal Verification Alignment:** Core Lean 4 Model #10 (`formal/AutomationDataflowGraphBounds.lean`, invariants `ADG1`–`ADG5`, `0` escape hatches) & Rust `SADG v1` engine (`crates/selfware-mobile/src/automation_graph.rs`)  
-**iOS Implementation:** `mobile/ios/SelfwareSubstrate/Sources/SelfwareSubstrateUI/SovereignBackgroundScheduler.swift` (iOS 16+ / macOS 13+ testable)  
+**iOS Implementation:** `mobile/ios/SelfwareSubstrate/Sources/SelfwareSubstrateUI/SovereignBackgroundScheduler.swift` (iOS 17.0+ / macOS 14+ testable)  
 **Android Implementation:** `mobile/android/SelfwareSubstrate/app/src/main/java/design/selfware/substrate/bridge/SovereignBackgroundScheduler.kt` (Android API 29+ / pure JVM testable)  
 **Bit-Exact Cross-Platform Policy SHA-256:** `76d1161190414570d019b0c1a79e43684144baecb3b1d4bc84cfe98e117410fc`  
 **Privacy North Star:** `requiresNetworkConnectivity = false` / `NetworkType.NOT_REQUIRED` **ALWAYS** · `0 B` cloud egress · `0 B` biometric egress · works identically in **Airplane Mode**.
@@ -39,6 +39,13 @@ flowchart TD
 4. **Global Kill-Switch Supremacy (`ADG5`):** When `globalKillSwitch == true`, all dispatch is halted (`blocked_kill_switch`) and `cancelAll()` / `cancelAllWork()` immediately purges every queued OS background task.
 5. **Append-Only Permanent Ledger (`ADG4`):** Every wake decision (`executed`, `deferred_low_battery`, `deferred_thermal`, `blocked_burnable_l3`, `blocked_cycle_or_taint`, `blocked_kill_switch`, `blocked_missing_requirement`) is appended monotonically to `RUN_LEDGER.jsonl` with strict `cloudEgressBytes == 0` and `biometricEgressBytes == 0` enforcement.
 
+### 1.1 Current App-Shell Wiring & OS Scheduler Boundaries (`AGENTS.md` Rule 3 — Honest Status)
+- **Verified Policy Engine & OS Drivers (Shipped Today):** `SovereignBackgroundPolicyEngine`, `AppleBGTaskSchedulerDriver`, `InMemoryBackgroundTaskDriver`, `AndroidJobSchedulerWorkDriver`, `InMemoryWorkManagerDriver`, and append-only `RUN_LEDGER.jsonl` are implemented and unit-tested in `SovereignBackgroundScheduler.swift` and `SovereignBackgroundScheduler.kt`.
+- **Foreground-First Default App Shells (No Silent Background Wakes Out of the Box):**
+  - **iOS (`mobile/ios/SelfwareSubstrateApp/`):** `Info.plist` declares `BGTaskSchedulerPermittedIdentifiers` (`design.selfware.substrate.heartbeat.refresh`, `design.selfware.substrate.vault.maintenance`), while intentionally omitting `UIBackgroundModes` (`fetch` / `processing`), and `Sources/AppEntry.swift` does not call `BGTaskScheduler.shared.register(...)` at launch. Thus the shipped iOS app shell executes automations strictly in the foreground until an embedder explicitly adds `UIBackgroundModes` and invokes `AppleBGTaskSchedulerDriver` during `App.init()`.
+  - **Android (`mobile/android/SelfwareSubstrate/`):** `app/build.gradle.kts` keeps a zero-extra-dependency runtime footprint (omitting `androidx.work:work-runtime-ktx`) and `MainActivity.kt` does not auto-enqueue periodic jobs on startup. Unattended Android background execution uses `AndroidJobSchedulerWorkDriver` over platform `JobScheduler` (`JobInfo.NETWORK_TYPE_NONE`, API 29+) — or an optional `WorkManager` `PeriodicWorkRequest` adapter — only when explicitly registered by the host activity/application.
+- **OS Platform Scheduling Boundaries:** Even when host-wired, both iOS `BGTaskScheduler` (`earliestBeginDate`) and Android `JobScheduler` / `WorkManager` (`>= 15 min` minimum periodic interval, Doze & App Standby buckets) treat wakeup timestamps as **opportunistic lower bounds, never real-time cron guarantees**, and `L3_burnable` / `L3_biometric_sign` flows remain permanently blocked from headless background execution.
+
 ---
 
 ## 2. Exact Canonical `SADG v1` Starter Blueprint Mapping
@@ -57,7 +64,7 @@ Aligned directly with `canonical_starter_blueprints()` in `crates/selfware-mobil
 
 ## 3. Exact iOS `Info.plist` & `BGTaskScheduler` Configuration
 
-To activate background heartbeats and offline encrypted vault maintenance on physical iOS 16+ devices, include the exact `BGTaskSchedulerPermittedIdentifiers` and `UIBackgroundModes` entries in the app target's `Info.plist`:
+`mobile/ios/SelfwareSubstrateApp/Info.plist` already includes `BGTaskSchedulerPermittedIdentifiers`. To activate unattended background heartbeats and offline encrypted vault maintenance on physical iOS 17.0+ devices (when opting out of the foreground-only app-shell default), also add `UIBackgroundModes` (`fetch`, `processing`) in `Info.plist` and register `AppleBGTaskSchedulerDriver` during `App.init()`:
 
 ```xml
 <key>UIBackgroundModes</key>
@@ -83,7 +90,7 @@ To activate background heartbeats and offline encrypted vault maintenance on phy
   - Sets `processing.requiresExternalPower = request.requiresCharging` (becomes `true` automatically on low-battery deferral retry).
   - Always attaches `task.expirationHandler = { task.setTaskCompleted(success: false) }` so iOS thermal/CPU time-slice expirations terminate cleanly without corrupting atomic vault writes.
 - **Deterministic macOS / iOS SwiftPM Testing:**
-  - `SovereignBackgroundTaskDriver` protocol isolates `BGTaskScheduler.shared` behind `InMemoryBackgroundTaskDriver`, enabling fast, 100% deterministic unit tests on macOS 13+ and iOS 16+.
+  - `SovereignBackgroundTaskDriver` protocol isolates `BGTaskScheduler.shared` behind `InMemoryBackgroundTaskDriver`, enabling fast, 100% deterministic unit tests on macOS 14+ and iOS 17.0+.
 
 ---
 

@@ -203,11 +203,16 @@ jobs:
             ./dist/bin/llama-server --version
             BENCH_BOOT_DIR="$(mktemp -d)"
             cp "${MODEL_DEST}" "${BENCH_BOOT_DIR}/"
-            if ! SELFWARE_BOOT_DIR="${BENCH_BOOT_DIR}" ./dist/selfware boot --bench --json > "${{ matrix.name }}.boot-bench.json"; then
+            set +e
+            SELFWARE_BOOT_DIR="${BENCH_BOOT_DIR}" ./dist/selfware boot --bench --json > "${{ matrix.name }}.boot-bench.json"
+            bench_rc=$?
+            set -e
+            if [ "$bench_rc" -ne 0 ]; then
+              echo "::error::Linux boot --bench --json failed with exit code ${bench_rc} (expected 0)" >&2
               cat "${{ matrix.name }}.boot-bench.json" || true
               exit 1
             fi
-            python3 -c 'import json, sys; r = json.load(open(sys.argv[1], encoding="utf-8")); assert r["axis1_passed"] == 12 and r["axis2_passed"] == 16 and r["zero_fabrication_passed"] == 8 and r["required_tool_routing_passed"] >= 7 and r["axis4_perf_status"] == "Pass" and len(r["perf_matrix"]) >= 2, r; print("Linux x86_64 boot --bench PASS:", r["axis3_note"], "|", r["axis4_note"])' "${{ matrix.name }}.boot-bench.json"
+            python3 -c 'import json, sys; r = json.load(open(sys.argv[1], encoding="utf-8")); assert r.get("all_run_axes_passed") is True and r.get("zero_egress_verified", False) is True and r["axis1_passed"] == 12 and r["axis2_passed"] == 16 and r["zero_fabrication_passed"] == 8 and r["required_tool_routing_passed"] >= 7 and r["axis4_perf_status"] == "Pass" and len(r["perf_matrix"]) >= 2, r; print("Linux x86_64 boot --bench PASS:", r["axis3_note"], "|", r["axis4_note"])' "${{ matrix.name }}.boot-bench.json"
             rm -rf "${BENCH_BOOT_DIR}"
           elif [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
             LLAMA_URL="https://github.com/ggml-org/llama.cpp/releases/download/b12859/llama-b12859-bin-ubuntu-arm64.tar.gz"
@@ -253,11 +258,16 @@ jobs:
             ./dist/bin/llama-server --version
             BENCH_BOOT_DIR="$(mktemp -d)"
             cp "${MODEL_DEST}" "${BENCH_BOOT_DIR}/"
-            if ! SELFWARE_BOOT_DIR="${BENCH_BOOT_DIR}" ./dist/selfware boot --bench --json > "${{ matrix.name }}.boot-bench.json"; then
+            set +e
+            SELFWARE_BOOT_DIR="${BENCH_BOOT_DIR}" ./dist/selfware boot --bench --json > "${{ matrix.name }}.boot-bench.json"
+            bench_rc=$?
+            set -e
+            if [ "$bench_rc" -ne 0 ]; then
+              echo "::error::macOS boot --bench --json failed with exit code ${bench_rc} (expected 0)" >&2
               cat "${{ matrix.name }}.boot-bench.json" || true
               exit 1
             fi
-            python3 -c 'import json, sys; r = json.load(open(sys.argv[1], encoding="utf-8")); assert r["axis1_passed"] == 12 and r["axis2_passed"] == 16 and r["zero_fabrication_passed"] == 8 and r["required_tool_routing_passed"] >= 7 and r["axis4_perf_status"] == "Pass" and len(r["perf_matrix"]) >= 2, r; print("macOS aarch64 boot --bench PASS:", r["axis3_note"], "|", r["axis4_note"])' "${{ matrix.name }}.boot-bench.json"
+            python3 -c 'import json, sys; r = json.load(open(sys.argv[1], encoding="utf-8")); assert r.get("all_run_axes_passed") is True and r.get("zero_egress_verified", False) is True and r["axis1_passed"] == 12 and r["axis2_passed"] == 16 and r["zero_fabrication_passed"] == 8 and r["required_tool_routing_passed"] >= 7 and r["axis4_perf_status"] == "Pass" and len(r["perf_matrix"]) >= 2, r; print("macOS aarch64 boot --bench PASS:", r["axis3_note"], "|", r["axis4_note"])' "${{ matrix.name }}.boot-bench.json"
             rm -rf "${BENCH_BOOT_DIR}"
           fi
           cd dist
@@ -429,11 +439,12 @@ jobs:
           $env:SELFWARE_BOOT_DIR = $benchBootDir
           try {
             & .\dist\selfware.exe boot --bench --json | Out-File -FilePath "${{ matrix.name }}.boot-bench.json" -Encoding utf8
-            if ($LASTEXITCODE -ne 0) {
+            $benchRc = $LASTEXITCODE
+            if ($benchRc -ne 0) {
               if (Test-Path "${{ matrix.name }}.boot-bench.json") {
                 Get-Content -Raw -Path "${{ matrix.name }}.boot-bench.json" | Write-Host
               }
-              throw "Windows boot --bench --json failed"
+              throw "Windows boot --bench --json failed with exit code $benchRc (expected 0)"
             }
           } finally {
             if ($null -eq $prevBootDir) {
@@ -444,8 +455,10 @@ jobs:
             Remove-Item -Recurse -Force $benchBootDir -ErrorAction SilentlyContinue
           }
           $benchReport = Get-Content -Raw -Path "${{ matrix.name }}.boot-bench.json" | ConvertFrom-Json
-          if ($benchReport.axis1_passed -ne 12 -or $benchReport.axis2_passed -ne 16 -or $benchReport.zero_fabrication_passed -ne 8 -or $benchReport.required_tool_routing_passed -lt 7 -or $benchReport.axis4_perf_status -ne "Pass" -or $benchReport.perf_matrix.Count -lt 2) {
-            throw "Windows boot --bench regression: axis1=$($benchReport.axis1_passed)/12 axis2=$($benchReport.axis2_passed)/16 req=$($benchReport.required_tool_routing_passed)/8 axis4=$($benchReport.axis4_perf_status)"
+          $hasAllAxesPassed = ($benchReport.PSObject.Properties.Name -contains "all_run_axes_passed") -and ($benchReport.all_run_axes_passed -is [bool]) -and ($benchReport.all_run_axes_passed -eq $true)
+          $hasZeroEgressVerified = ($benchReport.PSObject.Properties.Name -contains "zero_egress_verified") -and ($benchReport.zero_egress_verified -is [bool]) -and ($benchReport.zero_egress_verified -eq $true)
+          if (-not $hasAllAxesPassed -or -not $hasZeroEgressVerified -or $benchReport.axis1_passed -ne 12 -or $benchReport.axis2_passed -ne 16 -or $benchReport.zero_fabrication_passed -ne 8 -or $benchReport.required_tool_routing_passed -lt 7 -or $benchReport.axis4_perf_status -ne "Pass" -or $benchReport.perf_matrix.Count -lt 2) {
+            throw "Windows boot --bench regression: all_axes=$hasAllAxesPassed zero_egress=$hasZeroEgressVerified axis1=$($benchReport.axis1_passed)/12 axis2=$($benchReport.axis2_passed)/16 req=$($benchReport.required_tool_routing_passed)/8 axis4=$($benchReport.axis4_perf_status)"
           }
           Write-Host "Windows x86_64 boot --bench PASS: $($benchReport.axis3_note) | $($benchReport.axis4_note)"
 

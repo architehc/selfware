@@ -5977,15 +5977,36 @@ fn t4_08_m4_binary_header_symbol_parity_and_r4_clean_cargo_manifests() {
 
     let header_text = String::from_utf8(header_bytes).expect("UTF-8 selfware_mobile.h");
     let header_syms = extract_header_sw_mobile_symbols(&header_text);
-    assert!(
-        header_syms.len() >= 38,
-        "expected >= 38 sw_mobile_* C ABI declarations in selfware_mobile.h, found {}",
+    assert_eq!(
+        header_syms.len(),
+        146,
+        "expected exact 146 sw_mobile_* C99 ABI declarations in selfware_mobile.h, found {}",
         header_syms.len()
     );
 
     // Verify SwiftPM `c_selfware_mobile.h` fallback declarations match `selfware_mobile.h` 1:1.
     let spm_header_text =
         fs::read_to_string(&header_spm).expect("read SwiftPM c_selfware_mobile.h");
+    const EXPECTED_TOKEN_CB_V1_TYPEDEF: &str =
+        "typedef void (*SwMobileTokenCallback)(const char *token_utf8, void *user_data);";
+    const EXPECTED_TOKEN_CB_V2_TYPEDEF: &str =
+        "typedef int32_t (*SwMobileTokenCallbackV2)(const char *token_utf8, void *user_data);";
+    assert!(
+        header_text.contains(EXPECTED_TOKEN_CB_V1_TYPEDEF),
+        "selfware_mobile.h missing exact SwMobileTokenCallback typedef: {EXPECTED_TOKEN_CB_V1_TYPEDEF}"
+    );
+    assert!(
+        spm_header_text.contains(EXPECTED_TOKEN_CB_V1_TYPEDEF),
+        "c_selfware_mobile.h missing exact SwMobileTokenCallback typedef: {EXPECTED_TOKEN_CB_V1_TYPEDEF}"
+    );
+    assert!(
+        header_text.contains(EXPECTED_TOKEN_CB_V2_TYPEDEF),
+        "selfware_mobile.h missing exact SwMobileTokenCallbackV2 typedef: {EXPECTED_TOKEN_CB_V2_TYPEDEF}"
+    );
+    assert!(
+        spm_header_text.contains(EXPECTED_TOKEN_CB_V2_TYPEDEF),
+        "c_selfware_mobile.h missing exact SwMobileTokenCallbackV2 typedef: {EXPECTED_TOKEN_CB_V2_TYPEDEF}"
+    );
     let spm_syms = extract_header_sw_mobile_symbols(&spm_header_text);
     let missing_in_spm: Vec<_> = header_syms.difference(&spm_syms).cloned().collect();
     let extra_in_spm: Vec<_> = spm_syms.difference(&header_syms).cloned().collect();
@@ -6561,23 +6582,92 @@ fn t4_v45_device_probe_v2_frontier_tools_and_pq_shamir_ffi() {
     );
 
     // 7. Biometric-confirmed PQ-wrapped `swbk1` offline backup sealing (`0 B` egress).
+    // §2.3.b5: Unstaged caller-selected `confirmation_nonce` MUST fail closed until a core
+    // backup export preview intent is staged on the handle!
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let nonce = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4";
+    let unstaged_nonce = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4";
     let vault =
         EncryptedVault::open_with_zeroizing_key(tmp.path(), key.into()).expect("open vault");
-    let preview = selfware_mobile::vault_backup::prepare_export_backup_preview_with_destination(
-        &vault,
-        selfware_mobile::vault_backup::BackupScope::All,
-        None,
-        true,
-        selfware_mobile::vault_backup::BackupDestination::LocalVaultExports,
-        now_unix,
-        nonce,
+    let unstaged_preview =
+        selfware_mobile::vault_backup::prepare_export_backup_preview_with_destination(
+            &vault,
+            selfware_mobile::vault_backup::BackupScope::All,
+            None,
+            true,
+            selfware_mobile::vault_backup::BackupDestination::LocalVaultExports,
+            now_unix,
+            unstaged_nonce,
+        )
+        .expect("prepare backup preview");
+    let unstaged_req = CString::new(
+        json!({
+            "scope": "all",
+            "include_preferences": true,
+            "destination": "local_vault_exports",
+            "archive_id": "swbk_unstaged_rejected",
+            "confirmation_nonce": unstaged_nonce
+        })
+        .to_string(),
     )
-    .expect("prepare backup preview");
+    .unwrap();
+    let unstaged_proof = CString::new(
+        json!({
+            "challenge_nonce": unstaged_nonce,
+            "intent_sha256": unstaged_preview.intent_sha256,
+            "hsm_posture": "secure_enclave",
+            "attestation_payload": "deadbeefcafe0123456789abcdef0123",
+            "verified_at_unix": now_unix
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let unstaged_res = take_ffi_json(unsafe {
+        sw_mobile_confirm_export_encrypted_backup_json(
+            handle,
+            unstaged_req.as_ptr(),
+            unstaged_proof.as_ptr(),
+        )
+    });
+    assert_eq!(
+        unstaged_res["ok"], false,
+        "unstaged confirmation_nonce must fail closed: {unstaged_res}"
+    );
+
+    // Stage a core-generated CSPRNG backup export preview intent on the handle first, verify a
+    // forged proof does NOT burn the staged intent (`P2 #6`), and then confirm (`§2.3.b5`)!
+    let stage_bk_req = CString::new(
+        json!({
+            "op": "stage_preview",
+            "scope": "all",
+            "include_preferences": true,
+            "destination": "local_vault_exports"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let staged_bk = take_ffi_json(unsafe {
+        sw_mobile_confirm_export_encrypted_backup_json(
+            handle,
+            stage_bk_req.as_ptr(),
+            std::ptr::null(),
+        )
+    });
+    assert_eq!(
+        staged_bk["ok"], true,
+        "stage backup preview failed: {staged_bk}"
+    );
+    assert_eq!(staged_bk["staged"], true);
+    let nonce = staged_bk["confirmation_nonce"]
+        .as_str()
+        .expect("staged confirmation_nonce")
+        .to_string();
+    let staged_intent_sha256 = staged_bk["intent_sha256"]
+        .as_str()
+        .expect("staged intent_sha256")
+        .to_string();
 
     let bk_req = CString::new(
         json!({
@@ -6590,10 +6680,32 @@ fn t4_v45_device_probe_v2_frontier_tools_and_pq_shamir_ffi() {
         .to_string(),
     )
     .unwrap();
+    let bad_bk_proof = CString::new(
+        json!({
+            "challenge_nonce": nonce,
+            "intent_sha256": "0".repeat(64),
+            "hsm_posture": "secure_enclave",
+            "attestation_payload": "deadbeefcafe0123456789abcdef0123",
+            "verified_at_unix": now_unix
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bad_bk_res = take_ffi_json(unsafe {
+        sw_mobile_confirm_export_encrypted_backup_json(
+            handle,
+            bk_req.as_ptr(),
+            bad_bk_proof.as_ptr(),
+        )
+    });
+    assert_eq!(
+        bad_bk_res["ok"], false,
+        "forged backup proof must fail closed without burning staged intent: {bad_bk_res}"
+    );
     let bk_proof = CString::new(
         json!({
             "challenge_nonce": nonce,
-            "intent_sha256": preview.intent_sha256,
+            "intent_sha256": staged_intent_sha256,
             "hsm_posture": "secure_enclave",
             "attestation_payload": "deadbeefcafe0123456789abcdef0123",
             "verified_at_unix": now_unix
@@ -6609,5 +6721,111 @@ fn t4_v45_device_probe_v2_frontier_tools_and_pq_shamir_ffi() {
     assert_eq!(bk_res["receipt"]["archive_id"], "swbk_e2e_test");
 
     // SAFETY: Valid initialized handle.
+    unsafe { sw_mobile_destroy(handle) };
+}
+
+#[test]
+fn p1_7_token_callback_v2_negative_return_codes_cancel_mid_stream_without_vault_mutation() {
+    use selfware_mobile::ffi::{
+        sw_mobile_build_or_edit_micro_app_v2, sw_mobile_list_micro_apps_json,
+        sw_mobile_voice_command_v2,
+    };
+    use std::ffi::c_void;
+    use std::os::raw::c_char;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct NegCallbackState {
+        calls: AtomicUsize,
+        stop_after: usize,
+        neg_rc: i32,
+    }
+
+    unsafe extern "C" fn cancel_with_neg_rc(
+        _token_utf8: *const c_char,
+        user_data: *mut c_void,
+    ) -> i32 {
+        let st = &*(user_data as *const NegCallbackState);
+        let seen = st.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if seen >= st.stop_after {
+            st.neg_rc
+        } else {
+            1
+        }
+    }
+
+    let tmp = TempSandbox::new("p1_7_neg_cb_cancel");
+    let vault_c = CString::new(tmp.path().to_str().unwrap()).unwrap();
+    let key = [0x6du8; 32];
+    let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), key.len(), 0) };
+    assert!(!handle.is_null());
+
+    let before_list = take_ffi_json(unsafe { sw_mobile_list_micro_apps_json(handle) });
+    assert_eq!(before_list["ok"], true);
+    let initial_apps = before_list["apps"].clone();
+
+    for (neg_rc, prompt_str) in [
+        (-1i32, "Build a fasting timer micro-app with daily log"),
+        (-42i32, "Build a pomodoro study tracker micro-app"),
+    ] {
+        let cb_state = NegCallbackState {
+            calls: AtomicUsize::new(0),
+            stop_after: 2,
+            neg_rc,
+        };
+        let prompt_c = CString::new(prompt_str).unwrap();
+        let out = take_ffi_json(unsafe {
+            sw_mobile_build_or_edit_micro_app_v2(
+                handle,
+                prompt_c.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                Some(cancel_with_neg_rc),
+                (&cb_state as *const NegCallbackState)
+                    .cast_mut()
+                    .cast::<c_void>(),
+            )
+        });
+        assert_eq!(
+            out["ok"], false,
+            "negative return code {neg_rc} must cancel synthesis: {out}"
+        );
+        assert_eq!(out["cancelled"], true, "expected cancelled=true: {out}");
+        assert_eq!(
+            cb_state.calls.load(Ordering::SeqCst),
+            2,
+            "callback returning {neg_rc} on chunk 2 must halt streaming immediately"
+        );
+
+        let after_list = take_ffi_json(unsafe { sw_mobile_list_micro_apps_json(handle) });
+        assert_eq!(
+            after_list["apps"], initial_apps,
+            "mid-stream cancellation ({neg_rc}) must NOT mutate vault apps"
+        );
+    }
+
+    // Also verify `sw_mobile_voice_command_v2` mid-stream cancellation with `-42`.
+    let voice_cb_state = NegCallbackState {
+        calls: AtomicUsize::new(0),
+        stop_after: 1,
+        neg_rc: -42,
+    };
+    let voice_c = CString::new("Create a habit streak micro-app").unwrap();
+    let voice_out = take_ffi_json(unsafe {
+        sw_mobile_voice_command_v2(
+            handle,
+            voice_c.as_ptr(),
+            ptr::null(),
+            Some(cancel_with_neg_rc),
+            (&voice_cb_state as *const NegCallbackState)
+                .cast_mut()
+                .cast::<c_void>(),
+        )
+    });
+    assert_eq!(voice_out["ok"], false, "{voice_out}");
+    assert_eq!(voice_out["cancelled"], true, "{voice_out}");
+    assert_eq!(voice_cb_state.calls.load(Ordering::SeqCst), 1);
+    let final_list = take_ffi_json(unsafe { sw_mobile_list_micro_apps_json(handle) });
+    assert_eq!(final_list["apps"], initial_apps);
+
     unsafe { sw_mobile_destroy(handle) };
 }

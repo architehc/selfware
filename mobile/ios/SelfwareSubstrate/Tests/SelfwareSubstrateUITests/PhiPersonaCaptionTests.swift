@@ -549,7 +549,7 @@ final class PhiPersonaCaptionTests: XCTestCase {
                 renderedState: renderedState,
                 viewportOverride: ViewportMetrics(width: 390, height: 844),
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             )
@@ -854,7 +854,7 @@ final class PhiPersonaCaptionTests: XCTestCase {
                     renderedState: state,
                     viewportOverride: ViewportMetrics(width: 390, height: 844),
                     appState: .constant([:]),
-                    onDispatchAction: { _, _, _, _ in },
+                    onDispatchAction: { _, _, _, _, _ in },
                     onVoicePrompt: { _ in },
                     onRollback: { _ in }
                 )
@@ -872,7 +872,7 @@ final class PhiPersonaCaptionTests: XCTestCase {
                     accentColor: Color.fromHexOrCobalt(accentHex),
                     renderedState: state,
                     appState: .constant([:]),
-                    onDispatchAction: { _, _, _, _ in },
+                    onDispatchAction: { _, _, _, _, _ in },
                     onVoicePrompt: { _ in }
                 )
                 .padding(10)

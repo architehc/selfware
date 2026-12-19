@@ -449,7 +449,7 @@ async fn upgrade_happy_path_verifies_canary_preserves_safety_and_cleans_only_reg
     std::fs::write(
         &cfg_path,
         format!(
-            "endpoint = \"{canary_ep}\"\nmodel = \"unsloth/functiongemma-270m-it-GGUF\"\nmodel_path = \"{}\"\nmax_tokens = 2048\ncontext_length = 8192\n\n[safety]\nallowed_paths = [\"{}\"]\n",
+            "endpoint = \"{canary_ep}\"\nmodel = \"unsloth/functiongemma-270m-it-GGUF\"\nmodel_path = '{}'\nmax_tokens = 2048\ncontext_length = 8192\n\n[safety]\nallowed_paths = ['{}']\n",
             old_gguf.display(),
             tmp.path().display()
         ),
@@ -528,7 +528,7 @@ async fn upgrade_canary_failures_automatically_roll_back_same_filename_and_confi
 
         let cfg_path = tmp.path().join("selfware.toml");
         let cfg_before = format!(
-            "endpoint = \"{canary_ep}\"\nmodel = \"unsloth/functiongemma-270m-it-GGUF\"\nmodel_path = \"{}\"\nmax_tokens = 2048\ncontext_length = 8192\n",
+            "endpoint = \"{canary_ep}\"\nmodel = \"unsloth/functiongemma-270m-it-GGUF\"\nmodel_path = '{}'\nmax_tokens = 2048\ncontext_length = 8192\n",
             same_path.display()
         );
         std::fs::write(&cfg_path, &cfg_before).unwrap();
@@ -1325,7 +1325,7 @@ async fn upgrade_existing_minimal_toml_without_max_tokens_clamps_and_persists_va
     std::fs::write(
         &cfg_path,
         format!(
-            "endpoint = \"http://127.0.0.1:9999/v1\"\nmodel = \"old\"\n\n[safety]\nallowed_paths = [\"{}\"]\n",
+            "endpoint = \"http://127.0.0.1:9999/v1\"\nmodel = \"old\"\n\n[safety]\nallowed_paths = ['{}']\n",
             tmp.path().display()
         ),
     )
@@ -1443,7 +1443,7 @@ async fn upgrade_hostile_behavior_canary_triggers_fail_closed_atomic_rollback() 
 
     let cfg_path = tmp.path().join("selfware.toml");
     let cfg_before = format!(
-        "endpoint = \"{hostile_ep}\"\nmodel = \"unsloth/functiongemma-270m-it-GGUF\"\nmodel_path = \"{}\"\nmax_tokens = 2048\ncontext_length = 8192\n",
+        "endpoint = \"{hostile_ep}\"\nmodel = \"unsloth/functiongemma-270m-it-GGUF\"\nmodel_path = '{}'\nmax_tokens = 2048\ncontext_length = 8192\n",
         same_path.display()
     );
     std::fs::write(&cfg_path, &cfg_before).unwrap();
@@ -1929,7 +1929,7 @@ async fn rollback_verifies_pre_upgrade_snapshot_and_success_rehashes_dest_after_
     std::fs::write(
         &cfg_path,
         format!(
-            "endpoint = \"http://{proxy_addr}/v1\"\nmodel = \"unsloth/functiongemma-270m-it-GGUF\"\nmodel_path = \"{}\"\nmax_tokens = 2048\ncontext_length = 8192\n",
+            "endpoint = \"http://{proxy_addr}/v1\"\nmodel = \"unsloth/functiongemma-270m-it-GGUF\"\nmodel_path = '{}'\nmax_tokens = 2048\ncontext_length = 8192\n",
             dest_path.display()
         ),
     )

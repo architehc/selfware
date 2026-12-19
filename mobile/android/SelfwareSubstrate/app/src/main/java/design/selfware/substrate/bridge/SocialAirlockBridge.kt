@@ -11,14 +11,18 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.URI
 import java.net.URL
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.ProviderException
+import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import javax.net.ssl.HttpsURLConnection
 
 /**
  * Hardware-wrapped storage slot for an optional BYO read-only X API v2 Bearer token.
@@ -190,14 +194,28 @@ class SocialAirlockBridge(
     }
 
     /**
-     * Tier 2: Execute a Rust-authorized strict `GET` pull over cookie-free, non-redirecting
-     * [HttpURLConnection] with a hard streaming byte ceiling, then ingest into Rust quarantine.
+     * Tier 2 (`AN-6`): Execute a Rust-authorized strict `GET` pull over cookie-free, non-redirecting
+     * [HttpsURLConnection] with a hard streaming byte ceiling, strictly gated behind
+     * [AirGapTransferPolicyController.canAuthorize], Air-Gap Hard Lock, HTTPS-only scheme check,
+     * DNS global-unicast IP verification (blocking loopback/RFC-1918/IMDS SSRF), and zero redirects.
      */
     fun executeAuthorizedPull(
         client: SelfwareSubstrateClient,
         grantId: String,
-        url: String
+        url: String,
+        policyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global,
+        networkController: AirGapNetworkController = AirGapNetworkController.shared,
+        dnsResolver: (String) -> Array<InetAddress> = { host -> InetAddress.getAllByName(host) },
+        connectionFactory: (URL) -> HttpURLConnection = { u -> u.openConnection() as HttpURLConnection }
     ): JSONObject {
+        val purpose = "social_airlock_pull"
+        val (_, _) = enforcePolicyAndTargetOrThrow(
+            url = url,
+            policyController = policyController,
+            networkController = networkController,
+            dnsResolver = dnsResolver
+        )
+
         val authRoot = client.authorizeSocialFetch(grantId = grantId, method = "GET", url = url)
         val fetch = authRoot.getJSONObject("fetch")
         require(fetch.getString("method") == "GET") { "Social Airlock strictly allows GET only." }
@@ -210,53 +228,100 @@ class SocialAirlockBridge(
         val requiresByo = fetch.optBoolean("requires_byo_bearer_header", false)
         val headersObj = fetch.optJSONObject("static_headers")
 
-        val conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            instanceFollowRedirects = false
-            useCaches = false
-            doInput = true
-            doOutput = false
-            connectTimeout = 10_000
-            readTimeout = 15_000
-            if (headersObj != null) {
-                val keys = headersObj.keys()
-                while (keys.hasNext()) {
-                    val k = keys.next()
-                    setRequestProperty(k, headersObj.getString(k))
-                }
-            }
-            if (requiresByo) {
-                val token = tokenStore.loadBearerToken()
-                    ?: error("Missing hardware-wrapped BYO read-only Bearer token.")
-                setRequestProperty("Authorization", "Bearer $token")
-            }
-        }
+        val (targetHost, resolvedIps) = validateExternalHttpsTargetAndResolveIps(targetUrl, dnsResolver)
+        val transferHandle = policyController.beginTransferOrThrow(purpose = purpose, url = targetUrl)
 
-        val rawBody = try {
-            val code = conn.responseCode
-            require(code in 200..299) {
-                "Social airlock HTTP pull rejected or redirected (status $code)."
-            }
-            conn.inputStream.use { input ->
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(8192)
-                var total = 0
-                while (true) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    total += n
-                    require(total <= maxBytes) {
-                        "Social response exceeded max_response_bytes cap ($maxBytes B)."
+        val rawBody = transferHandle.executeTransfer { tx ->
+            val conn = connectionFactory(URL(targetUrl)).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = false
+                useCaches = false
+                doInput = true
+                doOutput = false
+                connectTimeout = 10_000
+                readTimeout = 15_000
+                if (headersObj != null) {
+                    val keys = headersObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        setRequestProperty(k, headersObj.getString(k))
                     }
-                    out.write(buf, 0, n)
                 }
-                out.toString(Charsets.UTF_8.name())
+                if (requiresByo) {
+                    val token = tokenStore.loadBearerToken()
+                        ?: error("Missing hardware-wrapped BYO read-only Bearer token.")
+                    setRequestProperty("Authorization", "Bearer $token")
+                }
             }
-        } finally {
-            conn.disconnect()
+            tx.attachConnection(conn)
+            if (conn is HttpsURLConnection) {
+                PinnedInetAddressSslSocketFactory.installOnConnection(
+                    conn = conn,
+                    originalHost = targetHost,
+                    pinnedAddress = resolvedIps.first(),
+                    allowedResolvedAddresses = resolvedIps,
+                    connectTimeoutMs = 10_000
+                )
+            }
+
+            try {
+                tx.ensurePermittedOrThrow()
+                val code = conn.responseCode
+                if (code in 300..399 || !conn.getHeaderField("Location").isNullOrBlank()) {
+                    throw SecurityException("Social airlock HTTP redirect ($code) blocked fail-closed.")
+                }
+                require(code in 200..299) {
+                    "Social airlock HTTP pull rejected (status $code)."
+                }
+                conn.inputStream.use { input ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    var total = 0
+                    while (true) {
+                        tx.ensurePermittedOrThrow()
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        total += n
+                        require(total <= maxBytes) {
+                            "Social response exceeded max_response_bytes cap ($maxBytes B)."
+                        }
+                        out.write(buf, 0, n)
+                    }
+                    out.toString(Charsets.UTF_8.name())
+                }
+            } finally {
+                conn.disconnect()
+            }
         }
 
         return client.ingestSocialDigestPrompt(channel = channel, rawBody = rawBody)
+    }
+
+    internal fun validateExternalHttpsTargetAndResolveIps(
+        rawUrl: String,
+        dnsResolver: (String) -> Array<InetAddress>
+    ): Pair<String, List<InetAddress>> {
+        val uri = try {
+            URI(rawUrl.trim())
+        } catch (err: Exception) {
+            throw SecurityException("Malformed Social Airlock URL '$rawUrl': ${err.message}", err)
+        }
+        if (!uri.scheme.equals("https", ignoreCase = true)) {
+            throw SecurityException("Social Airlock requires HTTPS (cleartext HTTP forbidden): '$rawUrl'")
+        }
+        if (uri.rawUserInfo != null || uri.userInfo != null || uri.rawFragment != null) {
+            throw SecurityException("Social Airlock URL forbids embedded credentials and URI fragments.")
+        }
+        val host = AirGapNetworkController.stripIpv6Brackets(uri.host ?: "")
+            .trim()
+            .takeIf { it.isNotEmpty() }
+            ?: throw SecurityException("Social Airlock URL missing host: '$rawUrl'")
+        val resolved = try {
+            AirGapNetworkController.validateAllResolvedGlobalUnicastOrThrow(host, dnsResolver)
+        } catch (err: AirGapNetworkException) {
+            throw SecurityException("Social Airlock blocked disallowed/non-global IP for '$host': ${err.message}", err)
+        }
+        return host.lowercase(Locale.US) to resolved
     }
 
     /**
@@ -266,5 +331,52 @@ class SocialAirlockBridge(
     fun panicRevokeAndShred(client: SelfwareSubstrateClient): JSONObject {
         tokenStore.deleteToken()
         return client.panicWipeSocialAirlock()
+    }
+
+    companion object {
+        internal fun enforcePolicyAndTargetOrThrow(
+            url: String,
+            policyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global,
+            networkController: AirGapNetworkController = AirGapNetworkController.shared,
+            dnsResolver: (String) -> Array<InetAddress> = { host -> InetAddress.getAllByName(host) }
+        ): Pair<String, List<InetAddress>> {
+            val purpose = "social_airlock_pull"
+            if (policyController.isHardLocked ||
+                networkController.isHardLocked ||
+                !policyController.canAuthorize(purpose, url)
+            ) {
+                throw SecurityException(
+                    "Social Airlock pull blocked by Air-Gap Hard Lock / transfer policy (hardLocked=${policyController.isHardLocked || networkController.isHardLocked})."
+                )
+            }
+            return validateExternalHttpsTargetAndResolveIpsStatic(url, dnsResolver)
+        }
+
+        internal fun validateExternalHttpsTargetAndResolveIpsStatic(
+            rawUrl: String,
+            dnsResolver: (String) -> Array<InetAddress>
+        ): Pair<String, List<InetAddress>> {
+            val uri = try {
+                URI(rawUrl.trim())
+            } catch (err: Exception) {
+                throw SecurityException("Malformed Social Airlock URL '$rawUrl': ${err.message}", err)
+            }
+            if (!uri.scheme.equals("https", ignoreCase = true)) {
+                throw SecurityException("Social Airlock requires HTTPS (cleartext HTTP forbidden): '$rawUrl'")
+            }
+            if (uri.rawUserInfo != null || uri.userInfo != null || uri.rawFragment != null) {
+                throw SecurityException("Social Airlock URL forbids embedded credentials and URI fragments.")
+            }
+            val host = AirGapNetworkController.stripIpv6Brackets(uri.host ?: "")
+                .trim()
+                .takeIf { it.isNotEmpty() }
+                ?: throw SecurityException("Social Airlock URL missing host: '$rawUrl'")
+            val resolved = try {
+                AirGapNetworkController.validateAllResolvedGlobalUnicastOrThrow(host, dnsResolver)
+            } catch (err: AirGapNetworkException) {
+                throw SecurityException("Social Airlock blocked disallowed/non-global IP for '$host': ${err.message}", err)
+            }
+            return host.lowercase(Locale.US) to resolved
+        }
     }
 }

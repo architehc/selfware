@@ -1,5 +1,7 @@
 package design.selfware.substrate.ui
 
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -78,6 +80,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import design.selfware.substrate.bridge.BiometricApprovalProofModel
 import design.selfware.substrate.bridge.PqDeviceIdentityPublic
 import design.selfware.substrate.bridge.PqIdentityWalletPayload
@@ -111,8 +116,128 @@ data class PqSovereignWalletCallbacks(
     val onApprovePreparedIntent: suspend (PqIdentityWalletPayload, BiometricApprovalProofModel) -> String,
     val onToggleBurnableSession: suspend (enabled: Boolean) -> VaultSecurityPayload,
     val onBurnSessionNow: suspend () -> VaultSecurityPayload,
-    val onShredIdentity: suspend (BiometricApprovalProofModel) -> PqKeyShredReceipt
+    val onShredIdentity: suspend (BiometricApprovalProofModel) -> PqKeyShredReceipt,
+    val onScanOfflineQr: (((onScanned: (String) -> Unit) -> Unit))? = null
 )
+
+enum class OfflineShamirQrDialogTab { EXPORT, IMPORT }
+
+enum class OfflineQrExportSource { SHAMIR_SHARES, SWPQP1_SELECTIVE_PROOF }
+
+sealed class OfflineQrPayloadClassification {
+    data class ShamirShares(val shares: List<String>) : OfflineQrPayloadClassification()
+    data class Swqr1Frames(val frames: List<String>) : OfflineQrPayloadClassification()
+    data class RawSwpqp1Header(val headerLine: String) : OfflineQrPayloadClassification()
+    data class Swpq1RecoveryKey(val keyBech32m: String) : OfflineQrPayloadClassification()
+    data class Refused(val reason: String) : OfflineQrPayloadClassification()
+}
+
+/**
+ * Pure-offline validator & classifier for Shamir `swpqs1...` shares, `SWPQP1` / `SWQR1|k/10|...`
+ * multi-QR selective-disclosure proofs, and `swpq1...` recovery keys (`0 B` network egress,
+ * zero external ZXing dependency).
+ */
+object OfflineShamirQrPayloadValidator {
+    private val BECH32_DATA_REGEX = Regex("^[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{6,220}$")
+    private val SWQR1_INDEX_REGEX = Regex("^([1-9]|10)/10$")
+
+    fun stripControlScalars(raw: String): String = buildString(raw.length) {
+        for (ch in raw) {
+            if (ch == '\n' || ch == '\r' || ch == '\t' || (ch.code >= 0x20 && ch.code !in 0x200B..0x200F && ch.code !in 0x202A..0x202E && ch.code !in 0x2066..0x2069)) {
+                append(ch)
+            }
+        }
+    }.trim()
+
+    fun classify(rawInput: String): OfflineQrPayloadClassification {
+        val cleaned = stripControlScalars(rawInput)
+        if (cleaned.isEmpty()) {
+            return OfflineQrPayloadClassification.Refused("REFUSED[empty_qr_payload]")
+        }
+        val lower = cleaned.lowercase(Locale.US)
+        if (lower.contains("http://") || lower.contains("https://")) {
+            return OfflineQrPayloadClassification.Refused(
+                "REFUSED[remote_url_qr_forbidden_airgap] Remote HTTP(S) QR payloads are blocked (0 B cloud)."
+            )
+        }
+
+        val lines = cleaned.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        if (lines.isEmpty()) {
+            return OfflineQrPayloadClassification.Refused("REFUSED[empty_qr_payload]")
+        }
+
+        // 1. SWQR1|k/10|<crc32>|<chunk> multi-QR selective-disclosure frames
+        if (lines.all { it.startsWith("SWQR1|") }) {
+            for (frame in lines) {
+                val parts = frame.split("|", limit = 4)
+                if (parts.size != 4 || !SWQR1_INDEX_REGEX.matches(parts[1])) {
+                    return OfflineQrPayloadClassification.Refused(
+                        "REFUSED[malformed_swqr1_frame] Expected SWQR1|<1..10>/10|<crc32>|<chunk>."
+                    )
+                }
+                val expectedCrc = Swpqp1MultiQrEngine.ieeeCrc32Hex("${parts[1]}|${parts[3]}")
+                if (!expectedCrc.equals(parts[2], ignoreCase = true)) {
+                    return OfflineQrPayloadClassification.Refused(
+                        "REFUSED[swqr1_crc32_tamper_${parts[1]}] Offline IEEE CRC32 check failed."
+                    )
+                }
+            }
+            return OfflineQrPayloadClassification.Swqr1Frames(lines)
+        }
+
+        // 2. Raw SWPQP1;dom=selfware:swpq-proof-v1;... selective-disclosure envelope
+        if (lines.first().startsWith("SWPQP1;")) {
+            val header = lines.first()
+            if (!header.contains("dom=selfware:swpq-proof-v1;") || !header.contains("vk=swpqvk1_") || !header.contains("root=")) {
+                return OfflineQrPayloadClassification.Refused(
+                    "REFUSED[invalid_swpqp1_domain_or_header] Missing selfware:swpq-proof-v1 domain or Merkle root."
+                )
+            }
+            return OfflineQrPayloadClassification.RawSwpqp1Header(header)
+        }
+
+        // 3. Single or multi-line swpqs1... Shamir share(s) (including selfware://shamir?share=swpqs1...)
+        val extractedShares = lines.map { line ->
+            val candidate = if (line.lowercase(Locale.US).startsWith("selfware://")) {
+                line.substringAfter("share=", missingDelimiterValue = "").substringBefore("&").trim()
+            } else {
+                line
+            }
+            candidate.lowercase(Locale.US)
+        }
+        if (extractedShares.all { it.startsWith("swpqs1") }) {
+            for (share in extractedShares) {
+                val dataPart = share.removePrefix("swpqs1")
+                if (dataPart.isEmpty() || !dataPart.all { it.isLetterOrDigit() || it == '_' || it == '-' }) {
+                    return OfflineQrPayloadClassification.Refused(
+                        "REFUSED[invalid_swpqs1_charset] Malformed swpqs1 Shamir share payload."
+                    )
+                }
+            }
+            return OfflineQrPayloadClassification.ShamirShares(extractedShares)
+        }
+
+        // 4. Full swpq1... offline recovery key check (validated locally, never sent over network)
+        if (lines.size == 1 && lower.startsWith("swpq1") && !lower.startsWith("swpqs1")) {
+            val dataPart = lower.removePrefix("swpq1")
+            return if (BECH32_DATA_REGEX.matches(dataPart) || (dataPart.length >= 6 && dataPart.all { it.isLetterOrDigit() })) {
+                OfflineQrPayloadClassification.Swpq1RecoveryKey(lower)
+            } else {
+                OfflineQrPayloadClassification.Refused(
+                    "REFUSED[invalid_swpq1_recovery_key] Malformed swpq1 Bech32m recovery string."
+                )
+            }
+        }
+
+        return OfflineQrPayloadClassification.Refused(
+            "REFUSED[unrecognized_offline_qr_format] Expected swpqs1 Shamir share or SWQR1/SWPQP1 proof."
+        )
+    }
+}
+
+/** Deterministic zero-dependency ISO/IEC 18004 EC-H QR matrix accessor for tests & Compose Canvas. */
+fun encodeDeterministicOfflineQrMatrix(payload: String): Array<BooleanArray> =
+    PureKotlinQrEncoder.encodeByteModeEcH(payload)
 
 private enum class ShamirCeremonyTab { SPLIT, RECONSTRUCT }
 
@@ -193,6 +318,18 @@ fun PqSovereignWalletScreen(
     var statusText by remember { mutableStateOf<String?>(null) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
+    // Offline Shamir & SWPQP1 QR Export / Import Dialog state (0 B egress, zero ZXing dependency)
+    val effectiveScanOfflineQr = onScanOfflineQr ?: callbacks.onScanOfflineQr
+    var offlineQrDialogTab by remember { mutableStateOf<OfflineShamirQrDialogTab?>(null) }
+    var offlineQrExportSource by remember { mutableStateOf(OfflineQrExportSource.SHAMIR_SHARES) }
+    var offlineSwpqp1ExportFrames by remember { mutableStateOf<List<String>>(emptyList()) }
+    var offlineSwpqp1ExportIndex by remember { mutableIntStateOf(0) }
+    var offlineQrImportInput by remember { mutableStateOf("") }
+    var collectedSwqr1Frames by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
+    var verifiedSwpqp1Roundtrip by remember { mutableStateOf<Swpqp1RoundtripResult?>(null) }
+    var offlineQrImportStatus by remember { mutableStateOf<String?>(null) }
+    var offlineQrImportError by remember { mutableStateOf<String?>(null) }
+
     fun wipeAllSecrets(notice: String? = null) {
         revealedSwpq1Key = null
         recoverySecondsLeft = 0
@@ -200,15 +337,22 @@ fun PqSovereignWalletScreen(
         confirmedStoredIndices = emptySet()
         collectedShares = emptyList()
         sharePasteInput = ""
+        offlineQrDialogTab = null
+        offlineQrImportInput = ""
+        collectedSwqr1Frames = emptyMap()
+        verifiedSwpqp1Roundtrip = null
+        offlineQrImportStatus = null
+        offlineQrImportError = null
         if (notice != null) {
             statusText = notice
         }
     }
 
-    // Mandatory FLAG_SECURE whenever any sensitive recovery or Shamir view is active.
+    // Mandatory FLAG_SECURE whenever any sensitive recovery, Shamir, or offline QR dialog is active.
     val flagSecureActive = revealedSwpq1Key != null ||
         activeShamirKit != null ||
-        shamirTab == ShamirCeremonyTab.RECONSTRUCT
+        shamirTab == ShamirCeremonyTab.RECONSTRUCT ||
+        offlineQrDialogTab != null
 
     FlagSecureEffect(
         enabled = flagSecureActive,
@@ -271,6 +415,202 @@ fun PqSovereignWalletScreen(
                 }
                 .onFailure { shamirError = it.message ?: "Invalid swpqs1 share." }
         }
+    }
+
+    fun handleImportedOfflineQrPayload(rawPayload: String): Boolean {
+        offlineQrImportError = null
+        offlineQrImportStatus = null
+        return when (val verdict = OfflineShamirQrPayloadValidator.classify(rawPayload)) {
+            is OfflineQrPayloadClassification.Refused -> {
+                offlineQrImportError = verdict.reason
+                shamirError = verdict.reason
+                false
+            }
+            is OfflineQrPayloadClassification.ShamirShares -> {
+                shamirTab = ShamirCeremonyTab.RECONSTRUCT
+                verdict.shares.forEach { share -> validateAndAddShare(share) }
+                val importedMsg = "Imported ${verdict.shares.size} offline swpqs1 share payload(s) for validation (0 B cloud)."
+                offlineQrImportStatus = importedMsg
+                statusText = importedMsg
+                offlineQrImportInput = ""
+                true
+            }
+            is OfflineQrPayloadClassification.Swqr1Frames -> {
+                val updatedMap = collectedSwqr1Frames.toMutableMap()
+                for (frame in verdict.frames) {
+                    val idxPart = frame.split("|", limit = 3).getOrNull(1).orEmpty()
+                    val frameNum = idxPart.substringBefore("/").toIntOrNull()
+                    if (frameNum != null && frameNum in 1..10) {
+                        updatedMap[frameNum] = frame
+                    }
+                }
+                collectedSwqr1Frames = updatedMap
+                offlineQrImportInput = ""
+                if (updatedMap.size >= 10) {
+                    val verifyRes = Swpqp1MultiQrEngine.verifyQrFramesOffline(
+                        (1..10).mapNotNull { updatedMap[it] }
+                    )
+                    verifiedSwpqp1Roundtrip = verifyRes
+                    if (verifyRes.verified) {
+                        val msg = "Verified 10/10 SWPQP1 selective-disclosure QR frames (${verifyRes.disclosedClaims.size} disclosed, 0 B leakage, 0 B cloud)."
+                        offlineQrImportStatus = msg
+                        statusText = msg
+                        true
+                    } else {
+                        val err = verifyRes.refusalReason ?: "REFUSED[swpqp1_verification_failed]"
+                        offlineQrImportError = err
+                        false
+                    }
+                } else {
+                    val msg = "Validated ${updatedMap.size} / 10 SWQR1 CRC32 frame(s) offline — scan ${10 - updatedMap.size} more to complete Merkle proof."
+                    offlineQrImportStatus = msg
+                    statusText = msg
+                    true
+                }
+            }
+            is OfflineQrPayloadClassification.RawSwpqp1Header -> {
+                val msg = "Validated SWPQP1 proof header (${verdict.headerLine.take(44)}... · 0 B cloud)."
+                offlineQrImportStatus = msg
+                statusText = msg
+                offlineQrImportInput = ""
+                true
+            }
+            is OfflineQrPayloadClassification.Swpq1RecoveryKey -> {
+                val msg = "Validated offline swpq1 recovery key format (${verdict.keyBech32m.take(14)}... · 0 B cloud)."
+                offlineQrImportStatus = msg
+                statusText = msg
+                offlineQrImportInput = ""
+                true
+            }
+        }
+    }
+
+    fun requestSplitShamirSharesForPresenter() {
+        val m = thresholdM.coerceIn(2, 7)
+        val n = totalN.coerceIn(m, 7)
+        val nonce = "swconf_qr_split_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        isBusy = true
+        errorText = null
+        scope.launch {
+            val auth = biometricGate.authenticate(
+                nonce = nonce,
+                intentSummary = "shamir_split|${m}_of_${n}|${identity?.recoveryFingerprintHex ?: "device"}",
+                title = "Split Post-Quantum Identity",
+                subtitle = "Generate $m-of-$n offline swpqs1 Shamir QR shares"
+            )
+            when (auth) {
+                is BiometricGateResult.Approved -> {
+                    runCatching {
+                        withContext(Dispatchers.IO) {
+                            callbacks.onSplitShamirShares(m, n, auth.proof)
+                        }
+                    }.onSuccess { kit ->
+                        activeShamirKit = kit
+                        activeShareIndex = 0
+                        confirmedStoredIndices = emptySet()
+                        cloudEgressBytes = maxOf(cloudEgressBytes, kit.cloudEgressBytes)
+                        statusText = "Generated ${kit.thresholdM}-of-${kit.totalN} swpqs1 QR shares under FLAG_SECURE."
+                    }.onFailure { errorText = it.message }
+                }
+                is BiometricGateResult.Cancelled -> errorText = auth.reason
+                is BiometricGateResult.Failed -> errorText = auth.message
+            }
+            isBusy = false
+        }
+    }
+
+    fun openOfflineQrImporterFlow() {
+        offlineQrImportError = null
+        var deliveredSynchronously = false
+        val handler = effectiveScanOfflineQr
+        if (handler != null) {
+            handler.invoke { scanned ->
+                deliveredSynchronously = true
+                handleImportedOfflineQrPayload(scanned)
+            }
+        }
+        if (!deliveredSynchronously) {
+            offlineQrDialogTab = OfflineShamirQrDialogTab.IMPORT
+        }
+    }
+
+    offlineQrDialogTab?.let { currentDialogTab ->
+        OfflineShamirQrExportImportDialog(
+            activeTab = currentDialogTab,
+            onSelectTab = { nextTab ->
+                offlineQrDialogTab = nextTab
+                if (nextTab == OfflineShamirQrDialogTab.EXPORT && offlineSwpqp1ExportFrames.isEmpty()) {
+                    offlineSwpqp1ExportFrames = Swpqp1MultiQrEngine.generateTenQrFrames()
+                }
+            },
+            exportSource = offlineQrExportSource,
+            onSelectExportSource = { nextSrc ->
+                offlineQrExportSource = nextSrc
+                if (nextSrc == OfflineQrExportSource.SWPQP1_SELECTIVE_PROOF && offlineSwpqp1ExportFrames.isEmpty()) {
+                    offlineSwpqp1ExportFrames = Swpqp1MultiQrEngine.generateTenQrFrames()
+                    offlineSwpqp1ExportIndex = 0
+                }
+            },
+            activeShamirKit = activeShamirKit,
+            activeShareIndex = activeShareIndex,
+            onChangeShareIndex = { activeShareIndex = it },
+            confirmedStoredIndices = confirmedStoredIndices,
+            onToggleConfirmedStored = { idx ->
+                confirmedStoredIndices = if (confirmedStoredIndices.contains(idx)) {
+                    confirmedStoredIndices - idx
+                } else {
+                    confirmedStoredIndices + idx
+                }
+            },
+            thresholdM = thresholdM,
+            totalN = totalN,
+            isBusy = isBusy,
+            onRequestBiometricSplit = { requestSplitShamirSharesForPresenter() },
+            swpqp1Frames = offlineSwpqp1ExportFrames.ifEmpty {
+                Swpqp1MultiQrEngine.generateTenQrFrames().also { offlineSwpqp1ExportFrames = it }
+            },
+            swpqp1Index = offlineSwpqp1ExportIndex,
+            onChangeSwpqp1Index = { offlineSwpqp1ExportIndex = it },
+            onCopySensitivePayload = { label, secret ->
+                SensitiveClipboardHelper.copySecretWithAutoClear(
+                    context = context,
+                    label = label,
+                    secret = secret
+                )
+                statusText = "Copied $label (sensitive, 60s auto-clear · 0 B cloud)."
+            },
+            importInput = offlineQrImportInput,
+            onImportInputChange = { offlineQrImportInput = it },
+            onPasteAirlockClipboard = {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val clipText = cm?.primaryClip?.takeIf { it.itemCount > 0 }
+                    ?.getItemAt(0)
+                    ?.coerceToText(context)
+                    ?.toString()
+                    .orEmpty()
+                if (clipText.isBlank()) {
+                    offlineQrImportError = "Airlock clipboard is empty."
+                } else {
+                    offlineQrImportInput = OfflineShamirQrPayloadValidator.stripControlScalars(clipText)
+                    offlineQrImportError = null
+                }
+            },
+            onLoadSwpqp1SelfTest = {
+                val sampleFrames = Swpqp1MultiQrEngine.generateTenQrFrames()
+                handleImportedOfflineQrPayload(sampleFrames.joinToString("\n"))
+            },
+            onSubmitImport = {
+                val ok = handleImportedOfflineQrPayload(offlineQrImportInput)
+                if (ok && collectedSwqr1Frames.isEmpty() && verifiedSwpqp1Roundtrip == null) {
+                    offlineQrDialogTab = null
+                }
+            },
+            collectedSwqr1Count = collectedSwqr1Frames.size,
+            verifiedSwpqp1Result = verifiedSwpqp1Roundtrip,
+            importStatus = offlineQrImportStatus,
+            importError = offlineQrImportError,
+            onDismiss = { offlineQrDialogTab = null }
+        )
     }
 
     shredConfirmPayload?.let { payload ->
@@ -1076,6 +1416,33 @@ fun PqSovereignWalletScreen(
                     )
                 }
 
+                OutlinedButton(
+                    onClick = {
+                        offlineQrExportSource = if (activeShamirKit != null) {
+                            OfflineQrExportSource.SHAMIR_SHARES
+                        } else {
+                            OfflineQrExportSource.SWPQP1_SELECTIVE_PROOF
+                        }
+                        if (offlineSwpqp1ExportFrames.isEmpty()) {
+                            offlineSwpqp1ExportFrames = Swpqp1MultiQrEngine.generateTenQrFrames()
+                        }
+                        offlineQrDialogTab = OfflineShamirQrDialogTab.EXPORT
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("pq_shamir_offline_qr_dialog_button")
+                ) {
+                    Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text(
+                        text = ltrToken("Offline Shamir / SWPQP1 QR Export & Import (0 B)"),
+                        maxLines = 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
                 activeShamirKit?.takeIf { it.sharesBech32m.isNotEmpty() }?.let { kit ->
                     val safeIdx = activeShareIndex.coerceIn(0, kit.sharesBech32m.lastIndex)
                     val currentShare = kit.sharesBech32m[safeIdx]
@@ -1195,6 +1562,27 @@ fun PqSovereignWalletScreen(
 
                         OutlinedButton(
                             onClick = {
+                                offlineQrExportSource = OfflineQrExportSource.SHAMIR_SHARES
+                                offlineQrDialogTab = OfflineShamirQrDialogTab.EXPORT
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("pq_shamir_open_qr_presenter_button")
+                        ) {
+                            Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.size(6.dp))
+                            Text(
+                                text = "Present High-Contrast QR Dialog",
+                                color = SelfwareColors.TextPrimary,
+                                maxLines = 2,
+                                softWrap = true,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = {
                                 activeShamirKit = null
                                 confirmedStoredIndices = emptySet()
                                 statusText = "Cleared Shamir shares from screen memory."
@@ -1254,23 +1642,21 @@ fun PqSovereignWalletScreen(
                     }
                 }
 
-                if (onScanOfflineQr != null) {
-                    OutlinedButton(
-                        onClick = { onScanOfflineQr { scanned -> validateAndAddShare(scanned) } },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("pq_shamir_scan_qr_button")
-                    ) {
-                        Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.size(6.dp))
-                        Text(
-                            text = ltrToken("Scan Offline QR (Camera · 0 B Cloud)"),
-                            maxLines = 2,
-                            softWrap = true,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                OutlinedButton(
+                    onClick = { openOfflineQrImporterFlow() },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("pq_shamir_scan_qr_button")
+                ) {
+                    Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text(
+                        text = ltrToken("Scan / Import Offline QR (0 B Cloud)"),
+                        maxLines = 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
 
                 shamirError?.let { err ->
@@ -1817,6 +2203,524 @@ private fun ShamirStepper(
     }
 }
 
+// MARK: - Built-In Offline Shamir & SWPQP1 QR Export / Import Airlock Dialog (0 B Cloud, Zero ZXing)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun OfflineShamirQrExportImportDialog(
+    activeTab: OfflineShamirQrDialogTab,
+    onSelectTab: (OfflineShamirQrDialogTab) -> Unit,
+    exportSource: OfflineQrExportSource,
+    onSelectExportSource: (OfflineQrExportSource) -> Unit,
+    activeShamirKit: ShamirRecoveryKitModel?,
+    activeShareIndex: Int,
+    onChangeShareIndex: (Int) -> Unit,
+    confirmedStoredIndices: Set<Int>,
+    onToggleConfirmedStored: (Int) -> Unit,
+    thresholdM: Int,
+    totalN: Int,
+    isBusy: Boolean,
+    onRequestBiometricSplit: () -> Unit,
+    swpqp1Frames: List<String>,
+    swpqp1Index: Int,
+    onChangeSwpqp1Index: (Int) -> Unit,
+    onCopySensitivePayload: (label: String, secret: String) -> Unit,
+    importInput: String,
+    onImportInputChange: (String) -> Unit,
+    onPasteAirlockClipboard: () -> Unit,
+    onLoadSwpqp1SelfTest: () -> Unit,
+    onSubmitImport: () -> Unit,
+    collectedSwqr1Count: Int,
+    verifiedSwpqp1Result: Swpqp1RoundtripResult?,
+    importStatus: String?,
+    importError: String?,
+    onDismiss: () -> Unit
+) {
+    val isLargeFont = LocalDensity.current.fontScale >= 1.5f
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            securePolicy = SecureFlagPolicy.SecureOn
+        )
+    ) {
+        FlagSecureEffect(enabled = true, onPauseMask = onDismiss)
+        Surface(
+            color = SelfwareColors.Canvas,
+            contentColor = SelfwareColors.TextPrimary,
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, SelfwareColors.Hairline),
+            tonalElevation = 8.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 18.dp)
+                .testTag("pq_offline_qr_dialog")
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Offline QR Presenter & Airlock Importer",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = SelfwareColors.TextPrimary,
+                            modifier = Modifier.semantics { heading() }
+                        )
+                        Text(
+                            text = ltrToken("ISO 18004 EC-H Canvas · Zero ZXing · FLAG_SECURE · 0 B"),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            color = SelfwareColors.TextMuted
+                        )
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("pq_offline_qr_close_button")
+                            .semantics { contentDescription = "Close Offline QR Dialog" }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = null,
+                            tint = SelfwareColors.TextSecondary
+                        )
+                    }
+                }
+
+                if (isLargeFont) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        ShamirModeTabButton(
+                            title = "Export / Present QR",
+                            isSelected = activeTab == OfflineShamirQrDialogTab.EXPORT,
+                            tag = "pq_offline_qr_tab_export",
+                            onClick = { onSelectTab(OfflineShamirQrDialogTab.EXPORT) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        ShamirModeTabButton(
+                            title = "Scan / Import QR",
+                            isSelected = activeTab == OfflineShamirQrDialogTab.IMPORT,
+                            tag = "pq_offline_qr_tab_import",
+                            onClick = { onSelectTab(OfflineShamirQrDialogTab.IMPORT) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        ShamirModeTabButton(
+                            title = "Export / Present QR",
+                            isSelected = activeTab == OfflineShamirQrDialogTab.EXPORT,
+                            tag = "pq_offline_qr_tab_export",
+                            onClick = { onSelectTab(OfflineShamirQrDialogTab.EXPORT) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        ShamirModeTabButton(
+                            title = "Scan / Import QR",
+                            isSelected = activeTab == OfflineShamirQrDialogTab.IMPORT,
+                            tag = "pq_offline_qr_tab_import",
+                            onClick = { onSelectTab(OfflineShamirQrDialogTab.IMPORT) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                if (activeTab == OfflineShamirQrDialogTab.EXPORT) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        ShamirPresetChip(
+                            label = "swpqs1 Shamir Shares",
+                            isSelected = exportSource == OfflineQrExportSource.SHAMIR_SHARES,
+                            tag = "pq_offline_qr_export_mode_shamir",
+                            onClick = { onSelectExportSource(OfflineQrExportSource.SHAMIR_SHARES) }
+                        )
+                        ShamirPresetChip(
+                            label = "SWPQP1 10-QR Proof",
+                            isSelected = exportSource == OfflineQrExportSource.SWPQP1_SELECTIVE_PROOF,
+                            tag = "pq_offline_qr_export_mode_swpqp1",
+                            onClick = { onSelectExportSource(OfflineQrExportSource.SWPQP1_SELECTIVE_PROOF) }
+                        )
+                    }
+
+                    if (exportSource == OfflineQrExportSource.SHAMIR_SHARES) {
+                        val kit = activeShamirKit
+                        if (kit != null && kit.sharesBech32m.isNotEmpty()) {
+                            val safeIdx = activeShareIndex.coerceIn(0, kit.sharesBech32m.lastIndex)
+                            val payload = kit.sharesBech32m[safeIdx]
+                            val matrixDim = remember(payload) { encodeDeterministicOfflineQrMatrix(payload).size }
+                            val isStored = confirmedStoredIndices.contains(safeIdx)
+
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = ltrToken("SHAMIR SHARE ${safeIdx + 1} / ${kit.totalN} (M=${kit.thresholdM})"),
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = SelfwareColors.TextPrimary
+                                )
+                                HonestStatusBadge(
+                                    label = "${matrixDim}x$matrixDim EC-H · 0 B",
+                                    level = HonestStatusLevel.VERIFIED
+                                )
+                            }
+
+                            Box(
+                                modifier = Modifier.fillMaxWidth(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                OfflineQrCodeCanvas(
+                                    payload = payload,
+                                    size = 204.dp,
+                                    contentDescription = "Offline Shamir share ${safeIdx + 1} of ${kit.totalN} deterministic QR matrix",
+                                    modifier = Modifier.testTag("pq_offline_qr_export_canvas")
+                                )
+                            }
+
+                            Text(
+                                text = ltrToken(payload),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                                color = SelfwareColors.TextPrimary,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(SelfwareColors.PanelAlt, RoundedCornerShape(8.dp))
+                                    .padding(8.dp)
+                                    .testTag("pq_offline_qr_export_payload_text")
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                IconButton(
+                                    onClick = { onChangeShareIndex((safeIdx - 1).coerceAtLeast(0)) },
+                                    enabled = safeIdx > 0,
+                                    modifier = Modifier
+                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                        .testTag("pq_offline_qr_prev_button")
+                                        .semantics { contentDescription = "Previous QR share" }
+                                ) {
+                                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = null)
+                                }
+                                OutlinedButton(
+                                    onClick = { onCopySensitivePayload("Shamir Share #${safeIdx + 1}", payload) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("pq_offline_qr_copy_button")
+                                ) {
+                                    Text(ltrToken("Copy 60s"), fontSize = 11.sp)
+                                }
+                                Button(
+                                    onClick = { onToggleConfirmedStored(safeIdx) },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (isStored) WalletEmeraldFill else WalletCobaltFill,
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("pq_offline_qr_mark_stored_button")
+                                ) {
+                                    Text(if (isStored) "Stored ✓" else "Mark Stored", fontSize = 11.sp)
+                                }
+                                IconButton(
+                                    onClick = { onChangeShareIndex((safeIdx + 1).coerceAtMost(kit.sharesBech32m.lastIndex)) },
+                                    enabled = safeIdx < kit.sharesBech32m.lastIndex,
+                                    modifier = Modifier
+                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                        .testTag("pq_offline_qr_next_button")
+                                        .semantics { contentDescription = "Next QR share" }
+                                ) {
+                                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null)
+                                }
+                            }
+                        } else {
+                            Text(
+                                text = "Biometric verification is required to split and present offline swpqs1 Shamir QR shares.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SelfwareColors.TextSecondary
+                            )
+                            Button(
+                                onClick = onRequestBiometricSplit,
+                                enabled = !isBusy,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = WalletCobaltFill,
+                                    contentColor = Color.White
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("pq_offline_qr_split_now_button")
+                            ) {
+                                Icon(Icons.Default.Fingerprint, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.size(6.dp))
+                                Text(
+                                    text = ltrToken("Unlock $thresholdM-of-$totalN Shamir QR Shares"),
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 2,
+                                    softWrap = true,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    } else {
+                        val safeFrameIdx = swpqp1Index.coerceIn(0, (swpqp1Frames.size - 1).coerceAtLeast(0))
+                        val currentFrame = swpqp1Frames.getOrElse(safeFrameIdx) { "" }
+                        val matrixDim = remember(currentFrame) { encodeDeterministicOfflineQrMatrix(currentFrame).size }
+
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = ltrToken("SWPQP1 FRAME ${safeFrameIdx + 1} / ${swpqp1Frames.size}"),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = SelfwareColors.TextPrimary
+                            )
+                            HonestStatusBadge(
+                                label = "${matrixDim}x$matrixDim EC-H · 0 B LEAK",
+                                level = HonestStatusLevel.VERIFIED
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            OfflineQrCodeCanvas(
+                                payload = currentFrame,
+                                size = 204.dp,
+                                contentDescription = "Offline SWPQP1 selective disclosure QR frame ${safeFrameIdx + 1} of ${swpqp1Frames.size}",
+                                modifier = Modifier.testTag("pq_offline_qr_export_canvas")
+                            )
+                        }
+
+                        Text(
+                            text = ltrToken(currentFrame),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            color = SelfwareColors.TextPrimary,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(SelfwareColors.PanelAlt, RoundedCornerShape(8.dp))
+                                .padding(8.dp)
+                                .testTag("pq_offline_qr_export_payload_text")
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            IconButton(
+                                onClick = { onChangeSwpqp1Index((safeFrameIdx - 1).coerceAtLeast(0)) },
+                                enabled = safeFrameIdx > 0,
+                                modifier = Modifier
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .testTag("pq_offline_qr_prev_button")
+                                    .semantics { contentDescription = "Previous SWPQP1 QR frame" }
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = null)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    onCopySensitivePayload("SWPQP1 Frame ${safeFrameIdx + 1}/${swpqp1Frames.size}", currentFrame)
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("pq_offline_qr_copy_button")
+                            ) {
+                                Text(ltrToken("Copy Frame"), fontSize = 11.sp)
+                            }
+                            IconButton(
+                                onClick = {
+                                    onChangeSwpqp1Index((safeFrameIdx + 1).coerceAtMost((swpqp1Frames.size - 1).coerceAtLeast(0)))
+                                },
+                                enabled = safeFrameIdx < swpqp1Frames.lastIndex,
+                                modifier = Modifier
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .testTag("pq_offline_qr_next_button")
+                                    .semantics { contentDescription = "Next SWPQP1 QR frame" }
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null)
+                            }
+                        }
+                    }
+                } else {
+                    // IMPORT TAB: Zero-egress Shamir swpqs1 + SWPQP1 / SWQR1 payload scanner/importer
+                    Text(
+                        text = "Scan via local hardware barcode wedge or paste an air-gapped swpqs1 Shamir share or SWQR1/SWPQP1 proof frame. Remote HTTP(S) URLs fail closed.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SelfwareColors.TextSecondary
+                    )
+
+                    if (collectedSwqr1Count > 0) {
+                        HonestStatusBadge(
+                            label = "SWQR1 FRAMES COLLECTED: $collectedSwqr1Count / 10",
+                            level = if (collectedSwqr1Count >= 10) HonestStatusLevel.VERIFIED else HonestStatusLevel.PARTIAL,
+                            modifier = Modifier.testTag("pq_offline_qr_swqr1_progress_badge")
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = importInput,
+                        onValueChange = onImportInputChange,
+                        label = { Text("swpqs1... share or SWQR1|1/10|... payload") },
+                        minLines = 2,
+                        maxLines = 4,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("pq_offline_qr_import_input")
+                    )
+
+                    if (isLargeFont) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onPasteAirlockClipboard,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("pq_offline_qr_paste_clipboard_button")
+                            ) {
+                                Text("Paste Airlock Clipboard")
+                            }
+                            OutlinedButton(
+                                onClick = onLoadSwpqp1SelfTest,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("pq_offline_qr_load_swpqp1_button")
+                            ) {
+                                Text("Verify Local 10-QR SWPQP1")
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onPasteAirlockClipboard,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("pq_offline_qr_paste_clipboard_button")
+                            ) {
+                                Text("Paste Clipboard", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            OutlinedButton(
+                                onClick = onLoadSwpqp1SelfTest,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("pq_offline_qr_load_swpqp1_button")
+                            ) {
+                                Text("Verify 10-QR SWPQP1", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+
+                    Button(
+                        onClick = onSubmitImport,
+                        enabled = importInput.isNotBlank() && !isBusy,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = WalletEmeraldFill,
+                            contentColor = Color.White
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("pq_offline_qr_import_submit_button")
+                    ) {
+                        Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.size(6.dp))
+                        Text(
+                            text = "Validate & Import Offline (0 B)",
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 2,
+                            softWrap = true,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    importStatus?.let { msg ->
+                        WalletBanner(
+                            text = msg,
+                            isError = false,
+                            modifier = Modifier.testTag("pq_offline_qr_import_status")
+                        )
+                    }
+
+                    importError?.let { err ->
+                        WalletBanner(
+                            text = err,
+                            isError = true,
+                            modifier = Modifier.testTag("pq_offline_qr_import_error")
+                        )
+                    }
+
+                    verifiedSwpqp1Result?.takeIf { it.verified }?.let { proof ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(SelfwareColors.PanelAlt, RoundedCornerShape(10.dp))
+                                .padding(10.dp)
+                                .testTag("pq_offline_qr_swpqp1_receipt"),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = ltrToken("VERIFIED SWPQP1 · ${proof.verifyElapsedMicros} us · 0 B CLOUD"),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = HonestStatusLevel.VERIFIED.textColor()
+                            )
+                            WalletKeyValueRow("VK Fingerprint", proof.vkFingerprint)
+                            WalletKeyValueRow("Merkle Root", "${proof.merkleRootHex.take(18)}...")
+                            proof.disclosedClaims.forEach { (k, v) ->
+                                WalletKeyValueRow(k, v)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Pure-Kotlin Offline ISO/IEC 18004 EC-H QR Code Renderer (Zero Dependencies, 0 B Cloud)
 
 @Composable
@@ -1877,7 +2781,7 @@ private object PureKotlinQrEncoder {
         val alignCenters: IntArray
     )
 
-    // ISO/IEC 18004 Table 9 (Error Correction Level H) + Annex E alignment centers (V1..V10)
+    // ISO/IEC 18004 Table 9 (Error Correction Level H) + Annex E alignment centers (V1..V14)
     private val SPECS_EC_H = listOf(
         VersionSpec(1, 7, 17, 1, 9, 0, 0, intArrayOf()),
         VersionSpec(2, 14, 28, 1, 16, 0, 0, intArrayOf(6, 18)),
@@ -1888,7 +2792,11 @@ private object PureKotlinQrEncoder {
         VersionSpec(7, 64, 26, 4, 13, 1, 14, intArrayOf(6, 22, 38)),
         VersionSpec(8, 84, 26, 4, 14, 2, 15, intArrayOf(6, 24, 42)),
         VersionSpec(9, 98, 24, 4, 12, 4, 13, intArrayOf(6, 26, 46)),
-        VersionSpec(10, 119, 28, 6, 15, 2, 16, intArrayOf(6, 28, 50))
+        VersionSpec(10, 119, 28, 6, 15, 2, 16, intArrayOf(6, 28, 50)),
+        VersionSpec(11, 137, 24, 3, 12, 8, 13, intArrayOf(6, 30, 54)),
+        VersionSpec(12, 155, 28, 7, 14, 4, 15, intArrayOf(6, 32, 58)),
+        VersionSpec(13, 177, 22, 12, 11, 4, 12, intArrayOf(6, 34, 62)),
+        VersionSpec(14, 194, 24, 11, 12, 5, 13, intArrayOf(6, 26, 46, 66))
     )
 
     fun encodeByteModeEcH(payload: String): Array<BooleanArray> {
