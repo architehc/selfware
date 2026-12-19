@@ -2158,16 +2158,6 @@ pub(crate) fn resolve_safety_config(instance_config: Option<&SafetyConfig>) -> S
 /// Takes a resolved `&SafetyConfig` — callers should use
 /// `resolve_safety_config()` to pick the right config before calling this.
 pub(crate) fn validate_tool_path(path: &str, config: &SafetyConfig) -> Result<()> {
-    #[cfg(test)]
-    {
-        if std::env::var("SELFWARE_TEST_MODE").is_ok() {
-            if !path.starts_with("tests/e2e-projects/") && !path.starts_with("/tmp/selfware-test-")
-            {
-                anyhow::bail!("Test mode only valid for test fixtures, got: {}", path);
-            }
-            return Ok(());
-        }
-    }
     // Validate against the calling agent's explicit workspace root (the
     // task-local installed by tool dispatch), not the process cwd: entering
     // a worktree moves that root, never the process-global cwd.
@@ -2178,16 +2168,6 @@ pub(crate) fn validate_tool_path(path: &str, config: &SafetyConfig) -> Result<()
 
 /// Validate a mutating tool path (disallows even `.selfware/tool_results/**`).
 pub(crate) fn validate_tool_path_for_write(path: &str, config: &SafetyConfig) -> Result<()> {
-    #[cfg(test)]
-    {
-        if std::env::var("SELFWARE_TEST_MODE").is_ok() {
-            if !path.starts_with("tests/e2e-projects/") && !path.starts_with("/tmp/selfware-test-")
-            {
-                anyhow::bail!("Test mode only valid for test fixtures, got: {}", path);
-            }
-            return Ok(());
-        }
-    }
     PathValidator::new(config, canonical_workspace_root())
         .validate_for_write(path)
         .map_err(|e| anyhow::anyhow!(e))

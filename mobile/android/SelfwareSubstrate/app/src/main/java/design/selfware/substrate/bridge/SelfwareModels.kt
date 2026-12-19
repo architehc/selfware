@@ -1,5 +1,12 @@
 package design.selfware.substrate.bridge
 
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.charset.StandardCharsets
@@ -8,6 +15,10 @@ import java.security.MessageDigest
 import java.security.Signature
 import java.security.spec.X509EncodedKeySpec
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /** Safe `#RRGGBB` hex parser falling back deterministically to Selfware Amber (`#E07A24`). */
 object HexColor {
@@ -336,9 +347,16 @@ enum class UiNodeKind(val wireName: String) {
     FlashcardDeck("FlashcardDeck");
 
     companion object {
-        fun fromWire(name: String): UiNodeKind =
-            entries.firstOrNull { it.wireName.equals(name, ignoreCase = true) }
+        fun fromWire(name: String): UiNodeKind {
+            val trimmed = name.trim()
+            if (trimmed.equals("TimePicker", ignoreCase = true) ||
+                trimmed.equals("time_picker", ignoreCase = true)
+            ) {
+                return DatePicker
+            }
+            return entries.firstOrNull { it.wireName.equals(trimmed, ignoreCase = true) }
                 ?: throw IllegalArgumentException("Unsupported UiNodeKind: $name")
+        }
     }
 }
 
@@ -406,6 +424,7 @@ data class UiNode(
     val options: List<String> = emptyList(),
     val selected: String? = null,
     val includeTime: Boolean? = null,
+    val timeOnly: Boolean = false,
     val filterFields: List<String> = emptyList(),
     // Responsive Grid & HStack adaptation properties
     val gridColumns: ResponsiveColumns? = null,
@@ -423,6 +442,8 @@ data class UiNode(
     val stabilityField: String? = null,
     val difficultyField: String? = null,
     val dueField: String? = null,
+    val repsField: String? = null,
+    val lapsesField: String? = null,
     val reviewActionId: String? = null
 ) {
     fun distinctKinds(maxDepth: Int = 32): Set<UiNodeKind> {
@@ -639,6 +660,16 @@ enum class LedgerSecurityStatus(val wireValue: String, val displayBadge: String)
     UNKNOWN_BLOCKED("unknown_blocked", "UNKNOWN / BLOCKED")
 }
 
+data class NativePairedMeshSessionInfo(
+    val endpoint: String = "",
+    val deviceId: String = "",
+    val desktopDeviceId: String? = null,
+    val desktopPublicKeyHex: String? = null,
+    val desktopFingerprintHex: String? = null,
+    val pairedAtMs: Long = 0L,
+    val desktopAckVerified: Boolean = false
+)
+
 data class PrivacyLedger(
     val privacyMode: PrivacyMode,
     val airGapLocked: Boolean,
@@ -650,22 +681,38 @@ data class PrivacyLedger(
     val vaultEncrypted: Boolean? = null,
     val activeModels: List<VerifiedModelEntry>,
     val lastAuditTimestamp: String? = null,
-    val cloudBytesMeasured: Boolean = true,
+    val cloudBytesMeasured: Boolean = false,
     val lanBytesMeasured: Boolean = true,
     val egressBlocks: Long = 0L,
     val consentBlocks: Long = 0L,
-    val securityStatus: LedgerSecurityStatus = LedgerSecurityStatus.MEASURED
+    val securityStatus: LedgerSecurityStatus = LedgerSecurityStatus.MEASURED,
+    val lanBytesReceived: Long = 0L,
+    val verifiedDownloadBytesSent: Long = 0L,
+    val verifiedDownloadBytesReceived: Long = 0L,
+    val ledgerDegraded: Boolean = false,
+    val ledgerDegradedReason: String? = null,
+    val pairedMeshSession: NativePairedMeshSessionInfo? = null,
+    val decideAckVerified: Boolean? = null,
+    val pollAckVerified: Boolean? = null,
+    val pairedAckVerified: Boolean? = null,
+    val idempotentReplay: Boolean? = null,
+    val txAccountingBasis: String = "zero_egress_blocked",
+    val osSocketPosture: String = "unmeasured",
+    val estimatedHeaderTxBytes: Long = 0L,
+    val measuredBodyTxBytes: Long = 0L
 ) {
     val isFailClosedBlocked: Boolean
         get() = securityStatus == LedgerSecurityStatus.UNKNOWN_BLOCKED ||
-            !cloudBytesMeasured ||
-            !lanBytesMeasured
+            cloudBytesSent < 0L ||
+            !lanBytesMeasured ||
+            lanBytesSent < 0L ||
+            lanBytesReceived < 0L
 
     val cloudBytesDisplay: String
-        get() = if (!cloudBytesMeasured || isFailClosedBlocked || cloudBytesSent < 0L) {
-            "UNKNOWN / BLOCKED"
-        } else {
-            "$cloudBytesSent B"
+        get() = when {
+            isFailClosedBlocked || cloudBytesSent < 0L -> "UNKNOWN / BLOCKED"
+            !cloudBytesMeasured -> "UNMEASURED"
+            else -> "$cloudBytesSent B"
         }
 
     val lanBytesDisplay: String
@@ -674,6 +721,28 @@ data class PrivacyLedger(
         } else {
             "$lanBytesSent B"
         }
+
+    companion object {
+        val MEASURED_OS_SOCKET_POSTURES: Set<String> = setOf(
+            "measured_zero",
+            "measured_lan_or_pinned_only",
+            "measured_non_zero"
+        )
+        val MEASURED_TX_ACCOUNTING_BASES: Set<String> = setOf(
+            "measured",
+            "estimated_headers_measured_body"
+        )
+
+        fun computeCloudBytesMeasured(
+            isFailClosedBlocked: Boolean,
+            ledgerDegraded: Boolean,
+            osSocketPosture: String,
+            txAccountingBasis: String
+        ): Boolean = !isFailClosedBlocked &&
+            !ledgerDegraded &&
+            osSocketPosture in MEASURED_OS_SOCKET_POSTURES &&
+            txAccountingBasis in MEASURED_TX_ACCOUNTING_BASES
+    }
 }
 
 data class VoiceIntentResult(
@@ -860,11 +929,12 @@ data class ModelBenchmarkRecord(
     val kvPrecision: String? = null
 )
 
-/** Completion fence token preventing stale async/widget completions from clobbering newer app/version state (`P1 #7`). */
+/** Completion fence token preventing stale async/widget completions from clobbering newer app/version state (`P1 #7`, Pass-2 `P0 #2`). */
 data class WidgetOperationFence(
     val opGeneration: Long,
     val appId: String,
-    val expectedVersion: Int
+    val expectedVersion: Int,
+    val clientOpId: Long? = null
 ) {
     fun acceptsCompletion(
         currentGeneration: Long,
@@ -889,7 +959,8 @@ data class ActionDispatchResult(
     val exportPath: String? = null,
     val error: String? = null,
     val expectedVersion: Int? = null,
-    val opGeneration: Long? = null
+    val opGeneration: Long? = null,
+    val clientOpId: Long? = null
 )
 
 /** Prosody-planned spoken clause emitted by the encoder-only JEPA voice planner. */
@@ -976,33 +1047,235 @@ enum class PreflightSecurityVerdict(val wireValue: String, val displayBadge: Str
     UNKNOWN_BLOCKED("unknown_blocked", "UNKNOWN / BLOCKED");
 
     companion object {
+        private val HIGH_OR_UNKNOWN_RISK_LEVELS = setOf(
+            "high",
+            "critical",
+            "severe",
+            "block",
+            "blocked",
+            "unknown",
+            "unknown_blocked"
+        )
+        private val KNOWN_NON_BLOCKING_RISK_LEVELS = setOf(
+            "safe",
+            "low",
+            "none",
+            "nominal",
+            "allow",
+            "warn",
+            "warning",
+            "medium",
+            "moderate"
+        )
+
         fun fromStrictWire(raw: String?): PreflightSecurityVerdict? =
             when (raw?.trim()?.lowercase(Locale.US)) {
-                "safe" -> SAFE
+                "safe", "allow" -> SAFE
                 "warn", "warning" -> WARN
-                "block", "blocked" -> BLOCK
+                "block", "blocked", "deny" -> BLOCK
+                "unknown_blocked" -> UNKNOWN_BLOCKED
                 else -> null
             }
+
+        fun isHighOrUnknownRiskLevel(rawRiskLevel: String?): Boolean {
+            val clean = rawRiskLevel?.trim()?.lowercase(Locale.US).orEmpty()
+            if (clean.isEmpty()) return true
+            if (clean in HIGH_OR_UNKNOWN_RISK_LEVELS) return true
+            return clean !in KNOWN_NON_BLOCKING_RISK_LEVELS
+        }
+
+        private val KNOWN_SAFE_FINDING_SEVERITIES = setOf(
+            "safe",
+            "allow",
+            "low",
+            "none",
+            "nominal",
+            "info"
+        )
+
+        private val KNOWN_WARN_FINDING_SEVERITIES = setOf(
+            "warn",
+            "warning",
+            "medium",
+            "moderate"
+        )
+
+        private val BLOCKING_FINDING_CODE_TOKENS = listOf(
+            "unknown",
+            "unrecognized",
+            "raw",
+            "malformed",
+            "undecodable",
+            "truncated",
+            "corrupt",
+            "hijack",
+            "set_authority",
+            "setauthority",
+            "system_assign",
+            "assign",
+            "unlimited",
+            "drainer",
+            "drain",
+            "poison"
+        )
+
+        private fun isBlockingOrUnknownFinding(finding: PreflightFinding): Boolean {
+            val cleanSeverity = finding.severity.trim().lowercase(Locale.US)
+            if (cleanSeverity.isEmpty() ||
+                (cleanSeverity !in KNOWN_SAFE_FINDING_SEVERITIES && cleanSeverity !in KNOWN_WARN_FINDING_SEVERITIES)
+            ) {
+                return true
+            }
+            val cleanCode = finding.code.trim().lowercase(Locale.US)
+            if (cleanCode.isEmpty()) {
+                return true
+            }
+            return BLOCKING_FINDING_CODE_TOKENS.any { token -> cleanCode.contains(token) }
+        }
+
+        /**
+         * Enforces consistent preflight verdict invariants (`P1 #6`, `P1 #7` & `P1 #8d`):
+         * - Normalizes `"medium"` / `"moderate"` risk levels (never allowing `SAFE` / `ALLOW`!).
+         * - Requires `decodedInstructionCount > 0` (when supplied) for `SAFE` / `WARN`.
+         * - Coerces contradictory `BLOCK + requiresExplicitBlock == false` to `UNKNOWN_BLOCKED`.
+         * - Treats missing/unrecognized finding severities and unknown/raw/malformed/hijack/drainer
+         *   finding codes as blocking (`-> UNKNOWN_BLOCKED` if raw verdict claims `SAFE` / `WARN`).
+         */
+        fun reconcileConsistentVerdict(
+            rawVerdict: String?,
+            rawRiskLevel: String?,
+            requiresExplicitBlock: Boolean?,
+            findings: List<PreflightFinding> = emptyList(),
+            decodedInstructionCount: Int? = null
+        ): PreflightSecurityVerdict {
+            val parsed = fromStrictWire(rawVerdict) ?: return UNKNOWN_BLOCKED
+            if (rawRiskLevel.isNullOrBlank() || requiresExplicitBlock == null) {
+                return UNKNOWN_BLOCKED
+            }
+            val cleanRisk = rawRiskLevel.trim().lowercase(Locale.US)
+            val hasBlockingOrUnknownFinding = findings.any(::isBlockingOrUnknownFinding)
+            val hasMediumOrWarnFinding = findings.any { finding ->
+                finding.severity.trim().lowercase(Locale.US) in KNOWN_WARN_FINDING_SEVERITIES
+            }
+            if (parsed == UNKNOWN_BLOCKED) return UNKNOWN_BLOCKED
+            if (parsed == BLOCK) {
+                return if (!requiresExplicitBlock) UNKNOWN_BLOCKED else BLOCK
+            }
+            // parsed is SAFE ("safe"/"allow") or WARN:
+            if (decodedInstructionCount != null && decodedInstructionCount <= 0) {
+                return UNKNOWN_BLOCKED
+            }
+            if (requiresExplicitBlock || isHighOrUnknownRiskLevel(cleanRisk) || hasBlockingOrUnknownFinding) {
+                return UNKNOWN_BLOCKED
+            }
+            // Disallow SAFE/"allow" when riskLevel is warn/warning/medium/moderate or findings have medium/warn severity:
+            if (parsed == SAFE &&
+                (cleanRisk in KNOWN_WARN_FINDING_SEVERITIES || hasMediumOrWarnFinding || findings.isNotEmpty())
+            ) {
+                return WARN
+            }
+            return parsed
+        }
     }
 }
 
 /** Offline Solana MWA 2.0 preflight report returned by `sw_mobile_seeker_tx_preflight`. */
 data class SeekerTxPreflightReport(
-    val riskLevel: String,
-    val verdict: String,
-    val requiresExplicitBlock: Boolean,
+    private val rawRiskLevel: String,
+    private val rawVerdict: String,
+    private val rawRequiresExplicitBlock: Boolean,
     val findings: List<PreflightFinding> = emptyList(),
     val explanation: String = "",
     val hapticTrigger: HapticTriggerSpec? = null,
     val decodedInstructionCount: Int = 0,
-    val securityVerdict: PreflightSecurityVerdict =
-        PreflightSecurityVerdict.fromStrictWire(verdict) ?: PreflightSecurityVerdict.UNKNOWN_BLOCKED
+    private val requestedSecurityVerdict: PreflightSecurityVerdict? = null
 ) {
+    val securityVerdict: PreflightSecurityVerdict = run {
+        val reconciled = PreflightSecurityVerdict.reconcileConsistentVerdict(
+            rawVerdict = rawVerdict.ifBlank { requestedSecurityVerdict?.wireValue },
+            rawRiskLevel = rawRiskLevel,
+            requiresExplicitBlock = rawRequiresExplicitBlock,
+            findings = findings,
+            decodedInstructionCount = decodedInstructionCount
+        )
+        if (requestedSecurityVerdict == PreflightSecurityVerdict.UNKNOWN_BLOCKED ||
+            requestedSecurityVerdict == PreflightSecurityVerdict.BLOCK
+        ) {
+            if (reconciled == PreflightSecurityVerdict.SAFE || reconciled == PreflightSecurityVerdict.WARN) {
+                PreflightSecurityVerdict.UNKNOWN_BLOCKED
+            } else {
+                reconciled
+            }
+        } else {
+            reconciled
+        }
+    }
+
+    val riskLevel: String = run {
+        val clean = rawRiskLevel.trim().lowercase(Locale.US)
+        when (securityVerdict) {
+            PreflightSecurityVerdict.UNKNOWN_BLOCKED -> {
+                if (clean in setOf("", "safe", "allow", "low", "none", "nominal", "unknown", "unknown_blocked")) {
+                    "unknown"
+                } else {
+                    clean
+                }
+            }
+            PreflightSecurityVerdict.BLOCK -> {
+                if (clean in setOf("", "safe", "allow", "low", "none", "nominal", "warn", "warning", "medium", "moderate")) {
+                    "high"
+                } else {
+                    clean
+                }
+            }
+            PreflightSecurityVerdict.WARN -> {
+                when (clean) {
+                    "medium", "moderate" -> "medium"
+                    "warn", "warning" -> "warn"
+                    else -> "warn"
+                }
+            }
+            PreflightSecurityVerdict.SAFE -> clean.ifBlank { "low" }
+        }
+    }
+
+    val verdict: String = when (securityVerdict) {
+        PreflightSecurityVerdict.UNKNOWN_BLOCKED -> "UNKNOWN_BLOCKED"
+        PreflightSecurityVerdict.BLOCK -> PreflightSecurityVerdict.BLOCK.wireValue
+        PreflightSecurityVerdict.WARN -> PreflightSecurityVerdict.WARN.wireValue
+        PreflightSecurityVerdict.SAFE -> PreflightSecurityVerdict.SAFE.wireValue
+    }
+
+    val requiresExplicitBlock: Boolean = rawRequiresExplicitBlock ||
+        securityVerdict == PreflightSecurityVerdict.BLOCK ||
+        securityVerdict == PreflightSecurityVerdict.UNKNOWN_BLOCKED
+
     val isFailClosedBlocked: Boolean
         get() = requiresExplicitBlock ||
             securityVerdict == PreflightSecurityVerdict.BLOCK ||
             securityVerdict == PreflightSecurityVerdict.UNKNOWN_BLOCKED
+
+    companion object {
+        fun unknownBlockedFailClosed(
+            reason: String,
+            findings: List<PreflightFinding> = emptyList(),
+            decodedInstructionCount: Int = 0
+        ): SeekerTxPreflightReport = SeekerTxPreflightReport(
+            rawRiskLevel = "unknown",
+            rawVerdict = "unknown_blocked",
+            rawRequiresExplicitBlock = true,
+            findings = findings,
+            explanation = reason.ifBlank {
+                "UNKNOWN / BLOCKED: Seeker transaction preflight failed closed."
+            },
+            hapticTrigger = HapticTriggerSpec(pattern = "warning_double", intensity = 0.9, durationMs = 120),
+            decodedInstructionCount = decodedInstructionCount,
+            requestedSecurityVerdict = PreflightSecurityVerdict.UNKNOWN_BLOCKED
+        )
+    }
 }
+
+typealias SeekerPreflightResult = SeekerTxPreflightReport
 
 /** Validated `selfware://mesh/pair?...` metadata returned by `sw_mobile_mesh_parse_pairing_uri`. */
 data class MeshParsedPairingUri(
@@ -1096,11 +1369,77 @@ object MeshWireValidator {
     ): String =
         "selfware-mesh-paired-ack:v1:${deviceId.trim()}:${devicePublicKeyHex.trim().lowercase(Locale.US)}:$timestampMs"
 
+    fun buildPairedAckTranscriptV2(
+        deviceId: String,
+        devicePublicKeyHex: String,
+        timestampMs: Long,
+        requestChallengeNonceHex: String
+    ): String {
+        val cleanNonce = requestChallengeNonceHex.trim().lowercase(Locale.US)
+        require(cleanNonce.length in 32..128 && isValidHex(cleanNonce)) {
+            "request_challenge_nonce must be 32..128 hex characters"
+        }
+        return "selfware-mesh-paired-ack:v2:${deviceId.trim()}:${devicePublicKeyHex.trim().lowercase(Locale.US)}:$timestampMs:$cleanNonce"
+    }
+
     fun buildPollApprovalsTranscript(
         deviceId: String,
         timestampMs: Long
     ): String =
         "selfware-mesh-poll-approvals:v1:${deviceId.trim()}:$timestampMs"
+
+    fun computeApprovalsDigestSha256Hex(approvals: List<MeshRemoteApprovalCard>): String {
+        val canonical = approvals.joinToString("\n") { card ->
+            "${card.approvalId.trim()}:${card.payloadSha256.trim().lowercase(Locale.US)}:${card.biometricChallengeNonce.trim().lowercase(Locale.US)}:${card.expiresAtUnixMs}"
+        }
+        return sha256Hex(canonical.toByteArray(StandardCharsets.UTF_8))
+    }
+
+    fun buildPollAckTranscript(
+        deviceId: String,
+        requestTsMs: Long,
+        polledAtUnixMs: Long,
+        count: Int,
+        approvalsDigestSha256Lower: String
+    ): String =
+        "selfware-mesh-poll-ack:v1:${deviceId.trim()}:$requestTsMs:$polledAtUnixMs:$count:${approvalsDigestSha256Lower.trim().lowercase(Locale.US)}"
+
+    val VALID_TOCTOU_MODES: Set<String> = setOf("workspace_files", "closure", "none")
+
+    fun requireCanonicalToctouMode(raw: String): String {
+        val clean = raw.trim().lowercase(Locale.US)
+        require(clean in VALID_TOCTOU_MODES) {
+            "Unsupported toctou_mode '$raw' (strictly expected 'workspace_files', 'closure', or 'none')"
+        }
+        return clean
+    }
+
+    fun buildCriticalIntentBiometricTranscript(
+        intentId: String,
+        action: String,
+        challengeNonce: String,
+        timestampMs: Long
+    ): String =
+        "selfware-critical-intent:v1:${intentId.trim()}:${action.trim()}:${challengeNonce.trim()}:$timestampMs"
+
+    fun buildDecideAckTranscript(
+        approvalId: String,
+        deviceId: String,
+        decision: String,
+        permissionAnswer: String,
+        payloadSha256: String,
+        toctouMode: String = "workspace_files",
+        toctouVerified: Boolean,
+        workspaceToctouVerified: Boolean = (toctouMode.trim().equals("workspace_files", ignoreCase = true) && toctouVerified),
+        closureToctouVerified: Boolean = (toctouMode.trim().equals("closure", ignoreCase = true) && toctouVerified),
+        idempotentReplay: Boolean = false,
+        hardwareAttestationVerified: Boolean,
+        decidedAtUnixMs: Long,
+        cloudBytesSent: Long = 0L
+    ): String {
+        val cleanMode = requireCanonicalToctouMode(toctouMode)
+        return "selfware-mesh-decide-ack:v2:${approvalId.trim()}:${deviceId.trim()}:${decision.trim().lowercase(Locale.US)}:${permissionAnswer.trim().lowercase(Locale.US)}:${payloadSha256.trim().lowercase(Locale.US)}:$cleanMode:$toctouVerified:$workspaceToctouVerified:$closureToctouVerified:$idempotentReplay:$hardwareAttestationVerified:$decidedAtUnixMs:$cloudBytesSent"
+    }
 
     fun buildBiometricAssertionTranscript(
         deviceId: String,
@@ -1144,16 +1483,17 @@ object MeshWireValidator {
     )
 
     /**
-     * Verifies a 64-byte RFC 8032 Ed25519 signature over `messageUtf8` using JCA `Ed25519` (JDK 15+ / Android API 33+).
-     * Returns `null` only if the host JCA runtime lacks an `Ed25519` provider (in which case JNI Rust verification must confirm).
+     * Verifies a 64-byte RFC 8032 Ed25519 signature over `messageUtf8` using JCA `Ed25519` (JDK 15+ / Android API 33+)
+     * with a deterministic pure-Kotlin RFC 8032 Twisted Edwards fallback so Ed25519 verification is
+     * guaranteed available across all supported Android API levels (API 29+).
      */
-    fun verifyEd25519SignatureOrNull(
+    fun verifyEd25519Signature(
         publicKey32: ByteArray,
         messageUtf8: ByteArray,
         signature64: ByteArray
-    ): Boolean? {
+    ): Boolean {
         if (publicKey32.size != 32 || signature64.size != 64) return false
-        return try {
+        val jcaResult = try {
             val spki = ByteArray(ED25519_SPKI_PREFIX.size + 32)
             System.arraycopy(ED25519_SPKI_PREFIX, 0, spki, 0, ED25519_SPKI_PREFIX.size)
             System.arraycopy(publicKey32, 0, spki, ED25519_SPKI_PREFIX.size, 32)
@@ -1167,6 +1507,167 @@ object MeshWireValidator {
             null
         } catch (_: Exception) {
             false
+        }
+        return jcaResult ?: verifyEd25519PureKotlin(publicKey32, messageUtf8, signature64)
+    }
+
+    fun verifyEd25519SignatureOrNull(
+        publicKey32: ByteArray,
+        messageUtf8: ByteArray,
+        signature64: ByteArray
+    ): Boolean = verifyEd25519Signature(publicKey32, messageUtf8, signature64)
+
+    internal fun verifyEd25519PureKotlin(
+        publicKey32: ByteArray,
+        messageUtf8: ByteArray,
+        signature64: ByteArray
+    ): Boolean {
+        if (publicKey32.size != 32 || signature64.size != 64) return false
+        return try {
+            val rBytes = signature64.copyOfRange(0, 32)
+            val sBytes = signature64.copyOfRange(32, 64)
+            val s = Ed25519PureVerifier.decodeLittleEndianScalar(sBytes)
+            if (s < java.math.BigInteger.ZERO || s >= Ed25519PureVerifier.L) return false
+            val rPoint = Ed25519PureVerifier.decodePoint(rBytes) ?: return false
+            val aPoint = Ed25519PureVerifier.decodePoint(publicKey32) ?: return false
+            val sha512 = MessageDigest.getInstance("SHA-512").apply {
+                update(rBytes)
+                update(publicKey32)
+                update(messageUtf8)
+            }.digest()
+            val k = Ed25519PureVerifier.decodeLittleEndianScalar(sha512).mod(Ed25519PureVerifier.L)
+            val lhs = Ed25519PureVerifier.scalarMul8(Ed25519PureVerifier.B, s)
+            val kA = Ed25519PureVerifier.scalarMul(aPoint, k)
+            val rhs = Ed25519PureVerifier.mulBy8(Ed25519PureVerifier.add(rPoint, kA))
+            Ed25519PureVerifier.pointsEqual(lhs, rhs)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private object Ed25519PureVerifier {
+        val P: java.math.BigInteger = java.math.BigInteger.ONE.shiftLeft(255)
+            .subtract(java.math.BigInteger.valueOf(19L))
+        val L: java.math.BigInteger = java.math.BigInteger.ONE.shiftLeft(252)
+            .add(java.math.BigInteger("27742317777372353535851937790883648493"))
+        val D: java.math.BigInteger = java.math.BigInteger.valueOf(-121665L).mod(P)
+            .multiply(java.math.BigInteger.valueOf(121666L).modInverse(P)).mod(P)
+        val D2: java.math.BigInteger = D.shiftLeft(1).mod(P)
+        val SQRT_M1: java.math.BigInteger = java.math.BigInteger.TWO.modPow(
+            P.subtract(java.math.BigInteger.ONE).divide(java.math.BigInteger.valueOf(4L)),
+            P
+        )
+        private val EXP_P_MINUS_5_DIV_8: java.math.BigInteger =
+            P.subtract(java.math.BigInteger.valueOf(5L)).divide(java.math.BigInteger.valueOf(8L))
+
+        data class ExtPoint(
+            val x: java.math.BigInteger,
+            val y: java.math.BigInteger,
+            val z: java.math.BigInteger,
+            val t: java.math.BigInteger
+        )
+
+        val IDENTITY = ExtPoint(
+            java.math.BigInteger.ZERO,
+            java.math.BigInteger.ONE,
+            java.math.BigInteger.ONE,
+            java.math.BigInteger.ZERO
+        )
+
+        val B: ExtPoint = run {
+            val by = java.math.BigInteger.valueOf(4L)
+                .multiply(java.math.BigInteger.valueOf(5L).modInverse(P)).mod(P)
+            val bx = recoverX(by, 0) ?: error("Failed to initialize Ed25519 base point")
+            ExtPoint(bx, by, java.math.BigInteger.ONE, bx.multiply(by).mod(P))
+        }
+
+        fun decodeLittleEndianScalar(le: ByteArray): java.math.BigInteger {
+            val be = ByteArray(le.size + 1)
+            for (i in le.indices) {
+                be[le.size - i] = le[i]
+            }
+            return java.math.BigInteger(be)
+        }
+
+        fun decodePoint(bytes32: ByteArray): ExtPoint? {
+            if (bytes32.size != 32) return null
+            val copy = bytes32.copyOf()
+            val xSign = (copy[31].toInt() ushr 7) and 1
+            copy[31] = (copy[31].toInt() and 0x7F).toByte()
+            val y = decodeLittleEndianScalar(copy)
+            if (y >= P) return null
+            val x = recoverX(y, xSign) ?: return null
+            return ExtPoint(x, y, java.math.BigInteger.ONE, x.multiply(y).mod(P))
+        }
+
+        private fun recoverX(y: java.math.BigInteger, xSign: Int): java.math.BigInteger? {
+            val y2 = y.multiply(y).mod(P)
+            val u = y2.subtract(java.math.BigInteger.ONE).mod(P)
+            val v = D.multiply(y2).add(java.math.BigInteger.ONE).mod(P)
+            val v3 = v.multiply(v).mod(P).multiply(v).mod(P)
+            val v7 = v3.multiply(v3).mod(P).multiply(v).mod(P)
+            val uv7 = u.multiply(v7).mod(P)
+            var x = u.multiply(v3).mod(P).multiply(uv7.modPow(EXP_P_MINUS_5_DIV_8, P)).mod(P)
+            val vx2 = v.multiply(x.multiply(x).mod(P)).mod(P)
+            if (vx2 != u) {
+                if (vx2 == P.subtract(u).mod(P)) {
+                    x = x.multiply(SQRT_M1).mod(P)
+                } else {
+                    return null
+                }
+            }
+            if (x == java.math.BigInteger.ZERO && xSign == 1) return null
+            val parity = if (x.testBit(0)) 1 else 0
+            if (parity != xSign) {
+                x = P.subtract(x).mod(P)
+            }
+            return x
+        }
+
+        fun add(p1: ExtPoint, p2: ExtPoint): ExtPoint {
+            val a = p1.y.subtract(p1.x).mod(P).multiply(p2.y.subtract(p2.x).mod(P)).mod(P)
+            val b = p1.y.add(p1.x).mod(P).multiply(p2.y.add(p2.x).mod(P)).mod(P)
+            val c = p1.t.multiply(D2).mod(P).multiply(p2.t).mod(P)
+            val d = p1.z.shiftLeft(1).mod(P).multiply(p2.z).mod(P)
+            val e = b.subtract(a).mod(P)
+            val f = d.subtract(c).mod(P)
+            val g = d.add(c).mod(P)
+            val h = b.add(a).mod(P)
+            return ExtPoint(
+                x = e.multiply(f).mod(P),
+                y = g.multiply(h).mod(P),
+                z = f.multiply(g).mod(P),
+                t = e.multiply(h).mod(P)
+            )
+        }
+
+        fun scalarMul(point: ExtPoint, scalar: java.math.BigInteger): ExtPoint {
+            var acc = IDENTITY
+            var addend = point
+            var s = scalar
+            while (s > java.math.BigInteger.ZERO) {
+                if (s.testBit(0)) {
+                    acc = add(acc, addend)
+                }
+                addend = add(addend, addend)
+                s = s.shiftRight(1)
+            }
+            return acc
+        }
+
+        fun mulBy8(point: ExtPoint): ExtPoint {
+            val p2 = add(point, point)
+            val p4 = add(p2, p2)
+            return add(p4, p4)
+        }
+
+        fun scalarMul8(point: ExtPoint, scalar: java.math.BigInteger): ExtPoint =
+            mulBy8(scalarMul(point, scalar))
+
+        fun pointsEqual(p1: ExtPoint, p2: ExtPoint): Boolean {
+            val xEq = p1.x.multiply(p2.z).mod(P) == p2.x.multiply(p1.z).mod(P)
+            val yEq = p1.y.multiply(p2.z).mod(P) == p2.y.multiply(p1.z).mod(P)
+            return xEq && yEq
         }
     }
 }
@@ -1218,7 +1719,10 @@ data class AndroidKeyAttestationEnvelope(
     fun validateLocally(
         validationTime: java.util.Date = java.util.Date()
     ): StrongBoxKeystoreManager.VerifiedAndroidKeyAttestation {
-        require(attestationFormat == MeshWireValidator.ANDROID_KEY_ATTESTATION_FORMAT_V1) {
+        require(
+            attestationFormat == MeshWireValidator.ANDROID_KEY_ATTESTATION_FORMAT_V1 ||
+                attestationFormat == StrongBoxKeystoreManager.LEGACY_ANDROID_KEY_ATTESTATION_FORMAT_V1
+        ) {
             "Unsupported attestation_format '$attestationFormat'"
         }
         return StrongBoxKeystoreManager.validateHexDerCertificateChain(
@@ -1255,7 +1759,8 @@ data class MeshRemoteApprovalCard(
     val payloadSha256: String,
     val biometricChallengeNonce: String,
     val createdAtMs: Long = 0L,
-    val expiresAtMs: Long = 0L
+    val expiresAtMs: Long = 0L,
+    val toctouMode: String = "workspace_files"
 ) {
     val expiresAtUnixMs: Long
         get() = expiresAtMs
@@ -1267,14 +1772,21 @@ data class MeshRemoteApprovalCard(
         get() = MeshWireValidator.isValidMeshSlug(approvalId, 4, 64) &&
             toolName.isNotBlank() &&
             MeshWireValidator.isValidHex(payloadSha256, 32) &&
-            MeshWireValidator.isValidMeshSlug(biometricChallengeNonce, 8, 128)
+            MeshWireValidator.isValidMeshSlug(biometricChallengeNonce, 8, 128) &&
+            expiresAtUnixMs > 0L &&
+            toctouMode.trim().lowercase(Locale.US) in MeshWireValidator.VALID_TOCTOU_MODES
 }
 
 /** Decoded `{ approvals: [...], count: Int, cloud_bytes_sent: 0 }` envelope from `GET /api/mesh/approvals`. */
 data class MeshPollApprovalsEnvelope(
     val approvals: List<MeshRemoteApprovalCard>,
     val count: Int,
-    val cloudBytesSent: Long = 0L
+    val cloudBytesSent: Long = 0L,
+    val polledAtUnixMs: Long? = null,
+    val approvalsDigestSha256: String? = null,
+    val desktopPublicKeyHex: String? = null,
+    val desktopFingerprintHex: String? = null,
+    val desktopSignatureHex: String? = null
 )
 
 /** Verified desktop response from `POST /api/mesh/pair`. */
@@ -1312,8 +1824,25 @@ data class MeshDecideAckEnvelope(
     val cloudBytesSent: Long,
     val decidedAtUnixMs: Long? = null,
     val expiresAtUnixMs: Long? = null,
-    val receipt: String? = null
+    val receipt: String? = null,
+    val desktopPublicKeyHex: String? = null,
+    val desktopFingerprintHex: String? = null,
+    val desktopSignatureHex: String? = null,
+    val deviceId: String? = null,
+    val decidedByDeviceId: String? = deviceId,
+    val serverCommitTimestampMs: Long? = decidedAtUnixMs,
+    val workspaceToctouVerified: Boolean? = null,
+    val closureToctouVerified: Boolean? = null,
+    val toctouMode: String = "workspace_files",
+    val idempotentReplay: Boolean = false
 ) {
+    private fun canonicalizeApprovalDecisionOrThrow(raw: String, fieldLabel: String): String =
+        when (raw.trim().lowercase(Locale.US)) {
+            "once", "approve_once", "approve", "allow" -> "once"
+            "deny", "reject" -> "deny"
+            else -> throw IllegalArgumentException("Unsupported remote approval $fieldLabel '$raw'")
+        }
+
     fun verifyForCommit(
         expectedApprovalId: String,
         expectedPayloadSha256: String,
@@ -1321,29 +1850,36 @@ data class MeshDecideAckEnvelope(
         approvalExpiresAtUnixMs: Long? = null,
         approvalCreatedAtUnixMs: Long? = null,
         nowUnixMs: Long = System.currentTimeMillis(),
-        maxDecidedAtSkewMs: Long = DEFAULT_MAX_DECIDED_AT_SKEW_MS
+        maxDecidedAtSkewMs: Long = DEFAULT_MAX_FUTURE_SKEW_MS,
+        expectedDeviceId: String? = null,
+        expectedDesktopPublicKeyHex: String? = null,
+        requireDesktopSignature: Boolean = (expectedDesktopPublicKeyHex != null)
     ): MeshDecideAckEnvelope {
-        val canonicalRequested = when (requestedDecision.trim().lowercase(Locale.US)) {
-            "once", "approve_once" -> "once"
-            "deny", "reject" -> "deny"
-            else -> throw IllegalArgumentException("Unsupported remote approval decision '$requestedDecision'")
-        }
-        if (approvalExpiresAtUnixMs != null && approvalExpiresAtUnixMs <= nowUnixMs) {
-            throw IllegalStateException(
-                "Approval card '$expectedApprovalId' expired ($approvalExpiresAtUnixMs <= $nowUnixMs); keeping approval pending"
-            )
-        }
+        val canonicalRequested = canonicalizeApprovalDecisionOrThrow(requestedDecision, "decision")
         if (status != "decided") {
             throw IllegalStateException("Desktop decision not committed: expected 'decided', got '$status'")
         }
         if (approvalId != expectedApprovalId) {
             throw IllegalStateException("Desktop decision ack approval_id '$approvalId' != '$expectedApprovalId'")
         }
-        val cleanDecision = decision.trim().lowercase(Locale.US)
-        val cleanPermissionAnswer = permissionAnswer.trim().lowercase(Locale.US)
-        if (cleanDecision != canonicalRequested || cleanPermissionAnswer != canonicalRequested) {
+        val cleanDecisionRaw = decision.trim().lowercase(Locale.US)
+        val cleanPermissionAnswerRaw = permissionAnswer.trim().lowercase(Locale.US)
+        if (cleanDecisionRaw.isEmpty() || cleanPermissionAnswerRaw.isEmpty()) {
+            throw IllegalStateException("Desktop decision ack missing decision or permission_answer")
+        }
+        val canonicalAckDecision = try {
+            canonicalizeApprovalDecisionOrThrow(cleanDecisionRaw, "ack decision")
+        } catch (err: IllegalArgumentException) {
+            throw IllegalStateException(err.message, err)
+        }
+        val canonicalAckAnswer = try {
+            canonicalizeApprovalDecisionOrThrow(cleanPermissionAnswerRaw, "permission_answer")
+        } catch (err: IllegalArgumentException) {
+            throw IllegalStateException(err.message, err)
+        }
+        if (canonicalAckDecision != canonicalRequested || canonicalAckAnswer != canonicalRequested) {
             throw IllegalStateException(
-                "Desktop decision ack '$cleanDecision/$cleanPermissionAnswer' != requested '$canonicalRequested'"
+                "Desktop decision ack '$cleanDecisionRaw/$cleanPermissionAnswerRaw' != requested '$canonicalRequested'"
             )
         }
         if (!MeshWireValidator.isValidHex(payloadSha256, 32) ||
@@ -1354,39 +1890,207 @@ data class MeshDecideAckEnvelope(
         if (cloudBytesSent != 0L) {
             throw IllegalStateException("Desktop decision ack reported non-zero cloud_bytes_sent ($cloudBytesSent)")
         }
-        if (!toctouVerified) {
+        if (serverCommitTimestampMs != null && decidedAtUnixMs != null && serverCommitTimestampMs != decidedAtUnixMs) {
             throw IllegalStateException(
-                "Desktop hub reported toctou_verified == false; keeping approval pending"
+                "Desktop decide ack timestamp mismatch: server_commit_timestamp_ms ($serverCommitTimestampMs) != decided_at_unix_ms ($decidedAtUnixMs)"
             )
         }
-        if (expiresAtUnixMs != null && expiresAtUnixMs <= nowUnixMs) {
+        val decidedAt = serverCommitTimestampMs ?: decidedAtUnixMs
+            ?: throw IllegalStateException("Desktop decide ack missing required server_commit_timestamp_ms / decided_at_unix_ms")
+        if (decidedAt <= 0L) {
+            throw IllegalStateException("Desktop decide ack contained invalid server_commit_timestamp_ms ($decidedAt)")
+        }
+        // P0 #2b: Keep nowUnixMs strictly for future clock-skew sanity; never reject a valid server commit
+        // whose HTTP response experienced network latency!
+        val maxFutureSkewMs = maxDecidedAtSkewMs.coerceAtLeast(0L)
+        if (decidedAt > nowUnixMs + maxFutureSkewMs) {
             throw IllegalStateException(
-                "Desktop decide ack expired ($expiresAtUnixMs <= $nowUnixMs); keeping approval pending"
+                "Desktop decide ack server_commit_timestamp_ms ($decidedAt) exceeded future clock skew (${decidedAt - nowUnixMs} ms > $maxFutureSkewMs ms)"
             )
         }
-        if (decidedAtUnixMs != null) {
-            if (decidedAtUnixMs <= 0L) {
-                throw IllegalStateException("Desktop decide ack contained invalid decided_at_unix_ms ($decidedAtUnixMs)")
-            }
-            val skew = kotlin.math.abs(decidedAtUnixMs - nowUnixMs)
-            if (skew > maxDecidedAtSkewMs) {
+        if (approvalExpiresAtUnixMs == null || approvalExpiresAtUnixMs <= 0L) {
+            throw IllegalStateException(
+                "Desktop decide ack requires positive approvalExpiresAtUnixMs (got $approvalExpiresAtUnixMs); keeping approval pending"
+            )
+        }
+        if (decidedAt >= approvalExpiresAtUnixMs) {
+            throw IllegalStateException(
+                "Desktop decide ack server_commit_timestamp_ms ($decidedAt) >= approval expires_at_ms ($approvalExpiresAtUnixMs); keeping approval pending"
+            )
+        }
+        if (expiresAtUnixMs != null && expiresAtUnixMs > 0L && decidedAt >= expiresAtUnixMs) {
+            throw IllegalStateException(
+                "Desktop decide ack server_commit_timestamp_ms ($decidedAt) >= ack expires_at_unix_ms ($expiresAtUnixMs); keeping approval pending"
+            )
+        }
+        if (approvalCreatedAtUnixMs != null &&
+            approvalCreatedAtUnixMs > 0L &&
+            decidedAt < approvalCreatedAtUnixMs - maxFutureSkewMs
+        ) {
+            throw IllegalStateException(
+                "Desktop decide ack server_commit_timestamp_ms ($decidedAt) predates approval creation ($approvalCreatedAtUnixMs)"
+            )
+        }
+
+        val cleanToctouMode = try {
+            MeshWireValidator.requireCanonicalToctouMode(toctouMode)
+        } catch (err: IllegalArgumentException) {
+            throw IllegalStateException("Unsupported desktop decide ack toctou_mode '$toctouMode'", err)
+        }
+        if (cleanToctouMode == "closure" && workspaceToctouVerified == true) {
+            throw IllegalStateException(
+                "Dishonest desktop decide ack: toctou_mode 'closure' must not claim workspace_toctou_verified == true"
+            )
+        }
+        if (cleanToctouMode == "none" &&
+            (toctouVerified || workspaceToctouVerified == true || closureToctouVerified == true)
+        ) {
+            throw IllegalStateException(
+                "Dishonest desktop decide ack: toctou_mode 'none' must not claim verified TOCTOU flags"
+            )
+        }
+        if (canonicalRequested == "once" && cleanToctouMode == "none") {
+            throw IllegalStateException(
+                "Desktop decide ack reported toctou_mode 'none' on 'once'; refusing unverified decision"
+            )
+        }
+        if (!hardwareAttestationVerified || !biometricVerified || !biometricKeySignatureValid) {
+            throw IllegalStateException(
+                "Desktop hub did not confirm hardware_attestation_verified == true && biometric_verified == true for '$canonicalRequested' decision; keeping approval pending"
+            )
+        }
+
+        val resolvedAckDeviceId = decidedByDeviceId?.trim().orEmpty()
+        if (resolvedAckDeviceId.isEmpty()) {
+            throw IllegalStateException(
+                "Desktop decide ack missing required non-empty decided_by_device_id"
+            )
+        }
+        if (!expectedDeviceId.isNullOrBlank() &&
+            resolvedAckDeviceId != expectedDeviceId.trim()
+        ) {
+            throw IllegalStateException(
+                "Desktop decide ack decided_by_device_id '$resolvedAckDeviceId' != expected '${expectedDeviceId.trim()}'"
+            )
+        }
+
+        val effectiveWorkspaceToctou = workspaceToctouVerified ?: (cleanToctouMode == "workspace_files" && toctouVerified)
+        val effectiveClosureToctou = closureToctouVerified ?: (cleanToctouMode == "closure" && toctouVerified)
+
+        var desktopSigVerified = false
+        val mustVerifyDesktopSig = requireDesktopSignature ||
+            (canonicalRequested == "deny" && !toctouVerified) ||
+            !desktopSignatureHex.isNullOrBlank()
+        if (mustVerifyDesktopSig) {
+            val cleanDeviceId = resolvedAckDeviceId
+            if (!expectedDeviceId.isNullOrBlank() && cleanDeviceId != expectedDeviceId.trim()) {
                 throw IllegalStateException(
-                    "Desktop decide ack decided_at_unix_ms ($decidedAtUnixMs) exceeded max clock skew ($skew ms > $maxDecidedAtSkewMs ms)"
+                    "Desktop decide ack decided_by_device_id '$cleanDeviceId' != expected '${expectedDeviceId.trim()}'"
                 )
             }
-            if (approvalCreatedAtUnixMs != null &&
-                approvalCreatedAtUnixMs > 0L &&
-                decidedAtUnixMs < approvalCreatedAtUnixMs - maxDecidedAtSkewMs
+            val pinnedPkHex = (expectedDesktopPublicKeyHex ?: desktopPublicKeyHex)?.trim()?.lowercase(Locale.US).orEmpty()
+            val ackPkHex = desktopPublicKeyHex?.trim()?.lowercase(Locale.US).orEmpty()
+            if (!MeshWireValidator.isValidHex(pinnedPkHex, 32) || !MeshWireValidator.isValidHex(ackPkHex, 32)) {
+                throw IllegalStateException("Desktop decide ack missing valid 32-byte desktop_public_key_hex")
+            }
+            if (!ackPkHex.equals(pinnedPkHex, ignoreCase = true)) {
+                throw IllegalStateException(
+                    "Desktop decide ack desktop_public_key_hex '$ackPkHex' != QR-pinned '$pinnedPkHex'"
+                )
+            }
+            val pkBytes = MeshWireValidator.decodeHexOrNull(pinnedPkHex, 32)
+                ?: throw IllegalStateException("Malformed 32-byte desktop_public_key_hex")
+            val computedFp = MeshWireValidator.sha256Hex(pkBytes)
+            val ackFpHex = desktopFingerprintHex?.trim()?.lowercase(Locale.US).orEmpty()
+            if (ackFpHex.isEmpty() || ackFpHex.length < 16 || !computedFp.startsWith(ackFpHex)) {
+                throw IllegalStateException("Desktop decide ack desktop_fingerprint_hex failed SHA-256 fingerprint check")
+            }
+            val sigHex = desktopSignatureHex?.trim()?.lowercase(Locale.US).orEmpty()
+            val sigBytes = MeshWireValidator.decodeHexOrNull(sigHex, 64)
+                ?: throw IllegalStateException("Desktop decide ack missing or malformed 64-byte desktop_signature_hex")
+            val decideAckTranscript = MeshWireValidator.buildDecideAckTranscript(
+                approvalId = approvalId,
+                deviceId = cleanDeviceId,
+                decision = cleanDecisionRaw,
+                permissionAnswer = cleanPermissionAnswerRaw,
+                payloadSha256 = payloadSha256.lowercase(Locale.US),
+                toctouMode = cleanToctouMode,
+                toctouVerified = toctouVerified,
+                workspaceToctouVerified = effectiveWorkspaceToctou,
+                closureToctouVerified = effectiveClosureToctou,
+                idempotentReplay = idempotentReplay,
+                hardwareAttestationVerified = hardwareAttestationVerified,
+                decidedAtUnixMs = decidedAt,
+                cloudBytesSent = cloudBytesSent
+            )
+            val validSig = MeshWireValidator.verifyEd25519Signature(
+                publicKey32 = pkBytes,
+                messageUtf8 = decideAckTranscript.toByteArray(StandardCharsets.UTF_8),
+                signature64 = sigBytes
+            )
+            if (!validSig) {
+                throw IllegalStateException("Desktop Ed25519 signature over decide-ack transcript failed verification")
+            }
+            desktopSigVerified = true
+        }
+
+        if (canonicalRequested == "once") {
+            if (!toctouVerified) {
+                throw IllegalStateException(
+                    "Desktop hub reported toctou_verified == false for 'once' decision; keeping approval pending"
+                )
+            }
+            if (cleanToctouMode == "workspace_files" && !effectiveWorkspaceToctou) {
+                throw IllegalStateException(
+                    "Desktop decide ack toctou_mode 'workspace_files' requires workspace_toctou_verified == true; keeping approval pending"
+                )
+            }
+            if (cleanToctouMode == "closure" && !effectiveClosureToctou) {
+                throw IllegalStateException(
+                    "Desktop decide ack toctou_mode 'closure' requires closure_toctou_verified == true; keeping approval pending"
+                )
+            }
+            if (closureToctouVerified == false && workspaceToctouVerified == false) {
+                throw IllegalStateException(
+                    "Desktop hub reported both workspace_toctou_verified == false and closure_toctou_verified == false; keeping approval pending"
+                )
+            }
+            if ((workspaceToctouVerified != null || closureToctouVerified != null) &&
+                workspaceToctouVerified != true &&
+                closureToctouVerified != true
             ) {
                 throw IllegalStateException(
-                    "Desktop decide ack decided_at_unix_ms ($decidedAtUnixMs) predates approval creation ($approvalCreatedAtUnixMs)"
+                    "Desktop hub reported unverified workspace/closure TOCTOU state (workspace=$workspaceToctouVerified, closure=$closureToctouVerified); keeping approval pending"
                 )
             }
-        }
-        if (canonicalRequested == "once") {
             if (!biometricKeySignatureValid || !hardwareAttestationVerified || !biometricVerified) {
                 throw IllegalStateException(
                     "Desktop hub did not confirm hardware_attestation_verified == true for 'once' decision; keeping approval pending"
+                )
+            }
+        } else {
+            // canonicalRequested == "deny": allow toctouVerified == false ONLY when signed desktop decide-ack is verified
+            // and TOCTOU flags remain internally consistent!
+            if (cleanToctouMode == "closure" && closureToctouVerified != null && toctouVerified != closureToctouVerified) {
+                throw IllegalStateException(
+                    "Desktop decide ack 'deny' with toctou_mode 'closure' has inconsistent toctou_verified vs closure_toctou_verified"
+                )
+            }
+            if (cleanToctouMode == "workspace_files") {
+                if (toctouVerified && !effectiveWorkspaceToctou) {
+                    throw IllegalStateException(
+                        "Desktop decide ack 'deny' with toctou_mode 'workspace_files' and toctou_verified == true requires workspace_toctou_verified == true"
+                    )
+                }
+                if (!toctouVerified && (workspaceToctouVerified == true || closureToctouVerified == true)) {
+                    throw IllegalStateException(
+                        "Desktop decide ack 'deny' with toctou_verified == false cannot claim workspace/closure TOCTOU verified"
+                    )
+                }
+            }
+            if (!toctouVerified && !desktopSigVerified) {
+                throw IllegalStateException(
+                    "Desktop hub reported toctou_verified == false on 'deny' without verified desktop_signature_hex; keeping approval pending"
                 )
             }
         }
@@ -1394,7 +2098,8 @@ data class MeshDecideAckEnvelope(
     }
 
     companion object {
-        const val DEFAULT_MAX_DECIDED_AT_SKEW_MS: Long = 300_000L
+        const val DEFAULT_MAX_FUTURE_SKEW_MS: Long = 120_000L
+        const val DEFAULT_MAX_DECIDED_AT_SKEW_MS: Long = DEFAULT_MAX_FUTURE_SKEW_MS
     }
 }
 
@@ -1419,21 +2124,72 @@ data class NetworkSocketOutcome(
     val desktopFingerprintHex: String? = null,
     val desktopSignatureHex: String? = null,
     val estimatedHeaderTxBytes: Long = 0L,
-    val measuredBodyTxBytes: Long = (txBytes - estimatedHeaderTxBytes).coerceAtLeast(0L),
-    val txAccountingBasis: String = TX_ACCOUNTING_BASIS_ESTIMATED_HEADERS_MEASURED_BODY
+    val measuredBodyTxBytes: Long = 0L,
+    val txAccountingBasis: String = TX_ACCOUNTING_BASIS_ESTIMATED_HEADERS_MEASURED_BODY,
+    val osSocketMeasured: Boolean? = null,
+    val unlockVerifiedDownloadWindow: Boolean = false,
+    val finalUrl: String? = null,
+    val decideResponseJson: String? = null,
+    val expectedApprovalId: String? = null,
+    val expectedDecision: String? = null,
+    val expectedPayloadSha256: String? = null,
+    val expectedApprovalExpiresAtMs: Long? = null,
+    val clientNowUnixMs: Long? = null,
+    val pollResponseJson: String? = null,
+    val expectedPollRequestTimestampMs: Long? = null
 ) {
+    val isLanTransferPurpose: Boolean
+        get() {
+            val normalized = purpose.trim().lowercase(Locale.US)
+            if (normalized.isEmpty() ||
+                normalized.startsWith("verified_model_download") ||
+                normalized.startsWith("gguf_download") ||
+                normalized.startsWith("model_download") ||
+                normalized == "air_gap_hard_lock" ||
+                normalized == "unlock_verified_download_window"
+            ) {
+                return false
+            }
+            return normalized.contains("mesh") ||
+                normalized.contains("lan") ||
+                normalized.contains("pair") ||
+                normalized.contains("approval") ||
+                normalized.contains("decide") ||
+                normalized.contains("poll")
+        }
+
     fun toJsonString(): String = JSONObject().apply {
+        val safeHeaderTx = estimatedHeaderTxBytes.coerceAtLeast(0L)
+        val safeBodyTx = measuredBodyTxBytes.coerceAtLeast(0L)
+        val effectiveTx = maxOf(txBytes.coerceAtLeast(0L), safeHeaderTx + safeBodyTx)
+        val effectiveRx = rxBytes.coerceAtLeast(0L)
         put("purpose", purpose)
         put("endpoint", url)
         put("url", url)
         put("method", method)
-        put("tx_bytes", txBytes.coerceAtLeast(0L))
-        put("rx_bytes", rxBytes.coerceAtLeast(0L))
-        put("lan_bytes_sent", txBytes.coerceAtLeast(0L))
-        put("lan_bytes_received", rxBytes.coerceAtLeast(0L))
-        put("estimated_header_tx_bytes", estimatedHeaderTxBytes.coerceAtLeast(0L))
-        put("measured_body_tx_bytes", measuredBodyTxBytes.coerceAtLeast(0L))
-        put("tx_accounting_basis", txAccountingBasis)
+        put("tx_bytes", effectiveTx)
+        put("rx_bytes", effectiveRx)
+        if (isLanTransferPurpose) {
+            put("lan_bytes_sent", effectiveTx)
+            put("lan_bytes_received", effectiveRx)
+        }
+        val resolvedBasis = if (blocked && effectiveTx == 0L) {
+            TX_ACCOUNTING_BASIS_ZERO_BLOCKED
+        } else {
+            txAccountingBasis
+        }
+        put("estimated_header_tx_bytes", safeHeaderTx)
+        put("measured_body_tx_bytes", safeBodyTx)
+        put("tx_accounting_basis", resolvedBasis)
+        if (osSocketMeasured != null) {
+            put("os_socket_measured", osSocketMeasured)
+        }
+        if (unlockVerifiedDownloadWindow) {
+            put("unlock_verified_download_window", true)
+        }
+        if (!finalUrl.isNullOrBlank()) {
+            put("final_url", finalUrl)
+        }
         put("blocked", blocked)
         put("egress_blocked", blocked)
         put("hard_locked", hardLocked)
@@ -1446,6 +2202,24 @@ data class NetworkSocketOutcome(
         if (!desktopPublicKeyHex.isNullOrBlank()) put("desktop_public_key_hex", desktopPublicKeyHex)
         if (!desktopFingerprintHex.isNullOrBlank()) put("desktop_fingerprint_hex", desktopFingerprintHex)
         if (!desktopSignatureHex.isNullOrBlank()) put("desktop_signature_hex", desktopSignatureHex)
+        if (!decideResponseJson.isNullOrBlank()) {
+            put("decide_response_json", runCatching { JSONObject(decideResponseJson) }.getOrElse { decideResponseJson })
+        }
+        if (!expectedApprovalId.isNullOrBlank()) put("expected_approval_id", expectedApprovalId)
+        if (!expectedDecision.isNullOrBlank()) put("expected_decision", expectedDecision)
+        if (!expectedPayloadSha256.isNullOrBlank()) put("expected_payload_sha256", expectedPayloadSha256)
+        if (expectedApprovalExpiresAtMs != null && expectedApprovalExpiresAtMs > 0L) {
+            put("expected_approval_expires_at_ms", expectedApprovalExpiresAtMs)
+        }
+        if (clientNowUnixMs != null && clientNowUnixMs > 0L) {
+            put("client_now_unix_ms", clientNowUnixMs)
+        }
+        if (!pollResponseJson.isNullOrBlank()) {
+            put("poll_response_json", runCatching { JSONObject(pollResponseJson) }.getOrElse { pollResponseJson })
+        }
+        if (expectedPollRequestTimestampMs != null && expectedPollRequestTimestampMs > 0L) {
+            put("expected_poll_request_timestamp_ms", expectedPollRequestTimestampMs)
+        }
     }.toString()
 
     companion object {
@@ -2341,6 +3115,8 @@ object SelfwareJsonParser {
     fun parseUiNode(obj: JSONObject): UiNode {
         val kindStr = obj.firstString("kind", "type")
             ?: throw IllegalArgumentException("UiNode missing kind/type")
+        val isTimePickerAlias = kindStr.trim().equals("TimePicker", ignoreCase = true) ||
+            kindStr.trim().equals("time_picker", ignoreCase = true)
         val kind = UiNodeKind.fromWire(kindStr)
         val title = obj.firstString("title", "label")
         val id = obj.firstString("id") ?: "${kind.wireName}-${title ?: obj.hashCode()}"
@@ -2521,7 +3297,8 @@ object SelfwareJsonParser {
             addActionId = obj.firstString("add_action_id", "addActionId"),
             options = options,
             selected = obj.firstString("selected"),
-            includeTime = obj.firstNullableBool("include_time", "includeTime"),
+            includeTime = if (isTimePickerAlias) true else obj.firstNullableBool("include_time", "includeTime"),
+            timeOnly = isTimePickerAlias || (obj.firstNullableBool("time_only", "timeOnly") == true),
             filterFields = filterFields,
             gridColumns = gridColumns,
             minItemWidth = obj.firstNullableDouble("min_item_width", "minItemWidth")?.toFloat(),
@@ -2537,6 +3314,8 @@ object SelfwareJsonParser {
             stabilityField = obj.firstString("stability_field", "stabilityField"),
             difficultyField = obj.firstString("difficulty_field", "difficultyField"),
             dueField = obj.firstString("due_field", "dueField"),
+            repsField = obj.firstString("reps_field", "repsField"),
+            lapsesField = obj.firstString("lapses_field", "lapsesField"),
             reviewActionId = obj.firstString("review_action_id", "reviewActionId")
         )
     }
@@ -2971,7 +3750,9 @@ object SelfwareJsonParser {
             expectedVersion = obj.firstNullableInt("expected_version", "expectedVersion")
                 ?: inner?.firstNullableInt("expected_version", "expectedVersion"),
             opGeneration = obj.firstNullableLong("op_generation", "opGeneration")
-                ?: inner?.firstNullableLong("op_generation", "opGeneration")
+                ?: inner?.firstNullableLong("op_generation", "opGeneration"),
+            clientOpId = obj.firstNullableLong("client_op_id", "clientOpId")
+                ?: inner?.firstNullableLong("client_op_id", "clientOpId")
         )
     }
 
@@ -3001,6 +3782,14 @@ object SelfwareJsonParser {
         val root = JSONObject(json)
         val obj = root.optJSONObject("ledger") ?: root
         return parsePrivacyLedgerObject(root, obj)
+    }
+
+    fun parseRawLedgerStrict(json: String): PrivacyLedger {
+        val parsed = parsePrivacyLedger(json)
+        require(parsed.securityStatus == LedgerSecurityStatus.MEASURED && !parsed.isFailClosedBlocked) {
+            "Strict raw core privacy ledger validation failed (missing or invalid privacy_mode, air_gap_locked, cloud_bytes_sent, lan_bytes_sent, or lan_bytes_received)."
+        }
+        return parsed
     }
 
     private fun parsePrivacyModeStrict(rawMode: Any?): PrivacyMode? = when (rawMode) {
@@ -3034,14 +3823,168 @@ object SelfwareJsonParser {
         else -> null
     }
 
+    private fun parseStrictNonNegativeJsonInteger(obj: JSONObject, vararg keys: String): Long? {
+        for (k in keys) {
+            if (!obj.has(k)) continue
+            if (obj.isNull(k)) return null
+            val raw = obj.opt(k)
+            return when (raw) {
+                is Long -> raw.takeIf { it >= 0L }
+                is Int -> raw.toLong().takeIf { it >= 0L }
+                is Short -> raw.toLong().takeIf { it >= 0L }
+                is Byte -> raw.toLong().takeIf { it >= 0L }
+                is Number -> {
+                    val d = raw.toDouble()
+                    if (!d.isFinite() || d % 1.0 != 0.0 || d < 0.0 || d > Long.MAX_VALUE.toDouble()) {
+                        null
+                    } else {
+                        raw.toLong().takeIf { it >= 0L }
+                    }
+                }
+                else -> null
+            }
+        }
+        return null
+    }
+
+    internal fun parseNativePairedMeshSessionOrNull(root: JSONObject, obj: JSONObject): NativePairedMeshSessionInfo? {
+        val pm = obj.optJSONObject("paired_mesh_session")
+            ?: obj.optJSONObject("pairedMeshSession")
+            ?: root.optJSONObject("paired_mesh_session")
+            ?: root.optJSONObject("pairedMeshSession")
+            ?: return null
+        val ackVerified = (pm.opt("desktop_ack_verified") == true) ||
+            (pm.opt("desktopAckVerified") == true)
+        return NativePairedMeshSessionInfo(
+            endpoint = pm.firstNonBlankString("endpoint", "paired_endpoint", "lan_endpoint").orEmpty(),
+            deviceId = pm.firstNonBlankString("device_id", "deviceId").orEmpty(),
+            desktopDeviceId = pm.firstNonBlankString("desktop_device_id", "desktopDeviceId"),
+            desktopPublicKeyHex = pm.firstNonBlankString(
+                "desktop_public_key_hex",
+                "desktop_ed25519_pubkey_hex",
+                "desktopPublicKeyHex"
+            ),
+            desktopFingerprintHex = pm.firstNonBlankString("desktop_fingerprint_hex", "desktopFingerprintHex"),
+            pairedAtMs = pm.firstLong("paired_at_ms", "paired_at_unix_ms", "timestamp_ms", defaultValue = 0L),
+            desktopAckVerified = ackVerified
+        )
+    }
+
+    internal fun parseTxAccountingBasis(root: JSONObject, obj: JSONObject): String {
+        val strictSnap = root.optJSONObject("strict_snapshot")
+        val raw = obj.firstNonBlankString("tx_accounting_basis", "accounting_basis", "txAccountingBasis")
+            ?: root.firstNonBlankString("tx_accounting_basis", "accounting_basis", "txAccountingBasis")
+            ?: strictSnap?.firstNonBlankString("tx_accounting_basis", "accounting_basis", "txAccountingBasis")
+            ?: return "zero_egress_blocked"
+        return when (val clean = raw.trim().lowercase(Locale.US)) {
+            "blocked_pre_connect" -> "zero_egress_blocked"
+            "mixed_estimated_header_measured_body",
+            "mixed_estimated_headers_measured_body" -> "estimated_headers_measured_body"
+            else -> clean
+        }
+    }
+
+    internal fun parseOsSocketPosture(root: JSONObject, obj: JSONObject): String {
+        val strictSnap = root.optJSONObject("strict_snapshot")
+        fun normalizePostureToken(token: String?): String? = when (val clean = token?.trim()?.lowercase(Locale.US)) {
+            null, "", "unmeasured", "unmeasured_platform" -> null
+            "measured_zero" -> "measured_zero"
+            "measured_lan_or_pinned_only" -> "measured_lan_or_pinned_only"
+            "measured_non_zero", "measured_cloud_non_zero" -> "measured_non_zero"
+            else -> clean
+        }
+        fun extractMeasurementStateTag(container: JSONObject?): String? {
+            if (container == null) return null
+            val raw = container.opt("os_socket_measurement_state")
+                ?: container.opt("osSocketMeasurementState")
+                ?: return null
+            return when (raw) {
+                is JSONObject -> raw.firstNonBlankString("state")
+                is String -> raw
+                else -> null
+            }
+        }
+        val fromPostureField = normalizePostureToken(
+            obj.firstNonBlankString("os_socket_posture", "osSocketPosture")
+                ?: root.firstNonBlankString("os_socket_posture", "osSocketPosture")
+                ?: strictSnap?.firstNonBlankString("os_socket_posture", "osSocketPosture")
+        )
+        if (fromPostureField != null) return fromPostureField
+
+        val fromStateObj = normalizePostureToken(
+            extractMeasurementStateTag(obj)
+                ?: extractMeasurementStateTag(root)
+                ?: extractMeasurementStateTag(strictSnap)
+        )
+        return fromStateObj ?: "unmeasured"
+    }
+
     private fun parsePrivacyLedgerObject(root: JSONObject, obj: JSONObject): PrivacyLedger {
         val rawMode = obj.firstNonNullAny("privacy_mode", "privacyMode")
             ?: root.firstNonNullAny("privacy_mode", "privacyMode")
         val strictMode = parsePrivacyModeStrict(rawMode)
-        val strictCloudBytes = obj.firstNullableLong("cloud_bytes_sent", "cloudBytesSent")
-            ?.takeIf { it >= 0L }
-        val strictLanBytes = obj.firstNullableLong("lan_bytes_sent", "lanBytesSent")
-            ?.takeIf { it >= 0L }
+        val strictCloudBytes = parseStrictNonNegativeJsonInteger(obj, "cloud_bytes_sent", "cloudBytesSent")
+        val strictLanBytes = parseStrictNonNegativeJsonInteger(obj, "lan_bytes_sent", "lanBytesSent")
+        val strictLanBytesReceived = parseStrictNonNegativeJsonInteger(obj, "lan_bytes_received", "lanBytesReceived")
+        val verifiedDlSent = parseStrictNonNegativeJsonInteger(
+            obj,
+            "verified_download_bytes_sent",
+            "verifiedDownloadBytesSent"
+        ) ?: parseStrictNonNegativeJsonInteger(
+            root,
+            "verified_download_bytes_sent",
+            "verifiedDownloadBytesSent"
+        ) ?: 0L
+        val verifiedDlReceived = parseStrictNonNegativeJsonInteger(
+            obj,
+            "verified_download_bytes_received",
+            "verifiedDownloadBytesReceived"
+        ) ?: parseStrictNonNegativeJsonInteger(
+            root,
+            "verified_download_bytes_received",
+            "verifiedDownloadBytesReceived"
+        ) ?: 0L
+        val estimatedHeaderTxBytes = parseStrictNonNegativeJsonInteger(
+            obj,
+            "total_estimated_header_tx_bytes",
+            "estimated_header_tx_bytes",
+            "estimatedHeaderTxBytes"
+        ) ?: parseStrictNonNegativeJsonInteger(
+            root,
+            "estimated_header_tx_bytes",
+            "total_estimated_header_tx_bytes",
+            "estimatedHeaderTxBytes"
+        ) ?: 0L
+        val measuredBodyTxBytes = parseStrictNonNegativeJsonInteger(
+            obj,
+            "total_measured_body_tx_bytes",
+            "measured_body_tx_bytes",
+            "measuredBodyTxBytes"
+        ) ?: parseStrictNonNegativeJsonInteger(
+            root,
+            "measured_body_tx_bytes",
+            "total_measured_body_tx_bytes",
+            "measuredBodyTxBytes"
+        ) ?: 0L
+        val txAccountingBasis = parseTxAccountingBasis(root, obj)
+        val osSocketPosture = parseOsSocketPosture(root, obj)
+        val degradedFlag = (root.opt("ledger_degraded") == true) ||
+            (obj.opt("ledger_degraded") == true) ||
+            (root.opt("ledgerDegraded") == true) ||
+            (obj.opt("ledgerDegraded") == true)
+        val degradedReason = obj.firstNonBlankString("ledger_degraded_reason", "degraded_reason", "ledgerDegradedReason")
+            ?: root.firstNonBlankString("ledger_degraded_reason", "degraded_reason", "ledgerDegradedReason")
+            ?: if (degradedFlag) "native privacy ledger reported ledger_degraded=true" else null
+        val pairedMeshSession = parseNativePairedMeshSessionOrNull(root, obj)
+        val decideAckVerified = root.firstNullableBool("decide_ack_verified", "decideAckVerified")
+            ?: obj.firstNullableBool("decide_ack_verified", "decideAckVerified")
+        val pollAckVerified = root.firstNullableBool("poll_ack_verified", "pollAckVerified")
+            ?: obj.firstNullableBool("poll_ack_verified", "pollAckVerified")
+        val pairedAckVerified = root.firstNullableBool("paired_ack_verified", "pairedAckVerified")
+            ?: obj.firstNullableBool("paired_ack_verified", "pairedAckVerified")
+            ?: pairedMeshSession?.desktopAckVerified
+        val idempotentReplay = root.firstNullableBool("idempotent_replay", "idempotentReplay")
+            ?: obj.firstNullableBool("idempotent_replay", "idempotentReplay")
 
         val models = mutableListOf<VerifiedModelEntry>()
         (obj.optJSONArray("verified_models") ?: obj.optJSONArray("active_models") ?: obj.optJSONArray("activeModels"))?.let { arr ->
@@ -3053,7 +3996,10 @@ object SelfwareJsonParser {
 
         val egressBlocks = obj.firstNullableLong("egress_blocks", "egressBlocks")?.coerceAtLeast(0L) ?: 0L
         val consentBlocks = obj.firstNullableLong("consent_blocks", "consentBlocks")?.coerceAtLeast(0L) ?: 0L
-        val allSecurityFieldsValid = strictMode != null && strictCloudBytes != null && strictLanBytes != null
+        val allSecurityFieldsValid = strictMode != null &&
+            strictCloudBytes != null &&
+            strictLanBytes != null &&
+            strictLanBytesReceived != null
 
         if (!allSecurityFieldsValid) {
             return PrivacyLedger(
@@ -3067,11 +4013,25 @@ object SelfwareJsonParser {
                 vaultEncrypted = obj.firstNullableBool("vault_encrypted", "vaultEncrypted"),
                 activeModels = models,
                 lastAuditTimestamp = obj.firstString("last_audit_timestamp", "lastAuditTimestamp"),
-                cloudBytesMeasured = strictCloudBytes != null,
-                lanBytesMeasured = strictLanBytes != null,
+                cloudBytesMeasured = false,
+                lanBytesMeasured = strictLanBytes != null && strictLanBytesReceived != null,
                 egressBlocks = egressBlocks,
                 consentBlocks = consentBlocks,
-                securityStatus = LedgerSecurityStatus.UNKNOWN_BLOCKED
+                securityStatus = LedgerSecurityStatus.UNKNOWN_BLOCKED,
+                lanBytesReceived = strictLanBytesReceived ?: -1L,
+                verifiedDownloadBytesSent = verifiedDlSent,
+                verifiedDownloadBytesReceived = verifiedDlReceived,
+                ledgerDegraded = true,
+                ledgerDegradedReason = degradedReason ?: "missing mandatory privacy ledger security fields",
+                pairedMeshSession = pairedMeshSession,
+                decideAckVerified = decideAckVerified,
+                pollAckVerified = pollAckVerified,
+                pairedAckVerified = pairedAckVerified,
+                idempotentReplay = idempotentReplay,
+                txAccountingBasis = txAccountingBasis,
+                osSocketPosture = osSocketPosture,
+                estimatedHeaderTxBytes = estimatedHeaderTxBytes,
+                measuredBodyTxBytes = measuredBodyTxBytes
             )
         }
 
@@ -3079,6 +4039,12 @@ object SelfwareJsonParser {
         val airGapLocked = root.firstNullableBool("airgapped")
             ?: obj.firstNullableBool("air_gap_locked", "airGapLocked")
             ?: (resolvedMode == PrivacyMode.SOVEREIGN_DEVICE_ONLY)
+        val cloudMeasured = PrivacyLedger.computeCloudBytesMeasured(
+            isFailClosedBlocked = false,
+            ledgerDegraded = degradedFlag,
+            osSocketPosture = osSocketPosture,
+            txAccountingBasis = txAccountingBasis
+        )
 
         return PrivacyLedger(
             privacyMode = resolvedMode,
@@ -3091,11 +4057,25 @@ object SelfwareJsonParser {
             vaultEncrypted = obj.firstNullableBool("vault_encrypted", "vaultEncrypted"),
             activeModels = models,
             lastAuditTimestamp = obj.firstString("last_audit_timestamp", "lastAuditTimestamp"),
-            cloudBytesMeasured = true,
+            cloudBytesMeasured = cloudMeasured,
             lanBytesMeasured = true,
             egressBlocks = egressBlocks,
             consentBlocks = consentBlocks,
-            securityStatus = LedgerSecurityStatus.MEASURED
+            securityStatus = LedgerSecurityStatus.MEASURED,
+            lanBytesReceived = strictLanBytesReceived!!,
+            verifiedDownloadBytesSent = verifiedDlSent,
+            verifiedDownloadBytesReceived = verifiedDlReceived,
+            ledgerDegraded = degradedFlag,
+            ledgerDegradedReason = degradedReason,
+            pairedMeshSession = pairedMeshSession,
+            decideAckVerified = decideAckVerified,
+            pollAckVerified = pollAckVerified,
+            pairedAckVerified = pairedAckVerified,
+            idempotentReplay = idempotentReplay,
+            txAccountingBasis = txAccountingBasis,
+            osSocketPosture = osSocketPosture,
+            estimatedHeaderTxBytes = estimatedHeaderTxBytes,
+            measuredBodyTxBytes = measuredBodyTxBytes
         )
     }
 
@@ -3125,7 +4105,12 @@ object SelfwareJsonParser {
     }
 
     fun parseVoiceIntentResult(json: String): VoiceIntentResult {
+        require(json.isNotBlank()) { "sw_mobile_route_voice_intent returned blank JSON" }
         val root = JSONObject(json)
+        val explicitErr = root.firstNonBlankString("error")
+        if ((root.has("ok") && !root.optBoolean("ok", false)) || explicitErr != null) {
+            throw IllegalStateException("sw_mobile_route_voice_intent failed: ${explicitErr ?: "ok=false"}")
+        }
         val obj = root.optJSONObject("command") ?: root
         val args = obj.optJSONObject("arguments")
         return VoiceIntentResult(
@@ -3140,7 +4125,12 @@ object SelfwareJsonParser {
     }
 
     fun parseDeviceProbeReport(json: String): DeviceProbeReport {
+        require(json.isNotBlank()) { "sw_mobile_probe_device_json returned blank JSON" }
         val obj = JSONObject(json)
+        val explicitErr = obj.firstNonBlankString("error")
+        if ((obj.has("ok") && !obj.optBoolean("ok", false)) || explicitErr != null) {
+            throw IllegalStateException("sw_mobile_probe_device_json failed: ${explicitErr ?: "ok=false"}")
+        }
         val hardware = obj.optJSONObject("hardware")
         val profile = obj.optJSONObject("profile")
         val plan = obj.optJSONObject("plan")
@@ -3435,22 +4425,40 @@ object SelfwareJsonParser {
     }
 
     fun parseSeekerTxPreflightReport(json: String): SeekerTxPreflightReport {
-        val root = JSONObject(json)
+        if (json.isBlank()) {
+            return SeekerTxPreflightReport.unknownBlockedFailClosed(
+                reason = "UNKNOWN / BLOCKED: sw_mobile_seeker_tx_preflight returned empty output."
+            )
+        }
+        val root = try {
+            JSONObject(json)
+        } catch (err: Exception) {
+            return SeekerTxPreflightReport.unknownBlockedFailClosed(
+                reason = "UNKNOWN / BLOCKED: malformed preflight JSON (${err.message ?: err.javaClass.simpleName})."
+            )
+        }
         if (root.has("ok") && !root.optBoolean("ok", true)) {
-            throw IllegalStateException(root.optString("error", "sw_mobile_seeker_tx_preflight failed"))
+            val errMsg = root.optString("error", "sw_mobile_seeker_tx_preflight returned ok=false")
+            return SeekerTxPreflightReport.unknownBlockedFailClosed(
+                reason = "UNKNOWN / BLOCKED: $errMsg"
+            )
         }
         val obj = root.optJSONObject("report") ?: root
         val findingsArr = obj.optJSONArray("findings") ?: JSONArray()
-        val findings = List(findingsArr.length()) { idx ->
-            val f = findingsArr.getJSONObject(idx)
-            PreflightFinding(
-                code = f.firstString("code") ?: "unknown",
-                severity = f.firstString("severity") ?: "warn",
-                summary = f.firstString("summary") ?: "",
-                instructionIndex = f.firstNullableInt("instruction_index", "instructionIndex"),
-                programId = f.firstNonBlankString("program_id", "programId"),
-                detail = f.firstNonBlankString("detail")
-            )
+        val findings = buildList {
+            for (idx in 0 until findingsArr.length()) {
+                val f = findingsArr.optJSONObject(idx) ?: continue
+                add(
+                    PreflightFinding(
+                        code = f.firstNonBlankString("code") ?: "unknown",
+                        severity = f.firstNonBlankString("severity") ?: "unknown",
+                        summary = f.firstString("summary") ?: "",
+                        instructionIndex = f.firstNullableInt("instruction_index", "instructionIndex"),
+                        programId = f.firstNonBlankString("program_id", "programId"),
+                        detail = f.firstNonBlankString("detail")
+                    )
+                )
+            }
         }
         val haptic = (obj.optJSONObject("haptic_trigger") ?: obj.optJSONObject("hapticTrigger"))
             ?.let { parseHapticTrigger(it) }
@@ -3458,34 +4466,51 @@ object SelfwareJsonParser {
         val rawVerdict = obj.firstNonBlankString("verdict")?.lowercase(Locale.US)
         val rawRiskLevel = obj.firstNonBlankString("risk_level", "riskLevel")?.lowercase(Locale.US)
         val rawExplicitBlock = obj.firstNullableBool("requires_explicit_block", "requiresExplicitBlock")
-        val strictSecurityVerdict = PreflightSecurityVerdict.fromStrictWire(rawVerdict)
+        val decodedInstructionCount = obj.firstInt("decoded_instruction_count", "decodedInstructionCount", defaultValue = 0)
+        val reconciledVerdict = PreflightSecurityVerdict.reconcileConsistentVerdict(
+            rawVerdict = rawVerdict,
+            rawRiskLevel = rawRiskLevel,
+            requiresExplicitBlock = rawExplicitBlock,
+            findings = findings,
+            decodedInstructionCount = decodedInstructionCount
+        )
 
-        // Fail closed (`P1 #7`): missing or unrecognized verdict, risk_level, or requires_explicit_block -> UNKNOWN_BLOCKED!
-        if (strictSecurityVerdict == null || rawRiskLevel.isNullOrEmpty() || rawExplicitBlock == null) {
+        // Fail closed (`P1 #6`, `P1 #7` & `P1 #8d`): missing, unrecognized, or inconsistent verdict/risk_level/requires_explicit_block -> UNKNOWN_BLOCKED!
+        if (reconciledVerdict == PreflightSecurityVerdict.UNKNOWN_BLOCKED ||
+            rawRiskLevel.isNullOrEmpty() ||
+            rawExplicitBlock == null
+        ) {
             val rawExplanation = obj.firstString("explanation").orEmpty()
             return SeekerTxPreflightReport(
-                riskLevel = PreflightSecurityVerdict.UNKNOWN_BLOCKED.wireValue,
-                verdict = PreflightSecurityVerdict.UNKNOWN_BLOCKED.wireValue,
-                requiresExplicitBlock = true,
+                rawRiskLevel = "unknown",
+                rawVerdict = PreflightSecurityVerdict.UNKNOWN_BLOCKED.wireValue,
+                rawRequiresExplicitBlock = true,
                 findings = findings,
                 explanation = rawExplanation.ifBlank {
-                    "UNKNOWN / BLOCKED: preflight response omitted required security verdict fields."
+                    "UNKNOWN / BLOCKED: preflight response contained missing or inconsistent security verdict fields."
                 },
                 hapticTrigger = haptic ?: HapticTriggerSpec(pattern = "warning_double", intensity = 0.9, durationMs = 120),
-                decodedInstructionCount = obj.firstInt("decoded_instruction_count", "decodedInstructionCount", defaultValue = 0),
-                securityVerdict = PreflightSecurityVerdict.UNKNOWN_BLOCKED
+                decodedInstructionCount = decodedInstructionCount,
+                requestedSecurityVerdict = PreflightSecurityVerdict.UNKNOWN_BLOCKED
             )
         }
 
+        val effectiveExplicitBlock = rawExplicitBlock || reconciledVerdict == PreflightSecurityVerdict.BLOCK
+        val effectiveHaptic = if (effectiveExplicitBlock && haptic == null) {
+            HapticTriggerSpec(pattern = "warning_double", intensity = 0.9, durationMs = 120)
+        } else {
+            haptic
+        }
+
         return SeekerTxPreflightReport(
-            riskLevel = rawRiskLevel,
-            verdict = rawVerdict ?: strictSecurityVerdict.wireValue,
-            requiresExplicitBlock = rawExplicitBlock || strictSecurityVerdict == PreflightSecurityVerdict.BLOCK,
+            rawRiskLevel = rawRiskLevel,
+            rawVerdict = reconciledVerdict.wireValue,
+            rawRequiresExplicitBlock = effectiveExplicitBlock,
             findings = findings,
             explanation = obj.firstString("explanation") ?: "",
-            hapticTrigger = haptic,
-            decodedInstructionCount = obj.firstInt("decoded_instruction_count", "decodedInstructionCount", defaultValue = 0),
-            securityVerdict = strictSecurityVerdict
+            hapticTrigger = effectiveHaptic,
+            decodedInstructionCount = decodedInstructionCount,
+            requestedSecurityVerdict = reconciledVerdict
         )
     }
 
@@ -3506,11 +4531,62 @@ object SelfwareJsonParser {
         )
     }
 
+    private fun parseRequiredExplicitZeroCloudBytes(
+        root: JSONObject,
+        envelopeLabel: String
+    ): Long {
+        val hasKey = (root.has("cloud_bytes_sent") && !root.isNull("cloud_bytes_sent")) ||
+            (root.has("cloudBytesSent") && !root.isNull("cloudBytesSent"))
+        if (!hasKey) {
+            throw IllegalStateException("$envelopeLabel missing explicit cloud_bytes_sent")
+        }
+        val cloudBytes = parseStrictNonNegativeJsonInteger(root, "cloud_bytes_sent", "cloudBytesSent")
+            ?: throw IllegalStateException("Malformed cloud_bytes_sent in $envelopeLabel")
+        if (cloudBytes != 0L) {
+            throw IllegalStateException("$envelopeLabel reported non-zero cloud_bytes_sent ($cloudBytes)")
+        }
+        return cloudBytes
+    }
+
+    private fun parseOptionalStrictBoolean(
+        root: JSONObject,
+        envelopeLabel: String,
+        vararg keys: String
+    ): Boolean? {
+        for (k in keys) {
+            if (!root.has(k) || root.isNull(k)) continue
+            val raw = root.opt(k)
+            return (raw as? Boolean)
+                ?: throw IllegalStateException("$envelopeLabel field '$k' must be a JSON boolean")
+        }
+        return null
+    }
+
+    private fun parseOptionalStrictPositiveTimestamp(
+        root: JSONObject,
+        envelopeLabel: String,
+        vararg keys: String
+    ): Long? {
+        for (k in keys) {
+            if (!root.has(k) || root.isNull(k)) continue
+            val parsed = parseStrictNonNegativeJsonInteger(root, k)
+                ?: throw IllegalStateException("$envelopeLabel field '$k' must be a positive integer timestamp")
+            if (parsed <= 0L) {
+                throw IllegalStateException("$envelopeLabel field '$k' must be > 0 (got $parsed)")
+            }
+            return parsed
+        }
+        return null
+    }
+
     fun parseMeshPairHandshakeBundle(json: String): MeshPairHandshakeBundle {
         val root = JSONObject(json)
         if (root.has("ok") && !root.optBoolean("ok", true)) {
-            throw IllegalStateException(root.optString("error", "sw_mobile_pair_lan_node failed"))
+            val err = root.optString("error", "sw_mobile_pair_lan_node failed")
+            val detail = root.optString("detail", "")
+            throw IllegalStateException(if (detail.isNotBlank()) "$err ($detail)" else err)
         }
+        val cloudBytes = parseRequiredExplicitZeroCloudBytes(root, "Mesh pair handshake bundle")
         val reqBody = root.optJSONObject("request_body") ?: JSONObject()
         return MeshPairHandshakeBundle(
             endpoint = root.firstString("endpoint") ?: "",
@@ -3523,7 +4599,7 @@ object SelfwareJsonParser {
             totpCode = root.firstString("totp_code", "totpCode") ?: "",
             timestampMs = root.firstLong("timestamp_ms", "timestampMs", defaultValue = 0L),
             requestBodyJson = reqBody.toString(),
-            cloudBytesSent = root.firstLong("cloud_bytes_sent", "cloudBytesSent", defaultValue = 0L)
+            cloudBytesSent = cloudBytes
         )
     }
 
@@ -3534,6 +4610,7 @@ object SelfwareJsonParser {
             val detail = root.firstNonBlankString("detail")
             throw IllegalStateException(if (detail != null && detail != err) "$err: $detail" else err)
         }
+        val cloudBytes = parseRequiredExplicitZeroCloudBytes(root, "Mesh approval decision bundle")
         val reqBody = root.optJSONObject("request_body") ?: JSONObject()
         return MeshApprovalDecisionBundle(
             approvalId = root.firstString("approval_id", "approvalId") ?: "",
@@ -3543,7 +4620,7 @@ object SelfwareJsonParser {
             devicePublicKeyHex = root.firstString("device_public_key_hex", "devicePublicKeyHex") ?: "",
             timestampMs = root.firstLong("timestamp_ms", "timestampMs", defaultValue = 0L),
             requestBodyJson = reqBody.toString(),
-            cloudBytesSent = root.firstLong("cloud_bytes_sent", "cloudBytesSent", defaultValue = 0L),
+            cloudBytesSent = cloudBytes,
             biometricChallengeNonce = root.firstString("biometric_challenge_nonce", "biometricChallengeNonce")
                 ?: reqBody.firstString("biometric_challenge_nonce").orEmpty(),
             biometricPubkeyHex = root.firstString("biometric_pubkey_hex", "biometricPubkeyHex")
@@ -3593,15 +4670,7 @@ object SelfwareJsonParser {
                 "Desktop approvals envelope count mismatch: declared $declaredCount, actual ${arr.length()}"
             )
         }
-        val cloudBytes = if (root.has("cloud_bytes_sent") && !root.isNull("cloud_bytes_sent")) {
-            root.firstNullableLong("cloud_bytes_sent")
-                ?: throw IllegalArgumentException("Malformed cloud_bytes_sent in mesh approvals envelope")
-        } else {
-            0L
-        }
-        if (cloudBytes != 0L) {
-            throw IllegalStateException("Desktop mesh approvals envelope reported non-zero cloud_bytes_sent ($cloudBytes)")
-        }
+        val cloudBytes = parseRequiredExplicitZeroCloudBytes(root, "Desktop mesh approvals envelope")
 
         val cards = List(arr.length()) { idx ->
             val c = arr.optJSONObject(idx)
@@ -3627,6 +4696,12 @@ object SelfwareJsonParser {
             if (!MeshWireValidator.isValidMeshSlug(challengeNonce, 8, 128)) {
                 throw IllegalArgumentException("Approval card '$approvalId' has invalid biometric_challenge_nonce")
             }
+            val rawCardToctouMode = c.firstNonBlankString("toctou_mode", "toctouMode")
+            val cardToctouMode = if (rawCardToctouMode != null) {
+                MeshWireValidator.requireCanonicalToctouMode(rawCardToctouMode)
+            } else {
+                "workspace_files"
+            }
             MeshRemoteApprovalCard(
                 approvalId = approvalId,
                 toolName = toolName,
@@ -3635,22 +4710,130 @@ object SelfwareJsonParser {
                 diffOrPreview = c.firstString("diff_or_preview", "diffOrPreview") ?: "",
                 payloadSha256 = payloadSha256,
                 biometricChallengeNonce = challengeNonce,
-                createdAtMs = c.firstLong("created_at_ms", "createdAtMs", defaultValue = 0L),
-                expiresAtMs = c.firstLong("expires_at_ms", "expiresAtMs", defaultValue = 0L)
+                createdAtMs = c.firstLong(
+                    "created_at_unix_ms",
+                    "created_at_ms",
+                    "createdAtUnixMs",
+                    "createdAtMs",
+                    defaultValue = 0L
+                ),
+                expiresAtMs = c.firstLong(
+                    "expires_at_unix_ms",
+                    "expires_at_ms",
+                    "expiresAtUnixMs",
+                    "expiresAtMs",
+                    defaultValue = 0L
+                ),
+                toctouMode = cardToctouMode
             )
         }
 
         return MeshPollApprovalsEnvelope(
             approvals = cards,
             count = declaredCount,
-            cloudBytesSent = cloudBytes
+            cloudBytesSent = cloudBytes,
+            polledAtUnixMs = root.firstNullableLong("polled_at_unix_ms", "polledAtUnixMs"),
+            approvalsDigestSha256 = root.firstNonBlankString("approvals_digest_sha256", "approvalsDigestSha256")
+                ?.lowercase(Locale.US),
+            desktopPublicKeyHex = root.firstNonBlankString("desktop_public_key_hex", "desktopPublicKeyHex")
+                ?.lowercase(Locale.US),
+            desktopFingerprintHex = root.firstNonBlankString("desktop_fingerprint_hex", "desktopFingerprintHex")
+                ?.lowercase(Locale.US),
+            desktopSignatureHex = root.firstNonBlankString("desktop_signature_hex", "desktopSignatureHex")
+                ?.lowercase(Locale.US)
         )
+    }
+
+    /**
+     * Parses `GET /api/mesh/approvals` and cryptographically verifies the desktop Ed25519
+     * `desktop_signature_hex` against the active QR-pinned `expectedDesktopPublicKeyHex` over
+     * `"selfware-mesh-poll-ack:v1:${deviceId}:${requestTsMs}:${polledAtUnixMs}:${count}:${approvalsDigestSha256Lower}"` (`P0 #3`).
+     */
+    fun parseAndVerifyMeshPollApprovalsEnvelope(
+        json: String,
+        expectedDeviceId: String,
+        requestTimestampMs: Long,
+        expectedDesktopPublicKeyHex: String,
+        nowUnixMs: Long = System.currentTimeMillis(),
+        maxClockSkewMs: Long = MeshDecideAckEnvelope.DEFAULT_MAX_DECIDED_AT_SKEW_MS
+    ): MeshPollApprovalsEnvelope {
+        val cleanDeviceId = expectedDeviceId.trim()
+        require(MeshWireValidator.isValidMeshSlug(cleanDeviceId, 2, 64)) {
+            "Invalid expectedDeviceId '$expectedDeviceId' for poll-ack verification"
+        }
+        require(requestTimestampMs > 0L) {
+            "Invalid requestTimestampMs ($requestTimestampMs) for poll-ack verification"
+        }
+        val cleanPinnedPkHex = expectedDesktopPublicKeyHex.trim().lowercase(Locale.US)
+        val pinnedPkBytes = MeshWireValidator.decodeHexOrNull(cleanPinnedPkHex, 32)
+            ?: throw IllegalStateException("Invalid QR-pinned 32-byte desktopPublicKeyHex")
+
+        val envelope = parseMeshPollApprovalsEnvelope(json)
+        val polledAt = envelope.polledAtUnixMs
+            ?: throw IllegalStateException("Desktop approvals poll response missing polled_at_unix_ms")
+        if (polledAt <= 0L) {
+            throw IllegalStateException("Desktop approvals poll response contained invalid polled_at_unix_ms ($polledAt)")
+        }
+        val skewNow = kotlin.math.abs(polledAt - nowUnixMs)
+        val skewReq = kotlin.math.abs(polledAt - requestTimestampMs)
+        if (skewNow > maxClockSkewMs || skewReq > maxClockSkewMs) {
+            throw IllegalStateException(
+                "Desktop approvals poll_ack polled_at_unix_ms ($polledAt) exceeded max clock skew ($maxClockSkewMs ms)"
+            )
+        }
+
+        val computedDigest = MeshWireValidator.computeApprovalsDigestSha256Hex(envelope.approvals)
+        val declaredDigest = envelope.approvalsDigestSha256?.trim()?.lowercase(Locale.US).orEmpty()
+        if (!MeshWireValidator.isValidHex(declaredDigest, 32)) {
+            throw IllegalStateException("Desktop approvals poll response missing valid 64-hex approvals_digest_sha256")
+        }
+        val declaredDigestBytes = MeshWireValidator.decodeHexOrNull(declaredDigest, 32)!!
+        val computedDigestBytes = MeshWireValidator.decodeHexOrNull(computedDigest, 32)!!
+        if (!MessageDigest.isEqual(declaredDigestBytes, computedDigestBytes)) {
+            throw IllegalStateException(
+                "Desktop approvals_digest_sha256 mismatch against polled approvals list"
+            )
+        }
+
+        val respDesktopPkHex = envelope.desktopPublicKeyHex?.trim()?.lowercase(Locale.US).orEmpty()
+        if (!respDesktopPkHex.equals(cleanPinnedPkHex, ignoreCase = true)) {
+            throw IllegalStateException(
+                "Desktop approvals poll response desktop_public_key_hex '$respDesktopPkHex' != QR-pinned '$cleanPinnedPkHex'"
+            )
+        }
+        val computedFp = MeshWireValidator.sha256Hex(pinnedPkBytes)
+        val respFpHex = envelope.desktopFingerprintHex?.trim()?.lowercase(Locale.US).orEmpty()
+        if (respFpHex.isEmpty() || respFpHex.length < 16 || !computedFp.startsWith(respFpHex)) {
+            throw IllegalStateException("Desktop approvals poll response desktop_fingerprint_hex mismatch")
+        }
+
+        val sigHex = envelope.desktopSignatureHex?.trim()?.lowercase(Locale.US).orEmpty()
+        val sigBytes = MeshWireValidator.decodeHexOrNull(sigHex, 64)
+            ?: throw IllegalStateException("Desktop approvals poll response missing or malformed 64-byte desktop_signature_hex")
+
+        val transcript = MeshWireValidator.buildPollAckTranscript(
+            deviceId = cleanDeviceId,
+            requestTsMs = requestTimestampMs,
+            polledAtUnixMs = polledAt,
+            count = envelope.count,
+            approvalsDigestSha256Lower = computedDigest
+        )
+        val verified = MeshWireValidator.verifyEd25519Signature(
+            publicKey32 = pinnedPkBytes,
+            messageUtf8 = transcript.toByteArray(StandardCharsets.UTF_8),
+            signature64 = sigBytes
+        )
+        if (!verified) {
+            throw IllegalStateException("Desktop Ed25519 signature over poll-ack transcript failed verification")
+        }
+        return envelope
     }
 
     fun parseAndVerifyMeshPairServerAck(
         json: String,
         expectedHandshake: MeshPairHandshakeBundle,
-        requireJcaSignatureIfNoNative: Boolean = true
+        requireJcaSignatureIfNoNative: Boolean = true,
+        expectedRequestChallengeNonceHex: String? = null
     ): MeshPairServerAck {
         val root = JSONObject(json)
         val status = root.firstNonBlankString("status")
@@ -3694,11 +4877,31 @@ object SelfwareJsonParser {
         val desktopSigBytes = MeshWireValidator.decodeHexOrNull(desktopSigHex, 64)
             ?: throw IllegalStateException("Malformed 64-byte desktop_signature_hex")
 
-        val transcript = MeshWireValidator.buildPairedAckTranscript(
-            deviceId = expectedHandshake.deviceId,
-            devicePublicKeyHex = expectedHandshake.devicePublicKeyHex,
-            timestampMs = expectedHandshake.timestampMs
-        )
+        val ackVersion = root.optInt("ack_transcript_version", if (!expectedRequestChallengeNonceHex.isNullOrBlank()) 2 else 1)
+        val respNonce = root.firstNonBlankString("request_challenge_nonce", "requestChallengeNonce")?.trim()?.lowercase(Locale.US)
+        if (!expectedRequestChallengeNonceHex.isNullOrBlank()) {
+            val expNonce = expectedRequestChallengeNonceHex.trim().lowercase(Locale.US)
+            if (ackVersion != 2 || respNonce != expNonce) {
+                throw IllegalStateException("Desktop pairing ack v2 request_challenge_nonce mismatch or downgrade")
+            }
+        }
+        val transcript = if (ackVersion == 2) {
+            val nonceToBind = expectedRequestChallengeNonceHex?.trim()?.lowercase(Locale.US)
+                ?: respNonce
+                ?: throw IllegalStateException("Desktop pairing ack v2 missing request_challenge_nonce")
+            MeshWireValidator.buildPairedAckTranscriptV2(
+                deviceId = expectedHandshake.deviceId,
+                devicePublicKeyHex = expectedHandshake.devicePublicKeyHex,
+                timestampMs = expectedHandshake.timestampMs,
+                requestChallengeNonceHex = nonceToBind
+            )
+        } else {
+            MeshWireValidator.buildPairedAckTranscript(
+                deviceId = expectedHandshake.deviceId,
+                devicePublicKeyHex = expectedHandshake.devicePublicKeyHex,
+                timestampMs = expectedHandshake.timestampMs
+            )
+        }
         val jcaVerified = MeshWireValidator.verifyEd25519SignatureOrNull(
             publicKey32 = desktopPkBytes,
             messageUtf8 = transcript.toByteArray(StandardCharsets.UTF_8),
@@ -3735,7 +4938,10 @@ object SelfwareJsonParser {
         approvalExpiresAtUnixMs: Long? = null,
         approvalCreatedAtUnixMs: Long? = null,
         nowUnixMs: Long = System.currentTimeMillis(),
-        maxDecidedAtSkewMs: Long = MeshDecideAckEnvelope.DEFAULT_MAX_DECIDED_AT_SKEW_MS
+        maxDecidedAtSkewMs: Long = MeshDecideAckEnvelope.DEFAULT_MAX_DECIDED_AT_SKEW_MS,
+        expectedDeviceId: String? = null,
+        expectedDesktopPublicKeyHex: String? = null,
+        requireDesktopSignature: Boolean = (expectedDesktopPublicKeyHex != null)
     ): MeshDecideAckEnvelope = parseAndVerifyMeshDecisionServerAck(
         json = json,
         expectedApprovalId = expectedApprovalId,
@@ -3744,7 +4950,10 @@ object SelfwareJsonParser {
         approvalExpiresAtUnixMs = approvalExpiresAtUnixMs,
         approvalCreatedAtUnixMs = approvalCreatedAtUnixMs,
         nowUnixMs = nowUnixMs,
-        maxDecidedAtSkewMs = maxDecidedAtSkewMs
+        maxDecidedAtSkewMs = maxDecidedAtSkewMs,
+        expectedDeviceId = expectedDeviceId,
+        expectedDesktopPublicKeyHex = expectedDesktopPublicKeyHex,
+        requireDesktopSignature = requireDesktopSignature
     )
 
     fun parseAndVerifyMeshDecisionServerAck(
@@ -3755,10 +4964,13 @@ object SelfwareJsonParser {
         approvalExpiresAtUnixMs: Long? = null,
         approvalCreatedAtUnixMs: Long? = null,
         nowUnixMs: Long = System.currentTimeMillis(),
-        maxDecidedAtSkewMs: Long = MeshDecideAckEnvelope.DEFAULT_MAX_DECIDED_AT_SKEW_MS
+        maxDecidedAtSkewMs: Long = MeshDecideAckEnvelope.DEFAULT_MAX_DECIDED_AT_SKEW_MS,
+        expectedDeviceId: String? = null,
+        expectedDesktopPublicKeyHex: String? = null,
+        requireDesktopSignature: Boolean = (expectedDesktopPublicKeyHex != null)
     ): MeshDecisionServerAck {
         when (requestedDecision.trim().lowercase(Locale.US)) {
-            "once", "approve_once", "deny", "reject" -> Unit
+            "once", "approve_once", "approve", "allow", "deny", "reject" -> Unit
             else -> throw IllegalArgumentException("Unsupported remote approval decision '$requestedDecision'")
         }
         val root = JSONObject(json)
@@ -3774,22 +4986,108 @@ object SelfwareJsonParser {
             ?: throw IllegalStateException("Desktop decision ack missing decision")
         val permissionAnswer = root.firstNonBlankString("permission_answer", "permissionAnswer")
             ?.lowercase(Locale.US)
-            ?: decision
+            ?: throw IllegalStateException("Desktop decision ack missing explicit permission_answer")
         val payloadSha = root.firstNonBlankString("payload_sha256", "payloadSha256")?.lowercase(Locale.US)
             ?: throw IllegalStateException("Desktop decision ack missing payload_sha256")
-        val cloudBytes = if (root.has("cloud_bytes_sent") && !root.isNull("cloud_bytes_sent")) {
-            root.firstNullableLong("cloud_bytes_sent")
-                ?: throw IllegalStateException("Malformed cloud_bytes_sent in desktop decision ack")
-        } else {
-            0L
+        val cloudBytes = parseRequiredExplicitZeroCloudBytes(root, "Desktop decision ack")
+
+        val toctouVerified = parseOptionalStrictBoolean(root, "Desktop decision ack", "toctou_verified", "toctouVerified")
+            ?: throw IllegalStateException("Desktop decision ack missing explicit boolean toctou_verified")
+        val rawToctouMode = root.firstNonBlankString("toctou_mode", "toctouMode")?.lowercase(Locale.US)
+        val workspaceToctouVerified = parseOptionalStrictBoolean(
+            root,
+            "Desktop decision ack",
+            "workspace_toctou_verified",
+            "workspaceToctouVerified"
+        )
+        val closureToctouVerified = parseOptionalStrictBoolean(
+            root,
+            "Desktop decision ack",
+            "closure_toctou_verified",
+            "closureToctouVerified"
+        )
+        val resolvedToctouMode = rawToctouMode
+            ?: throw IllegalStateException("Desktop decision ack missing explicit toctou_mode ('workspace_files' | 'closure' | 'none')")
+        if (resolvedToctouMode !in setOf("workspace_files", "closure", "none")) {
+            throw IllegalStateException("Desktop decision ack contained unsupported toctou_mode '$resolvedToctouMode'")
         }
-        val bioSigValid = root.firstNullableBool("biometric_key_signature_valid", "biometricKeySignatureValid") ?: false
-        val hwAttested = root.firstNullableBool("hardware_attestation_verified", "hardwareAttestationVerified") ?: false
-        val bioVerified = root.firstNullableBool("biometric_verified", "biometricVerified") ?: hwAttested
-        val toctouVerified = root.firstNullableBool("toctou_verified", "toctouVerified") ?: false
-        val decidedAtUnixMs = root.firstNullableLong("decided_at_unix_ms", "decided_at_ms", "decidedAtUnixMs", "decidedAtMs")
-        val expiresAtUnixMs = root.firstNullableLong("expires_at_unix_ms", "expires_at_ms", "expiresAtUnixMs", "expiresAtMs")
+        if (workspaceToctouVerified == null || closureToctouVerified == null) {
+            throw IllegalStateException(
+                "Desktop decision ack missing explicit boolean workspace_toctou_verified / closure_toctou_verified"
+            )
+        }
+        val idempotentReplay = parseOptionalStrictBoolean(
+            root,
+            "Desktop decision ack",
+            "idempotent_replay",
+            "idempotentReplay"
+        ) ?: false
+
+        val serverCommitTimestampMs = parseOptionalStrictPositiveTimestamp(
+            root,
+            "Desktop decision ack",
+            "server_commit_timestamp_ms",
+            "serverCommitTimestampMs"
+        )
+        val rawDecidedAtUnixMs = parseOptionalStrictPositiveTimestamp(
+            root,
+            "Desktop decision ack",
+            "decided_at_unix_ms",
+            "decided_at_ms",
+            "decidedAtUnixMs",
+            "decidedAtMs"
+        )
+        if (serverCommitTimestampMs == null && rawDecidedAtUnixMs == null) {
+            throw IllegalStateException(
+                "Desktop decision ack missing explicit server_commit_timestamp_ms / decided_at_unix_ms"
+            )
+        }
+        if (serverCommitTimestampMs != null && rawDecidedAtUnixMs != null && serverCommitTimestampMs != rawDecidedAtUnixMs) {
+            throw IllegalStateException(
+                "Desktop decision ack timestamp mismatch: server_commit_timestamp_ms ($serverCommitTimestampMs) != decided_at_unix_ms ($rawDecidedAtUnixMs)"
+            )
+        }
+        val effectiveCommitTs = serverCommitTimestampMs ?: rawDecidedAtUnixMs!!
+
+        val decidedByDeviceId = root.firstNonBlankString("decided_by_device_id", "decidedByDeviceId")?.trim()
+            ?: throw IllegalStateException("Desktop decision ack missing explicit decided_by_device_id")
+        val explicitDeviceId = root.firstNonBlankString("device_id", "deviceId")?.trim()
+        if (!explicitDeviceId.isNullOrEmpty() && explicitDeviceId != decidedByDeviceId) {
+            throw IllegalStateException(
+                "Desktop decision ack device_id '$explicitDeviceId' != decided_by_device_id '$decidedByDeviceId'"
+            )
+        }
+
+        val hwAttested = parseOptionalStrictBoolean(
+            root,
+            "Desktop decision ack",
+            "hardware_attestation_verified",
+            "hardwareAttestationVerified"
+        ) ?: false
+        val bioVerified = parseOptionalStrictBoolean(
+            root,
+            "Desktop decision ack",
+            "biometric_verified",
+            "biometricVerified"
+        ) ?: false
+        val bioSigValid = parseOptionalStrictBoolean(
+            root,
+            "Desktop decision ack",
+            "biometric_key_signature_valid",
+            "biometricKeySignatureValid"
+        ) ?: (bioVerified && hwAttested)
+        val expiresAtUnixMs = parseOptionalStrictPositiveTimestamp(
+            root,
+            "Desktop decision ack",
+            "expires_at_unix_ms",
+            "expires_at_ms",
+            "expiresAtUnixMs",
+            "expiresAtMs"
+        )
         val receipt = root.firstNonBlankString("receipt")
+        val desktopPkHex = root.firstNonBlankString("desktop_public_key_hex", "desktopPublicKeyHex")?.lowercase(Locale.US)
+        val desktopFpHex = root.firstNonBlankString("desktop_fingerprint_hex", "desktopFingerprintHex")?.lowercase(Locale.US)
+        val desktopSigHex = root.firstNonBlankString("desktop_signature_hex", "desktopSignatureHex")?.lowercase(Locale.US)
 
         val envelope = MeshDecideAckEnvelope(
             status = status,
@@ -3802,9 +5100,19 @@ object SelfwareJsonParser {
             hardwareAttestationVerified = hwAttested,
             biometricVerified = bioVerified,
             cloudBytesSent = cloudBytes,
-            decidedAtUnixMs = decidedAtUnixMs,
+            decidedAtUnixMs = effectiveCommitTs,
             expiresAtUnixMs = expiresAtUnixMs,
-            receipt = receipt
+            receipt = receipt,
+            desktopPublicKeyHex = desktopPkHex,
+            desktopFingerprintHex = desktopFpHex,
+            desktopSignatureHex = desktopSigHex,
+            deviceId = decidedByDeviceId,
+            decidedByDeviceId = decidedByDeviceId,
+            serverCommitTimestampMs = effectiveCommitTs,
+            workspaceToctouVerified = workspaceToctouVerified,
+            closureToctouVerified = closureToctouVerified,
+            toctouMode = resolvedToctouMode,
+            idempotentReplay = idempotentReplay
         )
         return envelope.verifyForCommit(
             expectedApprovalId = expectedApprovalId,
@@ -3813,7 +5121,10 @@ object SelfwareJsonParser {
             approvalExpiresAtUnixMs = approvalExpiresAtUnixMs,
             approvalCreatedAtUnixMs = approvalCreatedAtUnixMs,
             nowUnixMs = nowUnixMs,
-            maxDecidedAtSkewMs = maxDecidedAtSkewMs
+            maxDecidedAtSkewMs = maxDecidedAtSkewMs,
+            expectedDeviceId = expectedDeviceId,
+            expectedDesktopPublicKeyHex = expectedDesktopPublicKeyHex,
+            requireDesktopSignature = requireDesktopSignature
         )
     }
 
@@ -4112,13 +5423,14 @@ object StrictPrivacySnapshotParser {
             invalidFields.add("air_gap_locked")
         }
 
-        val lanFieldPresent = hasAnyNonNullKey(obj, "lan_bytes_sent", "lanBytesSent")
-        val parsedLanBytes = if (lanFieldPresent) {
-            parseStrictNonNegativeLong(obj, "lan_bytes_sent", "lanBytesSent").also {
-                if (it == null) invalidFields.add("lan_bytes_sent")
-            }
-        } else {
-            0L
+        val parsedLanBytesSent = parseStrictNonNegativeLong(obj, "lan_bytes_sent", "lanBytesSent")
+        if (parsedLanBytesSent == null) {
+            invalidFields.add("lan_bytes_sent")
+        }
+
+        val parsedLanBytesReceived = parseStrictNonNegativeLong(obj, "lan_bytes_received", "lanBytesReceived")
+        if (parsedLanBytesReceived == null) {
+            invalidFields.add("lan_bytes_received")
         }
 
         val vaultEncPresent = hasAnyNonNullKey(obj, "vault_encrypted", "vaultEncrypted")
@@ -4136,7 +5448,13 @@ object StrictPrivacySnapshotParser {
             }
         }
 
-        if (invalidFields.isNotEmpty() || parsedMode == null || parsedCloudBytes == null || parsedAirGapLocked == null) {
+        if (invalidFields.isNotEmpty() ||
+            parsedMode == null ||
+            parsedCloudBytes == null ||
+            parsedAirGapLocked == null ||
+            parsedLanBytesSent == null ||
+            parsedLanBytesReceived == null
+        ) {
             return PrivacyDecodeState.UnknownBlocked(
                 reason = "Missing or invalid required privacy telemetry field(s): ${invalidFields.joinToString(", ")}",
                 missingOrInvalidFields = invalidFields
@@ -4191,19 +5509,73 @@ object StrictPrivacySnapshotParser {
         val auditTs = ((obj.opt("last_audit_timestamp") as? String)
             ?: (obj.opt("lastAuditTimestamp") as? String))
             ?.takeIf { it.isNotBlank() }
+        val verifiedDlSent = parseStrictNonNegativeLong(obj, "verified_download_bytes_sent", "verifiedDownloadBytesSent") ?: 0L
+        val verifiedDlReceived = parseStrictNonNegativeLong(obj, "verified_download_bytes_received", "verifiedDownloadBytesReceived") ?: 0L
+        val degradedFlag = (root.opt("ledger_degraded") == true) ||
+            (obj.opt("ledger_degraded") == true) ||
+            (root.opt("ledgerDegraded") == true) ||
+            (obj.opt("ledgerDegraded") == true)
+        val degradedReason = ((obj.opt("ledger_degraded_reason") as? String)
+            ?: (obj.opt("degraded_reason") as? String)
+            ?: (root.opt("ledger_degraded_reason") as? String)
+            ?: (root.opt("degraded_reason") as? String))
+            ?.takeIf { it.isNotBlank() }
+            ?: if (degradedFlag) "native privacy ledger reported ledger_degraded=true" else null
+        val pairedMeshSession = SelfwareJsonParser.parseNativePairedMeshSessionOrNull(root, obj)
+        val txAccountingBasis = SelfwareJsonParser.parseTxAccountingBasis(root, obj)
+        val osSocketPosture = SelfwareJsonParser.parseOsSocketPosture(root, obj)
+        val estimatedHeaderTxBytes = parseStrictNonNegativeLong(
+            obj,
+            "total_estimated_header_tx_bytes",
+            "estimated_header_tx_bytes",
+            "estimatedHeaderTxBytes"
+        ) ?: parseStrictNonNegativeLong(
+            root,
+            "estimated_header_tx_bytes",
+            "total_estimated_header_tx_bytes",
+            "estimatedHeaderTxBytes"
+        ) ?: 0L
+        val measuredBodyTxBytes = parseStrictNonNegativeLong(
+            obj,
+            "total_measured_body_tx_bytes",
+            "measured_body_tx_bytes",
+            "measuredBodyTxBytes"
+        ) ?: parseStrictNonNegativeLong(
+            root,
+            "measured_body_tx_bytes",
+            "total_measured_body_tx_bytes",
+            "measuredBodyTxBytes"
+        ) ?: 0L
+        val cloudMeasured = PrivacyLedger.computeCloudBytesMeasured(
+            isFailClosedBlocked = false,
+            ledgerDegraded = degradedFlag,
+            osSocketPosture = osSocketPosture,
+            txAccountingBasis = txAccountingBasis
+        )
 
         return PrivacyDecodeState.Verified(
             ledger = PrivacyLedger(
                 privacyMode = parsedMode,
                 airGapLocked = parsedAirGapLocked,
                 cloudBytesSent = parsedCloudBytes,
-                lanBytesSent = parsedLanBytes ?: 0L,
+                lanBytesSent = parsedLanBytesSent,
                 kvPrecision = kvPrecision,
                 kvCacheBytes = kvCacheBytes,
                 kvCompressionRatio = kvRatio,
                 vaultEncrypted = parsedVaultEncrypted ?: false,
                 activeModels = models,
-                lastAuditTimestamp = auditTs
+                lastAuditTimestamp = auditTs,
+                cloudBytesMeasured = cloudMeasured,
+                lanBytesReceived = parsedLanBytesReceived,
+                verifiedDownloadBytesSent = verifiedDlSent,
+                verifiedDownloadBytesReceived = verifiedDlReceived,
+                ledgerDegraded = degradedFlag,
+                ledgerDegradedReason = degradedReason,
+                pairedMeshSession = pairedMeshSession,
+                txAccountingBasis = txAccountingBasis,
+                osSocketPosture = osSocketPosture,
+                estimatedHeaderTxBytes = estimatedHeaderTxBytes,
+                measuredBodyTxBytes = measuredBodyTxBytes
             )
         )
     }
@@ -4280,5 +5652,656 @@ object StrictPrivacySnapshotParser {
             return raw as? Boolean
         }
         return null
+    }
+}
+
+// MARK: - Pass-2 P0 #1: Unified NativeOperationController & Real Terminal Cancel Receipt
+
+enum class NativeOperationKind(val wireValue: String) {
+    VOICE_COMMAND("voice_command"),
+    BUILD_OR_EDIT_MICRO_APP("build_or_edit_micro_app"),
+    ASSISTANT_TURN("assistant_turn")
+}
+
+data class ReservedNativeOperation(
+    val opId: Long,
+    val opGeneration: Long,
+    val kind: NativeOperationKind,
+    val status: String = "reserved"
+) {
+    init {
+        require(opId >= 1L) { "Reserved native opId must be >= 1 (got $opId)" }
+        require(opGeneration >= 1L) { "Reserved native opGeneration must be >= 1 (got $opGeneration)" }
+    }
+}
+
+data class NativeCancelTerminalReceipt(
+    val opId: Long,
+    val postCancelOpGeneration: Long,
+    val vaultUnmodified: Boolean,
+    val cancelledCleanly: Boolean,
+    val detail: String
+)
+
+enum class NativeOperationPhase {
+    IDLE,
+    RUNNING,
+    CANCELLING
+}
+
+data class NativeOperationState(
+    val phase: NativeOperationPhase = NativeOperationPhase.IDLE,
+    val activeOpId: Long = 0L,
+    val coreOpGeneration: Long = 1L,
+    val kind: NativeOperationKind? = null,
+    val promptSummary: String = "",
+    val lastTerminalCancelReceipt: NativeCancelTerminalReceipt? = null,
+    val talkBackAnnouncement: String? = null
+) {
+    val isInFlight: Boolean
+        get() = phase == NativeOperationPhase.RUNNING || phase == NativeOperationPhase.CANCELLING
+
+    val isCancelling: Boolean
+        get() = phase == NativeOperationPhase.CANCELLING
+
+    val opHeaderLabel: String
+        get() = if (activeOpId >= 1L) "op #$activeOpId" else "op #—"
+
+    val cancellingHeadline: String
+        get() = if (activeOpId >= 1L) "Cancelling… (op #$activeOpId)" else "Cancelling…"
+}
+
+/**
+ * Unified native operation lifecycle controller across voice morph, typed prompt synthesis,
+ * micro-app build/edit, and assistant turns (`Pass-2 P0 #1`).
+ *
+ * Invariants:
+ * - Reserves and exposes `activeOpId >= 1` immediately when work begins (`op #$activeOpId`).
+ * - `requestCancel(...)` stops `voiceGuide.cancel()`, transitions immediately to
+ *   `Cancelling… (op #$activeOpId)` with a TalkBack announcement, invokes `client.cancelOperation(activeOpId)`
+ *   on `Dispatchers.IO`, and **keeps `Cancelling…` visible until the native worker exits and delivers
+ *   its terminal cancellation receipt** (`vaultUnmodified == true`, zero post-cancel state mutation).
+ */
+class NativeOperationController(
+    initialCoreOpGeneration: Long = 1L
+) {
+    private val mutex = ReentrantLock()
+    private val fallbackOpCounter = AtomicLong(1L)
+    private val cancelledOpIds = ConcurrentHashMap.newKeySet<Long>()
+
+    private val _stateFlow = MutableStateFlow(
+        NativeOperationState(coreOpGeneration = initialCoreOpGeneration.coerceAtLeast(1L))
+    )
+    val stateFlow: StateFlow<NativeOperationState> = _stateFlow.asStateFlow()
+
+    val currentState: NativeOperationState
+        get() = _stateFlow.value
+
+    fun syncAuthoritativeCoreOpGeneration(coreOpGeneration: Long) {
+        if (coreOpGeneration < 1L) return
+        mutex.withLock {
+            val cur = _stateFlow.value
+            if (coreOpGeneration != cur.coreOpGeneration) {
+                _stateFlow.value = cur.copy(coreOpGeneration = coreOpGeneration)
+            }
+        }
+    }
+
+    fun restoreSavedOpIdIfInFlight(savedOpId: Long, savedCoreOpGeneration: Long = 1L) {
+        if (savedOpId < 1L) return
+        mutex.withLock {
+            fallbackOpCounter.updateAndGet { cur -> maxOf(cur, savedOpId + 1L) }
+            val cur = _stateFlow.value
+            if (!cur.isInFlight) {
+                _stateFlow.value = cur.copy(
+                    activeOpId = savedOpId,
+                    coreOpGeneration = maxOf(cur.coreOpGeneration, savedCoreOpGeneration.coerceAtLeast(1L))
+                )
+            }
+        }
+    }
+
+    fun beginOperation(
+        kind: NativeOperationKind,
+        promptSummary: String = "",
+        reserveProvider: ((NativeOperationKind) -> ReservedNativeOperation)? = null
+    ): ReservedNativeOperation {
+        val reserved = runCatching { reserveProvider?.invoke(kind) }.getOrNull()
+            ?.takeIf { it.opId >= 1L }
+            ?: ReservedNativeOperation(
+                opId = fallbackOpCounter.getAndIncrement(),
+                opGeneration = _stateFlow.value.coreOpGeneration.coerceAtLeast(1L),
+                kind = kind
+            )
+        fallbackOpCounter.updateAndGet { cur -> maxOf(cur, reserved.opId + 1L) }
+        mutex.withLock {
+            _stateFlow.value = NativeOperationState(
+                phase = NativeOperationPhase.RUNNING,
+                activeOpId = reserved.opId,
+                coreOpGeneration = reserved.opGeneration.coerceAtLeast(_stateFlow.value.coreOpGeneration),
+                kind = kind,
+                promptSummary = promptSummary.trim(),
+                lastTerminalCancelReceipt = _stateFlow.value.lastTerminalCancelReceipt,
+                talkBackAnnouncement = "Started ${kind.wireValue.replace('_', ' ')} (op #${reserved.opId})"
+            )
+        }
+        return reserved
+    }
+
+    /**
+     * Upgrades a locally-assigned frame-0 operation ID to the authoritative native reservation returned
+     * on `Dispatchers.IO` (`Pass-2 P0 #1`). If the user already tapped Cancel during the sub-millisecond
+     * handoff, preserves `CANCELLING` and marks the native `opId` cancelled immediately so no race exists.
+     */
+    fun upgradeToNativeReservation(
+        localOpId: Long,
+        nativeReserved: ReservedNativeOperation
+    ): Pair<Long, Boolean> = mutex.withLock {
+        val resolvedOpId = nativeReserved.opId.takeIf { it >= 1L } ?: localOpId
+        fallbackOpCounter.updateAndGet { cur -> maxOf(cur, resolvedOpId + 1L) }
+        val wasAlreadyCancelled = cancelledOpIds.contains(localOpId) ||
+            (_stateFlow.value.activeOpId == localOpId && _stateFlow.value.phase == NativeOperationPhase.CANCELLING)
+        if (wasAlreadyCancelled && resolvedOpId >= 1L) {
+            cancelledOpIds.add(resolvedOpId)
+        }
+        val cur = _stateFlow.value
+        val nextGen = maxOf(cur.coreOpGeneration, nativeReserved.opGeneration.coerceAtLeast(1L))
+        if (cur.activeOpId == localOpId) {
+            _stateFlow.value = cur.copy(
+                activeOpId = resolvedOpId,
+                coreOpGeneration = nextGen,
+                phase = if (wasAlreadyCancelled) NativeOperationPhase.CANCELLING else cur.phase,
+                talkBackAnnouncement = if (wasAlreadyCancelled) {
+                    "Cancelling… (op #$resolvedOpId)"
+                } else {
+                    "Started ${nativeReserved.kind.wireValue.replace('_', ' ')} (op #$resolvedOpId)"
+                }
+            )
+        } else {
+            _stateFlow.value = cur.copy(coreOpGeneration = nextGen)
+        }
+        resolvedOpId to wasAlreadyCancelled
+    }
+
+    fun isCancellationRequested(opId: Long): Boolean =
+        opId >= 1L && cancelledOpIds.contains(opId)
+
+    /**
+     * Transitions immediately to `Cancelling… (op #$activeOpId)` and dispatches `cancelOperation(opId)`
+     * onto [ioDispatcher]. Does NOT clear `Cancelling…` until [completeCancelledFromWorker] is called
+     * when the native worker terminates.
+     */
+    fun requestCancel(
+        scope: CoroutineScope,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        stopVoiceImmediately: () -> Unit = {},
+        onTalkBackAnnounce: (String) -> Unit = {},
+        cancelNativeOnIo: suspend (Long) -> Int
+    ): Long {
+        runCatching { stopVoiceImmediately() }
+        val opToCancel: Long
+        val announcement: String
+        mutex.withLock {
+            val cur = _stateFlow.value
+            opToCancel = cur.activeOpId
+            if (opToCancel >= 1L) {
+                cancelledOpIds.add(opToCancel)
+            }
+            announcement = if (opToCancel >= 1L) {
+                "Cancelling… (op #$opToCancel)"
+            } else {
+                "Cancelling…"
+            }
+            if (cur.isInFlight || opToCancel >= 1L) {
+                _stateFlow.value = cur.copy(
+                    phase = NativeOperationPhase.CANCELLING,
+                    talkBackAnnouncement = announcement
+                )
+            }
+        }
+        runCatching { onTalkBackAnnounce(announcement) }
+        scope.launch(ioDispatcher) {
+            runCatching { cancelNativeOnIo(opToCancel.coerceAtLeast(0L)) }
+        }
+        return opToCancel
+    }
+
+    /**
+     * Called by the worker ONLY when an operation finishes without cancellation.
+     * Returns `false` if cancellation was requested for [opId], guaranteeing zero post-cancel state mutation!
+     */
+    fun completeNormally(
+        opId: Long,
+        updatedCoreOpGeneration: Long,
+        announcement: String? = "Proposal ready"
+    ): Boolean {
+        if (isCancellationRequested(opId)) {
+            return false
+        }
+        mutex.withLock {
+            if (cancelledOpIds.contains(opId)) {
+                return false
+            }
+            val cur = _stateFlow.value
+            val nextCoreGen = maxOf(cur.coreOpGeneration, updatedCoreOpGeneration.coerceAtLeast(1L))
+            if (cur.activeOpId == opId || opId <= 0L) {
+                _stateFlow.value = cur.copy(
+                    phase = NativeOperationPhase.IDLE,
+                    activeOpId = 0L,
+                    coreOpGeneration = nextCoreGen,
+                    kind = null,
+                    promptSummary = "",
+                    talkBackAnnouncement = announcement
+                )
+            } else {
+                _stateFlow.value = cur.copy(coreOpGeneration = nextCoreGen)
+            }
+            return true
+        }
+    }
+
+    /**
+     * Terminal worker exit callback after native cancellation completes and confirms vault state integrity.
+     * Clears `Cancelling… (op #$opId)` ONLY at this terminal point.
+     */
+    fun completeCancelledFromWorker(
+        opId: Long,
+        postCancelOpGeneration: Long,
+        vaultUnmodified: Boolean,
+        detail: String = "Cancelled cleanly — vault unmodified"
+    ): NativeCancelTerminalReceipt {
+        if (opId >= 1L) {
+            cancelledOpIds.add(opId)
+        }
+        return mutex.withLock {
+            val cur = _stateFlow.value
+            val effectiveOpId = if (opId >= 1L) opId else cur.activeOpId
+            val nextGen = maxOf(cur.coreOpGeneration + (if (postCancelOpGeneration <= cur.coreOpGeneration) 0L else 0L), postCancelOpGeneration.coerceAtLeast(1L))
+            val receipt = NativeCancelTerminalReceipt(
+                opId = effectiveOpId,
+                postCancelOpGeneration = nextGen,
+                vaultUnmodified = vaultUnmodified,
+                cancelledCleanly = vaultUnmodified,
+                detail = detail
+            )
+            val nextPhase = if (cur.activeOpId == effectiveOpId || cur.activeOpId == 0L) {
+                NativeOperationPhase.IDLE
+            } else {
+                cur.phase
+            }
+            _stateFlow.value = cur.copy(
+                phase = nextPhase,
+                activeOpId = if (nextPhase == NativeOperationPhase.IDLE) 0L else cur.activeOpId,
+                coreOpGeneration = nextGen,
+                kind = if (nextPhase == NativeOperationPhase.IDLE) null else cur.kind,
+                promptSummary = if (nextPhase == NativeOperationPhase.IDLE) "" else cur.promptSummary,
+                lastTerminalCancelReceipt = receipt,
+                talkBackAnnouncement = if (effectiveOpId >= 1L) {
+                    "Cancelled op #$effectiveOpId. Vault unmodified."
+                } else {
+                    "Cancelled. Vault unmodified."
+                }
+            )
+            receipt
+        }
+    }
+}
+
+// MARK: - Pass-2 P0 #4 + Addendum Concurrent #7: Lock-Window TrafficStats Delta & Atomic Privacy Evaluation
+
+fun interface UidTrafficMeasurer {
+    fun readUidTxBytes(): Long
+}
+
+enum class AirGapHeaderStatusKind {
+    /** Strictly `airGapHardLock && liveUidTx == 0L && windowDeltaTx == 0L && ledgerMeasured && lanBytesSent == 0L && cloudBytesSent == 0L && activeTransfers == 0`. */
+    VERIFIED_ZERO,
+    /** OS `TrafficStats` unsupported/negative (`< 0L`), baseline unmeasured/regressed, or Rust `PrivacyLedger` unmeasured/degraded. */
+    UNMEASURED,
+    /** Positive TX delta inside the active lock window, positive cloud bytes, or in-flight transfers still draining. */
+    VIOLATION_OR_DRAINING,
+    /** Lock window itself has `windowDeltaTx == 0L`, `cloudBytesSent == 0L`, `activeTransfers == 0`, but lifetime `liveUidTx > 0L` or `lanBytesSent > 0L` from an earlier unlocked session (never green `AIR-GAP 0 B OK` per Concurrent #7!). */
+    LOCKED_WITH_PRIOR_PROCESS_TX,
+    /** Air-Gap Hard Lock is OFF (scoped Private LAN and/or explicit public download consent active). */
+    UNLOCKED
+}
+
+data class AirGapLockWindowEvaluation(
+    val statusKind: AirGapHeaderStatusKind,
+    val headerBadgeText: String,
+    val isGreenZeroEgressVerified: Boolean,
+    val airGapHardLock: Boolean,
+    val uidTxAtLockWindowStart: Long,
+    val liveUidTx: Long,
+    val windowDeltaTx: Long?,
+    val ledgerMeasured: Boolean,
+    val ledgerLanBytesSent: Long,
+    val ledgerCloudBytesSent: Long,
+    val activeTransfers: Int
+)
+
+/**
+ * Per-lock-window OS `TrafficStats.getUidTxBytes(Process.myUid())` delta tracker (`Pass-2 P0 #4` & Addendum Concurrent `#7`).
+ *
+ * Captures [uidTxAtLockWindowStart] on startup when `airGapHardLock == true` and whenever entering
+ * a new lock window, using an injectable [UidTrafficMeasurer].
+ */
+class AirGapLockWindowTrafficTracker(
+    initialHardLock: Boolean = true,
+    private val measurer: UidTrafficMeasurer
+) {
+    private val mutex = ReentrantLock()
+    private var inLockWindow: Boolean = false
+    private var baselineUidTx: Long = -1L
+
+    init {
+        if (initialHardLock) {
+            enterLockWindow()
+        }
+    }
+
+    val uidTxAtLockWindowStart: Long
+        get() = mutex.withLock { baselineUidTx }
+
+    val isInLockWindow: Boolean
+        get() = mutex.withLock { inLockWindow }
+
+    fun enterLockWindow(): Long = mutex.withLock {
+        val sample = runCatching { measurer.readUidTxBytes() }.getOrDefault(-1L)
+        inLockWindow = true
+        baselineUidTx = sample
+        sample
+    }
+
+    fun exitLockWindow() = mutex.withLock {
+        inLockWindow = false
+        baselineUidTx = -1L
+    }
+
+    fun syncLockMode(airGapHardLock: Boolean) = mutex.withLock {
+        if (airGapHardLock && !inLockWindow) {
+            baselineUidTx = runCatching { measurer.readUidTxBytes() }.getOrDefault(-1L)
+            inLockWindow = true
+        } else if (!airGapHardLock && inLockWindow) {
+            inLockWindow = false
+            baselineUidTx = -1L
+        }
+    }
+
+    fun evaluate(
+        airGapHardLock: Boolean,
+        liveUidTxOverride: Long? = null,
+        ledgerMeasured: Boolean,
+        ledgerLanBytesSent: Long,
+        ledgerCloudBytesSent: Long,
+        activeTransfers: Int,
+        privateLanConsent: Boolean = false,
+        publicDownloadConsent: Boolean = false
+    ): AirGapLockWindowEvaluation {
+        val baseline: Long
+        val liveTx = liveUidTxOverride ?: runCatching { measurer.readUidTxBytes() }.getOrDefault(-1L)
+        mutex.withLock {
+            if (airGapHardLock && !inLockWindow) {
+                inLockWindow = true
+                baselineUidTx = liveTx
+            } else if (!airGapHardLock && inLockWindow) {
+                inLockWindow = false
+                baselineUidTx = -1L
+            }
+            baseline = baselineUidTx
+        }
+
+        val safeActive = activeTransfers.coerceAtLeast(0)
+        if (!airGapHardLock) {
+            val scopeLabel = when {
+                privateLanConsent && publicDownloadConsent -> "LAN + MODEL DL CONSENT"
+                publicDownloadConsent -> "MODEL DL WINDOW OPEN"
+                privateLanConsent -> "PRIVATE LAN ONLY · WAN DL LOCKED"
+                else -> "AIR-GAP UNLOCKED"
+            }
+            return AirGapLockWindowEvaluation(
+                statusKind = AirGapHeaderStatusKind.UNLOCKED,
+                headerBadgeText = "$scopeLabel · active_transfers=$safeActive",
+                isGreenZeroEgressVerified = false,
+                airGapHardLock = false,
+                uidTxAtLockWindowStart = baseline,
+                liveUidTx = liveTx,
+                windowDeltaTx = null,
+                ledgerMeasured = ledgerMeasured,
+                ledgerLanBytesSent = ledgerLanBytesSent,
+                ledgerCloudBytesSent = ledgerCloudBytesSent,
+                activeTransfers = safeActive
+            )
+        }
+
+        // Unmeasured check (`P0 #4` + Concurrent #7): negative baseline/liveUidTx, counter rollback, or unmeasured ledger.
+        if (baseline < 0L || liveTx < 0L || liveTx < baseline || !ledgerMeasured) {
+            return AirGapLockWindowEvaluation(
+                statusKind = AirGapHeaderStatusKind.UNMEASURED,
+                headerBadgeText = "AIR-GAP LOCKED · OS TX UNMEASURED · active_transfers=$safeActive",
+                isGreenZeroEgressVerified = false,
+                airGapHardLock = true,
+                uidTxAtLockWindowStart = baseline,
+                liveUidTx = liveTx,
+                windowDeltaTx = null,
+                ledgerMeasured = ledgerMeasured,
+                ledgerLanBytesSent = ledgerLanBytesSent,
+                ledgerCloudBytesSent = ledgerCloudBytesSent,
+                activeTransfers = safeActive
+            )
+        }
+
+        val windowDelta = liveTx - baseline
+        if (windowDelta > 0L || ledgerCloudBytesSent > 0L || safeActive > 0) {
+            return AirGapLockWindowEvaluation(
+                statusKind = AirGapHeaderStatusKind.VIOLATION_OR_DRAINING,
+                headerBadgeText = "AIR-GAP VIOLATION / DRAINING · window_tx=${windowDelta} B · active_transfers=$safeActive",
+                isGreenZeroEgressVerified = false,
+                airGapHardLock = true,
+                uidTxAtLockWindowStart = baseline,
+                liveUidTx = liveTx,
+                windowDeltaTx = windowDelta,
+                ledgerMeasured = true,
+                ledgerLanBytesSent = ledgerLanBytesSent,
+                ledgerCloudBytesSent = ledgerCloudBytesSent,
+                activeTransfers = safeActive
+            )
+        }
+
+        // Concurrent #7 + P0 #4: green `AIR-GAP 0 B OK` requires `liveUidTx == 0L && windowDeltaTx == 0L &&
+        // ledgerMeasured && ledger.lanBytesSent == 0L && ledger.cloudBytesSent == 0L && activeTransfers == 0`!
+        if (liveTx == 0L &&
+            windowDelta == 0L &&
+            ledgerLanBytesSent == 0L &&
+            ledgerCloudBytesSent == 0L &&
+            safeActive == 0
+        ) {
+            return AirGapLockWindowEvaluation(
+                statusKind = AirGapHeaderStatusKind.VERIFIED_ZERO,
+                headerBadgeText = "AIR-GAP 0 B OK · window_tx=0 B · active_transfers=0",
+                isGreenZeroEgressVerified = true,
+                airGapHardLock = true,
+                uidTxAtLockWindowStart = baseline,
+                liveUidTx = 0L,
+                windowDeltaTx = 0L,
+                ledgerMeasured = true,
+                ledgerLanBytesSent = 0L,
+                ledgerCloudBytesSent = 0L,
+                activeTransfers = 0
+            )
+        }
+
+        // `windowDelta == 0L` during this lock window, `cloudBytesSent == 0L`, `activeTransfers == 0`,
+        // but lifetime `liveUidTx > 0L` or `ledgerLanBytesSent > 0L` from an earlier unlocked window.
+        return AirGapLockWindowEvaluation(
+            statusKind = AirGapHeaderStatusKind.LOCKED_WITH_PRIOR_PROCESS_TX,
+            headerBadgeText = "AIR-GAP LOCKED · window_tx=0 B · prior_uid_tx=${liveTx} B · active_transfers=0",
+            isGreenZeroEgressVerified = false,
+            airGapHardLock = true,
+            uidTxAtLockWindowStart = baseline,
+            liveUidTx = liveTx,
+            windowDeltaTx = 0L,
+            ledgerMeasured = true,
+            ledgerLanBytesSent = ledgerLanBytesSent,
+            ledgerCloudBytesSent = 0L,
+            activeTransfers = 0
+        )
+    }
+}
+
+// MARK: - Pass-2 P1: Silent Typed Input Policy, Legible Coach Strip (`<= 4`) & Panic-Wipe Biometric Proof
+
+enum class InputOrigin {
+    TYPED_OR_TOUCH,
+    VOICE_PTT
+}
+
+object SpokenReplyPolicy {
+    /**
+     * Typed/touch input stays **silent by default** (`Pass-2 P1`): TTS speaks ONLY when
+     * `!ttsMuted && (origin == VOICE_PTT || explicitSpokenRepliesForTypedInput)`.
+     */
+    fun shouldSpeakReply(
+        origin: InputOrigin,
+        explicitSpokenRepliesForTypedInput: Boolean,
+        ttsMuted: Boolean
+    ): Boolean {
+        if (ttsMuted) return false
+        return when (origin) {
+            InputOrigin.VOICE_PTT -> true
+            InputOrigin.TYPED_OR_TOUCH -> explicitSpokenRepliesForTypedInput
+        }
+    }
+}
+
+data class CoachNextActionPill(
+    val id: String,
+    val label: String,
+    val prompt: String,
+    val costLabel: String = "0 tok · <2 ms",
+    val privacyImpactLabel: String = "0 B Cloud",
+    val supportsOneTapUndo: Boolean = true
+)
+
+data class CoachAuthorizationProposal(
+    val proposalId: String,
+    val title: String,
+    val summary: String,
+    val costLabel: String = "Local Vault Write",
+    val privacyImpactLabel: String = "0 B Cloud",
+    val status: String = "authorization_pending"
+)
+
+data class LegibleCoachStripState(
+    val pills: List<CoachNextActionPill> = emptyList(),
+    val pendingProposals: List<CoachAuthorizationProposal> = emptyList(),
+    val dismissedActionIds: Set<String> = emptySet(),
+    val stripDismissed: Boolean = false
+) {
+    val visiblePills: List<CoachNextActionPill>
+        get() = pills
+            .filter { it.id !in dismissedActionIds }
+            .take(MAX_VISIBLE_PILLS)
+
+    companion object {
+        const val MAX_VISIBLE_PILLS: Int = 4
+
+        fun fromCoachStateJson(
+            json: JSONObject,
+            dismissedIds: Set<String> = emptySet(),
+            stripDismissed: Boolean = false
+        ): LegibleCoachStripState {
+            val coachObj = json.optJSONObject("coach_state") ?: json.optJSONObject("coach")
+            val actionsArr = json.optJSONArray("next_actions")
+                ?: coachObj?.optJSONArray("next_actions")
+                ?: JSONArray()
+            val pills = buildList {
+                for (i in 0 until actionsArr.length()) {
+                    val item = actionsArr.optJSONObject(i) ?: continue
+                    val id = item.optString("action_id", item.optString("id", "coach_pill_$i")).trim()
+                    val label = item.optString("label", item.optString("title", "")).trim()
+                    if (id.isEmpty() || label.isEmpty()) continue
+                    val rawPrompt = item.optString("prompt", item.optString("prompt_or_action", label)).trim()
+                    val rawCost = item.optString(
+                        "cost",
+                        item.optString("cost_label", item.optString("cost_estimate", "0 tok · Local"))
+                    ).trim()
+                    add(
+                        CoachNextActionPill(
+                            id = id,
+                            label = label,
+                            prompt = rawPrompt.ifEmpty { label },
+                            costLabel = rawCost.ifEmpty { "0 tok · Local" },
+                            privacyImpactLabel = item.optString(
+                                "privacy_impact",
+                                item.optString("privacyImpact", "0 B Cloud")
+                            ).trim().ifEmpty { "0 B Cloud" },
+                            supportsOneTapUndo = item.optBoolean("reversible_undo", item.optBoolean("supports_undo", true))
+                        )
+                    )
+                }
+            }
+            val proposalsArr = json.optJSONArray("pending_proposals")
+                ?: json.optJSONArray("proposals")
+                ?: coachObj?.optJSONArray("pending_proposals")
+                ?: JSONArray().apply {
+                    coachObj?.optJSONObject("current_proposal")?.let { put(it) }
+                }
+            val proposals = buildList {
+                for (i in 0 until proposalsArr.length()) {
+                    val p = proposalsArr.optJSONObject(i) ?: continue
+                    val status = p.optString("status", "authorization_pending").trim()
+                    if (
+                        !status.equals("authorization_pending", ignoreCase = true) &&
+                        !status.equals("pending", ignoreCase = true)
+                    ) continue
+                    val pid = p.optString("proposal_id", p.optString("id", "")).trim()
+                    if (pid.isEmpty()) continue
+                    add(
+                        CoachAuthorizationProposal(
+                            proposalId = pid,
+                            title = p.optString("title", "Confirm Local Action").trim(),
+                            summary = p.optString("summary", p.optString("description", "")).trim(),
+                            costLabel = p.optString("cost", "Local Vault Write").trim(),
+                            privacyImpactLabel = p.optString("privacy_impact", "0 B Cloud").trim(),
+                            status = status
+                        )
+                    )
+                }
+            }
+            return LegibleCoachStripState(
+                pills = pills,
+                pendingProposals = proposals,
+                dismissedActionIds = dismissedIds,
+                stripDismissed = stripDismissed
+            )
+        }
+    }
+}
+
+/**
+ * Hardware-biometric confirmation token required before executing cryptographic panic-wipe of the
+ * StrongBox/TEE vault wrapping key or PQ device identities (`AN-4`).
+ */
+data class VerifiedPanicWipeBiometricAuth(
+    val challengeSha256Hex: String,
+    val signatureHex: String,
+    val keyPosture: String
+) {
+    val isHardwareVerified: Boolean
+        get() = challengeSha256Hex.length == 64 &&
+            signatureHex.length >= 64 &&
+            keyPosture.lowercase(Locale.US) in ALLOWED_HARDWARE_KEY_POSTURES
+
+    fun requireValidOrThrow() {
+        if (!isHardwareVerified) {
+            throw SecurityException(
+                "Hardware biometric authentication via BiometricGateManager is required before executing panic-wipe (posture='$keyPosture')."
+            )
+        }
+    }
+
+    companion object {
+        private val ALLOWED_HARDWARE_KEY_POSTURES = setOf("strongbox", "trusted_environment")
     }
 }

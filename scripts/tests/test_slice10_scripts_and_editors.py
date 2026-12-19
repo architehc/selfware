@@ -805,7 +805,11 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
             "#!/bin/bash\nif [ \"${1:-}\" = \"-s\" ]; then echo Darwin; else echo arm64; fi\n",
         )
         _write_exec(bin_dir / "sleep", "#!/bin/bash\nexit 0\n")
-        _write_exec(bin_dir / "git", "#!/bin/bash\necho deadbeefcafe\n")
+        _write_exec(
+            bin_dir / "git",
+            "#!/bin/bash\n"
+            "if [[ \"$*\" == *\"--short\"* ]]; then echo deadbeefcafe; else echo deadbeefcafedeadbeefcafedeadbeefcafe1234; fi\n",
+        )
         return scripts_dir / "mobile_simulator_validation.sh", bin_dir
 
     def test_mobile_validation_ios_s1_refuses_failed_or_stale_cargo_build_and_preserves_preexisting_xcframework(self):
@@ -1096,6 +1100,13 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
             _write_exec(
                 bin_dir / "gradle",
                 "#!/bin/bash\n"
+                "for arg in \"$@\"; do\n"
+                "  if [ \"$arg\" = \":app:assembleDebugAndroidTest\" ]; then\n"
+                "    mkdir -p app/build/outputs/apk/androidTest/debug\n"
+                f"    cp \"{valid_apk}\" app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk\n"
+                "    exit 0\n"
+                "  fi\n"
+                "done\n"
                 "mkdir -p app/build/test-results/testDebugUnitTest\n"
                 "cat > app/build/test-results/testDebugUnitTest/TEST-MockUnitTest.xml <<'XML'\n"
                 "<testsuite name=\"design.selfware.substrate.MockUnitTest\" tests=\"3\" failures=\"0\" errors=\"0\" skipped=\"0\"></testsuite>\n"
@@ -1110,7 +1121,7 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
                 "exit 0\n",
             )
             # Ensure cargo-ndk and emulator are absent so S2 skips cleanly and S1 tests local no-NDK vs --apk paths
-            for tool in ("bash", "sh", "env", "mktemp", "python3", "unzip", "awk", "grep", "sed", "tr", "find", "sort", "tail", "mkdir", "rm", "cp", "mv", "cat", "dirname", "basename", "rmdir", "touch", "chmod"):
+            for tool in ("bash", "sh", "env", "mktemp", "date", "python3", "unzip", "awk", "grep", "sed", "tr", "find", "sort", "tail", "mkdir", "rm", "cp", "mv", "cat", "dirname", "basename", "rmdir", "touch", "chmod"):
                 real_tool = shutil.which(tool)
                 if real_tool and not (bin_dir / tool).exists():
                     (bin_dir / tool).symlink_to(real_tool)
@@ -2257,6 +2268,356 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
                 self.assertNotEqual(res_sds.returncode, 0, f"expected --allow {bad_allow!r} to fail closed")
                 self.assertIn("invalid domain in --allow", res_sds.stderr)
 
+
+
+    def test_mobile_validation_restores_preexisting_xcodeproj_on_xcodegen_failure_and_normal_cleanup(self):
+        with tempfile.TemporaryDirectory(prefix="slice10_mob_xcodeproj_restore_") as tmp:
+            root = Path(tmp)
+            script_path, bin_dir = self._setup_hermetic_mobile_repo(root)
+
+            new_xcfw = root / "prebuilt_xcfw/SelfwareCore.xcframework"
+            new_xcfw.mkdir(parents=True, exist_ok=True)
+            (new_xcfw / "Info.plist").write_text("<plist>STAGED_XCFW</plist>\n")
+
+            app_dir = root / "mobile/ios/SelfwareSubstrateApp"
+            xcodeproj = app_dir / "SelfwareSubstrate.xcodeproj"
+            (xcodeproj / "xcuserdata/dev.xcuserdatad").mkdir(parents=True, exist_ok=True)
+            (xcodeproj / "project.xcworkspace").mkdir(parents=True, exist_ok=True)
+
+            preexisting_files = {
+                "project.pbxproj": b"// !$*UTF8*$!\n{\n\tarchiveVersion = 1;\n\tCUSTOM_DEV_SENTINEL = 0xCAFEBABE;\n}\n",
+                "xcuserdata/dev.xcuserdatad/WorkspaceSettings.xcsettings": b"<plist><dict><key>CustomScheme</key><true/></dict></plist>\x00\xff",
+                "project.xcworkspace/contents.xcworkspacedata": b"<?xml version='1.0'?><Workspace version='1.0'/>\n",
+            }
+            for rel_p, raw_b in preexisting_files.items():
+                (xcodeproj / rel_p).write_bytes(raw_b)
+
+            def _snapshot_tree(tree_dir: Path) -> dict[str, bytes]:
+                snap: dict[str, bytes] = {}
+                for fp in sorted(tree_dir.rglob("*")):
+                    if fp.is_file():
+                        snap[fp.relative_to(tree_dir).as_posix()] = fp.read_bytes()
+                return snap
+
+            expected_snapshot = _snapshot_tree(xcodeproj)
+            self.assertEqual(expected_snapshot, preexisting_files)
+
+            _write_exec(
+                bin_dir / "xcrun",
+                "#!/bin/bash\n"
+                "if [ \"${1:-}\" = \"simctl\" ] && [ \"${2:-}\" = \"help\" ]; then exit 0; fi\n"
+                "if [ \"${1:-}\" = \"simctl\" ] && [ \"${2:-}\" = \"list\" ]; then\n"
+                "  echo '{\"devices\":{\"com.apple.CoreSimulator.SimRuntime.iOS-18-0\":[{\"udid\":\"SIM-1\",\"name\":\"iPhone 17 Pro\",\"isAvailable\":true,\"state\":\"Booted\"}]}}'\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 0\n",
+            )
+            _write_exec(
+                bin_dir / "xcodegen",
+                "#!/bin/bash\n"
+                "proj=\"\"\n"
+                "prev=\"\"\n"
+                "for a in \"$@\"; do\n"
+                "  if [ \"$prev\" = \"--project\" ]; then proj=\"$a\"; fi\n"
+                "  prev=\"$a\"\n"
+                "done\n"
+                "if [ -e \"$proj/SelfwareSubstrate.xcodeproj\" ]; then\n"
+                "  echo 'PREEXISTING_WAS_NOT_MOVED' > \"$STATE_DIR/xcodegen_saw_preexisting.txt\"\n"
+                "fi\n"
+                "mkdir -p \"$proj/SelfwareSubstrate.xcodeproj\"\n"
+                "if [ \"${XCODEGEN_FAIL:-0}\" = \"1\" ]; then\n"
+                "  echo 'CORRUPT_PARTIAL_PBXPROJ' > \"$proj/SelfwareSubstrate.xcodeproj/project.pbxproj\"\n"
+                "  exit 1\n"
+                "fi\n"
+                "echo '// GENERATED_BY_XCODEGEN_DURING_RUN' > \"$proj/SelfwareSubstrate.xcodeproj/project.pbxproj\"\n"
+                "exit 0\n",
+            )
+            _write_exec(
+                bin_dir / "xcodebuild",
+                "#!/bin/bash\n"
+                "if [ \"${1:-}\" = \"-version\" ]; then echo 'Xcode 16.2'; exit 0; fi\n"
+                "proj_arg=\"\"\n"
+                "prev=\"\"\n"
+                "for a in \"$@\"; do\n"
+                "  if [ \"$prev\" = \"-project\" ]; then proj_arg=\"$a\"; fi\n"
+                "  prev=\"$a\"\n"
+                "done\n"
+                "if [ -n \"$proj_arg\" ] && [ -f \"$proj_arg/project.pbxproj\" ]; then\n"
+                "  cat \"$proj_arg/project.pbxproj\" > \"$STATE_DIR/pbxproj_during_run.txt\"\n"
+                "  if [ -d \"$proj_arg/xcuserdata\" ]; then\n"
+                "    echo 'LEAKED_XCUSERDATA' > \"$STATE_DIR/leaked_xcuserdata.txt\"\n"
+                "  fi\n"
+                "fi\n"
+                "for a in \"$@\"; do\n"
+                "  if [ \"$a\" = \"-list\" ]; then\n"
+                "    echo '{\"project\":{\"targets\":[\"SelfwareSubstrate\",\"SelfwareSubstrateTests\"]}}'\n"
+                "    exit 0\n"
+                "  fi\n"
+                "done\n"
+                "echo \"Test Suite 'Selected tests' passed at 2026-12-17\"\n"
+                "echo \"     Executed 3 tests, with 0 failures (0 unexpected) in 0.12 seconds\"\n"
+                "exit 0\n",
+            )
+
+            def _env(extra: dict[str, str]) -> dict[str, str]:
+                env = os.environ.copy()
+                env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+                env["ANDROID_HOME"] = str(root / "no_android")
+                env["STATE_DIR"] = str(root)
+                env.update(extra)
+                return env
+
+            # (a) xcodegen fails after writing partial project.pbxproj -> pre-existing .xcodeproj restored byte-for-byte!
+            art_fail = root / "art_xg_fail"
+            res_fail = subprocess.run(
+                ["bash", str(script_path), "--ios", "--xcframework", str(new_xcfw), "--artifacts-dir", str(art_fail)],
+                env=_env({"XCODEGEN_FAIL": "1"}),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_fail.returncode, 0)
+            rep_fail = json.loads((art_fail / "mobile_validation_report.json").read_text())
+            self.assertEqual(next(s for s in rep_fail["stages"] if s["id"] == "ios.s1")["status"], "FAIL")
+            self.assertFalse((root / "xcodegen_saw_preexisting.txt").exists())
+            self.assertTrue(xcodeproj.is_dir())
+            self.assertEqual(_snapshot_tree(xcodeproj), expected_snapshot)
+            self.assertEqual(list(app_dir.glob(".SelfwareSubstrate.xcodeproj.prev.*")), [])
+
+            # (b) xcodegen succeeds -> swapped during run and pre-existing .xcodeproj restored byte-for-byte on normal cleanup!
+            art_pass = root / "art_xg_pass"
+            subprocess.run(
+                ["bash", str(script_path), "--ios", "--xcframework", str(new_xcfw), "--artifacts-dir", str(art_pass)],
+                env=_env({}),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            rep_pass = json.loads((art_pass / "mobile_validation_report.json").read_text())
+            self.assertEqual(next(s for s in rep_pass["stages"] if s["id"] == "ios.s1")["status"], "PASS")
+            self.assertEqual(next(s for s in rep_pass["stages"] if s["id"] == "ios.s2")["status"], "PASS")
+            self.assertFalse((root / "xcodegen_saw_preexisting.txt").exists())
+            self.assertFalse((root / "leaked_xcuserdata.txt").exists())
+            self.assertEqual((root / "pbxproj_during_run.txt").read_text(), "// GENERATED_BY_XCODEGEN_DURING_RUN\n")
+            self.assertTrue(xcodeproj.is_dir())
+            self.assertEqual(_snapshot_tree(xcodeproj), expected_snapshot)
+            self.assertEqual(list(app_dir.glob(".SelfwareSubstrate.xcodeproj.prev.*")), [])
+
+            # (c) When no pre-existing .xcodeproj existed, cleanup removes it by default and --keep-xcodeproj preserves it
+            shutil.rmtree(xcodeproj)
+            art_clean = root / "art_clean_new"
+            subprocess.run(
+                ["bash", str(script_path), "--ios", "--xcframework", str(new_xcfw), "--artifacts-dir", str(art_clean)],
+                env=_env({}),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertFalse(xcodeproj.exists())
+
+            art_keep = root / "art_keep_new"
+            subprocess.run(
+                [
+                    "bash",
+                    str(script_path),
+                    "--ios",
+                    "--xcframework",
+                    str(new_xcfw),
+                    "--keep-xcodeproj",
+                    "--artifacts-dir",
+                    str(art_keep),
+                ],
+                env=_env({}),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertTrue((xcodeproj / "project.pbxproj").is_file())
+
+    def test_mobile_validation_on_device_pm_path_sha256_binding_and_stage_derived_receipts(self):
+        import hashlib
+        import struct
+        import zlib
+
+        with tempfile.TemporaryDirectory(prefix="slice10_mob_pm_bind_") as tmp:
+            root = Path(tmp)
+            script_path, bin_dir = self._setup_hermetic_mobile_repo(root)
+
+            apk_file = root / "selfware-debug.apk"
+            with zipfile.ZipFile(apk_file, "w") as zf:
+                zf.writestr("lib/arm64-v8a/libselfware_mobile.so", b"ELF_CORE_ARM64")
+                zf.writestr("lib/arm64-v8a/libselfware_mobile_jni.so", b"ELF_JNI_ARM64")
+            apk_sha = hashlib.sha256(apk_file.read_bytes()).hexdigest()
+
+            test_apk_file = root / "selfware-debug-androidTest.apk"
+            with zipfile.ZipFile(test_apk_file, "w") as zf:
+                zf.writestr("classes.dex", b"DEX_ANDROID_TEST")
+            test_apk_sha = hashlib.sha256(test_apk_file.read_bytes()).hexdigest()
+
+            sdk_dir = root / "sdk"
+            (sdk_dir / "platforms/android-35").mkdir(parents=True, exist_ok=True)
+
+            def _make_png() -> bytes:
+                sig = b"\x89PNG\r\n\x1a\n"
+                ihdr = struct.pack(">IIBBBBB", 16, 16, 8, 2, 0, 0, 0)
+
+                def _ck(tag: bytes, data: bytes) -> bytes:
+                    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+                raw = b"".join(b"\x00" + (b"\x12\x16\x1c" * 16) for _ in range(16))
+                pad = _ck(b"tEXt", b"c\x00" + (b"X" * 1100))
+                return sig + _ck(b"IHDR", ihdr) + pad + _ck(b"IDAT", zlib.compress(raw)) + _ck(b"IEND", b"")
+
+            png_path = root / "screen.png"
+            png_path.write_bytes(_make_png())
+
+            _write_exec(
+                bin_dir / "gradle",
+                "#!/bin/bash\n"
+                "for arg in \"$@\"; do\n"
+                "  if [ \"$arg\" = \":app:assembleDebugAndroidTest\" ]; then\n"
+                "    mkdir -p app/build/outputs/apk/androidTest/debug\n"
+                f"    cp \"{test_apk_file}\" app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk\n"
+                "    exit 0\n"
+                "  fi\n"
+                "done\n"
+                "mkdir -p app/build/test-results/testDebugUnitTest\n"
+                "printf '<testsuite name=\"Unit\" tests=\"4\" skipped=\"0\" failures=\"0\" errors=\"0\"/>\\n' > app/build/test-results/testDebugUnitTest/TEST-unit.xml\n"
+                "exit 0\n",
+            )
+            _write_exec(
+                bin_dir / "adb",
+                "#!/bin/bash\n"
+                "if [ \"${1:-}\" = \"version\" ]; then echo 'Android Debug Bridge version 1.0.41'; exit 0; fi\n"
+                "if [ \"${1:-}\" = \"start-server\" ]; then exit 0; fi\n"
+                "if [ \"${1:-}\" = \"devices\" ]; then\n"
+                "  if [ \"${NO_DEVICE:-0}\" = \"1\" ]; then printf 'List of devices attached\\n\\n'; else printf 'List of devices attached\\nemulator-5554\\tdevice\\n'; fi\n"
+                "  exit 0\n"
+                "fi\n"
+                "if [ \"${1:-}\" = \"-s\" ]; then shift 2; fi\n"
+                "if [ \"${1:-}\" = \"get-state\" ]; then echo 'device'; exit 0; fi\n"
+                "if [ \"${1:-}\" = \"install\" ]; then echo 'Success'; exit 0; fi\n"
+                "if [ \"${1:-}\" = \"logcat\" ]; then exit 0; fi\n"
+                f"if [ \"${{1:-}}\" = \"exec-out\" ] && [ \"${{2:-}}\" = \"screencap\" ]; then cat \"{png_path}\"; exit 0; fi\n"
+                "if [ \"${1:-}\" = \"shell\" ]; then\n"
+                "  shift\n"
+                "  cmd=\"$*\"\n"
+                "  if [[ \"$cmd\" == \"echo __sw_pm_probe__\" ]]; then echo '__sw_pm_probe__'; exit 0; fi\n"
+                "  if [[ \"$cmd\" == \"pm path design.selfware.substrate\" ]]; then\n"
+                "    printf 'package:/data/app/design.selfware.substrate-1/base.apk\\r\\n'\n"
+                "    exit 0\n"
+                "  fi\n"
+                "  if [[ \"$cmd\" == \"pm path design.selfware.substrate.test\" ]]; then\n"
+                "    printf 'package:/data/app/design.selfware.substrate.test-1/base.apk\\r\\n'\n"
+                "    exit 0\n"
+                "  fi\n"
+                "  if [[ \"$cmd\" == *\"sha256sum '/data/app/design.selfware.substrate-1/base.apk'\"* ]]; then\n"
+                "    if [ -f \"$STATE_DIR/instrument_ran\" ] && [ -n \"${POST_SWAP_APK_SHA:-}\" ]; then\n"
+                "      echo \"${POST_SWAP_APK_SHA}  /data/app/design.selfware.substrate-1/base.apk\"\n"
+                "    else\n"
+                "      echo \"${DEVICE_APK_SHA}  /data/app/design.selfware.substrate-1/base.apk\"\n"
+                "    fi\n"
+                "    exit 0\n"
+                "  fi\n"
+                "  if [[ \"$cmd\" == *\"sha256sum '/data/app/design.selfware.substrate.test-1/base.apk'\"* ]]; then\n"
+                "    echo \"${DEVICE_TEST_APK_SHA}  /data/app/design.selfware.substrate.test-1/base.apk\"\n"
+                "    exit 0\n"
+                "  fi\n"
+                "  if [[ \"$cmd\" == *\"am instrument\"* ]]; then\n"
+                "    touch \"$STATE_DIR/instrument_ran\"\n"
+                "    printf 'INSTRUMENTATION_STATUS: class=design.selfware.substrate.LaunchTest\\nINSTRUMENTATION_STATUS: current=1\\nINSTRUMENTATION_STATUS: numtests=1\\nINSTRUMENTATION_STATUS: test=t1\\nINSTRUMENTATION_STATUS_CODE: 1\\nINSTRUMENTATION_STATUS: class=design.selfware.substrate.LaunchTest\\nINSTRUMENTATION_STATUS: current=1\\nINSTRUMENTATION_STATUS: numtests=1\\nINSTRUMENTATION_STATUS: test=t1\\nINSTRUMENTATION_STATUS_CODE: 0\\nINSTRUMENTATION_RESULT: stream=\\nOK (1 test)\\nINSTRUMENTATION_CODE: -1\\n'\n"
+                "    exit 0\n"
+                "  fi\n"
+                "  if [[ \"$cmd\" == \"pidof design.selfware.substrate\" ]]; then echo '9090'; exit 0; fi\n"
+                "  if [[ \"$cmd\" == *\"am start\"* ]]; then echo 'Status: ok'; exit 0; fi\n"
+                "  if [[ \"$cmd\" == *\"ls no_backup\"* ]]; then echo 'vault'; exit 0; fi\n"
+                "  if [[ \"$cmd\" == *\"find no_backup/vault -type f\"* ]]; then echo 'no_backup/vault/apps/a/data.enc'; exit 0; fi\n"
+                "  if [[ \"$cmd\" == *\"head -c 4\"* ]]; then printf 'SWMV'; exit 0; fi\n"
+                "  if [[ \"$cmd\" == *\"-name '*.key'\"* ]]; then exit 0; fi\n"
+                "fi\n"
+                "exit 0\n",
+            )
+            for tool in ("bash", "sh", "env", "mktemp", "date", "python3", "unzip", "awk", "grep", "sed", "tr", "find", "sort", "tail", "mkdir", "rm", "cp", "mv", "cat", "dirname", "basename", "rmdir", "touch", "chmod", "shasum"):
+                real_tool = shutil.which(tool)
+                if real_tool and not (bin_dir / tool).exists():
+                    (bin_dir / tool).symlink_to(real_tool)
+
+            def _run_pm_case(extra_env: dict[str, str], tag: str) -> tuple[int, dict, dict]:
+                (root / "instrument_ran").unlink(missing_ok=True)
+                art = root / f"art_{tag}"
+                env = {
+                    "PATH": str(bin_dir),
+                    "HOME": str(root / "empty_home"),
+                    "ANDROID_HOME": str(sdk_dir),
+                    "ANDROID_SDK_ROOT": str(sdk_dir),
+                    "STATE_DIR": str(root),
+                    "DEVICE_APK_SHA": apk_sha,
+                    "DEVICE_TEST_APK_SHA": test_apk_sha,
+                }
+                os.makedirs(env["HOME"], exist_ok=True)
+                env.update(extra_env)
+                proc = subprocess.run(
+                    [
+                        "bash",
+                        str(script_path),
+                        "--android",
+                        "--apk",
+                        str(apk_file),
+                        "--test-apk",
+                        str(test_apk_file),
+                        "--artifacts-dir",
+                        str(art),
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                rep = json.loads((art / "mobile_validation_report.json").read_text())
+                rec = json.loads((art / "mobile_artifact_bound_receipt.json").read_text())
+                return proc.returncode, rep, rec
+
+            # 1. Matching on-device SHA-256 pre- and post-test -> PASS + verified stage-derived receipt
+            rc_ok, rep_ok, rec_ok = _run_pm_case({}, "pm_ok")
+            self.assertEqual(rc_ok, 0, rep_ok)
+            self.assertEqual(rep_ok["status"], "passed")
+            self.assertTrue(rep_ok["verified"])
+            self.assertEqual(
+                rec_ok["outcomes"],
+                {"android.s1": "passed", "android.s2": "passed", "android.s3": "passed"},
+            )
+            self.assertTrue(rec_ok["verified"])
+            s3_details = next(s for s in rep_ok["stages"] if s["id"] == "android.s3")["details"]
+            self.assertIn(f"on_device_apk_sha256={apk_sha}", s3_details)
+            self.assertIn(f"on_device_androidTest_sha256={test_apk_sha}", s3_details)
+
+            # 2. Mismatched pre-test on-device APK SHA-256 fails closed before instrumentation
+            rc_pre_bad, rep_pre_bad, rec_pre_bad = _run_pm_case({"DEVICE_APK_SHA": "a" * 64}, "pm_pre_bad")
+            self.assertNotEqual(rc_pre_bad, 0)
+            self.assertFalse((root / "instrument_ran").exists())
+            self.assertEqual(next(s for s in rep_pre_bad["stages"] if s["id"] == "android.s3")["status"], "FAIL")
+            self.assertEqual(rec_pre_bad["status"], "failed")
+            self.assertFalse(rec_pre_bad["verified"])
+
+            # 3. Mid-run swap of on-device APK during am instrument fails closed on post-test re-verification
+            rc_post_bad, rep_post_bad, rec_post_bad = _run_pm_case({"POST_SWAP_APK_SHA": "b" * 64}, "pm_post_bad")
+            self.assertNotEqual(rc_post_bad, 0)
+            self.assertTrue((root / "instrument_ran").exists())
+            self.assertEqual(next(s for s in rep_post_bad["stages"] if s["id"] == "android.s3")["status"], "FAIL")
+            self.assertEqual(rec_post_bad["status"], "failed")
+            self.assertFalse(rec_post_bad["verified"])
+
+            # 4. Skipped S2/S3 (no device attached) derives "skipped" stage outcomes (never marks skipped stages "passed")
+            rc_skip, rep_skip, rec_skip = _run_pm_case({"NO_DEVICE": "1"}, "pm_skip")
+            self.assertNotEqual(rc_skip, 0)
+            self.assertEqual(rep_skip["status"], "skipped")
+            self.assertFalse(rep_skip["verified"])
+            self.assertEqual(
+                rec_skip["outcomes"],
+                {"android.s1": "passed", "android.s2": "skipped", "android.s3": "skipped"},
+            )
+            self.assertEqual(rec_skip["status"], "skipped")
+            self.assertFalse(rec_skip["verified"])
 
 if __name__ == "__main__":
     unittest.main()

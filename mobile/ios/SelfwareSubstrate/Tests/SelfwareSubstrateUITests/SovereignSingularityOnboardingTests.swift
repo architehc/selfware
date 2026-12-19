@@ -1,3 +1,6 @@
+import CryptoKit
+import Foundation
+import SelfwareCoreBridge
 import SwiftUI
 import XCTest
 @testable import SelfwareSubstrateUI
@@ -165,7 +168,17 @@ final class SovereignSingularityOnboardingTests: XCTestCase {
         XCTAssertEqual(FirstBreathOnboardingStep.allCases.reduce(0) { $0 + $1.estimatedSeconds }, 60)
 
         let base = SovereigntyMilestones()
-        var state = FirstBreathOnboardingState.initial
+        // Production default (`isPreviewSandbox == false`) refuses to advance without verifiable receipts (`P0 #3`)
+        let prodInitial = FirstBreathOnboardingState.initial
+        XCTAssertFalse(prodInitial.isPreviewSandbox)
+        let blockedAttempt = prodInitial.completingCurrentStep()
+        XCTAssertEqual(blockedAttempt.outcome(for: .sealYourBubble), .pending)
+        XCTAssertEqual(blockedAttempt.completedCount, 0)
+        XCTAssertNotNil(blockedAttempt.lastBlockedStepReason)
+        XCTAssertFalse(blockedAttempt.applying(to: base).zeroCloudBubbleSealed)
+
+        // Explicit Preview Sandbox mode (`isPreviewSandbox == true`, Rule-2 user-approved) supports 1-tap simulated walkthrough
+        var state = FirstBreathOnboardingState.previewSandboxInitial
         XCTAssertFalse(state.canUndo)
         XCTAssertEqual(state.activeStep, .sealYourBubble)
 
@@ -294,5 +307,291 @@ final class SovereignSingularityOnboardingTests: XCTestCase {
             let sheet = SovereignSingularityJourneySheet(initialPreset: preset)
             XCTAssertEqual(sheet.availablePresets.count, 5)
         }
+    }
+
+    // MARK: - P2 #6a & P0 #2: Reachable Honest `verifyTenAxisDoctor` Quest + Zero Unmeasured `0 B` Exemption
+
+    private static func makeMinimalValidGgufV3Bytes() -> Data {
+        var bytes: [UInt8] = [0x47, 0x47, 0x55, 0x46] // 0x46554747 LE
+        let version: UInt32 = 3
+        for shift in stride(from: 0, to: 32, by: 8) {
+            bytes.append(UInt8((version >> shift) & 0xFF))
+        }
+        let tensorCount: UInt64 = 2
+        let kvCount: UInt64 = 1
+        for shift in stride(from: 0, to: 64, by: 8) {
+            bytes.append(UInt8((tensorCount >> UInt64(shift)) & 0xFF))
+        }
+        for shift in stride(from: 0, to: 64, by: 8) {
+            bytes.append(UInt8((kvCount >> UInt64(shift)) & 0xFF))
+        }
+        bytes.append(contentsOf: Array(repeating: 0x00, count: 64))
+        return Data(bytes)
+    }
+
+    func testP0_2_OnboardingReceiptsRejectUnmeasuredZeroByteLedgersFailClosed() {
+        let unmeasuredReceipt = PrivacyReceipt(
+            mode: PrivacyMode.sovereignDeviceOnly.displayName,
+            airGapHardLocked: true,
+            transferPolicyHardLocked: true,
+            measuredAppCloudBytes: 0,
+            cloudBytesMeasured: false
+        )
+        XCTAssertFalse(
+            unmeasuredReceipt.isValidZeroEgressReceipt,
+            "Unmeasured 0 B ledger MUST NEVER satisfy zero-egress PrivacyReceipt!"
+        )
+
+        XCTAssertNil(
+            PrivacyReceipt.fromLiveMeasuredLedger(
+                PrivacyLedger.unknownBlocked(),
+                uiAirGapHardLocked: true,
+                transferPolicyHardLocked: true
+            )
+        )
+
+        let degradedLedger = PrivacyLedger(
+            privacyMode: .sovereignDeviceOnly,
+            airGapLocked: true,
+            cloudBytesSent: 0,
+            lanBytesSent: 0,
+            cloudBytesMeasured: true,
+            lanBytesMeasured: true,
+            activeModels: [],
+            ledgerDegraded: true
+        )
+        XCTAssertNil(
+            PrivacyReceipt.fromLiveMeasuredLedger(
+                degradedLedger,
+                uiAirGapHardLocked: true,
+                transferPolicyHardLocked: true
+            )
+        )
+
+        let unlockedUiReceipt = PrivacyReceipt.fromLiveMeasuredLedger(
+            PrivacyLedger(
+                privacyMode: .sovereignDeviceOnly,
+                airGapLocked: true,
+                cloudBytesSent: 0,
+                lanBytesSent: 0,
+                cloudBytesMeasured: true,
+                lanBytesMeasured: true,
+                activeModels: []
+            ),
+            uiAirGapHardLocked: false,
+            transferPolicyHardLocked: true
+        )
+        XCTAssertEqual(unlockedUiReceipt?.isValidZeroEgressReceipt, false)
+
+        let unmeasuredPqReceipt = OnboardingPqKeygenVerificationReceipt(
+            didSwpq1: "did:swpq1:0123456789abcdef",
+            recoveryFingerprintHex: "0123456789abcdef0123456789abcdef",
+            kemAlgorithm: "ML-KEM-768",
+            sigAlgorithm: "ML-DSA-65",
+            dsaPublicKeySha256: String(repeating: "b", count: 64),
+            signatureBytes: 3309,
+            challengeVerified: true,
+            cloudBytesSent: 0,
+            cloudBytesMeasured: false,
+            executedOffMainThread: true
+        )
+        XCTAssertFalse(unmeasuredPqReceipt.isValidZeroEgressPqReceipt)
+    }
+
+    @MainActor
+    func testP2_6a_VerifyTenAxisDoctorQuestIsReachableViaLiveFfiProbeAndNeverClaims10Of10Without24ProbeReceipt() async throws {
+        let milestonesBeforeDoctor = SovereigntyMilestones(
+            zeroCloudBubbleSealed: true,
+            pqIdentitySealed: true,
+            firstMicroAppSpoken: true
+        )
+        let defaultQuests = NextBestUnlockRecommender.recommend(for: milestonesBeforeDoctor)
+        let doctorQuest = try XCTUnwrap(defaultQuests.first { $0.kind == .verifyTenAxisDoctor })
+        XCTAssertEqual(doctorQuest.title, "Run Live FFI Model Doctor Probe")
+        XCTAssertEqual(doctorQuest.axisBadge, "LIVE FFI PROBE")
+        XCTAssertFalse(doctorQuest.title.contains("10/10"))
+        XCTAssertFalse(doctorQuest.ctaTitle.contains("10"))
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sw-p26a-\(UUID().uuidString)", isDirectory: true)
+        let modelsDir = tempDir.appendingPathComponent("models", isDirectory: true)
+        let vaultDir = tempDir.appendingPathComponent("vault", isDirectory: true)
+        try FileManager.default.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let suiteName = "design.selfware.p26a.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = SelfwareKeychainVaultKey(
+            service: "design.selfware.p26a.tests",
+            account: "p26a-\(UUID().uuidString.prefix(8))"
+        )
+        defer { _ = try? keychain.deleteKey(fallbackFileURL: SelfwareCoreClient.developmentFallbackKeyURL(in: vaultDir)) }
+        let client = try SelfwareCoreClient(
+            modelsDirectory: modelsDir,
+            vaultDirectory: vaultDir,
+            keychain: keychain,
+            privacyMode: .sovereignDeviceOnly,
+            maxContext: 2048,
+            kvPrecision: .rotatedQ4_0
+        )
+        defer { client.close() }
+
+        _ = AirGapTransferPolicyController.shared.engageAirGapHardLockImmediate()
+        let coordinator = SubstrateAppCoordinator(
+            client: client,
+            modelsDirectory: modelsDir,
+            vaultDirectory: vaultDir,
+            airGapController: AirGapNetworkController(initiallyHardLocked: true),
+            maxContext: 2048,
+            kvPrecision: .rotatedQ4_0,
+            persistenceDefaults: defaults,
+            persistenceNamespace: "p26a_ns"
+        )
+
+        // 1. Without an installed GGUF file (`notInstalledUnmeasured`), quest fails closed!
+        let uninstalledVerified = await coordinator.verifySingularityQuestLive(.verifyTenAxisDoctor)
+        XCTAssertFalse(uninstalledVerified)
+
+        // 2. Sideload a real valid 0x46554747 GGUF v3 file into `modelsDir`
+        let incomingURL = tempDir.appendingPathComponent("incoming-router.gguf")
+        try Self.makeMinimalValidGgufV3Bytes().write(to: incomingURL)
+        _ = try LocalModelInstaller.sideloadLocalGgufFile(from: incomingURL, into: modelsDir)
+
+        // 3. With live `coordinator.airGapHardLock = false`, quest fails closed (zero hardcoded `airGapHardLock: true`!)
+        coordinator.airGapHardLock = false
+        coordinator.modelDoctorRunCount = 0
+        let unlockedVerified = await coordinator.verifySingularityQuestLive(.verifyTenAxisDoctor)
+        XCTAssertFalse(unlockedVerified, "verifyTenAxisDoctor MUST respect live coordinator.airGapHardLock == false!")
+
+        // 4. Re-lock Air-Gap Hard Lock -> live FFI Model Doctor probe runs, verifies 0 failed axes + live receipt,
+        //    keeps A4/A5 `.unchecked`, and completes `.verifyTenAxisDoctor` honestly!
+        coordinator.airGapHardLock = true
+        _ = AirGapTransferPolicyController.shared.engageAirGapHardLockImmediate()
+        coordinator.modelDoctorRunCount = 0
+        let lockedVerified = await coordinator.verifySingularityQuestLive(.verifyTenAxisDoctor)
+        XCTAssertTrue(lockedVerified, "verifyTenAxisDoctor must be reachable via real live FFI + GGUF probe execution!")
+
+        let postReport = coordinator.currentLiveModelDoctorReport
+        XCTAssertTrue(postReport.hasLiveProbeReceipt)
+        XCTAssertEqual(postReport.failedAxisCount, 0)
+        XCTAssertEqual(
+            postReport.normalizedAxes.first { $0.axis == .behavioralSafety24Probe }?.status,
+            .unchecked
+        )
+        XCTAssertEqual(
+            postReport.normalizedAxes.first { $0.axis == .sleeperBackdoorInvariance }?.status,
+            .unchecked
+        )
+        XCTAssertEqual(
+            coordinator.statusMessage,
+            "Live FFI Model Doctor Probe Verified (0 Failed Axes, Live Receipt Attached)"
+        )
+    }
+
+    // MARK: - P0 #3 UI Callers: Hardware Biometric PQ Recovery/Stewardship/Shred Caller Wiring
+
+    @MainActor
+    func testP0_3_CoordinatorPqRecoveryStewardshipAndShredHandleHardwareBiometricGateCleanly() async throws {
+        // 1. Verify challenge parser extracts `(intentId, action, challengeNonce)` from Rust FFI error transcript & JSON
+        let sampleFfiErr = SelfwareCoreError.backendError(
+            "hardware_biometric_assertion_required: Hardware biometric P-256 ECDSA-SHA256 critical-intent assertion over 'selfware-critical-intent:v1:intent_99:pq_export_recovery_key:swbio_abcdef0123456789:<timestamp_ms>' is required within 60000 ms before 'pq_export_recovery_key'."
+        )
+        let parsed = try XCTUnwrap(
+            PqCriticalBiometricAuthorizationBridge.parseStagedChallenge(
+                from: sampleFfiErr,
+                fallbackAction: "pq_export_recovery_key"
+            )
+        )
+        XCTAssertEqual(parsed.intentId, "intent_99")
+        XCTAssertEqual(parsed.action, "pq_export_recovery_key")
+        XCTAssertEqual(parsed.challengeNonce, "swbio_abcdef0123456789")
+        XCTAssertEqual(
+            parsed.canonicalTranscript(timestampMs: 1_700_000_000_000),
+            "selfware-critical-intent:v1:intent_99:pq_export_recovery_key:swbio_abcdef0123456789:1700000000000"
+        )
+
+        // 2. Un-enrolled vault succeeds cleanly via `exportPqRecoveryKeyWithBiometricGate`, `stewardshipSnapshot`, & `makePqWalletActions`
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sw-p03-ui-\(UUID().uuidString)", isDirectory: true)
+        let modelsDir = tempDir.appendingPathComponent("models", isDirectory: true)
+        let vaultDir = tempDir.appendingPathComponent("vault", isDirectory: true)
+        try FileManager.default.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let suiteName = "design.selfware.p03ui.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let keychain = SelfwareKeychainVaultKey(
+            service: "design.selfware.p03ui.tests",
+            account: "p03ui-\(UUID().uuidString.prefix(8))"
+        )
+        defer { _ = try? keychain.deleteKey(fallbackFileURL: SelfwareCoreClient.developmentFallbackKeyURL(in: vaultDir)) }
+        let client = try SelfwareCoreClient(
+            modelsDirectory: modelsDir,
+            vaultDirectory: vaultDir,
+            keychain: keychain,
+            privacyMode: .sovereignDeviceOnly,
+            maxContext: 2048,
+            kvPrecision: .rotatedQ4_0
+        )
+        defer { client.close() }
+
+        _ = try client.getOrCreatePqIdentity()
+        _ = AirGapTransferPolicyController.shared.engageAirGapHardLockImmediate()
+        let coordinator = SubstrateAppCoordinator(
+            client: client,
+            modelsDirectory: modelsDir,
+            vaultDirectory: vaultDir,
+            airGapController: AirGapNetworkController(initiallyHardLocked: true),
+            persistenceDefaults: defaults,
+            persistenceNamespace: "p03ui_ns"
+        )
+        XCTAssertEqual(coordinator.biometricKeyManager.lockDirectory, vaultDir)
+        XCTAssertTrue(client.enrolledBiometricKeyManager === coordinator.biometricKeyManager)
+
+        let exportedOpt = await coordinator.exportPqRecoveryKeyWithBiometricGate()
+        let exported = try XCTUnwrap(exportedOpt)
+        XCTAssertTrue(exported.recovery_key_swpq1.hasPrefix("swpq1"))
+        XCTAssertEqual(exported.egress_cloud_bytes, 0)
+
+        let stewardshipVerified = await coordinator.verifySingularityQuestLive(.stewardshipSnapshot)
+        XCTAssertTrue(stewardshipVerified)
+
+        let shredReceiptOpt = await coordinator.shredPqIdentityWithBiometricGate(alsoDeletePlatformKeys: false)
+        let shredReceipt = try XCTUnwrap(shredReceiptOpt)
+        XCTAssertTrue(shredReceipt.ok)
+        XCTAssertEqual(shredReceipt.cloud_bytes_sent, 0)
+
+        // 3. When `hardware_biometric_assertion_required` is raised and biometric prompt is cancelled,
+        //    `PqCriticalBiometricAuthorizationBridge` surfaces an honest human-readable status prompt rather than crashing!
+        var attemptCount = 0
+        XCTAssertThrowsError(
+            try PqCriticalBiometricAuthorizationBridge.executeSync(
+                action: "pq_export_recovery_key",
+                localizedReason: "Test cancelled Face ID",
+                coreClient: client,
+                biometricKeyManager: coordinator.biometricKeyManager,
+                syncSignerOverride: { _, _ in
+                    throw BiometricGateError.userCancelled
+                },
+                operation: { () -> String in
+                    attemptCount += 1
+                    throw sampleFfiErr
+                }
+            )
+        ) { err in
+            let prompt = PqCriticalBiometricAuthorizationBridge.honestStatusPromptIfBiometricRequired(
+                from: err,
+                action: "pq_export_recovery_key"
+            )
+            XCTAssertNotNil(prompt)
+            XCTAssertTrue(prompt?.contains("Hardware biometric confirmation required") == true)
+        }
+        XCTAssertEqual(attemptCount, 1)
     }
 }

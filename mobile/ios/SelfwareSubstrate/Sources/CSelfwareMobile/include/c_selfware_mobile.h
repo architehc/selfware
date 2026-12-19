@@ -55,19 +55,26 @@ typedef struct SwMobileHandle SwMobileHandle;
 typedef void (*SwMobileTokenCallback)(const char *token_utf8, void *user_data);
 
 /**
- * Optional streaming token callback v2 supporting synchronous caller-driven cancellation.
+ * Optional streaming token callback v2 supporting synchronous caller-driven cancellation (`int32_t`).
  *
- * Return `true` to continue streaming or `false` to abort generation immediately
- * without committing partial mutations to the encrypted vault.
+ * Return `1` (or any positive `> 0` status) to continue streaming; return `0` or any negative
+ * `< 0` error code to cancel generation immediately without committing partial mutations to
+ * the encrypted vault.
  *
  * @param token_utf8 Temporary NUL-terminated UTF-8 chunk (valid only during the callback).
  * @param user_data  Opaque caller context pointer passed to the synthesis call.
- * @return `true` to continue, `false` to cancel immediately.
+ * @return `1` (or `> 0`) to continue streaming; `0` or `< 0` error code to cancel immediately.
  */
-typedef bool (*SwMobileTokenCallbackV2)(const char *token_utf8, void *user_data);
+typedef int32_t (*SwMobileTokenCallbackV2)(const char *token_utf8, void *user_data);
 
 /**
  * Initialize a Selfware Mobile runtime instance and open its AES-256-GCM vault.
+ *
+ * When `sw_mobile_init` returns `NULL`, call
+ * `sw_mobile_permission_guide_json(NULL, "__last_init_error__")` on the same thread (or as a
+ * process-wide fallback from a UI observer thread) to retrieve the structured typed diagnostic
+ * JSON receipt containing `error_code`, `detail`, `recoverable`, and `timestamp_ms` (plus
+ * `failed_phase`, `retryable`, `remediation`, and `has_error`; free with `sw_mobile_free_string`).
  *
  * @param vault_dir_utf8 NUL-terminated UTF-8 path to the app sandbox vault directory.
  * @param device_key_32  Pointer to a 32-byte non-zero key from Secure Enclave / StrongBox.
@@ -137,7 +144,7 @@ char *sw_mobile_voice_command(
 
 /**
  * Execute a complete on-device voice command turn with caller-cancellable streaming
- * callbacks (`SwMobileTokenCallbackV2`; returning `false` cancels immediately without
+ * callbacks (`SwMobileTokenCallbackV2`; returning `0` or `< 0` cancels immediately without
  * committing partial vault state) and lock-free atomic cancellation observance.
  *
  * @param handle              Active runtime handle.
@@ -184,7 +191,7 @@ char *sw_mobile_voice_command_with_context(
 
 /**
  * Execute the full context-grounded Voice Morph loop with caller-cancellable streaming
- * callbacks (`SwMobileTokenCallbackV2`; returning `false` cancels immediately without
+ * callbacks (`SwMobileTokenCallbackV2`; returning `0` or `< 0` cancels immediately without
  * committing partial vault state) and lock-free atomic cancellation observance.
  *
  * @return Heap-allocated JSON result; free with `sw_mobile_free_string`.
@@ -251,7 +258,7 @@ char *sw_mobile_build_or_edit_micro_app(
 
 /**
  * Synthesize a new declarative Micro-App or edit an existing one with caller-cancellable
- * streaming token callbacks (`SwMobileTokenCallbackV2`; returning `false` cancels immediately
+ * streaming token callbacks (`SwMobileTokenCallbackV2`; returning `0` or `< 0` cancels immediately
  * without committing partial vault state) and lock-free atomic cancellation observance.
  *
  * @return Heap-allocated JSON result; free with `sw_mobile_free_string`.
@@ -1408,6 +1415,13 @@ char *sw_mobile_sacred_space_disclaimer_json(void);
 /**
  * Build a plain-language `PlainLanguagePermissionGuide` JSON for `task_utf8` using the
  * runtime's effective device capabilities, user toggles, and active `PrivacyMode` (`0 B` egress).
+ *
+ * Pre-handle `sw_mobile_init` diagnostic contract: pass `handle == NULL` and
+ * `task_utf8 == "__last_init_error__"` (`sw_mobile_permission_guide_json(NULL, "__last_init_error__")`)
+ * after a failed `sw_mobile_init` call to inspect the thread-local (with process-wide fallback)
+ * typed startup failure JSON fields `error_code`, `detail`, `recoverable`, and `timestamp_ms`
+ * (alongside `has_error`, `failed_phase`, `retryable`, `remediation`, and `diagnostic`).
+ *
  * Caller must free the returned string with `sw_mobile_free_string`.
  */
 char *sw_mobile_permission_guide_json(

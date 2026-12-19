@@ -356,6 +356,54 @@ data class FirstBreathHistorySnapshot(
     val activeStep: FirstBreathOnboardingStep
 )
 
+/**
+ * Verified native receipts required to advance First-Breath onboarding or quests in production (`AGENTS.md` Rule 3).
+ * Simulated click-through without receipts is permitted ONLY when `isPreviewSandbox == true`.
+ */
+@Immutable
+data class FirstBreathVerifiedReceipts(
+    val privacyLedgerZeroEgressVerified: Boolean = false,
+    val modelOrOfflineDeterministicReady: Boolean = false,
+    val persistedEncryptedVaultAppId: String? = null,
+    val verifiedRollbackReceiptVersion: Int? = null,
+    val pqIdentitySealedVerified: Boolean = false
+) {
+    val hasPersistedEncryptedVaultApp: Boolean
+        get() = !persistedEncryptedVaultAppId.isNullOrBlank()
+
+    val hasVerifiedRollbackReceipt: Boolean
+        get() = (verifiedRollbackReceiptVersion ?: 0) >= 1
+
+    fun canCompleteProductionStep(step: FirstBreathOnboardingStep): Boolean = when (step) {
+        FirstBreathOnboardingStep.SEAL_YOUR_BUBBLE ->
+            privacyLedgerZeroEgressVerified && modelOrOfflineDeterministicReady
+        FirstBreathOnboardingStep.SPEAK_YOUR_FIRST_APP ->
+            hasPersistedEncryptedVaultApp && hasVerifiedRollbackReceipt
+        FirstBreathOnboardingStep.STAMP_YOUR_FOX_WAX_SEAL ->
+            pqIdentitySealedVerified
+    }
+
+    fun missingReceiptExplanation(step: FirstBreathOnboardingStep): String = when (step) {
+        FirstBreathOnboardingStep.SEAL_YOUR_BUBBLE ->
+            "Unverified: requires measured 0 B PrivacyLedger & initialized offline substrate receipt."
+        FirstBreathOnboardingStep.SPEAK_YOUR_FIRST_APP ->
+            "Unverified: requires an EncryptedVault-persisted micro-app + verified native Undo / Rollback receipt."
+        FirstBreathOnboardingStep.STAMP_YOUR_FOX_WAX_SEAL ->
+            "Unverified: requires a hardware-backed ML-DSA-65 PQ identity receipt from the vault."
+    }
+
+    fun canApplyProductionQuest(kind: UnlockQuestKind): Boolean = when (kind) {
+        UnlockQuestKind.SEAL_FIRST_CLOUD_BUBBLE,
+        UnlockQuestKind.RESEAL_ZERO_EGRESS_BUBBLE ->
+            privacyLedgerZeroEgressVerified && modelOrOfflineDeterministicReady
+        UnlockQuestKind.SPEAK_FIRST_MICRO_APP ->
+            hasPersistedEncryptedVaultApp && hasVerifiedRollbackReceipt
+        UnlockQuestKind.STAMP_PQ_FOX_SEAL ->
+            pqIdentitySealedVerified
+        else -> false
+    }
+}
+
 /** Pure immutable state machine for the 3-card First-Breath flow with deterministic 1-tap `Skip` and `Undo`. */
 @Immutable
 data class FirstBreathOnboardingState(
@@ -379,6 +427,21 @@ data class FirstBreathOnboardingState(
 
     fun completingCurrentStep(): FirstBreathOnboardingState =
         transitioningCurrentStep(FirstBreathStepOutcome.COMPLETED)
+
+    /**
+     * Receipt-gated production transition (`Master Review line 293` & `AGENTS.md` Rule 3):
+     * advances the active step ONLY when `isPreviewSandbox == true` OR [receipts] verifies real native evidence.
+     */
+    fun completingCurrentStepVerified(
+        receipts: FirstBreathVerifiedReceipts,
+        isPreviewSandbox: Boolean = false
+    ): Pair<FirstBreathOnboardingState, String?> {
+        if (isFlowFinished) return this to null
+        if (isPreviewSandbox || receipts.canCompleteProductionStep(activeStep)) {
+            return completingCurrentStep() to null
+        }
+        return this to receipts.missingReceiptExplanation(activeStep)
+    }
 
     fun skippingCurrentStep(): FirstBreathOnboardingState =
         transitioningCurrentStep(FirstBreathStepOutcome.SKIPPED)
@@ -1266,18 +1329,40 @@ fun SovereignSingularityJourneySheet(
     reduceMotion: Boolean = false,
     onMilestonesChanged: ((SovereigntyMilestones) -> Unit)? = null,
     onClose: (() -> Unit)? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isPreviewSandbox: Boolean = false,
+    verifiedReceipts: FirstBreathVerifiedReceipts = FirstBreathVerifiedReceipts(),
+    onRequestRealMilestoneAction: ((FirstBreathOnboardingStep) -> Unit)? = null
 ) {
-    val presets = remember(availablePresets) {
-        availablePresets.ifEmpty { SovereignJourneyPreset.builtInPresets }
+    val presets = remember(availablePresets, isPreviewSandbox) {
+        if (isPreviewSandbox) {
+            availablePresets.ifEmpty { SovereignJourneyPreset.builtInPresets }
+        } else {
+            listOf(initialPreset)
+        }
     }
     val haptic = LocalHapticFeedback.current
 
     var activePresetId by remember(initialPreset) { mutableStateOf(initialPreset.presetId) }
     var baseMilestones by remember(initialPreset) { mutableStateOf(initialPreset.milestones) }
     var onboardingState by remember(initialPreset) { mutableStateOf(initialPreset.onboardingState) }
-    var activeMilestones by remember(initialPreset) {
-        mutableStateOf(initialPreset.onboardingState.applyingTo(initialPreset.milestones))
+    var unverifiedGuardMessage by remember(initialPreset, isPreviewSandbox) { mutableStateOf<String?>(null) }
+    val effectiveReceipts = verifiedReceipts
+    val receiptDerivedBase = remember(baseMilestones, effectiveReceipts, isPreviewSandbox) {
+        if (isPreviewSandbox) {
+            baseMilestones
+        } else {
+            baseMilestones.copy(
+                zeroCloudBubbleSealed = baseMilestones.zeroCloudBubbleSealed && effectiveReceipts.privacyLedgerZeroEgressVerified,
+                firstMicroAppSpoken = baseMilestones.firstMicroAppSpoken &&
+                    effectiveReceipts.hasPersistedEncryptedVaultApp &&
+                    effectiveReceipts.hasVerifiedRollbackReceipt,
+                pqIdentitySealed = baseMilestones.pqIdentitySealed && effectiveReceipts.pqIdentitySealedVerified
+            )
+        }
+    }
+    var activeMilestones by remember(initialPreset, receiptDerivedBase) {
+        mutableStateOf(onboardingState.applyingTo(receiptDerivedBase))
     }
     var computeTelemetry by remember(initialPreset) { mutableStateOf(initialPreset.computeTelemetry) }
     var latentTelemetry by remember(initialPreset) { mutableStateOf(initialPreset.latentTelemetry) }
@@ -1326,11 +1411,13 @@ fun SovereignSingularityJourneySheet(
                 }
                 HonestStatusBadge(
                     label = when {
+                        isPreviewSandbox -> "PREVIEW SANDBOX · SIMULATED"
                         activeMilestones.hasHonestBreach -> "BREACH CAP <=LV.3"
                         activeMilestones.isGreenPrivacyShieldEarned -> "100% SHIELD"
                         else -> "LV.${rank.level}"
                     },
                     level = when {
+                        isPreviewSandbox -> HonestStatusLevel.PARTIAL
                         activeMilestones.hasHonestBreach -> HonestStatusLevel.BLOCKED
                         activeMilestones.isGreenPrivacyShieldEarned -> HonestStatusLevel.VERIFIED
                         else -> HonestStatusLevel.INFO
@@ -1437,28 +1524,56 @@ fun SovereignSingularityJourneySheet(
                         rank = rank,
                         reduceMotion = reduceMotion,
                         onStamp = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            baseMilestones = activeMilestones.applyingQuest(UnlockQuestKind.STAMP_PQ_FOX_SEAL)
-                            activeMilestones = onboardingState.applyingTo(baseMilestones)
-                            onMilestonesChanged?.invoke(activeMilestones)
+                            if (isPreviewSandbox || effectiveReceipts.pqIdentitySealedVerified) {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                unverifiedGuardMessage = null
+                                baseMilestones = activeMilestones.applyingQuest(UnlockQuestKind.STAMP_PQ_FOX_SEAL)
+                                activeMilestones = onboardingState.applyingTo(baseMilestones)
+                                onMilestonesChanged?.invoke(activeMilestones)
+                            } else {
+                                unverifiedGuardMessage = effectiveReceipts.missingReceiptExplanation(
+                                    FirstBreathOnboardingStep.STAMP_YOUR_FOX_WAX_SEAL
+                                )
+                                onRequestRealMilestoneAction?.invoke(FirstBreathOnboardingStep.STAMP_YOUR_FOX_WAX_SEAL)
+                            }
                         }
                     )
                     FirstBreathOnboardingCard(
                         onboardingState = onboardingState,
+                        unverifiedGuardMessage = unverifiedGuardMessage,
                         onCompleteStep = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onboardingState = onboardingState.completingCurrentStep()
-                            activeMilestones = onboardingState.applyingTo(baseMilestones)
-                            onMilestonesChanged?.invoke(activeMilestones)
+                            val currentStep = onboardingState.activeStep
+                            val (nextState, guardErr) = onboardingState.completingCurrentStepVerified(
+                                receipts = effectiveReceipts,
+                                isPreviewSandbox = isPreviewSandbox
+                            )
+                            if (guardErr == null) {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                unverifiedGuardMessage = null
+                                onboardingState = nextState
+                                activeMilestones = onboardingState.applyingTo(
+                                    if (isPreviewSandbox) baseMilestones else receiptDerivedBase
+                                )
+                                onMilestonesChanged?.invoke(activeMilestones)
+                            } else {
+                                unverifiedGuardMessage = guardErr
+                                onRequestRealMilestoneAction?.invoke(currentStep)
+                            }
                         },
                         onSkipStep = {
+                            unverifiedGuardMessage = null
                             onboardingState = onboardingState.skippingCurrentStep()
-                            activeMilestones = onboardingState.applyingTo(baseMilestones)
+                            activeMilestones = onboardingState.applyingTo(
+                                if (isPreviewSandbox) baseMilestones else receiptDerivedBase
+                            )
                             onMilestonesChanged?.invoke(activeMilestones)
                         },
                         onUndo = {
+                            unverifiedGuardMessage = null
                             onboardingState = onboardingState.undoingLastAction()
-                            activeMilestones = onboardingState.applyingTo(baseMilestones)
+                            activeMilestones = onboardingState.applyingTo(
+                                if (isPreviewSandbox) baseMilestones else receiptDerivedBase
+                            )
                             onMilestonesChanged?.invoke(activeMilestones)
                         }
                     )
@@ -1476,10 +1591,15 @@ fun SovereignSingularityJourneySheet(
                     NextBestUnlockQuestsSection(
                         milestones = activeMilestones,
                         onApplyQuest = { kind ->
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            baseMilestones = activeMilestones.applyingQuest(kind)
-                            activeMilestones = onboardingState.applyingTo(baseMilestones)
-                            onMilestonesChanged?.invoke(activeMilestones)
+                            if (isPreviewSandbox || effectiveReceipts.canApplyProductionQuest(kind)) {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                unverifiedGuardMessage = null
+                                baseMilestones = activeMilestones.applyingQuest(kind)
+                                activeMilestones = onboardingState.applyingTo(baseMilestones)
+                                onMilestonesChanged?.invoke(activeMilestones)
+                            } else {
+                                unverifiedGuardMessage = "Production milestone requires real native substrate receipt (use Preview Sandbox for simulated tour)."
+                            }
                         }
                     )
                 }
@@ -1544,6 +1664,7 @@ private fun CeremonialRankHeroCard(
 @Composable
 private fun FirstBreathOnboardingCard(
     onboardingState: FirstBreathOnboardingState,
+    unverifiedGuardMessage: String? = null,
     onCompleteStep: () -> Unit,
     onSkipStep: () -> Unit,
     onUndo: () -> Unit
@@ -1607,6 +1728,15 @@ private fun FirstBreathOnboardingCard(
         } else {
             Text(text = step.title, color = SelfwareColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
             Text(text = ltrToken(step.calmSubtitle), color = SelfwareColors.TextSecondary, fontSize = 12.sp, lineHeight = 16.sp)
+        }
+        unverifiedGuardMessage?.takeIf { it.isNotBlank() }?.let { msg ->
+            Text(
+                text = msg,
+                color = HonestStatusLevel.PARTIAL.textColor(),
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier.testTag("singularity_onboarding_receipt_guard")
+            )
         }
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {

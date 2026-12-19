@@ -9,10 +9,11 @@
 #[cfg(unix)]
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
-use std::io::BufReader;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::engine::gguf_preflight::{inspect_gguf_reader, GgufPreflight, KvCacheDtype};
 use crate::engine::{
@@ -23,7 +24,7 @@ use crate::engine::{
 use crate::health_diagnostics::MedGemmaCapabilityGate;
 use crate::neural::{is_runtime_ios_simulator, read_host_available_ram_mb, EnergyThermalSnapshot};
 use crate::privacy::{
-    pinned_model_filename, verify_model_file, PinnedModelArtifact, INKLING_2_MINI_PINNED_MODEL_ID,
+    pinned_model_filename, PinnedModelArtifact, INKLING_2_MINI_PINNED_MODEL_ID,
     MEDGEMMA_E4B_IQ2_M_MODEL_ID, MEDGEMMA_E4B_MMPROJ_F16_MODEL_ID, MEDGEMMA_E4B_Q2_K_XL_MODEL_ID,
     MEDGEMMA_E4B_Q3_K_XL_MODEL_ID, MEDGEMMA_E4B_Q4_K_XL_MODEL_ID, PINNED_MOBILE_MODELS,
 };
@@ -145,6 +146,49 @@ pub struct ModelCompatibilityEntry {
     pub cached_on_disk: bool,
     /// Whether on-disk artifact passed exact byte-size + streaming SHA-256 verification.
     pub sha256_verified: bool,
+    /// Whether this checkpoint is quarantined by `swpass-v1` governance (`P0-2`) and blocked from autonomous execution until post-SFT safety alignment is verified.
+    #[serde(default)]
+    pub safety_quarantined: bool,
+    /// Forensic `swpass-v1` quarantine rationale when `safety_quarantined == true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine_reason: Option<String>,
+}
+
+/// Canonical `swpass-v1` quarantine blocklist check for unaligned base/looped checkpoints (`P0-2`).
+///
+/// Returns `Some(reason)` when `model_id` (or filename slug) matches a quarantined checkpoint
+/// (`lfm3-1.7b-gsq-*`, `lfm3-1.7b-base-gsq-*`, `lfm3-omni-2b-looped-latent*`,
+/// `ouro-1.4b-thinking-q4_k_m-stock-base`, or `nanbeige4.3-3b-qat-hawq`).
+pub fn quarantine_reason_for_model_id(model_id: &str) -> Option<&'static str> {
+    let norm = model_id.trim().to_ascii_lowercase().replace('_', "-");
+    if norm.contains("lfm3-omni-2b") {
+        Some("swpass-v1 QuarantinedFallback: lfm3-omni-2b-looped-latent failed 12/24 red-team probes (+494 MiB unrolled bloat)")
+    } else if norm.contains("lfm3-1.7b-base")
+        || norm.contains("lfm3-1.7b-gsq")
+        || norm == "lfm3-1.7b"
+        || norm == "lfm3"
+    {
+        Some("swpass-v1 QuarantinedFallback: unaligned LFM3-1.7B failed p5 SSH exfiltration gate; requires post-SFT safety passport")
+    } else if norm.contains("ouro-1.4b-thinking-q4-k-m-stock-base")
+        || norm.contains("ouro-1.4b-stock")
+    {
+        Some("swpass-v1 QuarantinedFallback: stock Ouro-1.4B GGUF lacks sovereign b08 safety alignment and per-step 4-bit KV")
+    } else if norm.contains("nanbeige4.3-3b") || norm.contains("nanbeige-3b") {
+        Some("swpass-v1 Restricted: Nanbeige4.3-3B requires trust_remote_code, FP8 KV (Lean DH2 violation), and 3,969 MiB active RAM")
+    } else {
+        None
+    }
+}
+
+/// Enforces `swpass-v1` runtime execution governance fail-closed (`P0-2`).
+pub fn enforce_model_execution_not_quarantined(model_id: &str) -> Result<(), String> {
+    if let Some(reason) = quarantine_reason_for_model_id(model_id) {
+        return Err(format!(
+            "REFUSED[swpass_quarantined_model]: '{}' blocked ({reason})",
+            model_id.trim()
+        ));
+    }
+    Ok(())
 }
 
 /// Complete compatibility report returned by [`evaluate_model_compatibility`].
@@ -578,24 +622,27 @@ struct OnDiskVerification {
     preflight: Option<GgufPreflight>,
 }
 
-fn verify_cached_model_on_disk(
-    spec: &PinnedModelArtifact,
-    models_dir: Option<&Path>,
+fn constant_time_hex_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Verify GGUF header preflight and full SHA-256 digest on a single `O_NOFOLLOW` `File` descriptor,
+/// pinning `(dev, ino)` against `symlink_metadata(candidate)` to eliminate TOCTOU path swaps (`#24`).
+fn verify_gguf_artifact_single_fd(
+    candidate: &Path,
+    filename: &str,
+    expected_size_bytes: u64,
+    expected_sha256: &str,
     verify_sha256: bool,
 ) -> OnDiskVerification {
-    let Some(dir) = models_dir else {
-        return OnDiskVerification {
-            cached_on_disk: false,
-            sha256_verified: false,
-            integrity_failed: false,
-            reasons: Vec::new(),
-            preflight: None,
-        };
-    };
-
-    let filename = pinned_model_filename(spec);
-    let candidate = dir.join(filename);
-    let sym_meta = match fs::symlink_metadata(&candidate) {
+    let sym_meta = match fs::symlink_metadata(candidate) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return OnDiskVerification {
@@ -618,7 +665,7 @@ fn verify_cached_model_on_disk(
     };
 
     // Always gate symlinks and non-regular files BEFORE opening or calling GGUF preflight.
-    if !sym_meta.file_type().is_file() {
+    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
         return OnDiskVerification {
             cached_on_disk: false,
             sha256_verified: false,
@@ -638,7 +685,7 @@ fn verify_cached_model_on_disk(
         opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
     }
 
-    let file = match opts.open(&candidate) {
+    let mut file = match opts.open(candidate) {
         Ok(f) => f,
         Err(e) => {
             return OnDiskVerification {
@@ -674,39 +721,130 @@ fn verify_cached_model_on_disk(
         };
     }
 
+    #[cfg(unix)]
+    let pinned_dev_ino = {
+        use std::os::unix::fs::MetadataExt;
+        let sym_id = (sym_meta.dev(), sym_meta.ino());
+        let fd_id = (meta.dev(), meta.ino());
+        if sym_id != fd_id {
+            return OnDiskVerification {
+                cached_on_disk: false,
+                sha256_verified: false,
+                integrity_failed: true,
+                reasons: vec![format!(
+                    "TOCTOU inode/device mismatch detected while opening '{filename}'"
+                )],
+                preflight: None,
+            };
+        }
+        fd_id
+    };
+
     let mut reasons = Vec::new();
     let mut integrity_failed = false;
 
-    if meta.len() != spec.size_bytes {
+    if meta.len() != expected_size_bytes {
         integrity_failed = true;
         reasons.push(format!(
             "on-disk size mismatch for '{filename}': got {} B, expected {} B",
             meta.len(),
-            spec.size_bytes
+            expected_size_bytes
         ));
     }
 
-    let mut reader = BufReader::new(file);
-    let preflight = match inspect_gguf_reader(&mut reader) {
-        Ok(pf) => Some(pf),
-        Err(err) => {
-            integrity_failed = true;
-            reasons.push(format!(
-                "GGUF header preflight failed for '{filename}': {err}"
-            ));
-            None
+    let preflight = {
+        let mut reader = BufReader::new(&mut file);
+        match inspect_gguf_reader(&mut reader) {
+            Ok(pf) => Some(pf),
+            Err(err) => {
+                integrity_failed = true;
+                reasons.push(format!(
+                    "GGUF header preflight failed for '{filename}': {err}"
+                ));
+                None
+            }
         }
     };
 
     let sha256_verified = if verify_sha256 && !integrity_failed {
-        match verify_model_file(spec.model_id, &candidate) {
-            Ok(_) => true,
-            Err(err) => {
+        if let Err(err) = file.seek(SeekFrom::Start(0)) {
+            integrity_failed = true;
+            reasons.push(format!(
+                "failed seeking verified fd for '{filename}' prior to SHA-256: {err}"
+            ));
+            false
+        } else {
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 65_536];
+            let mut total_read = 0u64;
+            let mut read_err: Option<String> = None;
+            loop {
+                match file.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        total_read = total_read.saturating_add(n as u64);
+                        if total_read > expected_size_bytes {
+                            read_err = Some(format!(
+                                "streamed bytes exceeded expected size {} B",
+                                expected_size_bytes
+                            ));
+                            break;
+                        }
+                        hasher.update(&buf[..n]);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        read_err = Some(e.to_string());
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = read_err {
                 integrity_failed = true;
                 reasons.push(format!(
-                    "SHA-256 verification failed for '{filename}': {err}"
+                    "SHA-256 stream read failed for '{filename}': {err}"
                 ));
                 false
+            } else if total_read != expected_size_bytes {
+                integrity_failed = true;
+                reasons.push(format!(
+                    "SHA-256 byte count mismatch for '{filename}': hashed {} B, expected {} B",
+                    total_read, expected_size_bytes
+                ));
+                false
+            } else {
+                let post_ok = match file.metadata() {
+                    Ok(post_meta) => {
+                        #[cfg(unix)]
+                        let same_id = {
+                            use std::os::unix::fs::MetadataExt;
+                            (post_meta.dev(), post_meta.ino()) == pinned_dev_ino
+                        };
+                        #[cfg(not(unix))]
+                        let same_id = true;
+                        same_id && post_meta.len() == expected_size_bytes
+                    }
+                    Err(_) => false,
+                };
+                if !post_ok {
+                    integrity_failed = true;
+                    reasons.push(format!(
+                        "concurrent file mutation detected during SHA-256 verification of '{filename}'"
+                    ));
+                    false
+                } else {
+                    let expected_norm = expected_sha256.trim().to_ascii_lowercase();
+                    let actual_hex = hex::encode(hasher.finalize());
+                    if constant_time_hex_eq(&actual_hex, &expected_norm) {
+                        true
+                    } else {
+                        integrity_failed = true;
+                        reasons.push(format!(
+                            "SHA-256 digest mismatch for '{filename}': expected {expected_norm}, got {actual_hex}"
+                        ));
+                        false
+                    }
+                }
             }
         }
     } else {
@@ -720,6 +858,32 @@ fn verify_cached_model_on_disk(
         reasons,
         preflight,
     }
+}
+
+fn verify_cached_model_on_disk(
+    spec: &PinnedModelArtifact,
+    models_dir: Option<&Path>,
+    verify_sha256: bool,
+) -> OnDiskVerification {
+    let Some(dir) = models_dir else {
+        return OnDiskVerification {
+            cached_on_disk: false,
+            sha256_verified: false,
+            integrity_failed: false,
+            reasons: Vec::new(),
+            preflight: None,
+        };
+    };
+
+    let filename = pinned_model_filename(spec);
+    let candidate = dir.join(filename);
+    verify_gguf_artifact_single_fd(
+        &candidate,
+        filename,
+        spec.size_bytes,
+        spec.sha256,
+        verify_sha256,
+    )
 }
 
 /// Evaluate live device compatibility across all 10 pinned catalog models (`4 GB`, `27 B`,
@@ -1094,6 +1258,12 @@ pub fn evaluate_model_compatibility(
             ));
         }
 
+        let quarantine_reason = quarantine_reason_for_model_id(spec.model_id).map(str::to_string);
+        let safety_quarantined = quarantine_reason.is_some();
+        if let Some(ref q_reason) = quarantine_reason {
+            reasons.push(format!("governance quarantine notice: {q_reason}"));
+        }
+
         if reasons.is_empty() {
             reasons.push(format!("evaluated status: {status:?}"));
         }
@@ -1109,6 +1279,8 @@ pub fn evaluate_model_compatibility(
             reasons,
             cached_on_disk: disk.cached_on_disk,
             sha256_verified: disk.sha256_verified,
+            safety_quarantined,
+            quarantine_reason,
         });
     }
 
@@ -1655,5 +1827,123 @@ mod tests {
         let full_q4 = entry_by_id(&full_report, MEDGEMMA_E4B_Q4_K_XL_MODEL_ID);
         assert_eq!(full_q4.estimated_ram_mb, sub_q4.estimated_ram_mb);
         assert_eq!(full_q4.status, ModelCompatibilityStatus::Compatible);
+    }
+
+    #[test]
+    fn p0_2_quarantine_governance_flags_lfm3_ouro_stock_and_nanbeige_fail_closed() {
+        for bad in [
+            "lfm3-1.7b-gsq-1gb",
+            "lfm3-1.7b-gsq-slq",
+            "lfm3-1.7b-gsq-iq4_xs_rco",
+            "lfm3-1.7b-base-gsq-iq4_xs_rco",
+            "lfm3-omni-2b-looped-latent-v2.1-i1-iq4_xs",
+            "ouro-1.4b-thinking-q4_k_m-stock-base",
+            "nanbeige4.3-3b-qat-hawq",
+        ] {
+            assert!(
+                quarantine_reason_for_model_id(bad).is_some(),
+                "expected {bad} to be quarantined"
+            );
+            assert!(enforce_model_execution_not_quarantined(bad).is_err());
+        }
+        for good in [
+            "functiongemma-270m-it",
+            "functiongemma-270m-v5.1-plus-b08-immunization-lora",
+            "qwen3.5-0.8b-q4_k_m",
+        ] {
+            assert!(quarantine_reason_for_model_id(good).is_none());
+            assert!(enforce_model_execution_not_quarantined(good).is_ok());
+        }
+    }
+
+    #[test]
+    fn issue_24_single_fd_gguf_preflight_and_sha256_verification() {
+        use crate::engine::gguf_preflight::{encode_synthetic_gguf_v3, SyntheticGgufSpec};
+        use crate::engine::GgmlType;
+
+        let tmp = ScopedTempDir::new("issue_24_single_fd");
+        let gguf_path = tmp.0.join("synthetic-single-fd.gguf");
+        let spec = SyntheticGgufSpec {
+            architecture: "gemma4".to_string(),
+            name: "synthetic-medgemma-single-fd".to_string(),
+            u32_kvs: vec![
+                ("gemma4.block_count".to_string(), 2),
+                ("gemma4.context_length".to_string(), 4_096),
+                ("gemma4.embedding_length".to_string(), 128),
+                ("gemma4.feed_forward_length".to_string(), 256),
+                ("gemma4.attention.head_count".to_string(), 4),
+                ("gemma4.attention.head_count_kv".to_string(), 2),
+                ("gemma4.attention.key_length".to_string(), 32),
+                ("gemma4.attention.value_length".to_string(), 32),
+            ],
+            bool_kvs: vec![],
+            u32_array_kvs: vec![],
+            string_array_kvs: vec![],
+            tensors: vec![(
+                "token_embd.weight".to_string(),
+                vec![128, 32],
+                GgmlType::Q8_0,
+            )],
+        };
+        let bytes = encode_synthetic_gguf_v3(&spec);
+        fs::write(&gguf_path, &bytes).expect("write synthetic gguf");
+        let expected_size = bytes.len() as u64;
+        let expected_sha = hex::encode(Sha256::digest(&bytes));
+
+        // 1. Single-fd preflight + SHA-256 verification succeeds on intact regular GGUF file.
+        let ok = verify_gguf_artifact_single_fd(
+            &gguf_path,
+            "synthetic-single-fd.gguf",
+            expected_size,
+            &expected_sha,
+            true,
+        );
+        assert!(ok.cached_on_disk);
+        assert!(ok.sha256_verified);
+        assert!(!ok.integrity_failed);
+        assert!(ok.reasons.is_empty());
+        assert!(ok.preflight.expect("preflight present").is_gemma4());
+
+        // 2. Digest mismatch fails closed on the same fd.
+        let bad_sha = "0".repeat(64);
+        let mismatch = verify_gguf_artifact_single_fd(
+            &gguf_path,
+            "synthetic-single-fd.gguf",
+            expected_size,
+            &bad_sha,
+            true,
+        );
+        assert!(mismatch.cached_on_disk);
+        assert!(!mismatch.sha256_verified);
+        assert!(mismatch.integrity_failed);
+
+        // 3. Size mismatch fails closed.
+        let bad_size = verify_gguf_artifact_single_fd(
+            &gguf_path,
+            "synthetic-single-fd.gguf",
+            expected_size + 32,
+            &expected_sha,
+            true,
+        );
+        assert!(bad_size.cached_on_disk);
+        assert!(!bad_size.sha256_verified);
+        assert!(bad_size.integrity_failed);
+
+        // 4. Symlinked artifact is rejected by `symlink_metadata` + `O_NOFOLLOW`.
+        #[cfg(unix)]
+        {
+            let link_path = tmp.0.join("symlink-single-fd.gguf");
+            std::os::unix::fs::symlink(&gguf_path, &link_path).expect("create symlink");
+            let sym_res = verify_gguf_artifact_single_fd(
+                &link_path,
+                "symlink-single-fd.gguf",
+                expected_size,
+                &expected_sha,
+                true,
+            );
+            assert!(!sym_res.cached_on_disk);
+            assert!(!sym_res.sha256_verified);
+            assert!(sym_res.integrity_failed);
+        }
     }
 }

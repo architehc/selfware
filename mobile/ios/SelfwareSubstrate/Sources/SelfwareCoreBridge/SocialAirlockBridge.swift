@@ -204,10 +204,14 @@ public extension SelfwareSubstrateClient {
             guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
             return sw_mobile_social_strip_image_metadata(base, imageData.count, &outPtr, &outLen)
         }
+        defer {
+            if let ptr = outPtr {
+                sw_mobile_free_bytes(ptr, outLen)
+            }
+        }
         guard strippedCount >= 0, let ptr = outPtr, outLen > 0 else {
             throw SelfwareCoreError.backendError("Image metadata scrubber rejected payload (code \(strippedCount))")
         }
-        defer { sw_mobile_free_bytes(ptr, outLen) }
         return (Data(bytes: ptr, count: outLen), Int(strippedCount))
     }
 
@@ -302,16 +306,29 @@ public final class SocialAirlockKeychainTokenStore: Sendable {
         guard let data = token.data(using: .utf8), !data.isEmpty else {
             throw SelfwareCoreError.backendError("BYO Bearer token must not be empty")
         }
-        _ = deleteAllTokens()
-        let query: [String: Any] = [
+        let matchQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+        ]
+        let updateAttrs: [String: Any] = [
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
             kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
         ]
-        let status = SecItemAdd(query as CFDictionary, nil)
+        var status = SecItemUpdate(matchQuery as CFDictionary, updateAttrs as CFDictionary)
+        if status == errSecItemNotFound {
+            let addQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account,
+                kSecValueData as String: data,
+                kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+                kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+            ]
+            status = SecItemAdd(addQuery as CFDictionary, nil)
+        }
         guard status == errSecSuccess else {
             throw SelfwareCoreError.keychainFailure(status)
         }
@@ -348,7 +365,108 @@ public final class SocialAirlockKeychainTokenStore: Sendable {
 
 // MARK: - Ephemeral, Cookie-Free, Redirect-Blocking Social Airlock Bridge
 
+private typealias SocialAirlockRedirectBlockerDelegate = NoRedirectSessionDelegate
+
 private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let policyController: AirGapPolicyController
+    private let lock = NSLock()
+    private var authorizedCanonicalIpsByTaskId: [Int: Set<String>] = [:]
+    private var measuredRemoteIpByTaskId: [Int: String] = [:]
+    private var peerViolationByTaskId: [Int: Error] = [:]
+
+    init(policyController: AirGapPolicyController) {
+        self.policyController = policyController
+        super.init()
+    }
+
+    func registerAuthorizedCanonicalIps(_ ips: Set<String>, forTaskIdentifier taskIdentifier: Int) {
+        lock.lock()
+        authorizedCanonicalIpsByTaskId[taskIdentifier] = ips
+        lock.unlock()
+    }
+
+    func consumeTaskTelemetry(taskIdentifier: Int) -> (remoteIp: String?, violation: Error?) {
+        lock.lock()
+        defer { lock.unlock() }
+        _ = authorizedCanonicalIpsByTaskId.removeValue(forKey: taskIdentifier)
+        let ip = measuredRemoteIpByTaskId.removeValue(forKey: taskIdentifier)
+        let err = peerViolationByTaskId.removeValue(forKey: taskIdentifier)
+        return (ip, err)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        if policyController.airGapHardLocked {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              let serverTrust = challenge.protectionSpace.serverTrust
+        else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        let expectedHost = (task.originalRequest?.url?.host ?? challenge.protectionSpace.host)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !expectedHost.isEmpty else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        let sslPolicy = SecPolicyCreateSSL(true, expectedHost as CFString)
+        SecTrustSetPolicies(serverTrust, sslPolicy)
+        var trustErr: CFError?
+        if SecTrustEvaluateWithError(serverTrust, &trustErr) {
+            completionHandler(.useCredential, URLCredential(trust: serverTrust))
+        } else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        lock.lock()
+        let authorizedIps = authorizedCanonicalIpsByTaskId[task.taskIdentifier] ?? []
+        lock.unlock()
+
+        for tx in metrics.transactionMetrics where tx.resourceFetchType == .networkLoad {
+            let isRealSocket = (tx.remoteAddress != nil)
+                || (tx.connectEndDate != nil)
+                || (tx.localAddress != nil)
+                || (tx.remotePort != nil)
+            let txHost = (tx.request.url?.host ?? task.originalRequest?.url?.host ?? "social")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            switch AirGapNetworkController.validateConnectedPeerIp(
+                remoteAddress: tx.remoteAddress,
+                isRealSocketTransaction: isRealSocket,
+                authorizedCanonicalIps: authorizedIps,
+                requireMeshBoundary: false,
+                host: txHost
+            ) {
+            case .success(let canonical):
+                if let canonical {
+                    lock.lock()
+                    measuredRemoteIpByTaskId[task.taskIdentifier] = canonical
+                    lock.unlock()
+                }
+            case .failure(let err):
+                lock.lock()
+                if peerViolationByTaskId[task.taskIdentifier] == nil {
+                    peerViolationByTaskId[task.taskIdentifier] = err
+                }
+                lock.unlock()
+            }
+        }
+    }
+
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -363,29 +481,114 @@ private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate,
 
 public final class SocialAirlockBridge: @unchecked Sendable {
     private let tokenStore: SocialAirlockKeychainTokenStore
-    private let delegate = NoRedirectSessionDelegate()
-    private var ephemeralSession: URLSession
+    private let policyController: AirGapPolicyController
+    private let customConfiguration: URLSessionConfiguration?
+    private let dnsResolver: AirGapNetworkController.DnsResolver
+    private let sessionLock = NSLock()
+    private let delegate: NoRedirectSessionDelegate
+    private var sessionOwnerKey: String?
+    private var ephemeralSession: URLSession?
+    private var usesIpPinnedHttpsProtocol: Bool = true
+    private var hardLockObserverToken: UUID?
 
-    public init(tokenStore: SocialAirlockKeychainTokenStore = SocialAirlockKeychainTokenStore()) {
+    public init(
+        tokenStore: SocialAirlockKeychainTokenStore = SocialAirlockKeychainTokenStore(),
+        policyController: AirGapPolicyController = .shared,
+        configuration: URLSessionConfiguration? = nil,
+        dnsResolver: AirGapNetworkController.DnsResolver? = nil
+    ) {
         self.tokenStore = tokenStore
-        self.ephemeralSession = Self.makeHardenedEphemeralSession(delegate: delegate)
+        self.policyController = policyController
+        self.customConfiguration = (configuration?.copy() as? URLSessionConfiguration) ?? configuration
+        self.dnsResolver = dnsResolver ?? { host in
+            try AirGapNetworkController.resolveHostWithGetAddrInfo(host)
+        }
+        let sessionDelegate = NoRedirectSessionDelegate(policyController: policyController)
+        self.delegate = sessionDelegate
+
+        if !policyController.airGapHardLocked {
+            let built = Self.makeHardenedEphemeralSession(
+                delegate: sessionDelegate,
+                configuration: self.customConfiguration
+            )
+            let ownerKey = "SocialAirlockBridge.\(UUID().uuidString)"
+            self.sessionOwnerKey = ownerKey
+            self.ephemeralSession = built.session
+            self.usesIpPinnedHttpsProtocol = built.usesIpPinnedProtocol
+            policyController.registerSession(built.session, ownerKey: ownerKey)
+        }
+
+        self.hardLockObserverToken = policyController.addHardLockObserver { [weak self] in
+            self?.invalidateActiveSessionOnHardLock()
+        }
     }
 
-    private static func makeHardenedEphemeralSession(delegate: URLSessionTaskDelegate) -> URLSession {
-        let config = URLSessionConfiguration.ephemeral
+    deinit {
+        if let obs = hardLockObserverToken {
+            policyController.removeHardLockObserver(obs)
+        }
+        sessionLock.lock()
+        let owner = sessionOwnerKey
+        let session = ephemeralSession
+        sessionOwnerKey = nil
+        ephemeralSession = nil
+        sessionLock.unlock()
+        if let owner {
+            policyController.unregisterSession(ownerKey: owner)
+        }
+        session?.invalidateAndCancel()
+    }
+
+    private func invalidateActiveSessionOnHardLock() {
+        sessionLock.lock()
+        let oldOwner = sessionOwnerKey
+        let oldSession = ephemeralSession
+        sessionOwnerKey = nil
+        ephemeralSession = nil
+        sessionLock.unlock()
+        if let oldOwner {
+            policyController.unregisterSession(ownerKey: oldOwner)
+        }
+        oldSession?.invalidateAndCancel()
+    }
+
+    private static func makeHardenedConfig(
+        from configuration: URLSessionConfiguration?
+    ) -> (config: URLSessionConfiguration, usesIpPinnedProtocol: Bool) {
+        let config = (configuration?.copy() as? URLSessionConfiguration) ?? URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
         config.httpCookieStorage = nil
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.connectionProxyDictionary = [:]
         config.timeoutIntervalForRequest = 12
         config.timeoutIntervalForResource = 20
-        return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        let usesIpPin: Bool
+        if let existing = config.protocolClasses, !existing.isEmpty {
+            usesIpPin = existing.contains { $0 == SovereignIpPinnedHttpsURLProtocol.self }
+        } else {
+            config.protocolClasses = [SovereignIpPinnedHttpsURLProtocol.self]
+            usesIpPin = true
+        }
+        return (config, usesIpPin)
     }
 
-    /// Verify hardened zero-cookie / zero-cache configuration of the active ephemeral session.
+    private static func makeHardenedEphemeralSession(
+        delegate: URLSessionTaskDelegate,
+        configuration: URLSessionConfiguration? = nil
+    ) -> (session: URLSession, usesIpPinnedProtocol: Bool) {
+        let hardened = makeHardenedConfig(from: configuration)
+        let session = URLSession(configuration: hardened.config, delegate: delegate, delegateQueue: nil)
+        return (session, hardened.usesIpPinnedProtocol)
+    }
+
+    /// Verify hardened zero-cookie / zero-cache configuration of the active (or template) ephemeral session.
     public var isEphemeralHardened: Bool {
-        let cfg = ephemeralSession.configuration
+        sessionLock.lock()
+        let currentCfg = ephemeralSession?.configuration
+        sessionLock.unlock()
+        let cfg = currentCfg ?? Self.makeHardenedConfig(from: customConfiguration).config
         return !cfg.httpShouldSetCookies
             && cfg.httpCookieAcceptPolicy == .never
             && cfg.urlCache == nil
@@ -427,20 +630,289 @@ public final class SocialAirlockBridge: @unchecked Sendable {
     }
     #endif
 
-    /// Tier 2: Execute a Rust-authorized strict `GET` pull over ephemeral zero-cookie `URLSession`
-    /// (redirect-blocking delegate + hard response byte cap) and ingest into `tools = []` quarantine.
+    /// Lazily recreates the hardened `URLSession` after `invalidateAndCancel()` once Hard Lock is unlocked (`P1 #9a`).
+    internal func acquireActiveSessionAndOwner() throws -> (session: URLSession, ownerKey: String, usesIpPinnedProtocol: Bool) {
+        guard !policyController.airGapHardLocked else {
+            throw AirGapNetworkError.hardLockEngaged
+        }
+        sessionLock.lock()
+        if let existing = ephemeralSession, let owner = sessionOwnerKey {
+            let usesPin = usesIpPinnedHttpsProtocol
+            sessionLock.unlock()
+            return (existing, owner, usesPin)
+        }
+        let built = Self.makeHardenedEphemeralSession(
+            delegate: delegate,
+            configuration: customConfiguration
+        )
+        let newOwner = "SocialAirlockBridge.\(UUID().uuidString)"
+        ephemeralSession = built.session
+        sessionOwnerKey = newOwner
+        usesIpPinnedHttpsProtocol = built.usesIpPinnedProtocol
+        sessionLock.unlock()
+
+        policyController.registerSession(built.session, ownerKey: newOwner)
+        if policyController.airGapHardLocked {
+            invalidateActiveSessionOnHardLock()
+            throw AirGapNetworkError.hardLockEngaged
+        }
+        return (built.session, newOwner, built.usesIpPinnedProtocol)
+    }
+
+    private static func recordOutcomeHonest(
+        client: SelfwareSubstrateClient,
+        outcome: NetworkSocketOutcome
+    ) {
+        do {
+            let ledger = try client.recordNetworkOutcome(outcome)
+            if let ledger, ledger.ledgerDegraded || ledger.isFailClosedBlocked {
+                client.markPrivacyLedgerDegraded(true)
+            }
+        } catch {
+            client.markPrivacyLedgerDegraded(true)
+        }
+    }
+
+    /// Alias for `executeAuthorizedPull` routed strictly through `AirGapPolicyController` (`P1 #5` & `P1 #9a/#9b`).
+    public func pullAuthorizedGet(
+        client: SelfwareSubstrateClient,
+        grantId: String,
+        url: String
+    ) async throws -> CalmDigestPromptEnvelopeModel {
+        try await executeAuthorizedPull(client: client, grantId: grantId, url: url)
+    }
+
+    private static func parseStrictHttpsCandidateUrl(_ rawCandidateUrl: String) throws -> (url: URL, host: String) {
+        let rawAuthUrl = rawCandidateUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawAuthUrl.contains("@"),
+              let targetURL = URL(string: rawAuthUrl),
+              let comps = URLComponents(url: targetURL, resolvingAgainstBaseURL: false),
+              comps.scheme?.lowercased() == "https",
+              comps.user == nil,
+              comps.password == nil,
+              let rawHost = comps.host,
+              !rawHost.isEmpty
+        else {
+            throw SelfwareCoreError.backendError("Invalid authorized social HTTPS URL")
+        }
+        if let port = comps.port, port <= 0 || port > 65535 {
+            throw SelfwareCoreError.backendError("Invalid authorized social URL port")
+        }
+        var cleanHost = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") && cleanHost.count >= 2 {
+            cleanHost = String(cleanHost.dropFirst().dropLast())
+        }
+        return (url: targetURL, host: cleanHost)
+    }
+
+    private func validateAndPinPublicHttpsUrl(
+        _ rawCandidateUrl: String
+    ) throws -> (url: URL, host: String, pinnedIp: String, authorizedCanonicalIps: Set<String>) {
+        let parsed = try Self.parseStrictHttpsCandidateUrl(rawCandidateUrl)
+        let targetURL = parsed.url
+        let cleanHost = parsed.host
+        let resolvedIps: [String]
+        if SovereignIpPinnedHttpsURLProtocol.isNumericIpLiteral(cleanHost) {
+            resolvedIps = [cleanHost]
+        } else {
+            resolvedIps = try dnsResolver(cleanHost)
+        }
+        guard !resolvedIps.isEmpty else {
+            throw AirGapNetworkError.dnsResolutionFailed(host: cleanHost, detail: "Zero IPv4/IPv6 records")
+        }
+        var authorizedSet: Set<String> = []
+        for ip in resolvedIps {
+            guard HuggingFaceRedirectValidator.isGloballyRoutablePublicIp(ip),
+                  let canonical = AirGapNetworkController.canonicalizeIpAddress(ip)
+            else {
+                throw AirGapNetworkError.disallowedResolvedIp(host: cleanHost, ip: ip)
+            }
+            authorizedSet.insert(canonical)
+        }
+        guard let primaryIp = resolvedIps.first,
+              let canonicalPinnedIp = AirGapNetworkController.canonicalizeIpAddress(primaryIp)
+        else {
+            throw AirGapNetworkError.dnsResolutionFailed(host: cleanHost, detail: "Unable to canonicalize public IP")
+        }
+        return (url: targetURL, host: cleanHost, pinnedIp: canonicalPinnedIp, authorizedCanonicalIps: authorizedSet)
+    }
+
+    /// Tier 2: Execute a Rust-authorized strict `GET` pull over IP-pinned ephemeral zero-cookie `URLSession`
+    /// gated through `AirGapPolicyController.canAuthorize` BEFORE any DNS `getaddrinfo` or `task.resume()` (`P1 #7`).
     public func executeAuthorizedPull(
         client: SelfwareSubstrateClient,
         grantId: String,
         url: String
     ) async throws -> CalmDigestPromptEnvelopeModel {
+        if policyController.airGapHardLocked {
+            Self.recordOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
+                    purpose: "social_airlock_pull",
+                    url: url,
+                    method: "GET",
+                    txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                    blocked: true,
+                    blockReason: "air_gap_hard_locked",
+                    hardLocked: true
+                )
+            )
+            throw AirGapNetworkError.hardLockEngaged
+        }
+
+        let candidateParsed: (url: URL, host: String)
+        do {
+            candidateParsed = try Self.parseStrictHttpsCandidateUrl(url)
+        } catch {
+            Self.recordOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
+                    purpose: "social_airlock_pull",
+                    url: url,
+                    method: "GET",
+                    txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                    blocked: true,
+                    blockReason: error.localizedDescription,
+                    hardLocked: policyController.airGapHardLocked
+                )
+            )
+            throw error
+        }
+
+        // Gate via `canAuthorize` BEFORE any `getaddrinfo` DNS resolution or FFI fetch authorization (`P1 #7`)!
+        if !policyController.canAuthorize(purpose: .authorizedSocialAirlockPull, url: candidateParsed.url) {
+            let isHard = policyController.airGapHardLocked
+            let reason = isHard ? "air_gap_hard_locked" : "transfer_window_locked"
+            Self.recordOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
+                    purpose: "social_airlock_pull",
+                    url: url,
+                    method: "GET",
+                    txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                    blocked: true,
+                    blockReason: reason,
+                    hardLocked: isHard
+                )
+            )
+            throw isHard
+                ? AirGapNetworkError.hardLockEngaged
+                : AirGapNetworkError.transportFailed("Blocked by Air-Gap Transfer Policy (\(reason)).")
+        }
+
+        // Pre-flight HTTPS + public-unicast DNS SSRF check BEFORE invoking FFI authorization (`P1 #9b`).
+        do {
+            _ = try validateAndPinPublicHttpsUrl(url)
+        } catch {
+            Self.recordOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
+                    purpose: "social_airlock_pull",
+                    url: url,
+                    method: "GET",
+                    txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                    blocked: true,
+                    blockReason: error.localizedDescription,
+                    hardLocked: false
+                )
+            )
+            throw error
+        }
+
         let auth = try client.authorizeSocialFetch(grantId: grantId, method: "GET", url: url)
         guard auth.method == "GET", !auth.allow_redirects, !auth.allow_cookies else {
             throw SelfwareCoreError.backendError("Social fetch failed strict read-only contract")
         }
-        guard let targetURL = URL(string: auth.url) else {
-            throw SelfwareCoreError.backendError("Invalid authorized social URL")
+
+        let authParsed: (url: URL, host: String)
+        do {
+            authParsed = try Self.parseStrictHttpsCandidateUrl(auth.url)
+        } catch {
+            Self.recordOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
+                    purpose: auth.egress_purpose,
+                    url: auth.url,
+                    method: "GET",
+                    txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                    blocked: true,
+                    blockReason: error.localizedDescription,
+                    hardLocked: policyController.airGapHardLocked
+                )
+            )
+            throw error
         }
+        if !policyController.canAuthorize(purpose: .authorizedSocialAirlockPull, url: authParsed.url) {
+            let isHard = policyController.airGapHardLocked
+            let reason = isHard ? "air_gap_hard_locked" : "transfer_window_locked"
+            Self.recordOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
+                    purpose: auth.egress_purpose,
+                    url: auth.url,
+                    method: "GET",
+                    txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                    blocked: true,
+                    blockReason: reason,
+                    hardLocked: isHard
+                )
+            )
+            throw isHard
+                ? AirGapNetworkError.hardLockEngaged
+                : AirGapNetworkError.transportFailed("Blocked by Air-Gap Transfer Policy (\(reason)).")
+        }
+
+        let pinnedTarget: (url: URL, host: String, pinnedIp: String, authorizedCanonicalIps: Set<String>)
+        do {
+            pinnedTarget = try validateAndPinPublicHttpsUrl(auth.url)
+        } catch {
+            Self.recordOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
+                    purpose: auth.egress_purpose,
+                    url: auth.url,
+                    method: "GET",
+                    txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                    blocked: true,
+                    blockReason: error.localizedDescription,
+                    hardLocked: false
+                )
+            )
+            throw error
+        }
+        let targetURL = pinnedTarget.url
+        let cleanHost = pinnedTarget.host
+        let canonicalPinnedIp = pinnedTarget.pinnedIp
+        let authorizedIps = pinnedTarget.authorizedCanonicalIps
+
         var req = URLRequest(url: targetURL)
         req.httpMethod = "GET"
         req.httpShouldHandleCookies = false
@@ -455,9 +927,130 @@ public final class SocialAirlockBridge: @unchecked Sendable {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
-        let (data, response) = try await ephemeralSession.data(for: req)
+        let txBreakdown = AirGapNetworkController.estimateHttpRequestTxBreakdown(for: req)
+        let (activeSession, ownerKey, usesIpPin) = try acquireActiveSessionAndOwner()
+        if usesIpPin {
+            let resolvedPort: UInt16 = {
+                if let p = targetURL.port, p > 0, p <= 65535 {
+                    return UInt16(p)
+                }
+                return 443
+            }()
+            let policyRef = self.policyController
+            SovereignIpPinnedHttpsURLProtocol.pin(
+                &req,
+                validatedIp: canonicalPinnedIp,
+                authorizedCanonicalIps: authorizedIps,
+                originalHostname: cleanHost,
+                port: resolvedPort,
+                useTls: true,
+                requireMeshBoundary: false,
+                allowRedirects: false,
+                enforceGlobalHardLock: policyRef === AirGapPolicyController.shared,
+                isHardLockedCheck: { [weak policyRef] in policyRef?.airGapHardLocked ?? true }
+            )
+        }
+
+        let (data, response, measuredIp): (Data, URLResponse, String?) = try await withCheckedThrowingContinuation { cont in
+            final class PullTokenBox: @unchecked Sendable {
+                var token: UUID?
+                var taskId: Int = -1
+            }
+            let box = PullTokenBox()
+            let sessionDelegate: SocialAirlockRedirectBlockerDelegate = self.delegate
+            let policy = self.policyController
+
+            let task = activeSession.dataTask(with: req) { data, response, error in
+                policy.completeTask(box.token)
+                let telemetry = sessionDelegate.consumeTaskTelemetry(taskIdentifier: box.taskId)
+                if let violation = telemetry.violation {
+                    cont.resume(throwing: violation)
+                    return
+                }
+                if policy.airGapHardLocked {
+                    cont.resume(throwing: AirGapNetworkError.cancelledByHardLock)
+                    return
+                }
+                if let error {
+                    let nsErr = error as NSError
+                    if nsErr.code == NSURLErrorCancelled && policy.airGapHardLocked {
+                        cont.resume(throwing: AirGapNetworkError.cancelledByHardLock)
+                    } else {
+                        cont.resume(throwing: error)
+                    }
+                    return
+                }
+                guard let response else {
+                    cont.resume(throwing: SelfwareCoreError.backendError("Missing HTTP response in social airlock pull"))
+                    return
+                }
+                let pinnedHeaderIp = (response as? HTTPURLResponse)?
+                    .value(forHTTPHeaderField: SovereignIpPinnedHttpsURLProtocol.pinnedIpResponseHeader)
+                cont.resume(returning: (data ?? Data(), response, telemetry.remoteIp ?? pinnedHeaderIp ?? canonicalPinnedIp))
+            }
+            box.taskId = task.taskIdentifier
+            sessionDelegate.registerAuthorizedCanonicalIps(authorizedIps, forTaskIdentifier: task.taskIdentifier)
+            guard policy.canAuthorize(purpose: .authorizedSocialAirlockPull, url: targetURL),
+                  let token = policy.authorizeAndRegisterTask(
+                      task: task,
+                      purpose: .authorizedSocialAirlockPull,
+                      url: targetURL,
+                      session: activeSession,
+                      ownerKey: ownerKey
+                  )
+            else {
+                _ = sessionDelegate.consumeTaskTelemetry(taskIdentifier: task.taskIdentifier)
+                task.cancel()
+                let isHard = policy.airGapHardLocked
+                let reason = isHard ? "air_gap_hard_locked" : "transfer_window_locked"
+                Self.recordOutcomeHonest(
+                    client: client,
+                    outcome: NetworkSocketOutcome(
+                        purpose: auth.egress_purpose,
+                        url: auth.url,
+                        method: "GET",
+                        txBytes: 0,
+                        estimatedHeaderTxBytes: 0,
+                        measuredBodyTxBytes: 0,
+                        rxBytes: 0,
+                        txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                        blocked: true,
+                        blockReason: reason,
+                        hardLocked: isHard
+                    )
+                )
+                cont.resume(
+                    throwing: isHard
+                        ? AirGapNetworkError.hardLockEngaged
+                        : AirGapNetworkError.transportFailed("Blocked by Air-Gap Transfer Policy (\(reason)).")
+                )
+                return
+            }
+            box.token = token
+            task.resume()
+        }
+
+        let statusCode = (response as? HTTPURLResponse)?.statusCode
+        Self.recordOutcomeHonest(
+            client: client,
+            outcome: NetworkSocketOutcome(
+                purpose: auth.egress_purpose,
+                url: auth.url,
+                resolvedIp: measuredIp,
+                method: "GET",
+                statusCode: statusCode,
+                txBytes: txBreakdown.totalBytes,
+                estimatedHeaderTxBytes: txBreakdown.headerBytes,
+                measuredBodyTxBytes: txBreakdown.bodyBytes,
+                rxBytes: UInt64(data.count),
+                txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                blocked: !(statusCode.map { (200..<300).contains($0) } ?? false),
+                hardLocked: policyController.airGapHardLocked
+            )
+        )
+
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            let code = statusCode ?? -1
             throw SelfwareCoreError.backendError("Social airlock HTTP pull rejected or redirected (status \(code))")
         }
         guard data.count <= auth.max_response_bytes else {
@@ -470,11 +1063,10 @@ public final class SocialAirlockBridge: @unchecked Sendable {
     }
 
     /// Instant Panic Kill-Switch & Shred: wipes Rust RAM tokens/grants/quarantine, deletes
-    /// Keychain BYO token slot, and recycles the ephemeral `URLSession`.
+    /// Keychain BYO token slot, and invalidates the ephemeral `URLSession` (lazily recreated on next unlocked pull).
     public func panicRevokeAndShred(client: SelfwareSubstrateClient) throws -> SocialPanicWipeReceiptModel {
         _ = tokenStore.deleteAllTokens()
-        ephemeralSession.invalidateAndCancel()
-        ephemeralSession = Self.makeHardenedEphemeralSession(delegate: delegate)
+        invalidateActiveSessionOnHardLock()
         return try client.panicWipeSocialAirlock()
     }
 }

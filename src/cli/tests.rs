@@ -5000,7 +5000,9 @@ fn cli_ux_supports_no_input_format_json_dry_run_and_noun_verb_commands() {
         _ => panic!("expected `selfware config path --format json` to parse"),
     }
 
-    // 3. Subcommands with their own domain `--format` (`graph --format mermaid`) still parse natively.
+    // 3. Subcommands with their own domain `--format` (`graph --format mermaid|json`) still parse
+    // natively without clobbering `cli.output_format`, while `graph --output-format json` / `--json`
+    // activates structured raw-JSON output.
     match parse_cli_with_early_json_args(["selfware", "graph", ".", "--format", "mermaid"]) {
         EarlyCliParseOutcome::Parsed {
             cli,
@@ -5016,6 +5018,35 @@ fn cli_ux_supports_no_input_format_json_dry_run_and_noun_verb_commands() {
             ));
         }
         _ => panic!("expected `selfware graph . --format mermaid` to parse natively"),
+    }
+    match parse_cli_with_early_json_args(["selfware", "graph", ".", "--format", "json"]) {
+        EarlyCliParseOutcome::Parsed {
+            cli,
+            json_requested,
+        } => {
+            assert!(!json_requested);
+            assert!(matches!(cli.output_format, HeadlessOutputFormat::Text));
+            assert!(matches!(
+                cli.command,
+                Some(Commands::Graph {
+                    format: GraphFormat::Json,
+                    ..
+                })
+            ));
+        }
+        _ => {
+            panic!("expected `selfware graph . --format json` to preserve fenced GraphFormat::Json")
+        }
+    }
+    match parse_cli_with_early_json_args(["selfware", "graph", ".", "--output-format", "json"]) {
+        EarlyCliParseOutcome::Parsed {
+            cli,
+            json_requested,
+        } => {
+            assert!(json_requested);
+            assert!(matches!(cli.output_format, HeadlessOutputFormat::Json));
+        }
+        _ => panic!("expected `selfware graph . --output-format json` to activate raw JSON mode"),
     }
 
     // 4. `--dry-run` and proportional friction (`--yes` / `--force`) across mutating commands.

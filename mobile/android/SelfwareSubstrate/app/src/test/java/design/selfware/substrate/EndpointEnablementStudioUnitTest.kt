@@ -5,6 +5,7 @@ import design.selfware.substrate.ui.EndpointEnablementEvaluator
 import design.selfware.substrate.ui.EndpointEnablementStudioState
 import design.selfware.substrate.ui.EndpointPrivacyTier
 import design.selfware.substrate.ui.FrontierAaaTokens
+import design.selfware.substrate.ui.HonestStatusLevel
 import design.selfware.substrate.ui.LocalMixCoResidencyPosture
 import design.selfware.substrate.ui.LocalStackHealthStatus
 import design.selfware.substrate.ui.LocalStackRuntime
@@ -17,19 +18,44 @@ import design.selfware.substrate.ui.resolveDualRingColors
 import design.selfware.substrate.ui.resolveOnboardingUndoBorderColor
 import design.selfware.substrate.ui.resolveOnboardingUndoLabelColor
 import design.selfware.substrate.ui.wcagContrastRatio
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class EndpointEnablementStudioUnitTest {
 
     @Test
-    fun defaultStateBootsInZeroCloudAirGapWithDomainLoraAndSixTierRadar() {
+    fun defaultProductionStateBootsUnmeasuredPlanReadyWithZeroCloudAirGapAndSixTierRadar() {
         val state = EndpointEnablementStudioState()
+        assertFalse("Production default MUST have isPreviewSandbox = false", state.isPreviewSandbox)
         assertTrue(state.airGapHardLock)
+        assertFalse("Unprobed state MUST NOT claim kvFourBitLocked = true", state.kvFourBitLocked)
+        assertEquals("Unverified KV", state.kvQuantLockLabel)
+        assertEquals(HonestStatusLevel.PARTIAL, state.postureHonestLevel)
+        assertEquals(
+            HonestStatusLevel.VERIFIED,
+            state.copy(zeroEgressLedgerMeasured = true).postureHonestLevel
+        )
+        assertEquals(LocalStackHealthStatus.PLAN_READY, state.stackHealthStatus)
+        assertEquals("PLAN READY · UNMEASURED", state.routingStatusBadgeLabel)
+        assertEquals(0, state.scanCount)
+        assertTrue(state.endpoints.all { !it.liveProbed && it.latencyMs == 0 })
         assertEquals(EndpointEnablementConstants.AIRGAP_POSTURE_BADGE, state.postureBadgeLabel)
         assertEquals(
             "lora-domain-endpoint-enablement · 3.82 MB",
@@ -52,7 +78,7 @@ class EndpointEnablementStudioUnitTest {
         assertTrue(orEntry.statusNote.contains(EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL))
 
         val rescanned = EndpointEnablementEvaluator.scanEndpoints(state)
-        assertEquals(2, rescanned.scanCount)
+        assertEquals(1, rescanned.scanCount)
         assertEquals(0L, rescanned.cloudEgressBytes)
     }
 
@@ -124,17 +150,74 @@ class EndpointEnablementStudioUnitTest {
         assertEquals(LocalStackHealthStatus.REFUSED_GUARD, oomRejected.stackHealthStatus)
         assertTrue(oomRejected.stackSummary.contains("REFUSED[spawner_ram_admission_exceeded]"))
 
-        // Valid 127.0.0.1 loopback boot reaches /health READY with 0 B cloud egress
-        val spawned = EndpointEnablementEvaluator.spawnLocalStack(state)
-        assertEquals(LocalStackHealthStatus.HEALTH_READY, spawned.stackHealthStatus)
-        assertEquals("127.0.0.1", spawned.stackBindHost)
-        assertTrue(spawned.stackSummary.contains("/health READY on 127.0.0.1:8080"))
-        assertTrue(spawned.stackSummary.contains("4-bit TurboQuant/GSQ KV"))
-        assertEquals(0L, spawned.cloudEgressBytes)
+        // Pass-2 P0 #3 (Rule-2 Approved): Production (!isPreviewSandbox) NEVER fabricates /health READY
+        // without a real loopback /health HTTP 200 probe + persisted selfware.toml receipt!
+        val unprobedExternal = EndpointEnablementEvaluator.spawnLocalStack(
+            state,
+            loopbackHealthProbe = { _, _ -> false }
+        )
+        assertEquals(LocalStackHealthStatus.UNSUPPORTED_ON_ANDROID_SANDBOX, unprobedExternal.stackHealthStatus)
+        assertTrue(unprobedExternal.stackSummary.contains("unsupported_on_android_sandbox"))
 
-        val stopped = EndpointEnablementEvaluator.stopLocalStack(spawned)
-        assertEquals(LocalStackHealthStatus.STOPPED, stopped.stackHealthStatus)
-        assertTrue(stopped.stackSummary.contains("0 MiB resident"))
+        val unprobedInProcess = EndpointEnablementEvaluator.spawnLocalStack(
+            EndpointEnablementEvaluator.selectRuntime(state, LocalStackRuntime.IN_PROCESS_RUST),
+            loopbackHealthProbe = { _, _ -> false }
+        )
+        assertEquals(LocalStackHealthStatus.PLAN_READY, unprobedInProcess.stackHealthStatus)
+        assertTrue(unprobedInProcess.stackSummary.contains("plan_ready"))
+
+        // With a verified persisted selfware.toml receipt + real HTTP 200 loopback /health probe, production reaches HEALTH_READY!
+        val tempDir = Files.createTempDirectory("sw_ee3_prod").toFile()
+        try {
+            val registered = runBlocking {
+                EndpointEnablementEvaluator.registerTomlProfilePersistedIo(state, tempDir)
+            }
+            assertNotNull(registered.persistedTomlConfigPath)
+            assertTrue(File(registered.persistedTomlConfigPath!!).isFile)
+
+            // Non-200 HTTP status codes (e.g. 204 or 503) MUST NOT fabricate HEALTH_READY ("READY · /health 200 OK")
+            val non200Spawn = EndpointEnablementEvaluator.spawnLocalStack(
+                registered,
+                loopbackHealthStatusProbe = { _, _ -> 204 }
+            )
+            assertFalse(non200Spawn.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY)
+            assertEquals(204, non200Spawn.lastHealthHttpStatusCode)
+
+            val spawnedProd = EndpointEnablementEvaluator.spawnLocalStack(
+                registered,
+                loopbackHealthProbe = { host, port -> host == "127.0.0.1" && port == 8080 }
+            )
+            assertEquals(LocalStackHealthStatus.HEALTH_READY, spawnedProd.stackHealthStatus)
+            assertEquals("READY · /health 200 OK", spawnedProd.stackHealthStatus.badgeLabel)
+            assertEquals(200, spawnedProd.lastHealthHttpStatusCode)
+            assertFalse("KV lock must stay false until measured runtime/ledger metadata confirms <=4-bit", spawnedProd.kvFourBitLocked)
+            val measured4Bit = spawnedProd.copy(
+                measuredKvPrecisionLabel = "TurboQuantK3V2",
+                kvQuantLockLabel = EndpointEnablementEvaluator.deriveKvQuantLockLabel("TurboQuantK3V2")
+            )
+            assertTrue(measured4Bit.kvFourBitLocked)
+            assertTrue(measured4Bit.kvQuantLockLabel.contains("4-bit TurboQuant/GSQ KV"))
+            assertEquals("127.0.0.1", spawnedProd.stackBindHost)
+            assertTrue(spawnedProd.stackSummary.contains("/health READY"))
+            assertTrue(spawnedProd.stackSummary.contains("4-bit TurboQuant/GSQ KV"))
+            assertEquals(0L, spawnedProd.cloudEgressBytes)
+
+            val stopped = EndpointEnablementEvaluator.stopLocalStack(spawnedProd)
+            assertEquals(LocalStackHealthStatus.STOPPED, stopped.stackHealthStatus)
+            assertTrue(stopped.stackSummary.contains("0 MiB resident"))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+
+        // Explicitly labeled Preview Sandbox (`isPreviewSandbox = true`) isolates simulated demo behavior
+        val sandboxSpawned = EndpointEnablementEvaluator.spawnLocalStack(
+            EndpointEnablementEvaluator.selectRuntime(
+                EndpointEnablementStudioState.previewSandbox(),
+                LocalStackRuntime.LLAMA_SERVER
+            )
+        )
+        assertEquals(LocalStackHealthStatus.HEALTH_READY, sandboxSpawned.stackHealthStatus)
+        assertTrue(sandboxSpawned.stackSummary.contains("PREVIEW SANDBOX · SIMULATED"))
     }
 
     @Test
@@ -181,6 +264,12 @@ class EndpointEnablementStudioUnitTest {
         assertFalse(EndpointEnablementEvaluator.containsPlaintextSecret(unlocked.tomlPreview))
         assertTrue(unlocked.tomlPreview.contains("data_collection = \"deny\""))
         assertTrue(unlocked.tomlPreview.contains(EndpointEnablementConstants.STRONGBOX_KEY_REF))
+        val unlockedOrEndpoint = unlocked.endpoints.first { it.wireId == "openrouter_zdr_cloud" }
+        assertFalse(
+            "Production (!isPreviewSandbox) must not claim live OpenRouter reachability without provisioned key + live probe",
+            unlockedOrEndpoint.reachableInCurrentMode
+        )
+        assertFalse(unlockedOrEndpoint.liveProbed)
 
         // Re-sealing Air-Gap Hard Lock immediately revokes OpenRouter ZDR catalog
         val resealed = EndpointEnablementEvaluator.setAirGapHardLock(unlocked, airGapLocked = true)
@@ -222,40 +311,57 @@ class EndpointEnablementStudioUnitTest {
             )
         )
 
-        // Register snapshot #1 (swcfg_undo_0001)
-        state = EndpointEnablementEvaluator.registerTomlProfile(state)
-        assertEquals(1, state.undoDepth)
-        assertEquals("swcfg_undo_0001", state.lastUndoReceiptId)
-        assertTrue(state.routingStatusBadgeLabel.contains("swcfg_undo_0001"))
+        // Production registerTomlProfile without persisted directory refuses to fake disk registration
+        val unpersistedAttempt = EndpointEnablementEvaluator.registerTomlProfile(state, baseFilesDir = null)
+        assertEquals(0, unpersistedAttempt.undoDepth)
+        assertEquals("PLAN READY · UNPERSISTED", unpersistedAttempt.routingStatusBadgeLabel)
 
-        // Mutate state to Hybrid ZDR unlocked + Strata + Qwen4-35B-A3B --ple
-        state = EndpointEnablementEvaluator.setAirGapHardLock(state, airGapLocked = false)
-        state = EndpointEnablementEvaluator.connectOpenRouterBroker(state)
-        state = EndpointEnablementEvaluator.selectRuntime(state, LocalStackRuntime.STRATA)
-        state = EndpointEnablementEvaluator.selectCheckpoint(
-            state,
-            QuantizedCheckpointProfile.QWEN4_35B_A3B_GSQ_RCO_PLE
-        )
-        assertFalse(EndpointEnablementEvaluator.containsPlaintextSecret(state.tomlPreview))
-        assertTrue(state.tomlPreview.contains("[models.openrouter_zdr]"))
+        val tempDir = Files.createTempDirectory("sw_ee4_toml").toFile()
+        try {
+            // Register snapshot #1 (swcfg_undo_0001) on Dispatchers.IO with verified persisted file + snapshot
+            state = runBlocking {
+                EndpointEnablementEvaluator.registerTomlProfilePersistedIo(state, tempDir)
+            }
+            assertEquals(1, state.undoDepth)
+            assertEquals("swcfg_undo_0001", state.lastUndoReceiptId)
+            assertTrue(state.routingStatusBadgeLabel.contains("swcfg_undo_0001"))
+            val persistedTomlFile = File(tempDir, EndpointEnablementConstants.EXPORTED_TOML_RELATIVE_PATH)
+            val persistedSnapFile = File(tempDir, "${EndpointEnablementConstants.TOML_SNAPSHOTS_RELATIVE_DIR}/swcfg_undo_0001.toml")
+            assertTrue(persistedTomlFile.isFile && persistedTomlFile.length() > 0L)
+            assertTrue(persistedSnapFile.isFile && persistedSnapFile.length() > 0L)
 
-        // Even with ZDR unlocked, Vault L3 / Warden remains pinned to LOCAL_LOOPBACK (EE5)
-        val vaultBinding = state.roleBindings.first { it.role == WorkloadRoutingRole.VAULT_L3_WARDEN }
-        assertEquals(EndpointPrivacyTier.LOCAL_LOOPBACK, vaultBinding.privacyTier)
-        assertTrue(vaultBinding.invariantTag.contains("EE5"))
+            // Mutate state to Hybrid ZDR unlocked + Strata + Qwen4-35B-A3B --ple
+            state = EndpointEnablementEvaluator.setAirGapHardLock(state, airGapLocked = false)
+            state = EndpointEnablementEvaluator.connectOpenRouterBroker(state)
+            state = EndpointEnablementEvaluator.selectRuntime(state, LocalStackRuntime.STRATA)
+            state = EndpointEnablementEvaluator.selectCheckpoint(
+                state,
+                QuantizedCheckpointProfile.QWEN4_35B_A3B_GSQ_RCO_PLE
+            )
+            assertFalse(EndpointEnablementEvaluator.containsPlaintextSecret(state.tomlPreview))
+            assertTrue(state.tomlPreview.contains("[models.openrouter_zdr]"))
 
-        // EE6: 4-hop llm-doctor failover chain
-        assertEquals(4, state.failoverChain.size)
-        assertTrue(state.failoverChain[0].contains("Hop 1: In-Process Rust"))
-        assertTrue(state.failoverChain[1].contains("Hop 2: Strata"))
-        assertTrue(state.failoverChain[2].contains("Hop 3: Paired LAN RFC1918 mTLS"))
-        assertTrue(state.failoverChain[3].contains("Hop 4: OpenRouter ZDR"))
+            // Even with ZDR unlocked, Vault L3 / Warden remains pinned to LOCAL_LOOPBACK (EE5)
+            val vaultBinding = state.roleBindings.first { it.role == WorkloadRoutingRole.VAULT_L3_WARDEN }
+            assertEquals(EndpointPrivacyTier.LOCAL_LOOPBACK, vaultBinding.privacyTier)
+            assertTrue(vaultBinding.invariantTag.contains("EE5"))
 
-        // EE4: 1-tap swcfg_undo_0001 rollback restores exact prior selfware.toml & bindings
-        val rolledBack = EndpointEnablementEvaluator.undoLastTomlRegistration(state)
-        assertEquals(0, rolledBack.undoDepth)
-        assertEquals(initialToml, rolledBack.tomlPreview)
-        assertTrue(rolledBack.routingStatusBadgeLabel.contains("ROLLED BACK · swcfg_undo_0001"))
+            // EE6: 4-hop llm-doctor failover chain
+            assertEquals(4, state.failoverChain.size)
+            assertTrue(state.failoverChain[0].contains("Hop 1: In-Process Rust"))
+            assertTrue(state.failoverChain[1].contains("Hop 2: Strata"))
+            assertTrue(state.failoverChain[2].contains("Hop 3: Paired LAN RFC1918 mTLS"))
+            assertTrue(state.failoverChain[3].contains("Hop 4: OpenRouter ZDR"))
+
+            // EE4: 1-tap swcfg_undo_0001 rollback restores exact prior selfware.toml & bindings
+            val rolledBack = EndpointEnablementEvaluator.undoLastTomlRegistration(state, tempDir)
+            assertEquals(0, rolledBack.undoDepth)
+            assertEquals(initialToml, rolledBack.tomlPreview)
+            assertEquals(initialToml, persistedTomlFile.readText(Charsets.UTF_8).trimEnd())
+            assertTrue(rolledBack.routingStatusBadgeLabel.contains("ROLLED BACK · swcfg_undo_0001"))
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 
     @Test
@@ -402,5 +508,141 @@ class EndpointEnablementStudioUnitTest {
             EndpointEnablementConstants.INSUFFICIENT_MIX_RAM_REFUSAL,
             oomBlocked.multimodelMixStatusBadgeLabel
         )
+    }
+
+    @Test
+    fun healthProbeFailsClosedOnSimulatedMainThreadAndReachesHealthReadyOnDispatchersIoAgainstEphemeralHttpServer() {
+        val healthHits = AtomicInteger(0)
+        val running = AtomicBoolean(true)
+        val serverSocket = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val ephemeralPort = serverSocket.localPort
+        val serverThread = Thread({
+            while (running.get() && !serverSocket.isClosed) {
+                val client = runCatching { serverSocket.accept() }.getOrNull() ?: break
+                try {
+                    client.soTimeout = 1_500
+                    val reader = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.US_ASCII))
+                    val requestLine = reader.readLine().orEmpty()
+                    while (true) {
+                        val header = reader.readLine() ?: break
+                        if (header.isEmpty()) break
+                    }
+                    val isHealthGet = requestLine.startsWith("GET /health ")
+                    val bodyBytes = if (isHealthGet) {
+                        healthHits.incrementAndGet()
+                        """{"status":"ok"}""".toByteArray(Charsets.UTF_8)
+                    } else {
+                        """{"status":"not_found"}""".toByteArray(Charsets.UTF_8)
+                    }
+                    val statusLine = if (isHealthGet) "HTTP/1.1 200 OK" else "HTTP/1.1 404 Not Found"
+                    val headerBytes = (
+                        "$statusLine\r\n" +
+                            "Content-Type: application/json\r\n" +
+                            "Content-Length: ${bodyBytes.size}\r\n" +
+                            "Connection: close\r\n\r\n"
+                        ).toByteArray(Charsets.US_ASCII)
+                    client.getOutputStream().apply {
+                        write(headerBytes)
+                        write(bodyBytes)
+                        flush()
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    runCatching { client.close() }
+                }
+            }
+        }, "ephemeral-loopback-http-server").apply {
+            isDaemon = true
+            start()
+        }
+        val tempDir = Files.createTempDirectory("sw_ee3_off_main_io").toFile()
+
+        try {
+            val callerMainThread = Thread.currentThread()
+            EndpointEnablementEvaluator.withAndroidMainThreadPredicate({
+                Thread.currentThread() === callerMainThread
+            }) {
+                // (b) Invoking probeLoopbackHealthStatusCode on the simulated Android UI main thread
+                // MUST fail closed immediately with IllegalStateException (never swallowed into -1!).
+                val thrown = assertThrows(IllegalStateException::class.java) {
+                    EndpointEnablementEvaluator.probeLoopbackHealthStatusCode("127.0.0.1", ephemeralPort)
+                }
+                assertTrue(
+                    "Expected NetworkOnMainThreadForbidden guard message, got: ${thrown.message}",
+                    thrown.message.orEmpty().contains("NetworkOnMainThreadForbidden")
+                )
+                assertEquals("Main-thread guard must reject before opening any socket", 0, healthHits.get())
+
+                // Calling synchronous spawnLocalStack directly on the simulated main thread also fails closed.
+                val unpersisted = EndpointEnablementStudioState()
+                assertThrows(IllegalStateException::class.java) {
+                    EndpointEnablementEvaluator.spawnLocalStack(
+                        current = unpersisted,
+                        requestedPort = ephemeralPort
+                    )
+                }
+                assertEquals(0, healthHits.get())
+
+                // (a) Off-main-thread probeLoopbackHealthStatusCodeOnIo and spawnLocalStackOnIo execute
+                // network I/O on a Dispatchers.IO worker thread (!== callerMainThread) and reach HEALTH_READY!
+                val observedProbeWorker = AtomicReference<Thread?>(null)
+                val registered = runBlocking {
+                    EndpointEnablementEvaluator.registerTomlProfilePersistedIo(
+                        current = EndpointEnablementStudioState(),
+                        baseFilesDir = tempDir,
+                        ioDispatcher = Dispatchers.IO
+                    )
+                }
+                assertNotNull(registered.persistedTomlConfigPath)
+
+                val statusOnIo = runBlocking {
+                    EndpointEnablementEvaluator.probeLoopbackHealthStatusCodeOnIo(
+                        host = "127.0.0.1",
+                        port = ephemeralPort,
+                        ioDispatcher = Dispatchers.IO
+                    )
+                }
+                assertEquals(200, statusOnIo)
+                assertEquals(1, healthHits.get())
+
+                // Verify worker thread identity and end-to-end real HttpURLConnection spawnLocalStackOnIo -> HEALTH_READY
+                val spawnedWithRealHttpOnIo = runBlocking {
+                    EndpointEnablementEvaluator.spawnLocalStackOnIo(
+                        current = registered,
+                        requestedPort = ephemeralPort,
+                        ioDispatcher = Dispatchers.IO
+                    )
+                }
+                assertEquals(LocalStackHealthStatus.HEALTH_READY, spawnedWithRealHttpOnIo.stackHealthStatus)
+                assertEquals(200, spawnedWithRealHttpOnIo.lastHealthHttpStatusCode)
+                assertEquals(2, healthHits.get())
+                assertEquals(0L, spawnedWithRealHttpOnIo.cloudEgressBytes)
+
+                val spawnedWithTrackedWorker = runBlocking {
+                    EndpointEnablementEvaluator.spawnLocalStackOnIo(
+                        current = registered,
+                        requestedPort = ephemeralPort,
+                        loopbackHealthStatusProbe = { host, port ->
+                            observedProbeWorker.set(Thread.currentThread())
+                            EndpointEnablementEvaluator.probeLoopbackHealthStatusCode(host, port)
+                        },
+                        ioDispatcher = Dispatchers.IO
+                    )
+                }
+                assertEquals(LocalStackHealthStatus.HEALTH_READY, spawnedWithTrackedWorker.stackHealthStatus)
+                assertNotNull(observedProbeWorker.get())
+                assertNotEquals(
+                    "HTTP /health probe MUST execute on a background Dispatchers.IO worker, never callerMainThread",
+                    callerMainThread,
+                    observedProbeWorker.get()
+                )
+                assertEquals(3, healthHits.get())
+            }
+        } finally {
+            running.set(false)
+            runCatching { serverSocket.close() }
+            runCatching { serverThread.join(500) }
+            tempDir.deleteRecursively()
+        }
     }
 }

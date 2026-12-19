@@ -290,14 +290,36 @@ public struct RealDeviceToolExecutionView: View {
 
             // 9. Post-Quantum Cryptography (ML-KEM-768 + ML-DSA-65)
             let pqId = try client.getOrCreatePqIdentity()
-            let expKey = try client.exportPqRecoveryKey()
-            let verKey = try SelfwareCoreClient.verifyPqRecoveryKey(expKey.recovery_key_swpq1)
+            let bioKeyManager = SecureEnclaveBiometricKeyManager(lockDirectory: vaultDir)
+            client.registerBiometricKeyManager(bioKeyManager)
             let sig = try client.signPqChallenge(message: "ios-real-device-attest")
             let secret = "Sovereign iOS PQ backup v0.9.17"
             let env = try client.sealPqPortableBackup(plaintext: secret, aadLabel: "ios-e2e")
             let opened = try client.openPqPortableBackup(env)
-            let pqOk = pqId.ok && verKey.valid && !sig.signature_hex.isEmpty && opened == secret
-            record("09_post_quantum", "9. Post-Quantum ML-KEM/DSA", pqOk, "prefix=\(expKey.recovery_key_swpq1.prefix(8)), roundtrip OK")
+            do {
+                let expKey = try PqCriticalBiometricAuthorizationBridge.executeSync(
+                    action: "pq_export_recovery_key",
+                    localizedReason: "Authorize Selfware real-device PQ recovery key verification",
+                    coreClient: client,
+                    biometricKeyManager: bioKeyManager
+                ) {
+                    try client.exportPqRecoveryKey()
+                }
+                let verKey = try SelfwareCoreClient.verifyPqRecoveryKey(expKey.recovery_key_swpq1)
+                let pqOk = pqId.ok && verKey.valid && !sig.signature_hex.isEmpty && opened == secret
+                record("09_post_quantum", "9. Post-Quantum ML-KEM/DSA", pqOk, "prefix=\(expKey.recovery_key_swpq1.prefix(8)), roundtrip OK")
+            } catch let promptErr as PqBiometricPromptRequiredError {
+                record("09_post_quantum", "9. Post-Quantum ML-KEM/DSA", false, promptErr.honestUserMessage)
+            } catch let coreErr as SelfwareCoreError {
+                if let honest = PqCriticalBiometricAuthorizationBridge.honestStatusPromptIfBiometricRequired(
+                    from: coreErr,
+                    action: "pq_export_recovery_key"
+                ) {
+                    record("09_post_quantum", "9. Post-Quantum ML-KEM/DSA", false, honest)
+                } else {
+                    throw coreErr
+                }
+            }
 
             // 10. Social Airlock Outbound DLP Secret Block
             let dlp = try client.prepareOutboundShare(

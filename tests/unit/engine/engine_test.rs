@@ -1350,8 +1350,9 @@ fn honest_engine_status_probes_live_health_and_rejects_idle_or_stub_false_positi
         let prism_tmp = tempfile::tempdir().unwrap();
         let pkg_src = prism_tmp.path().join("pkg_src").join("build").join("bin");
         std::fs::create_dir_all(&pkg_src).unwrap();
+        let prism_bin_name = RuntimeFamily::LlamaPrism.binary_name(std::env::consts::OS);
         let prism_bin_payload = b"#!/bin/sh\necho 'version: 13000 (b13000)'\n";
-        let staged_prism_bin = pkg_src.join("llama-server");
+        let staged_prism_bin = pkg_src.join(prism_bin_name);
         std::fs::write(&staged_prism_bin, prism_bin_payload).unwrap();
         #[cfg(unix)]
         {
@@ -1392,7 +1393,7 @@ fn honest_engine_status_probes_live_health_and_rejects_idle_or_stub_false_positi
         let prism_bin_dir = boot_cache.join(prism_pack.install_subdir());
         std::fs::create_dir_all(&prism_bin_dir).unwrap();
         std::fs::write(boot_cache.join(archive_name), &archive_bytes).unwrap();
-        let verified_prism_bin = prism_bin_dir.join("llama-server");
+        let verified_prism_bin = prism_bin_dir.join(prism_bin_name);
         std::fs::write(&verified_prism_bin, prism_bin_payload).unwrap();
         #[cfg(unix)]
         {

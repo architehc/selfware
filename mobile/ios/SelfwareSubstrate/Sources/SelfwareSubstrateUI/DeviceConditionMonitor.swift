@@ -113,22 +113,26 @@ public struct BatteryThermalConditionSnapshot: Sendable, Equatable {
     public let batteryStateLabel: String
     public let thermalLevel: MobileThermalLevel
     public let availability: DeviceConditionAvailability
+    public let isThermalMeasured: Bool
 
     public init(
         batteryPercent: Int?,
         batteryStateLabel: String,
         thermalLevel: MobileThermalLevel,
-        availability: DeviceConditionAvailability
+        availability: DeviceConditionAvailability,
+        isThermalMeasured: Bool = true
     ) {
         self.batteryPercent = batteryPercent
         self.batteryStateLabel = batteryStateLabel
         self.thermalLevel = thermalLevel
         self.availability = availability
+        self.isThermalMeasured = isThermalMeasured
     }
 
     public var formattedSummary: String {
         let batt = batteryPercent.map { "\($0)% (\(batteryStateLabel))" } ?? batteryStateLabel
-        return "\(batt) · Thermal: \(thermalLevel.label)"
+        let thermalText = isThermalMeasured ? thermalLevel.label : "Unmeasured"
+        return "\(batt) · Thermal: \(thermalText)"
     }
 }
 
@@ -218,7 +222,8 @@ public struct DeviceConditionSnapshot: Sendable, Equatable {
             batteryPercent: nil,
             batteryStateLabel: "Unknown",
             thermalLevel: .nominal,
-            availability: .unavailable
+            availability: .unavailable,
+            isThermalMeasured: false
         ),
         network: NetworkConditionSnapshot(
             statusLabel: "Monitoring",

@@ -852,6 +852,107 @@ static LIVE_HARDWARE_PROBE_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
+struct HardwareProbeGateState {
+    exclusive_owner: Option<std::thread::ThreadId>,
+    exclusive_depth: usize,
+    active_shared: usize,
+}
+
+#[cfg(test)]
+static HARDWARE_PROBE_TEST_GATE: (std::sync::Mutex<HardwareProbeGateState>, std::sync::Condvar) = (
+    std::sync::Mutex::new(HardwareProbeGateState {
+        exclusive_owner: None,
+        exclusive_depth: 0,
+        active_shared: 0,
+    }),
+    std::sync::Condvar::new(),
+);
+
+#[cfg(test)]
+pub(crate) struct HardwareProbeCountTestGuard {
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+#[cfg(test)]
+impl Drop for HardwareProbeCountTestGuard {
+    fn drop(&mut self) {
+        let mut state = HARDWARE_PROBE_TEST_GATE
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.exclusive_depth = state.exclusive_depth.saturating_sub(1);
+        if state.exclusive_depth == 0 {
+            state.exclusive_owner = None;
+            HARDWARE_PROBE_TEST_GATE.1.notify_all();
+        }
+    }
+}
+
+#[cfg(test)]
+struct SharedHardwareProbeGateGuard {
+    counted: bool,
+}
+
+#[cfg(test)]
+impl Drop for SharedHardwareProbeGateGuard {
+    fn drop(&mut self) {
+        if !self.counted {
+            return;
+        }
+        let mut state = HARDWARE_PROBE_TEST_GATE
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.active_shared = state.active_shared.saturating_sub(1);
+        if state.active_shared == 0 {
+            HARDWARE_PROBE_TEST_GATE.1.notify_all();
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn lock_hardware_probe_count_for_test() -> HardwareProbeCountTestGuard {
+    let me = std::thread::current().id();
+    let mut state = HARDWARE_PROBE_TEST_GATE
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    while state.exclusive_owner.is_some_and(|owner| owner != me)
+        || (state.exclusive_owner.is_none() && state.active_shared > 0)
+    {
+        state = HARDWARE_PROBE_TEST_GATE
+            .1
+            .wait(state)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+    state.exclusive_owner = Some(me);
+    state.exclusive_depth += 1;
+    HardwareProbeCountTestGuard {
+        _not_send: std::marker::PhantomData,
+    }
+}
+
+#[cfg(test)]
+fn enter_shared_hardware_probe_gate() -> SharedHardwareProbeGateGuard {
+    let me = std::thread::current().id();
+    let mut state = HARDWARE_PROBE_TEST_GATE
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if state.exclusive_owner == Some(me) {
+        return SharedHardwareProbeGateGuard { counted: false };
+    }
+    while state.exclusive_owner.is_some() {
+        state = HARDWARE_PROBE_TEST_GATE
+            .1
+            .wait(state)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+    state.active_shared += 1;
+    SharedHardwareProbeGateGuard { counted: true }
+}
+
+#[cfg(test)]
 pub(crate) fn live_hardware_probe_count() -> usize {
     LIVE_HARDWARE_PROBE_COUNT.load(std::sync::atomic::Ordering::SeqCst)
 }
@@ -951,6 +1052,8 @@ pub fn probe_hardware() -> HardwareProfile {
 }
 
 fn probe_live_host_hardware() -> HardwareProfile {
+    #[cfg(test)]
+    let _shared_gate = enter_shared_hardware_probe_gate();
     #[cfg(test)]
     LIVE_HARDWARE_PROBE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
@@ -2798,6 +2901,7 @@ mod tests {
 
         // 0. Empty / whitespace / malformed / zero-RAM / zero-CPU strings fail closed with `invalid_simulated_hardware_json`
         //    BEFORE invoking any live OS hardware probe (`live_hardware_probe_count()` stays unchanged).
+        let _probe_lock = lock_hardware_probe_count_for_test();
         let probes_before = live_hardware_probe_count();
         for empty_or_bad in [
             "",

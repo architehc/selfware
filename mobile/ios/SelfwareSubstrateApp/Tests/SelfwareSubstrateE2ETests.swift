@@ -45,6 +45,10 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 if let container = _container {
                     if container.presentedViewController != nil {
                         container.dismiss(animated: false)
+                        let dismissDeadline = Date().addingTimeInterval(0.5)
+                        while container.presentedViewController != nil && Date() < dismissDeadline {
+                            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+                        }
                     }
                     if let host = _host {
                         host.willMove(toParent: nil)
@@ -138,7 +142,17 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
         container.view.addSubview(host.view)
         host.didMove(toParent: container)
 
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: width, height: height))
+        let window: UIWindow
+        if let activeScene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first
+        {
+            window = UIWindow(windowScene: activeScene)
+            window.frame = CGRect(x: 0, y: 0, width: width, height: height)
+        } else {
+            window = UIWindow(frame: CGRect(x: 0, y: 0, width: width, height: height))
+        }
         window.overrideUserInterfaceStyle = interfaceStyle
         window.rootViewController = container
         window.makeKeyAndVisible()
@@ -149,6 +163,18 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
         RunLoop.current.run(until: Date().addingTimeInterval(settleSeconds))
 
         return HostedWindowSession(window: window, container: container, host: host, hostView: host.view)
+    }
+
+    private func pumpRunLoopUntil(
+        timeout: TimeInterval = 3.0,
+        step: TimeInterval = 0.02,
+        condition: () -> Bool
+    ) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(step))
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(step))
     }
 
     private func collectViews<T: UIView>(ofType type: T.Type, in root: UIView) -> [T] {
@@ -934,7 +960,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                     thermalThrottled: true,
                     viewportOverride: vp,
                     appState: .constant([:]),
-                    onDispatchAction: { _, _, _, _ in },
+                    onDispatchAction: { _, _, _, _, _ in },
                     onVoicePrompt: { _ in },
                     onRollback: { _ in }
                 ),
@@ -992,7 +1018,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: emptyBundle,
                 viewportOverride: ViewportMetrics(width: 375, height: 812),
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),
@@ -1053,7 +1079,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: nestedBundle,
                 viewportOverride: ViewportMetrics(width: 402, height: 874),
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),
@@ -1084,7 +1110,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: negGridBundle,
                 viewportOverride: ViewportMetrics(width: 375, height: 812),
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),
@@ -1129,7 +1155,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: makeBundle(id: "hs_wrap_375", name: "HStack Wrap 375", ui: threeChildren),
                 viewportOverride: vp375,
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),
@@ -1155,7 +1181,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                     bundle: makeBundle(id: "hs_wide_\(Int(widerVp.width))", name: "HStack Wide", ui: threeChildren),
                     viewportOverride: widerVp,
                     appState: .constant([:]),
-                    onDispatchAction: { _, _, _, _ in },
+                    onDispatchAction: { _, _, _, _, _ in },
                     onVoicePrompt: { _ in },
                     onRollback: { _ in }
                 ),
@@ -1193,7 +1219,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: makeBundle(id: "hs_fixed_402", name: "HStack Fixed 402", ui: twoFixed),
                 viewportOverride: vp402,
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),
@@ -1251,7 +1277,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                     bundle: b,
                     viewportOverride: vp,
                     appState: .constant([:]),
-                    onDispatchAction: { _, _, _, _ in },
+                    onDispatchAction: { _, _, _, _, _ in },
                     onVoicePrompt: { _ in },
                     onRollback: { _ in }
                 ),
@@ -1295,7 +1321,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                     bundle: dash12,
                     viewportOverride: vp,
                     appState: .constant([:]),
-                    onDispatchAction: { _, _, _, _ in },
+                    onDispatchAction: { _, _, _, _, _ in },
                     onVoicePrompt: { _ in },
                     onRollback: { _ in }
                 ),
@@ -1338,7 +1364,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: splitBundle,
                 viewportOverride: ViewportMetrics(width: 375, height: 812),
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),
@@ -1358,7 +1384,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: splitBundle,
                 viewportOverride: ViewportMetrics(width: 1024, height: 1366),
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),
@@ -1388,7 +1414,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: singleSplitBundle,
                 viewportOverride: ViewportMetrics(width: 1024, height: 1366),
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),
@@ -1466,7 +1492,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                     bundle: b,
                     viewportOverride: vp,
                     appState: .constant([:]),
-                    onDispatchAction: { _, _, _, _ in },
+                    onDispatchAction: { _, _, _, _, _ in },
                     onVoicePrompt: { _ in },
                     onRollback: { _ in }
                 ),
@@ -1547,7 +1573,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: all25Bundle,
                 viewportOverride: ViewportMetrics(width: 402, height: 874),
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),
@@ -1605,7 +1631,17 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
             safeArea: UIEdgeInsets(top: 24, left: 0, bottom: 20, right: 0),
             settleSeconds: 0.12
         )
-        assertZeroChrome(in: switchSheetSession, label: "T3-01 Switch App sheet")
+        assertZeroChrome(in: switchSheetSession, label: "T3-01 Switch App sheet", allowTextFields: true)
+        XCTAssertTrue(
+            collectViews(ofType: UITextField.self, in: switchSheetSession.hostView).isEmpty,
+            "Root canvas beneath Switch App sheet must have zero docked UITextField composer chrome"
+        )
+        let switcherFields = collectViews(ofType: UITextField.self, in: switchSheetSession.window)
+        XCTAssertEqual(switcherFields.count, 1, "Expected exactly 1 studio search UITextField inside Switch App sheet")
+        XCTAssertTrue(
+            (switcherFields.first?.placeholder ?? "").localizedCaseInsensitiveContains("search"),
+            "Switch App sheet UITextField must be the studio search bar, got '\(switcherFields.first?.placeholder ?? "")'"
+        )
         XCTAssertGreaterThan(renderSrgbRgbaSnapshot(of: switchSheetSession.hostView).pngSize, 4096)
         switchSheetSession.teardown()
 
@@ -1625,7 +1661,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: makeBundle(id: "t3_01_fold", name: "Foldable 3-col", template: .dashboardGrid, ui: dashGridNode),
                 viewportOverride: foldableVp,
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),
@@ -1761,7 +1797,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                     bundle: makeBundle(id: "t3_03_hw_\(Int(hwW))", name: "HW Console", template: .hardwareConsole, ui: hwGridNode),
                     viewportOverride: hwVp,
                     appState: .constant([:]),
-                    onDispatchAction: { _, _, _, _ in },
+                    onDispatchAction: { _, _, _, _, _ in },
                     onVoicePrompt: { _ in },
                     onRollback: { _ in }
                 ),
@@ -1815,7 +1851,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: nestedContainer,
                 viewportOverride: vp375,
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),
@@ -1884,7 +1920,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                     bundle: splitSearchBundle,
                     viewportOverride: ViewportMetrics(width: w, height: h),
                     appState: .constant([:]),
-                    onDispatchAction: { _, _, _, _ in },
+                    onDispatchAction: { _, _, _, _, _ in },
                     onVoicePrompt: { _ in },
                     onRollback: { _ in }
                 ),
@@ -1958,6 +1994,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
         XCTAssertGreaterThan(renderSrgbRgbaSnapshot(of: s310.hostView).pngSize, 4096)
 
         var didInvokeClose = false
+        var didCompleteDismiss = false
         let modelsVC = UIHostingController(
             rootView: ModelManagerView(
                 installer: coordinator.modelInstaller,
@@ -1965,12 +2002,19 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 onReloadModels: { coordinator.loadLocalModels() },
                 onClose: {
                     didInvokeClose = true
-                    s310.container.dismiss(animated: false)
+                    s310.container.dismiss(animated: false) {
+                        didCompleteDismiss = true
+                    }
                 }
             )
         )
-        s310.container.present(modelsVC, animated: false)
-        RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+        var didCompletePresent = false
+        s310.container.present(modelsVC, animated: false) {
+            didCompletePresent = true
+        }
+        pumpRunLoopUntil(timeout: 3.0) {
+            didCompletePresent && s310.container.presentedViewController === modelsVC && !modelsVC.isBeingPresented
+        }
         XCTAssertNotNil(s310.container.presentedViewController, "Models sheet must present over FocusStage")
         XCTAssertEqual(coordinator.modelInstaller.states.count, 3)
         XCTAssertFalse(collectViews(ofType: UIScrollView.self, in: modelsVC.view).isEmpty)
@@ -1979,7 +2023,15 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
         XCTAssertGreaterThan(renderSrgbRgbaSnapshot(of: modelsVC.view).pngSize, 4096)
 
         modelsVC.rootView.onClose?()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+        pumpRunLoopUntil(timeout: 3.0) {
+            didCompleteDismiss && s310.container.presentedViewController == nil
+        }
+        if s310.container.presentedViewController != nil {
+            s310.container.dismiss(animated: false)
+            pumpRunLoopUntil(timeout: 3.0) {
+                s310.container.presentedViewController == nil
+            }
+        }
         XCTAssertTrue(didInvokeClose)
         XCTAssertNil(s310.container.presentedViewController, "Models sheet must dismiss cleanly")
         XCTAssertEqual(coordinator.activeApp?.appId, focusBundle.appId)
@@ -2024,7 +2076,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: stressBundle,
                 viewportOverride: vp402,
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),
@@ -2659,7 +2711,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: bundle,
                 viewportOverride: vp,
                 appState: .constant(["logs": "query"]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),

@@ -1,6 +1,213 @@
 import Foundation
 import SelfwareCoreBridge
 import SwiftUI
+#if canImport(CoreImage)
+import CoreImage
+import CoreImage.CIFilterBuiltins
+#endif
+#if canImport(PhotosUI)
+import PhotosUI
+#endif
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
+
+// MARK: - Pure-Offline Shamir & SWPQP1 QR Codec (CIQRCodeGenerator + CIDetector, 0 B Cloud)
+
+public enum PqOfflineQrValidationError: Error, LocalizedError, Equatable, Sendable {
+    case emptyPayload
+    case networkUrlForbidden
+    case unrecognizedOfflinePayload
+    case noQrCodeDetectedInImage
+
+    public var errorDescription: String? {
+        switch self {
+        case .emptyPayload:
+            return "Offline QR payload is empty."
+        case .networkUrlForbidden:
+            return "Blocked fail-closed: network URLs (http/https) are forbidden in air-gap QR import (0 B cloud)."
+        case .unrecognizedOfflinePayload:
+            return "Unrecognized offline payload. Expected swpqs1 share, selfware://shamir?share=..., SWQR1|/SWPQP1 proof, or did:swpq1."
+        case .noQrCodeDetectedInImage:
+            return "No QR code detected in the selected image (offline CIDetector)."
+        }
+    }
+}
+
+public enum PqOfflineQrDecodedPayload: Equatable, Sendable {
+    case shamirShare(String)
+    case swpqp1Frame(String)
+    case publicDid(String)
+}
+
+/// Pure-offline QR renderer (`CIQRCodeGenerator`) and image QR decoder (`CIDetector` / `CIQRCodeFeature`)
+/// for air-gapped Shamir share (`swpqs1`) and `SWPQP1` selective-disclosure proof transfer (`0 B` cloud egress).
+public enum PqOfflineShamirQrCodec {
+    public static func encodeShamirShareUri(_ shareBech32m: String) -> String {
+        let trimmed = shareBech32m.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "selfware://shamir?share=\(trimmed)"
+    }
+
+    public static func renderHighContrastQrCgImage(
+        payload: String,
+        moduleScale: CGFloat = 10,
+        quietZonePx: CGFloat = 24
+    ) -> CGImage? {
+        #if canImport(CoreImage)
+        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let filter = CIFilter(name: "CIQRCodeGenerator")
+        else {
+            return nil
+        }
+        filter.setValue(Data(trimmed.utf8), forKey: "inputMessage")
+        filter.setValue("H", forKey: "inputCorrectionLevel")
+        guard let rawOutput = filter.outputImage else { return nil }
+        let safeScale = max(4, moduleScale)
+        let scaled = rawOutput.transformed(by: CGAffineTransform(scaleX: safeScale, y: safeScale))
+        let paddedRect = scaled.extent.insetBy(dx: -max(8, quietZonePx), dy: -max(8, quietZonePx)).integral
+        let whiteBg = CIImage(color: CIColor(red: 1, green: 1, blue: 1, alpha: 1)).cropped(to: paddedRect)
+        let composited = scaled.composited(over: whiteBg).cropped(to: paddedRect)
+        let context = CIContext(options: [.useSoftwareRenderer: false])
+        return context.createCGImage(composited, from: paddedRect)
+        #else
+        return nil
+        #endif
+    }
+
+    public static func renderHighContrastQrImage(payload: String, size: CGFloat = 216) -> Image? {
+        guard let cgImage = renderHighContrastQrCgImage(payload: payload) else { return nil }
+        #if canImport(UIKit)
+        return Image(uiImage: UIImage(cgImage: cgImage))
+        #elseif canImport(AppKit)
+        return Image(nsImage: NSImage(cgImage: cgImage, size: NSSize(width: size, height: size)))
+        #else
+        return nil
+        #endif
+    }
+
+    public static func decodeQrStrings(from cgImage: CGImage) -> [String] {
+        #if canImport(CoreImage)
+        let ciImage = CIImage(cgImage: cgImage)
+        return decodeQrStrings(fromCiImage: ciImage)
+        #else
+        return []
+        #endif
+    }
+
+    public static func decodeQrStrings(from imageData: Data) -> [String] {
+        #if canImport(CoreImage)
+        guard !imageData.isEmpty else { return [] }
+        if let ciImage = CIImage(data: imageData) {
+            let direct = decodeQrStrings(fromCiImage: ciImage)
+            if !direct.isEmpty {
+                return direct
+            }
+        }
+        #if canImport(UIKit)
+        if let uiImg = UIImage(data: imageData), let cg = uiImg.cgImage {
+            return decodeQrStrings(from: cg)
+        }
+        #elseif canImport(AppKit)
+        if let rep = NSBitmapImageRep(data: imageData), let cg = rep.cgImage {
+            return decodeQrStrings(from: cg)
+        }
+        #endif
+        return []
+        #else
+        return []
+        #endif
+    }
+
+    #if canImport(CoreImage)
+    private static func decodeQrStrings(fromCiImage ciImage: CIImage) -> [String] {
+        let context = CIContext()
+        guard let detector = CIDetector(
+            ofType: CIDetectorTypeQRCode,
+            context: context,
+            options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]
+        ) else {
+            return []
+        }
+        let features = detector.features(in: ciImage)
+        return features.compactMap { feature in
+            (feature as? CIQRCodeFeature)?.messageString?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }.filter { !$0.isEmpty }
+    }
+    #endif
+
+    public static func parseValidatedOfflinePayload(_ rawInput: String) throws -> PqOfflineQrDecodedPayload {
+        let stripped = stripInvisibleFormattingScalars(rawInput)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !stripped.isEmpty else {
+            throw PqOfflineQrValidationError.emptyPayload
+        }
+
+        let lower = stripped.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            throw PqOfflineQrValidationError.networkUrlForbidden
+        }
+
+        if lower.hasPrefix("swpqs1") && !lower.hasPrefix("swpqs1:") {
+            return .shamirShare(stripped)
+        }
+
+        if stripped.hasPrefix("SWQR1|") || stripped.hasPrefix("SWPQP1;") {
+            return .swpqp1Frame(stripped)
+        }
+
+        if lower.hasPrefix("did:swpq1:") {
+            return .publicDid(stripped)
+        }
+
+        if lower.hasPrefix("selfware://") || lower.hasPrefix("swpqs1:") {
+            if let comps = URLComponents(string: stripped) {
+                if let shareParam = comps.queryItems?.first(where: {
+                    let name = $0.name.lowercased()
+                    return name == "share" || name == "swpqs1" || name == "payload"
+                })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !shareParam.isEmpty
+                {
+                    return try parseValidatedOfflinePayload(shareParam)
+                }
+                if let didParam = comps.queryItems?.first(where: { $0.name.lowercased() == "did" })?.value?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                   didParam.lowercased().hasPrefix("did:swpq1:")
+                {
+                    return .publicDid(didParam)
+                }
+            }
+            if lower.hasPrefix("swpqs1:") {
+                let candidate = String(stripped.dropFirst("swpqs1:".count))
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+                if candidate.lowercased().hasPrefix("swpqs1") {
+                    return .shamirShare(candidate)
+                }
+            }
+        }
+
+        throw PqOfflineQrValidationError.unrecognizedOfflinePayload
+    }
+
+    private static func stripInvisibleFormattingScalars(_ input: String) -> String {
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(input.unicodeScalars.count)
+        for s in input.unicodeScalars {
+            let v = s.value
+            let isHidden = (0x200B...0x200F).contains(v)
+                || (0x202A...0x202E).contains(v)
+                || (0x2066...0x2069).contains(v)
+                || (0xE0000...0xE007F).contains(v)
+                || v == 0xFEFF
+            if !isHidden {
+                out.append(s)
+            }
+        }
+        return String(out)
+    }
+}
 
 // MARK: - Bridge Operations Contract for PQ Sovereign Wallet
 
@@ -68,6 +275,18 @@ public struct PqSovereignWalletView: View {
         case reconstruct
     }
 
+    public enum OfflineQrSheetTab: String, CaseIterable, Identifiable, Equatable, Sendable {
+        case exportAirGapQr = "export"
+        case importOfflineQr = "import"
+
+        public var id: String { rawValue }
+    }
+
+    private struct OfflineQrSheetPresentation: Identifiable, Equatable {
+        let id = UUID()
+        let initialTab: OfflineQrSheetTab
+    }
+
     private struct ValidatedShareItem: Identifiable, Equatable {
         var id: String { metadata.id }
         let rawShare: String
@@ -106,6 +325,9 @@ public struct PqSovereignWalletView: View {
     // Shred Confirmation Sheet & Receipts
     @State private var shredConfirmationPayload: VoiceClarificationPayload?
     @State private var shredReceipt: PqKeyShredReceiptModel?
+
+    // Built-In Offline Air-Gap QR Sheet State (0 B Cloud Egress)
+    @State private var offlineQrSheetPresentation: OfflineQrSheetPresentation?
 
     // General Status & Errors
     @State private var isBusy: Bool = false
@@ -177,6 +399,30 @@ public struct PqSovereignWalletView: View {
                 },
                 onCancel: {
                     shredConfirmationPayload = nil
+                }
+            )
+        }
+        .sheet(item: $offlineQrSheetPresentation) { presentation in
+            PqOfflineShamirQrSheet(
+                initialTab: presentation.initialTab,
+                publicDid: identity?.resolvedDid,
+                shamirKit: activeShamirKit,
+                initialShareIndex: activeShareIndex,
+                onImportShamirShare: { importedShare in
+                    shamirTab = .reconstruct
+                    validateAndAddShare(importedShare)
+                    if shamirErrorMessage == nil {
+                        statusBanner = "Imported offline Shamir share via local QR decoder (0 B cloud)."
+                    }
+                },
+                onSensitiveCaptureDetected: {
+                    activeShamirKit = nil
+                    confirmedOfflineShareIndices = []
+                    offlineQrSheetPresentation = nil
+                    statusBanner = "Screen capture detected — offline Shamir QR wiped from memory."
+                },
+                onClose: {
+                    offlineQrSheetPresentation = nil
                 }
             )
         }
@@ -392,6 +638,31 @@ public struct PqSovereignWalletView: View {
                 .reportHigTouchTarget(id: "pq_wallet_copy_did_btn")
                 .accessibilityIdentifier("pq_wallet_copy_did_btn")
                 .accessibilityLabel("Copy public post-quantum decentralized identifier")
+
+                Button {
+                    offlineQrSheetPresentation = OfflineQrSheetPresentation(initialTab: .exportAirGapQr)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "qrcode")
+                        Text("Offline SWPQP1 Proof & Air-Gap QR")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.textPrimary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(SelfwarePalette.panelAlt)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .reportHigTouchTarget(id: "pq_wallet_open_swpqp1_qr_btn")
+                .accessibilityIdentifier("pq_wallet_open_swpqp1_qr_btn")
+                .accessibilityLabel("Open offline SWPQP1 public proof and Shamir QR transfer sheet")
             } else {
                 Text("Loading hardware-sealed NIST FIPS 203/204 identity...")
                     .font(.caption)
@@ -740,6 +1011,29 @@ public struct PqSovereignWalletView: View {
                     }
 
                     Button {
+                        offlineQrSheetPresentation = OfflineQrSheetPresentation(initialTab: .exportAirGapQr)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "qrcode")
+                            Text("Open Air-Gap Second-Device QR Sheet")
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(SelfwarePalette.chromeAccent.opacity(0.12))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(SelfwarePalette.chromeAccent.opacity(0.45), lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("pq_shamir_open_qr_sheet_btn")
+
+                    Button {
                         activeShamirKit = nil
                         confirmedOfflineShareIndices = []
                         statusBanner = "Cleared Shamir shares from screen memory."
@@ -877,25 +1171,38 @@ public struct PqSovereignWalletView: View {
                 .accessibilityIdentifier("pq_shamir_add_share_btn")
             }
 
-            if let onScanOfflineQr {
-                Button {
+            Button {
+                if let onScanOfflineQr {
                     onScanOfflineQr { scanned in
                         validateAndAddShare(scanned)
                     }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "qrcode.viewfinder")
-                        Text("Scan Offline QR (Camera · \(SelfwareBiDi.isolateLtr("0 B Cloud")))")
-                    }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .background(SelfwarePalette.chromeAccent.opacity(0.12))
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                } else {
+                    offlineQrSheetPresentation = OfflineQrSheetPresentation(initialTab: .importOfflineQr)
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("pq_shamir_scan_qr_btn")
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: onScanOfflineQr != nil ? "qrcode.viewfinder" : "photo.on.rectangle")
+                    Text(
+                        onScanOfflineQr != nil
+                            ? "Scan Offline QR (Camera · \(SelfwareBiDi.isolateLtr("0 B Cloud")))"
+                            : "Scan / Import Offline QR (\(SelfwareBiDi.isolateLtr("0 B Cloud")))"
+                    )
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(SelfwarePalette.chromeAccent.opacity(0.12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(SelfwarePalette.chromeAccent.opacity(0.45), lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("pq_shamir_scan_qr_btn")
 
             if let err = shamirErrorMessage {
                 Text(err)
@@ -1331,6 +1638,7 @@ public struct PqSovereignWalletView: View {
         confirmedOfflineShareIndices = []
         collectedShares = []
         sharePasteInput = ""
+        offlineQrSheetPresentation = nil
     }
 
     // MARK: - Layout Helpers
@@ -1434,6 +1742,587 @@ private struct SelfwareCapsuleSwitchToggleStyle: ToggleStyle {
             .buttonStyle(.plain)
             .accessibilityAddTraits(.isButton)
             .accessibilityValue(configuration.isOn ? "On" : "Off")
+        }
+    }
+}
+
+// MARK: - Built-In Offline Shamir & SWPQP1 Air-Gap QR Sheet (CoreImage + PhotosPicker + CIDetector)
+
+public struct PqOfflineShamirQrSheet: View {
+    public enum ExportPayloadKind: String, CaseIterable, Identifiable, Sendable {
+        case shamirShares = "shamir_shares"
+        case swpqp1Proof = "swpqp1_proof"
+
+        public var id: String { rawValue }
+    }
+
+    public let initialTab: PqSovereignWalletView.OfflineQrSheetTab
+    public let publicDid: String?
+    public let shamirKit: ShamirRecoveryKitModel?
+    public let initialShareIndex: Int
+    public let onImportShamirShare: (String) -> Void
+    public let onSensitiveCaptureDetected: (() -> Void)?
+    public let onClose: () -> Void
+
+    @State private var activeTab: PqSovereignWalletView.OfflineQrSheetTab
+    @State private var exportKind: ExportPayloadKind
+    @State private var shareIndex: Int
+    @State private var swpqp1Frames: [String]
+    @State private var proofFrameIndex: Int = 0
+    @State private var uriPasteInput: String = ""
+    @State private var collectedSwpqp1ImportFrames: [String] = []
+    @State private var importFeedbackMessage: String?
+    @State private var importErrorMessage: String?
+    #if canImport(PhotosUI)
+    @State private var selectedPhotoItem: PhotosPickerItem?
+    #endif
+
+    private static let cobaltFill = Color(red: 0.114, green: 0.306, blue: 0.847)
+    private static let emeraldFill = Color(red: 0.024, green: 0.373, blue: 0.275)
+
+    public init(
+        initialTab: PqSovereignWalletView.OfflineQrSheetTab = .exportAirGapQr,
+        publicDid: String? = nil,
+        shamirKit: ShamirRecoveryKitModel? = nil,
+        initialShareIndex: Int = 0,
+        onImportShamirShare: @escaping (String) -> Void,
+        onSensitiveCaptureDetected: (() -> Void)? = nil,
+        onClose: @escaping () -> Void
+    ) {
+        self.initialTab = initialTab
+        self.publicDid = publicDid
+        self.shamirKit = shamirKit
+        self.initialShareIndex = initialShareIndex
+        self.onImportShamirShare = onImportShamirShare
+        self.onSensitiveCaptureDetected = onSensitiveCaptureDetected
+        self.onClose = onClose
+        self._activeTab = State(initialValue: initialTab)
+        let hasShares = !(shamirKit?.sharesBech32m.isEmpty ?? true)
+        self._exportKind = State(initialValue: hasShares ? .shamirShares : .swpqp1Proof)
+        self._shareIndex = State(initialValue: max(0, initialShareIndex))
+        self._swpqp1Frames = State(initialValue: Swpqp1MultiQrEngine.generateTenQrFrames())
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            sheetHeader
+            Divider().background(SelfwarePalette.hairline)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    modeSelectorBar
+
+                    if activeTab == .exportAirGapQr {
+                        exportAirGapQrCard
+                    } else {
+                        importOfflineQrCard
+                    }
+                }
+                .padding(16)
+            }
+            .scrollDismissesKeyboard(.immediately)
+        }
+        .background(SelfwarePalette.canvas.ignoresSafeArea())
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("pq_offline_shamir_qr_sheet")
+    }
+
+    private var sheetHeader: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Offline Air-Gap QR Transfer")
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(SelfwarePalette.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("CoreImage CIQRCodeGenerator + CIDetector · 0\u{00A0}B Cloud")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(SelfwarePalette.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 4)
+            HonestStatusBadge("0\u{00A0}B EGRESS", level: .verified)
+            Button(action: onClose) {
+                Text("Done")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("pq_offline_qr_sheet_close_btn")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(SelfwarePalette.panel)
+    }
+
+    private var modeSelectorBar: some View {
+        HStack(spacing: 8) {
+            sheetTabButton(
+                tab: .exportAirGapQr,
+                title: "Air-Gap Export QR",
+                icon: "qrcode",
+                id: "pq_offline_qr_tab_export"
+            )
+            sheetTabButton(
+                tab: .importOfflineQr,
+                title: "Import / Decode QR",
+                icon: "photo.on.rectangle",
+                id: "pq_offline_qr_tab_import"
+            )
+        }
+    }
+
+    private func sheetTabButton(
+        tab: PqSovereignWalletView.OfflineQrSheetTab,
+        title: String,
+        icon: String,
+        id: String
+    ) -> some View {
+        let selected = activeTab == tab
+        return Button {
+            activeTab = tab
+            importErrorMessage = nil
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                Text(title)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+            }
+            .font(.caption.weight(.bold))
+            .foregroundStyle(selected ? Color.white : SelfwarePalette.textPrimary)
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background(selected ? Self.cobaltFill : SelfwarePalette.panel)
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(selected ? Self.cobaltFill : SelfwarePalette.hairline, lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(id)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+    }
+
+    private var exportAirGapQrCard: some View {
+        let hasShamirShares = !(shamirKit?.sharesBech32m.isEmpty ?? true)
+        return VStack(alignment: .leading, spacing: 12) {
+            if hasShamirShares {
+                HStack(spacing: 8) {
+                    exportKindChip(
+                        kind: .shamirShares,
+                        title: "Shamir Shares (SWPQS1)",
+                        id: "pq_offline_qr_kind_shamir"
+                    )
+                    exportKindChip(
+                        kind: .swpqp1Proof,
+                        title: "SWPQP1 Public Proof",
+                        id: "pq_offline_qr_kind_swpqp1"
+                    )
+                }
+            }
+
+            if exportKind == .shamirShares, let kit = shamirKit, !kit.sharesBech32m.isEmpty {
+                let safeIdx = min(max(0, shareIndex), kit.sharesBech32m.count - 1)
+                let rawShare = kit.sharesBech32m[safeIdx]
+                let shareUri = PqOfflineShamirQrCodec.encodeShamirShareUri(rawShare)
+
+                HStack {
+                    Text("SHAMIR SHARE \(safeIdx + 1) OF \(kit.totalN) (NEED \(kit.thresholdM))")
+                        .font(.caption.monospaced().weight(.bold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                    Spacer()
+                    HonestStatusBadge("SCREEN SHIELDED", level: .partial)
+                }
+
+                VStack(spacing: 10) {
+                    highContrastQrBox(
+                        payload: shareUri,
+                        accessibilityLabel: "Air-gap Shamir share \(safeIdx + 1) of \(kit.totalN) high-contrast QR"
+                    )
+                    .accessibilityIdentifier("pq_offline_sheet_shamir_qr")
+
+                    Text(SelfwareBiDi.isolateLtr(rawShare))
+                        .font(.caption2.monospaced().weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(SelfwarePalette.panelAlt)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .screenCaptureShield(isProtected: true) {
+                    onSensitiveCaptureDetected?()
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        shareIndex = max(0, safeIdx - 1)
+                    } label: {
+                        Label("Prev", systemImage: "chevron.left")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(safeIdx == 0)
+                    .accessibilityIdentifier("pq_offline_qr_prev_share_btn")
+
+                    Button {
+                        LocalExpiringClipboard.copySecret(rawShare, ttlSeconds: 60)
+                        importFeedbackMessage = "Copied Share #\(safeIdx + 1) locally (60s auto-clear)."
+                    } label: {
+                        Text("Copy (60s)")
+                            .font(.caption.weight(.bold))
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Self.cobaltFill)
+                    .accessibilityIdentifier("pq_offline_qr_copy_share_btn")
+
+                    Button {
+                        shareIndex = min(kit.sharesBech32m.count - 1, safeIdx + 1)
+                    } label: {
+                        Label("Next", systemImage: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(safeIdx >= kit.sharesBech32m.count - 1)
+                    .accessibilityIdentifier("pq_offline_qr_next_share_btn")
+                }
+            } else {
+                let totalProofPages = swpqp1Frames.count + (publicDid != nil ? 1 : 0)
+                let safePage = min(max(0, proofFrameIndex), max(0, totalProofPages - 1))
+                let isDidPage = publicDid != nil && safePage == swpqp1Frames.count
+                let activePayload = isDidPage
+                    ? (publicDid ?? "")
+                    : (swpqp1Frames.isEmpty ? "" : swpqp1Frames[min(safePage, swpqp1Frames.count - 1)])
+
+                HStack {
+                    Text(
+                        isDidPage
+                            ? "PUBLIC SOVEREIGN DID (NON-SECRET)"
+                            : "SWPQP1 PUBLIC PROOF · FRAME \(safePage + 1) OF \(swpqp1Frames.count)"
+                    )
+                    .font(.caption.monospaced().weight(.bold))
+                    .foregroundStyle(SelfwarePalette.textPrimary)
+                    Spacer()
+                    HonestStatusBadge("PUBLIC · 0\u{00A0}B LEAK", level: .verified)
+                }
+
+                Text("High-contrast CoreImage QR for second-device air-gap verification. Discloses 2/8 claims (ML-DSA-65 tier & 0\u{00A0}B cloud) with 6 salted-hidden claims.")
+                    .font(.caption)
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                highContrastQrBox(
+                    payload: activePayload,
+                    accessibilityLabel: isDidPage
+                        ? "Public sovereign DID high-contrast QR code"
+                        : "SWPQP1 selective-disclosure proof frame \(safePage + 1) of \(swpqp1Frames.count) QR code"
+                )
+                .accessibilityIdentifier("pq_offline_sheet_swpqp1_qr")
+
+                Text(SelfwareBiDi.isolateLtr(activePayload))
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+                    .lineLimit(3)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(SelfwarePalette.panelAlt)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                HStack(spacing: 8) {
+                    Button {
+                        proofFrameIndex = max(0, safePage - 1)
+                    } label: {
+                        Label("Prev", systemImage: "chevron.left")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(safePage == 0)
+                    .accessibilityIdentifier("pq_offline_qr_prev_proof_btn")
+
+                    Button {
+                        swpqp1Frames = Swpqp1MultiQrEngine.generateTenQrFrames()
+                        proofFrameIndex = 0
+                    } label: {
+                        Text("Fresh Nonce")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("pq_offline_qr_refresh_proof_btn")
+
+                    Button {
+                        proofFrameIndex = min(max(0, totalProofPages - 1), safePage + 1)
+                    } label: {
+                        Label("Next", systemImage: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(safePage >= totalProofPages - 1)
+                    .accessibilityIdentifier("pq_offline_qr_next_proof_btn")
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(SelfwarePalette.panel)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func exportKindChip(kind: ExportPayloadKind, title: String, id: String) -> some View {
+        let selected = exportKind == kind
+        return Button {
+            exportKind = kind
+        } label: {
+            Text(title)
+                .font(.caption2.weight(.bold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .foregroundStyle(selected ? SelfwarePalette.chromeAccentInk : SelfwarePalette.textSecondary)
+                .padding(.horizontal, 10)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(selected ? SelfwarePalette.chromeAccent.opacity(0.14) : SelfwarePalette.panelAlt)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(selected ? SelfwarePalette.chromeAccent : SelfwarePalette.hairline, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(id)
+    }
+
+    private var importOfflineQrCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("OFFLINE QR IMAGE DECODER & URI PASTE")
+                    .font(.caption.monospaced().weight(.bold))
+                    .foregroundStyle(SelfwarePalette.textMuted)
+                Spacer()
+                HonestStatusBadge("CIDETECTOR · 0\u{00A0}B", level: .verified)
+            }
+
+            Text("Works out-of-the-box on both real devices and simulators: pick a QR image to decode locally with CoreImage CIDetector, or paste a validated offline Shamir URI / share.")
+                .font(.caption)
+                .foregroundStyle(SelfwarePalette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            #if canImport(PhotosUI)
+            PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+                HStack(spacing: 8) {
+                    Image(systemName: "photo.on.rectangle")
+                    Text("Decode QR from Photo Library (Offline)")
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .background(Self.cobaltFill)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("pq_offline_qr_photos_picker")
+            .onChangeCompat(of: selectedPhotoItem) { newItem in
+                guard let newItem else { return }
+                Task {
+                    await decodeSelectedPhotoItem(newItem)
+                }
+            }
+            #endif
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Validated Offline URI / Payload Paste")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.textPrimary)
+
+                TextField(
+                    "swpqs1... or selfware://shamir?share=swpqs1... or SWQR1|...",
+                    text: $uriPasteInput,
+                    axis: .vertical
+                )
+                .textFieldStyle(.roundedBorder)
+                .font(.caption.monospaced())
+                .lineLimit(2...5)
+                .autocorrectionDisabled(true)
+                .accessibilityIdentifier("pq_offline_qr_uri_input")
+
+                Button {
+                    processRawOfflineEntries(
+                        uriPasteInput
+                            .components(separatedBy: .newlines)
+                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty }
+                    )
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.shield.fill")
+                        Text("Validate & Import Offline Payload")
+                    }
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(
+                        uriPasteInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ? SelfwarePalette.textMuted.opacity(0.45)
+                            : Self.emeraldFill
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(uriPasteInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityIdentifier("pq_offline_qr_import_uri_btn")
+            }
+
+            if let feedback = importFeedbackMessage {
+                Text(SelfwareBiDi.isolateTechnicalTokens(in: feedback))
+                    .font(.caption.monospaced())
+                    .foregroundStyle(SelfwarePalette.statusVerifiedInk)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(SelfwarePalette.statusVerified.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .accessibilityIdentifier("pq_offline_qr_import_feedback")
+            }
+
+            if let err = importErrorMessage {
+                Text(SelfwareBiDi.isolateTechnicalTokens(in: err))
+                    .font(.caption.monospaced())
+                    .foregroundStyle(SelfwarePalette.statusBlockedInk)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(SelfwarePalette.statusBlocked.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .accessibilityIdentifier("pq_offline_qr_import_error")
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(SelfwarePalette.panel)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func highContrastQrBox(payload: String, accessibilityLabel: String) -> some View {
+        HStack {
+            Spacer()
+            if let qrImg = PqOfflineShamirQrCodec.renderHighContrastQrImage(payload: payload, size: 208) {
+                qrImg
+                    .interpolation(.none)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 208, height: 208)
+                    .padding(10)
+                    .background(Color.white)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.black.opacity(0.18), lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .accessibilityLabel(accessibilityLabel)
+            } else {
+                LocalQrCodeImageView(payload: payload, size: 208, accessibilityText: accessibilityLabel)
+            }
+            Spacer()
+        }
+    }
+
+    #if canImport(PhotosUI)
+    @MainActor
+    private func decodeSelectedPhotoItem(_ item: PhotosPickerItem) async {
+        importErrorMessage = nil
+        importFeedbackMessage = nil
+        do {
+            guard let data = try await item.loadTransferable(type: Data.self), !data.isEmpty else {
+                importErrorMessage = PqOfflineQrValidationError.noQrCodeDetectedInImage.localizedDescription
+                return
+            }
+            let decodedStrings = PqOfflineShamirQrCodec.decodeQrStrings(from: data)
+            guard !decodedStrings.isEmpty else {
+                importErrorMessage = PqOfflineQrValidationError.noQrCodeDetectedInImage.localizedDescription
+                return
+            }
+            processRawOfflineEntries(decodedStrings)
+        } catch {
+            importErrorMessage = error.localizedDescription
+        }
+    }
+    #endif
+
+    private func processRawOfflineEntries(_ entries: [String]) {
+        importErrorMessage = nil
+        importFeedbackMessage = nil
+        guard !entries.isEmpty else {
+            importErrorMessage = PqOfflineQrValidationError.emptyPayload.localizedDescription
+            return
+        }
+
+        var importedSharesCount = 0
+        var importedDid: String?
+
+        for entry in entries {
+            do {
+                let parsed = try PqOfflineShamirQrCodec.parseValidatedOfflinePayload(entry)
+                switch parsed {
+                case .shamirShare(let share):
+                    onImportShamirShare(share)
+                    importedSharesCount += 1
+                case .swpqp1Frame(let frame):
+                    if !collectedSwpqp1ImportFrames.contains(frame) {
+                        collectedSwpqp1ImportFrames.append(frame)
+                    }
+                case .publicDid(let did):
+                    importedDid = did
+                }
+            } catch {
+                importErrorMessage = error.localizedDescription
+                return
+            }
+        }
+
+        uriPasteInput = ""
+
+        if importedSharesCount > 0 {
+            importFeedbackMessage = "Validated & queued \(importedSharesCount) Shamir share(s) offline (0 B cloud)."
+            onClose()
+            return
+        }
+
+        if !collectedSwpqp1ImportFrames.isEmpty {
+            if collectedSwpqp1ImportFrames.count >= 10 {
+                let verdict = Swpqp1MultiQrEngine.verifyQrFramesOffline(Array(collectedSwpqp1ImportFrames.prefix(10)))
+                collectedSwpqp1ImportFrames.removeAll()
+                if verdict.verified {
+                    importFeedbackMessage = verdict.summary
+                } else {
+                    importErrorMessage = verdict.summary
+                }
+            } else {
+                importFeedbackMessage = "Collected \(collectedSwpqp1ImportFrames.count)/10 SWQR1 frames offline — import remaining frames to verify."
+            }
+            return
+        }
+
+        if let did = importedDid {
+            importFeedbackMessage = "Verified offline public sovereign DID: \(did) (0 B cloud)."
         }
     }
 }

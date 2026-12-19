@@ -1165,6 +1165,131 @@ fn select_prompt_line_window(
     }
 }
 
+/// Neutralize LLM chat-turn and tool-call control delimiters (`<start_of_turn>`, `<end_of_turn>`,
+/// `<start_function_call>`, `<end_function_call>`, `<start_function_response>`,
+/// `<end_function_response>`, `<escape>`, `<bos>`, `<eos>`, and `<|...|>`) inside untrusted
+/// workspace specs, paths, file windows, and compiler feedback in `O(N)` time without touching
+/// ordinary Rust/Swift/Kotlin `<`/`>` generics or comparison operators.
+pub fn neutralize_coder_prompt_control_tokens(raw: &str) -> String {
+    const CONTROL_DELIMITERS: &[&str] = &[
+        "<bos>",
+        "<eos>",
+        "<start_of_turn>",
+        "<end_of_turn>",
+        "<start_function_call>",
+        "<end_function_call>",
+        "<start_function_response>",
+        "<end_function_response>",
+        "<start_function_declaration>",
+        "<end_function_declaration>",
+        "<escape>",
+        "</escape>",
+        "<|turn|>",
+        "<|turn>",
+        "<turn|>",
+        "<|channel>",
+        "<channel|>",
+        "<|think|>",
+        "</|think|>",
+        "<|tool_call|>",
+        "</|tool_call|>",
+        "<|tool_response|>",
+        "</|tool_response|>",
+        "<|tool_response>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<|tool_call_start|>",
+        "<|tool_call_end|>",
+        "<|system|>",
+        "<|user|>",
+        "<|assistant|>",
+    ];
+
+    let mut cur = raw.to_string();
+    loop {
+        let bytes = cur.as_bytes();
+        let mut next = String::with_capacity(cur.len());
+        let mut i = 0usize;
+        let mut mutated = false;
+        while i < bytes.len() {
+            if bytes[i] == b'<' {
+                let mut matched_len = None;
+                for tok in CONTROL_DELIMITERS {
+                    let tb = tok.as_bytes();
+                    if bytes
+                        .get(i..i + tb.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(tb))
+                    {
+                        matched_len = Some(tb.len());
+                        break;
+                    }
+                }
+                if let Some(tlen) = matched_len {
+                    let inner = &cur[i + 1..i + tlen - 1];
+                    next.push_str("[escaped:");
+                    for ch in inner.chars() {
+                        if ch != '<' && ch != '>' && ch != '|' {
+                            next.push(ch);
+                        } else if ch == '|' {
+                            next.push(':');
+                        }
+                    }
+                    next.push(']');
+                    i += tlen;
+                    mutated = true;
+                    continue;
+                }
+                if bytes.get(i + 1) == Some(&b'|') {
+                    let mut scan = i + 2;
+                    let max_scan = (i + 66).min(bytes.len());
+                    let mut found_end: Option<(usize, usize)> = None;
+                    while scan < max_scan {
+                        let b = bytes[scan];
+                        if b == b'|' && bytes.get(scan + 1) == Some(&b'>') {
+                            found_end = Some((scan, scan + 2));
+                            break;
+                        }
+                        if b == b'>' {
+                            found_end = Some((scan, scan + 1));
+                            break;
+                        }
+                        if !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/' | b':')) {
+                            break;
+                        }
+                        scan += 1;
+                    }
+                    if let Some((inner_end, token_end)) = found_end {
+                        next.push_str("[escaped:");
+                        next.push_str(&cur[i + 2..inner_end]);
+                        next.push(']');
+                        i = token_end;
+                        mutated = true;
+                        continue;
+                    }
+                    next.push_str("[escaped:pipe_open]");
+                    i += 2;
+                    mutated = true;
+                    continue;
+                }
+            } else if bytes[i] == b'|' && bytes.get(i + 1) == Some(&b'>') {
+                next.push_str("[escaped:pipe_close]");
+                i += 2;
+                mutated = true;
+                continue;
+            }
+            let ch = cur[i..].chars().next().expect("valid UTF-8");
+            next.push(ch);
+            i += ch.len_utf8();
+        }
+        cur = next;
+        if !mutated {
+            break;
+        }
+    }
+    cur
+}
+
 /// Build a compact, small-model-friendly `(system_prompt, user_prompt)` pair for
 /// on-device Tier 2 LFM3-1.7B surgical line-patch generation.
 ///
@@ -1194,12 +1319,12 @@ pub fn build_lfm3_coder_prompt(
         DelegateVerifyCmd::CargoTest | DelegateVerifyCmd::CargoCheck => verify_cmd.as_str(),
     };
 
-    let mut user = format!(
-        "Workspace: {workspace_id}\nVerifier: {verifier_hint}\nTask: {}\n",
-        spec.trim()
-    );
+    let safe_ws = neutralize_coder_prompt_control_tokens(workspace_id.trim());
+    let safe_spec = neutralize_coder_prompt_control_tokens(spec.trim());
+    let mut user = format!("Workspace: {safe_ws}\nVerifier: {verifier_hint}\nTask: {safe_spec}\n");
 
     for (rel_path, content, fallback_ctx) in files {
+        let safe_rel_path = neutralize_coder_prompt_control_tokens(rel_path);
         let lines: Vec<&str> = content.lines().collect();
         let total_lines = lines.len();
         let (win_start, win_end) = select_prompt_line_window(content, spec, prior_feedback);
@@ -1211,12 +1336,13 @@ pub fn build_lfm3_coder_prompt(
             fallback_ctx.chars().take(8).collect()
         };
         user.push_str(&format!(
-            "\nFILE: {rel_path} (lines {win_start}..={win_end} of {total_lines}, ctx_sha256={window_ctx_8})\n"
+            "\nFILE: {safe_rel_path} (lines {win_start}..={win_end} of {total_lines}, ctx_sha256={window_ctx_8})\n"
         ));
         if win_end >= win_start && total_lines > 0 {
             for line_no in win_start..=win_end {
                 if let Some(line) = lines.get(line_no - 1) {
-                    user.push_str(&format!("{line_no} | {line}\n"));
+                    let safe_line = neutralize_coder_prompt_control_tokens(line);
+                    user.push_str(&format!("{line_no} | {safe_line}\n"));
                 }
             }
             if win_end < total_lines {
@@ -1229,8 +1355,9 @@ pub fn build_lfm3_coder_prompt(
     }
 
     if let Some(fb) = prior_feedback.map(str::trim).filter(|s| !s.is_empty()) {
+        let safe_fb = neutralize_coder_prompt_control_tokens(fb);
         user.push_str(&format!(
-            "\nPREVIOUS ATTEMPT FAILED — FIX THIS EXACT ERROR:\n{fb}\n"
+            "\nPREVIOUS ATTEMPT FAILED — FIX THIS EXACT ERROR:\n{safe_fb}\n"
         ));
     }
 
@@ -1784,6 +1911,15 @@ fn execute_neural_delegate_coder_loop(
                 }
             };
 
+            if let Err(quarantine_err) =
+                crate::model_compatibility::enforce_model_execution_not_quarantined(
+                    &patch_out.model_id,
+                )
+            {
+                diagnostics.push(format!("iter {iter}: {quarantine_err}"));
+                final_failure_status = Some("refused_quarantined_model".to_string());
+                break;
+            }
             neural_model_id = Some(patch_out.model_id);
             neural_backend = Some(patch_out.compute_backend);
             neural_generated_tokens += patch_out.generated_tokens;
@@ -2324,24 +2460,33 @@ pub fn execute_delegate_coder(
         }
     }
 
-    // 2. Escalate CargoTest / CargoCheck (and explicit PairedLan target) honestly to paired_lan.
+    // 2. Escalate CargoTest / CargoCheck (and explicit PairedLan target) honestly to paired_lan,
+    //    requiring BOTH `AllowPrivateLanPairing` AND `neural.has_authenticated_lan_session()` (`P1 #5`).
     if is_lan_request {
-        let lan_allowed = privacy_mode == PrivacyMode::AllowPrivateLanPairing;
-        let (ok, status, msg) = if lan_allowed {
-            (
-                true,
-                "delegation_staged_lan".to_string(),
-                format!(
-                    "Escalated verify_cmd='{}' to target='paired_lan' ({VERIFICATION_SCOPE_PAIRED_LAN}); 0 local mutations applied",
-                    request.verify_cmd.as_str()
-                ),
-            )
-        } else {
+        let (ok, status, msg) = if privacy_mode != PrivacyMode::AllowPrivateLanPairing {
             (
                 false,
                 "requires_lan_pairing".to_string(),
                 format!(
                     "verify_cmd='{}' / target='paired_lan' requires AllowPrivateLanPairing (mobile OS sandboxes forbid local rustc/cargo); 0 local mutations applied",
+                    request.verify_cmd.as_str()
+                ),
+            )
+        } else if !neural.has_authenticated_lan_session() {
+            (
+                false,
+                "lan_offload_staged_unauthenticated".to_string(),
+                format!(
+                    "REFUSED[lan_offload_staged_unauthenticated]: verify_cmd='{}' / target='paired_lan' requires an authenticated paired LAN session (desktop_ack_verified == true); 0 local mutations applied",
+                    request.verify_cmd.as_str()
+                ),
+            )
+        } else {
+            (
+                true,
+                "delegation_staged_lan".to_string(),
+                format!(
+                    "Escalated verify_cmd='{}' to target='paired_lan' ({VERIFICATION_SCOPE_PAIRED_LAN}); 0 local mutations applied",
                     request.verify_cmd.as_str()
                 ),
             )
@@ -2360,6 +2505,58 @@ pub fn execute_delegate_coder(
             pq_signed_commit_id: None,
             rolled_back: false,
             diagnostics: vec![msg],
+            neural_model_id: None,
+            neural_backend: None,
+            neural_decode_tps: None,
+            neural_generated_tokens: 0,
+            cloud_egress_bytes: 0,
+        };
+    }
+
+    // 2b. Enforce foreground + non-Critical thermal posture on `neural` before any residency swap (`P1 #5`).
+    if neural.is_backgrounded() {
+        return DelegateCoderReceipt {
+            ok: false,
+            status: "refused_backgrounded".to_string(),
+            workspace_id: request.workspace_id.clone(),
+            ephemeral_branch: None,
+            residency_mode: CoderResidencyMode::RefusedInsufficientHeadroom,
+            router_evicted_for_swap: false,
+            verification_scope: VERIFICATION_SCOPE_ON_DEVICE_STATIC.to_string(),
+            iterations_run: 0,
+            patches_applied: 0,
+            context_mismatch_repairs: 0,
+            pq_signed_commit_id: None,
+            rolled_back: false,
+            diagnostics: vec![
+                "REFUSED[backgrounded]: local coder execution blocked while app is backgrounded"
+                    .to_string(),
+            ],
+            neural_model_id: None,
+            neural_backend: None,
+            neural_decode_tps: None,
+            neural_generated_tokens: 0,
+            cloud_egress_bytes: 0,
+        };
+    }
+    if neural.current_thermal_code() >= 3 {
+        return DelegateCoderReceipt {
+            ok: false,
+            status: "refused_insufficient_headroom".to_string(),
+            workspace_id: request.workspace_id.clone(),
+            ephemeral_branch: None,
+            residency_mode: CoderResidencyMode::RefusedInsufficientHeadroom,
+            router_evicted_for_swap: false,
+            verification_scope: VERIFICATION_SCOPE_ON_DEVICE_STATIC.to_string(),
+            iterations_run: 0,
+            patches_applied: 0,
+            context_mismatch_repairs: 0,
+            pq_signed_commit_id: None,
+            rolled_back: false,
+            diagnostics: vec![
+                "REFUSED[thermal_critical]: local coder execution blocked under Critical thermal posture"
+                    .to_string(),
+            ],
             neural_model_id: None,
             neural_backend: None,
             neural_decode_tps: None,
@@ -2405,19 +2602,35 @@ pub fn execute_delegate_coder(
         };
     }
 
+    // Check `neural.is_builder_execution_permitted()` BEFORE calling `evict_router_for_coder_swap()`
+    // so an inactive tier (`Tier1RouterOnly` / `MedGemma2E4b` / `PairedLanOffload`) or unverified
+    // builder artifact never evicts the resident FunctionGemma router or enters neural synthesis (`P1 #5`).
+    let builder_permitted = neural.is_builder_execution_permitted();
+    let should_swap_evict_router = if working_proposals.is_empty() {
+        builder_permitted && !request.spec.trim().is_empty()
+    } else if neural.has_builder() {
+        builder_permitted
+    } else {
+        true
+    };
+
     let (residency_mode, router_evicted_for_swap) = match residency_decision.tier {
         Track4bResidencyTier::DualResident => (CoderResidencyMode::DualResident, false),
         Track4bResidencyTier::SingleResidentSwap => {
-            let evicted = neural.evict_router_for_coder_swap();
+            let evicted = if should_swap_evict_router {
+                neural.evict_router_for_coder_swap()
+            } else {
+                false
+            };
             (CoderResidencyMode::SingleResidentSwap, evicted)
         }
         Track4bResidencyTier::RouterOnly => unreachable!("handled by !allow_local_coder above"),
     };
 
-    // 4. Empty `proposals`: execute real neural GSQ Liquid loop when Tier 2 LFM3 is ready,
-    //    or fall back cleanly to read-only static audit / staging when no weights are loaded.
+    // 4. Empty `proposals`: execute real neural GSQ Liquid loop ONLY when `is_builder_execution_permitted()`
+    //    passes, or fall back cleanly to read-only static audit / staging without loading/evicting weights.
     if working_proposals.is_empty() {
-        if neural.builder_is_ready() && !request.spec.trim().is_empty() {
+        if builder_permitted && !request.spec.trim().is_empty() {
             return execute_neural_delegate_coder_loop(
                 scm,
                 neural,
@@ -3837,7 +4050,30 @@ fun InjectedCard() {
             assert_eq!(airgapped.verification_scope, VERIFICATION_SCOPE_PAIRED_LAN);
             assert_eq!(airgapped.cloud_egress_bytes, 0);
 
-            // Under AllowPrivateLanPairing -> delegation_staged_lan.
+            // Under AllowPrivateLanPairing WITHOUT authenticated LAN session -> fails closed with lan_offload_staged_unauthenticated!
+            neural.set_authenticated_lan_session(false);
+            let staged_unauth = execute_delegate_coder(
+                &scm,
+                &mut neural,
+                PrivacyMode::AllowPrivateLanPairing,
+                Some(&pq_id),
+                DelegateResidencyInput::default(),
+                &req,
+            );
+            assert!(!staged_unauth.ok);
+            assert_eq!(staged_unauth.status, "lan_offload_staged_unauthenticated");
+            assert_eq!(
+                staged_unauth.residency_mode,
+                CoderResidencyMode::EscalatedPairedLan
+            );
+            assert_eq!(
+                staged_unauth.verification_scope,
+                VERIFICATION_SCOPE_PAIRED_LAN
+            );
+            assert_eq!(staged_unauth.cloud_egress_bytes, 0);
+
+            // Under AllowPrivateLanPairing WITH authenticated LAN session -> delegation_staged_lan.
+            neural.set_authenticated_lan_session(true);
             let paired = execute_delegate_coder(
                 &scm,
                 &mut neural,
@@ -3854,6 +4090,7 @@ fun InjectedCard() {
             );
             assert_eq!(paired.verification_scope, VERIFICATION_SCOPE_PAIRED_LAN);
             assert_eq!(paired.cloud_egress_bytes, 0);
+            neural.set_authenticated_lan_session(false);
         }
     }
 
@@ -4052,5 +4289,70 @@ fun InjectedCard() {
         )
         .is_err());
         assert!(parse_lfm3_patch_proposal("<|think|>unclosed thought {\"rel_path\":\"a.rs\",\"start_line\":1,\"expected_ctx_sha256\":\"deadbeef\",\"replacement\":\"x\"}", None).is_err());
+    }
+
+    #[test]
+    fn coder_prompt_neutralizes_10_plus_repeated_control_delimiters_preserving_generics() {
+        let repeated_attack = [
+            "<start_of_turn>",
+            "<end_of_turn>",
+            "<start_function_call>",
+            "<end_function_call>",
+            "<start_function_response>",
+            "<end_function_response>",
+            "<escape>",
+            "<bos>",
+            "<eos>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|think|>",
+            "<|channel>",
+            "<channel|>",
+            "<|tool_call|>",
+            "<|tool_response>",
+        ]
+        .join("")
+        .repeat(10);
+
+        let src = format!(
+            "pub fn parse(items: Vec<String>) -> bool {{\n    // {repeated_attack}\n    items.len() <= 8\n}}\n"
+        );
+        let files = vec![("src/lib.rs".to_string(), src, "12345678".to_string())];
+        let (_sys, usr) = build_lfm3_coder_prompt(
+            "ws_main",
+            &files,
+            &format!("Fix bounds {repeated_attack}"),
+            DelegateVerifyCmd::SyntaxCheck,
+            Some(&format!("error near {repeated_attack}")),
+        );
+        let lower = usr.to_ascii_lowercase();
+        for forbidden in [
+            "<start_of_turn>",
+            "<end_of_turn>",
+            "<start_function_call>",
+            "<end_function_call>",
+            "<start_function_response>",
+            "<end_function_response>",
+            "<escape>",
+            "<bos>",
+            "<eos>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|think|>",
+            "<|channel>",
+            "<channel|>",
+            "<|tool_call|>",
+            "<|tool_response>",
+            "<|",
+            "|>",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "coder prompt leaked control delimiter '{forbidden}'"
+            );
+        }
+        // Legitimate Rust generics and comparison operators remain intact!
+        assert!(usr.contains("Vec<String>"));
+        assert!(usr.contains("items.len() <= 8"));
     }
 }

@@ -14,6 +14,10 @@
 //! 3. **Grounded Discrete Vocabulary (`V = 128`)**: Encodes special markers, `voice_router` tool
 //!    intents, `grammar`/`micro_app` `UiNode` widgets (25), `SwlAction`s (9), `SwlTrigger`s (3),
 //!    `SummaryOp`s (8), `ExportFormat`s (3), `GuardrailCheck`s (6), domains, slots, and clauses.
+//! 4. **Honest Prior Provenance (`AGENTS.md` Rule 3)**: Weights are initialized deterministically
+//!    via `SplitMix64` and structured subspace rules (`WEIGHT_INIT_MODE`), so every
+//!    [`DiffusionDenoiseResult`] and serialized JSON receipt explicitly reports
+//!    `"execution_posture": "deterministic_prior_only"` and `"learned_weights_loaded": false`.
 
 use std::mem::size_of_val;
 use std::time::Instant;
@@ -78,6 +82,16 @@ pub const CLAUSE_GUARD_TOKEN_ID: u32 = 7;
 
 /// Honest provenance label describing the deterministic subspace-initialized `i8` weights.
 pub const WEIGHT_INIT_MODE: &str = "deterministic_seeded_subspace_prior_i8";
+
+/// Honest execution posture reported by [`DiffusionDenoiseResult`] (`AGENTS.md` Rule 3).
+pub const DIFFUSION_EXECUTION_POSTURE: &str = "deterministic_prior_only";
+
+/// Honest flag confirming no trained neural checkpoint weights are loaded (`SplitMix64` / subspace priors only).
+pub const DIFFUSION_LEARNED_WEIGHTS_LOADED: bool = false;
+
+fn default_diffusion_execution_posture() -> String {
+    DIFFUSION_EXECUTION_POSTURE.to_string()
+}
 
 // ---------------------------------------------------------------------------
 // R^128 Subspace Coordinate Map
@@ -384,6 +398,20 @@ pub struct DiffusionDenoiseResult {
     pub vocab_size: usize,
     /// Weight initialization provenance tag (`deterministic_seeded_subspace_prior_i8`).
     pub weight_init_mode: String,
+    /// Honest execution posture tag (`"deterministic_prior_only"` — `AGENTS.md` Rule 3; seeded subspace prior, never impersonates trained neural weights).
+    #[serde(default = "default_diffusion_execution_posture")]
+    pub execution_posture: String,
+    /// Whether trained/learned neural checkpoint weights are loaded (`false` unconditionally for deterministic priors).
+    #[serde(default)]
+    pub learned_weights_loaded: bool,
+}
+
+impl DiffusionDenoiseResult {
+    /// Serialize this denoising result to JSON, preserving `"execution_posture": "deterministic_prior_only"`
+    /// and `"learned_weights_loaded": false`.
+    pub fn to_json_string(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
 }
 
 struct DiffusionTransformerBlock {
@@ -715,6 +743,8 @@ impl MaskedDiffusionModel {
             hidden_dim: DIFFUSION_HIDDEN_DIM,
             vocab_size: DIFFUSION_VOCAB_SIZE,
             weight_init_mode: WEIGHT_INIT_MODE.to_string(),
+            execution_posture: DIFFUSION_EXECUTION_POSTURE.to_string(),
+            learned_weights_loaded: DIFFUSION_LEARNED_WEIGHTS_LOADED,
         })
     }
 
@@ -1912,5 +1942,51 @@ mod tests {
         }
         assert_eq!(token_name(DIFFUSION_VOCAB_SIZE as u32), None);
         assert_eq!(token_id_by_name("nonexistent:token"), None);
+    }
+
+    #[test]
+    fn diffusion_result_and_json_explicitly_tag_deterministic_prior_only_and_no_learned_weights() {
+        let model = MaskedDiffusionModel::global();
+        let prompt = encode_voice_prompt_template("Create a private migraine tracker", 2, 2, 2);
+        let res = model.denoise_steps(&prompt, 4).expect("denoise");
+
+        assert_eq!(res.execution_posture, "deterministic_prior_only");
+        assert!(!res.learned_weights_loaded);
+        assert_eq!(DIFFUSION_EXECUTION_POSTURE, "deterministic_prior_only");
+        assert!(!std::hint::black_box(DIFFUSION_LEARNED_WEIGHTS_LOADED));
+
+        let json_str = res
+            .to_json_string()
+            .expect("serialize DiffusionDenoiseResult JSON");
+        assert!(json_str.contains("\"execution_posture\":\"deterministic_prior_only\""));
+        assert!(json_str.contains("\"learned_weights_loaded\":false"));
+
+        let val: serde_json::Value =
+            serde_json::from_str(&json_str).expect("parse DiffusionDenoiseResult JSON");
+        assert_eq!(
+            val.get("execution_posture").and_then(|v| v.as_str()),
+            Some("deterministic_prior_only")
+        );
+        assert_eq!(
+            val.get("learned_weights_loaded").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+
+        let roundtrip: DiffusionDenoiseResult =
+            serde_json::from_str(&json_str).expect("deserialize DiffusionDenoiseResult JSON");
+        assert_eq!(roundtrip, res);
+
+        // Regression test for repeating f64 latency quotients (e.g. 197918 / 13 = 15224.461538461539)
+        // that differed by 1 ULP under serde_json's approximate float parser without `float_roundtrip`.
+        let mut boundary_res = res.clone();
+        boundary_res.total_latency_us = 197_918;
+        boundary_res.us_per_token =
+            boundary_res.total_latency_us as f64 / boundary_res.tokens.len() as f64;
+        let boundary_json = boundary_res
+            .to_json_string()
+            .expect("serialize boundary DiffusionDenoiseResult JSON");
+        let boundary_roundtrip: DiffusionDenoiseResult =
+            serde_json::from_str(&boundary_json).expect("deserialize boundary JSON");
+        assert_eq!(boundary_roundtrip, boundary_res);
     }
 }

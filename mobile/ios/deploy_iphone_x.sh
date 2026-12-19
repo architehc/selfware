@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Turnkey physical iPhone X / iOS 16+ build, signing, GGUF bundling, and
+# Turnkey physical iPhone (iOS 17.0+, iPhone XS/XR or newer) build, signing, GGUF bundling, and
 # `xcrun devicectl` install & launch script for Selfware Substrate.
 #
 # Supports both free Personal Team Apple IDs (--personal-team, using a temporary
@@ -41,7 +41,7 @@ usage() {
     cat <<'EOF'
 Usage: mobile/ios/deploy_iphone_x.sh [OPTIONS]
 
-Turnkey physical iPhone X (iOS 16.0+, arm64) build, GGUF bundler, and
+Turnkey physical iPhone (iOS 17.0+, iPhone XS/XR or newer, arm64) build, GGUF bundler, and
 `xcrun devicectl` installer/launcher for Selfware Substrate.
 
 Options:
@@ -70,7 +70,7 @@ Options:
   --no-launch                Install on device without launching the app
   --dry-run                  Validate Xcode, device visibility, signing identity,
                              Personal-Team entitlements (if requested), GGUF
-                             SHA-256, and run an unsigned arm64-apple-ios16.0
+                             SHA-256, and run an unsigned arm64-apple-ios17.0
                              build check without modifying the working tree or
                              installing to a device.
   -h, --help                 Show this help message
@@ -243,7 +243,7 @@ EOF
 print_device_instructions() {
     cat >&2 <<'EOF'
 
-How to connect and pair your physical iPhone (iPhone X / iOS 16+):
+How to connect and pair your physical iPhone (iOS 17.0+, iPhone XS/XR or newer):
   1. Connect the iPhone directly via USB (Lightning / USB-C) and unlock it.
   2. Tap 'Trust This Computer' on the iPhone when prompted and enter passcode.
   3. Enable Developer Mode on iPhone:
@@ -387,6 +387,7 @@ if [[ "${PERSONAL_TEAM}" -eq 1 ]]; then
     cp "${RELEASE_ENTITLEMENTS}" "${TMP_ENTITLEMENTS}"
     plutil -remove com.apple.developer.kernel.increased-memory-limit "${TMP_ENTITLEMENTS}" >/dev/null 2>&1 || true
     plutil -remove com.apple.developer.nfc.readersession.formats "${TMP_ENTITLEMENTS}" >/dev/null 2>&1 || true
+    plutil -remove com.apple.developer.devicecheck.appattest-environment "${TMP_ENTITLEMENTS}" >/dev/null 2>&1 || true
     plutil -lint "${TMP_ENTITLEMENTS}" >/dev/null
     EFFECTIVE_ENTITLEMENTS="${TMP_ENTITLEMENTS}"
 
@@ -597,7 +598,7 @@ else
 fi
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
-    log_section "[6/6] Dry-run: unsigned arm64-apple-ios16.0 xcodebuild verification"
+    log_section "[6/6] Dry-run: unsigned arm64-apple-ios17.0 xcodebuild verification"
     BUILD_LOG="${TMP_DIR}/xcodebuild_dry_run.log"
     if xcodebuild \
         -project "${XCODEPROJ}" \
@@ -608,7 +609,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
         -derivedDataPath "${DERIVED_DATA_DIR}" \
         ARCHS=arm64 \
         ONLY_ACTIVE_ARCH=NO \
-        IPHONEOS_DEPLOYMENT_TARGET=16.0 \
+        IPHONEOS_DEPLOYMENT_TARGET=17.0 \
         PRODUCT_BUNDLE_IDENTIFIER="${BUNDLE_ID}" \
         CODE_SIGN_ENTITLEMENTS="${EFFECTIVE_ENTITLEMENTS}" \
         CODE_SIGNING_ALLOWED=NO \
@@ -620,18 +621,18 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
         LIPO_OUT="$(lipo -info "${BUILT_BIN}" 2>&1 || true)"
         MINOS_LINE="$(vtool -show-build "${BUILT_BIN}" 2>/dev/null | awk '/minos/{print $2; exit}' || true)"
         SDK_LINE="$(vtool -show-build "${BUILT_BIN}" 2>/dev/null | awk '/sdk/{print $2; exit}' || true)"
-        log_ok "Unsigned arm64-apple-ios16.0 build SUCCEEDED (${CONFIGURATION})"
+        log_ok "Unsigned arm64-apple-ios17.0 build SUCCEEDED (${CONFIGURATION})"
         log_info "Binary arch:  ${LIPO_OUT}"
         log_info "Mach-O minos: iOS ${MINOS_LINE:-unknown} (SDK ${SDK_LINE:-unknown})"
     else
-        log_err "Unsigned arm64-apple-ios16.0 build FAILED. Tail of ${BUILD_LOG}:"
+        log_err "Unsigned arm64-apple-ios17.0 build FAILED. Tail of ${BUILD_LOG}:"
         tail -n 40 "${BUILD_LOG}" >&2
         exit 1
     fi
 
     printf '\n=== Dry-Run Readiness Summary ===\n'
     printf '  Xcode toolchain:     READY (%s)\n' "${XCODE_VERSION_LINE}"
-    printf '  iOS 16.0 arm64:      PASS (minos=%s, config=%s)\n' "${MINOS_LINE:-16.0}" "${CONFIGURATION}"
+    printf '  iOS 17.0 arm64:      PASS (minos=%s, config=%s)\n' "${MINOS_LINE:-17.0}" "${CONFIGURATION}"
     printf '  Bundle ID:           %s\n' "${BUNDLE_ID}"
     if [[ "${PERSONAL_TEAM}" -eq 1 ]]; then
         printf '  Entitlements mode:   PERSONAL_TEAM (temp plist in /tmp; tracked file untouched)\n'
@@ -697,7 +698,7 @@ xcodebuild \
     -derivedDataPath "${DERIVED_DATA_DIR}" \
     -allowProvisioningUpdates \
     ARCHS=arm64 \
-    IPHONEOS_DEPLOYMENT_TARGET=16.0 \
+    IPHONEOS_DEPLOYMENT_TARGET=17.0 \
     CODE_SIGN_STYLE=Automatic \
     DEVELOPMENT_TEAM="${TEAM_ID}" \
     PRODUCT_BUNDLE_IDENTIFIER="${BUNDLE_ID}" \

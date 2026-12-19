@@ -231,6 +231,14 @@ echo "10. opaque-box E2E (run_e2e.py) + R1-R4 offline acceptance (run_r1_r4_e2e.
     && SELFWARE_BIN="${CARGO_TARGET_DIR}/debug/selfware" "${VENV_DIR}/bin/python" -B tests/e2e_suite/run_r1_r4_e2e.py)
 echo "   E2E acceptance suites OK"
 
+echo "11. mobile substrate crate clippy, unit tests & repo ABI contracts..."
+(cd "${WORKTREE_DIR}" \
+    && bash -n scripts/mobile_simulator_validation.sh \
+    && "${VENV_DIR}/bin/python" -B scripts/verify_mobile_artifact_bound_evidence.py --check-repo-contracts --require-package-swift-ios17 \
+    && cargo clippy -p selfware-mobile --all-targets -- -D warnings \
+    && cargo test -p selfware-mobile --lib </dev/null)
+echo "   mobile substrate parity OK"
+
 echo ""
 echo "============================================================"
 echo " PASS: ${TARGET_DESC} passes the CI-parity checks"

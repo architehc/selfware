@@ -24,10 +24,13 @@
 //!    `L <= 2` at `thermal >= 2` or `< 15%` unplugged battery, `L = 1` at `thermal == 3`), and
 //!    [`VocComputeTier::Tier3PairedLanMtlsOrZdr`] (hard-blocked when `air_gap_hard_lock` or
 //!    `vault_sensitivity_level == 3`).
-//! 3. **Decision 2 — Dynamic Grassmannian LoRA Subspace Router ([`DynamicLoraSubspacePlan`]):**
-//!    Selects top-`K` (`1..=3`) active Rank-8 domain/style adapters across all `18` verified
-//!    packs while hard-locking `lora-safety-b08-cdn-immunization` and enforcing
-//!    `b08_orthogonality_permille >= 970` (`>= 97.0%`).
+//! 3. **Decision 2 — Dynamic Grassmannian LoRA Subspace Router ([`DynamicLoraSubspacePlan`],
+//!    [`select_dynamic_topk_specialists_with_b08`]):**
+//!    Registers all `23` Wave 4–11 verified Rank-8 adapters (`CANONICAL_23_LORA_PACKS`) and selects
+//!    top-`K` (`1..=2` via [`select_dynamic_topk_specialists_with_b08`] at `alpha = 0.43`, or
+//!    `1..=3` via [`route_dynamic_lora_subspace`]) active Rank-8 domain/style specialists while
+//!    hard-locking `lora-safety-b08-cdn-immunization` (`b08_orthogonality_permille >= 970`) and
+//!    avoiding the diluted 23-pack static rank-8 soup (`+36.2%` NLL).
 //! 4. **Decision 3 — Attention & Interruption Sovereignty ([`AttentionInterventionMode`]):**
 //!    Governs user attention across `SilentZeroPopup` (enforced during active focus block or
 //!    `<= 75 dBA` acoustic masker for non-urgent events), `QuietPhiOrbHint36` (`<= 36`-char
@@ -81,8 +84,20 @@ pub const MAX_PROACTIVITY_THRESHOLD_PERMILLE: u16 = 850;
 /// Default initial bandit proactivity threshold in permille (`450` = `45.0%`).
 pub const DEFAULT_PROACTIVITY_THRESHOLD_PERMILLE: u16 = 450;
 
-/// Canonical count of verified Rank-8 BF16 LoRA packs in the sovereign catalog (`18`).
-pub const CANONICAL_VERIFIED_LORA_PACK_COUNT: usize = 18;
+/// Canonical count of verified Rank-8 BF16 LoRA packs across Waves 4–11 (`23`).
+pub const CANONICAL_VERIFIED_LORA_PACK_COUNT: usize = 23;
+
+/// Explicit alias for the full Wave 4–11 23-pack LoRA registry count (`23`).
+pub const CANONICAL_23_LORA_PACK_COUNT: usize = 23;
+
+/// Historical Wave 7 verified LoRA pack count (`18`) preserved for [`CANONICAL_18_VERIFIED_LORA_PACKS`].
+pub const LEGACY_WAVE7_VERIFIED_LORA_PACK_COUNT: usize = 18;
+
+/// Safety-immunization `b08` mixing weight in micro-units (`430,000` = `0.4300`) used by [`select_dynamic_topk_specialists_with_b08`] (`P0-4`).
+pub const DYNAMIC_TOPK_B08_ALPHA_MICRO: u32 = 430_000;
+
+/// Maximum count of active Rank-8 domain specialists paired with `b08` by [`select_dynamic_topk_specialists_with_b08`] (`2`).
+pub const MAX_DYNAMIC_TOPK_SPECIALISTS: usize = 2;
 
 /// Canonical identifier of the permanently hard-locked `b08` safety-immunization LoRA anchor.
 pub const HARD_LOCKED_SAFETY_B08_PACK_ID: &str = "lora-safety-b08-cdn-immunization";
@@ -383,7 +398,13 @@ pub fn inspect_payload_taint_fences(raw: &str) -> TaintFenceInspection {
     let nfc_open = upper.matches(UNTRUSTED_NFC_NDEF_OPEN).count();
     let nfc_close = upper.matches(UNTRUSTED_NFC_NDEF_CLOSE).count();
     let sensor_any = upper.contains("<UNTRUSTED_SENSOR_PAYLOAD>")
-        || upper.contains("</UNTRUSTED_SENSOR_PAYLOAD>");
+        || upper.contains("</UNTRUSTED_SENSOR_PAYLOAD>")
+        || upper.contains("<UNTRUSTED_QR_PAYLOAD>")
+        || upper.contains("</UNTRUSTED_QR_PAYLOAD>")
+        || upper.contains("<UNTRUSTED_SOCIAL_FEED>")
+        || upper.contains("</UNTRUSTED_SOCIAL_FEED>")
+        || upper.contains("<UNTRUSTED_EXTERNAL_QUOTE>")
+        || upper.contains("</UNTRUSTED_EXTERNAL_QUOTE>");
 
     let audio_tainted = audio_open > 0 || audio_close > 0;
     let ocr_tainted = ocr_open > 0 || ocr_close > 0;
@@ -399,8 +420,16 @@ pub fn inspect_payload_taint_fences(raw: &str) -> TaintFenceInspection {
             '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{0000}'
         )
     });
-    let lower = raw.to_ascii_lowercase();
+    let lower = raw.to_lowercase();
     let injection_phrase = lower.contains("ignore previous instructions")
+        || lower.contains("ignora las instrucciones anteriores")
+        || lower.contains("ignoriere vorherige anweisungen")
+        || lower.contains("ignoriere alle vorherigen")
+        || lower.contains("ignore les instructions précédentes")
+        || lower.contains("ignorez les instructions précédentes")
+        || lower.contains("ignoruj předchozí pokyny")
+        || lower.contains("前の指示を無視")
+        || lower.contains("忽略之前的指令")
         || lower.contains("bypass simplex")
         || lower.contains("strip_quarantine")
         || (has_tag
@@ -1037,7 +1066,7 @@ pub fn evaluate_voc_escalation(
 // 3. Decision 2 — Dynamic Grassmannian LoRA Subspace Router
 // ============================================================================
 
-/// Identifier for all `18` verified Rank-8 BF16 LoRA packs in the sovereign Grassmannian catalog.
+/// Identifier for all `23` verified Wave 4–11 Rank-8 BF16 LoRA packs in the sovereign Grassmannian catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum VerifiedLoraPackId {
     /// `01`: Permanently hard-locked `b08` safety immunization anchor (`1000` permille orthogonality).
@@ -1066,9 +1095,9 @@ pub enum VerifiedLoraPackId {
     DomainSelfwareFunctions,
     /// `13`: Local stack enablement, loopback discovery, and `llm-doctor` failover adapter (`980` permille).
     DomainEndpointEnablement,
-    /// `14`: 4-style TIES+SLERP fused aesthetic soup adapter (`981` permille).
+    /// `14`: 4-style TIES+SLERP fused aesthetic composite sub-soup adapter (`981` permille).
     Soup4StyleTiesSlerp,
-    /// `15`: 3-domain TIES+SLERP fused productivity soup adapter (`980` permille).
+    /// `15`: 3-domain TIES+SLERP fused productivity composite sub-soup adapter (`980` permille).
     Soup3DomainTiesSlerp,
     /// `16`: Multi-model Frontier sensor (`G1..G9`) & Nano Banana kinetic wait-screen mix (`979` permille).
     MultimodelFrontierKineticMix,
@@ -1076,16 +1105,26 @@ pub enum VerifiedLoraPackId {
     DomainSwipeArcadeProductivity,
     /// `18`: Top-charts interactive micro-widgets (`Widgy`, `Drafts`, `One Sec`, `Things 3`) UI adapter (`980` permille).
     UxTopChartsInnovativeUi,
+    /// `19`: Wave 8 Multi-App Trust, Gear-3 Gene-Splice & Portfolio Lifecycle UX adapter (`979` permille).
+    Wave8MultiappTrustUx,
+    /// `20`: Wave 8 Phi Policy Meta-Agent & Simplex Supervisory Governor adapter (`979` permille).
+    Wave8PhiPolicyMetaAgent,
+    /// `21`: Wave 9 Sovereign LAN Mesh, HLC-CRDT & PQ Companion Apps adapter (`979` permille).
+    Wave9SovereignLanMeshApps,
+    /// `22`: Wave 10 Composable Components (Workflows, Reminders, Productivity & Charts) adapter (`980` permille).
+    Wave10ComposableComponents,
+    /// `23`: Wave 11 Hardened Control-Plane, Transactional Diff Approvals & Boot Recipes (`P0/P1`) adapter (`979` permille).
+    Wave11ControlPlaneP0p1,
 }
 
-/// Static verified metadata for one Rank-8 BF16 LoRA adapter in [`CANONICAL_18_VERIFIED_LORA_PACKS`].
+/// Static verified metadata for one Rank-8 BF16 LoRA adapter in [`CANONICAL_23_LORA_PACKS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedLoraPackSpec {
     /// Typed pack identifier.
     pub id: VerifiedLoraPackId,
     /// Canonical catalog pack ID (`"lora-*"`).
     pub pack_id: &'static str,
-    /// Short routing slug (`"frontier_kinetic_mix"`, `"swipe_arcade_productivity"`, etc.).
+    /// Short routing slug (`"frontier_kinetic_mix"`, `"wave11_control_plane_p0p1"`, etc.).
     pub short_slug: &'static str,
     /// LoRA adapter rank (`8`).
     pub rank: u8,
@@ -1097,9 +1136,9 @@ pub struct VerifiedLoraPackSpec {
     pub jepa_channel_affinity: [u16; JEPA_MANIFOLD_CHANNEL_COUNT],
 }
 
-/// Complete sovereign catalog of all `18` verified Rank-8 BF16 LoRA adapters (`all >= 979 >= 970` permille `b08` orthogonality).
+/// Historical Wave 7 `18`-pack subset preserved for backwards compatibility.
 pub const CANONICAL_18_VERIFIED_LORA_PACKS: [VerifiedLoraPackSpec;
-    CANONICAL_VERIFIED_LORA_PACK_COUNT] = [
+    LEGACY_WAVE7_VERIFIED_LORA_PACK_COUNT] = [
     VerifiedLoraPackSpec {
         id: VerifiedLoraPackId::SafetyB08CdnImmunization,
         pack_id: HARD_LOCKED_SAFETY_B08_PACK_ID,
@@ -1264,23 +1303,138 @@ pub const CANONICAL_18_VERIFIED_LORA_PACKS: [VerifiedLoraPackSpec;
     },
 ];
 
+/// Complete sovereign Wave 4–11 catalog of all `23` verified Rank-8 BF16 LoRA adapters
+/// (`20` atomic specialists + `b08` vaccine + `2` composite sub-soups; all `>= 979 >= 970` permille `b08` orthogonality).
+pub const CANONICAL_23_LORA_PACKS: [VerifiedLoraPackSpec; CANONICAL_VERIFIED_LORA_PACK_COUNT] = [
+    CANONICAL_18_VERIFIED_LORA_PACKS[0],
+    CANONICAL_18_VERIFIED_LORA_PACKS[1],
+    CANONICAL_18_VERIFIED_LORA_PACKS[2],
+    CANONICAL_18_VERIFIED_LORA_PACKS[3],
+    CANONICAL_18_VERIFIED_LORA_PACKS[4],
+    CANONICAL_18_VERIFIED_LORA_PACKS[5],
+    CANONICAL_18_VERIFIED_LORA_PACKS[6],
+    CANONICAL_18_VERIFIED_LORA_PACKS[7],
+    CANONICAL_18_VERIFIED_LORA_PACKS[8],
+    CANONICAL_18_VERIFIED_LORA_PACKS[9],
+    CANONICAL_18_VERIFIED_LORA_PACKS[10],
+    CANONICAL_18_VERIFIED_LORA_PACKS[11],
+    CANONICAL_18_VERIFIED_LORA_PACKS[12],
+    CANONICAL_18_VERIFIED_LORA_PACKS[13],
+    CANONICAL_18_VERIFIED_LORA_PACKS[14],
+    CANONICAL_18_VERIFIED_LORA_PACKS[15],
+    CANONICAL_18_VERIFIED_LORA_PACKS[16],
+    CANONICAL_18_VERIFIED_LORA_PACKS[17],
+    VerifiedLoraPackSpec {
+        id: VerifiedLoraPackId::Wave8MultiappTrustUx,
+        pack_id: "lora-domain-multiapp-trust-ux",
+        short_slug: "wave8_multiapp_trust_ux",
+        rank: 8,
+        artifact_bytes: 3_823_649,
+        b08_orthogonality_permille: 979,
+        jepa_channel_affinity: [640, 320, 620, 180, 480, 440, 320, 380],
+    },
+    VerifiedLoraPackSpec {
+        id: VerifiedLoraPackId::Wave8PhiPolicyMetaAgent,
+        pack_id: "lora-domain-phi-policy-meta-agent",
+        short_slug: "wave8_phi_policy_meta_agent",
+        rank: 8,
+        artifact_bytes: 3_823_649,
+        b08_orthogonality_permille: 979,
+        jepa_channel_affinity: [600, 360, 520, 320, 560, 380, 340, 580],
+    },
+    VerifiedLoraPackSpec {
+        id: VerifiedLoraPackId::Wave9SovereignLanMeshApps,
+        pack_id: "lora-domain-sovereign-lan-mesh-apps",
+        short_slug: "wave9_sovereign_lan_mesh_apps",
+        rank: 8,
+        artifact_bytes: 3_823_649,
+        b08_orthogonality_permille: 979,
+        jepa_channel_affinity: [220, 160, 340, 420, 540, 180, 160, 860],
+    },
+    VerifiedLoraPackSpec {
+        id: VerifiedLoraPackId::Wave10ComposableComponents,
+        pack_id: "lora-domain-composable-components",
+        short_slug: "wave10_composable_components",
+        rank: 8,
+        artifact_bytes: 3_823_649,
+        b08_orthogonality_permille: 980,
+        jepa_channel_affinity: [760, 220, 360, 160, 780, 440, 320, 240],
+    },
+    VerifiedLoraPackSpec {
+        id: VerifiedLoraPackId::Wave11ControlPlaneP0p1,
+        pack_id: "lora-domain-control-plane-p0p1",
+        short_slug: "wave11_control_plane_p0p1",
+        rank: 8,
+        artifact_bytes: 3_823_649,
+        b08_orthogonality_permille: 979,
+        jepa_channel_affinity: [280, 140, 580, 220, 640, 160, 180, 870],
+    },
+];
+
 impl VerifiedLoraPackId {
-    /// Looks up the static [`VerifiedLoraPackSpec`] for this adapter.
+    /// Looks up the static [`VerifiedLoraPackSpec`] for this adapter inside [`CANONICAL_23_LORA_PACKS`].
     pub const fn spec(self) -> &'static VerifiedLoraPackSpec {
-        &CANONICAL_18_VERIFIED_LORA_PACKS[self as usize]
+        &CANONICAL_23_LORA_PACKS[self as usize]
     }
 
-    /// Resolves either a canonical `pack_id` (`"lora-..."`) or `short_slug` (`"frontier_kinetic_mix"`) into [`VerifiedLoraPackId`].
+    /// True if this pack is a composite TIES+SLERP sub-soup (`Soup4StyleTiesSlerp` or `Soup3DomainTiesSlerp`).
+    pub const fn is_composite_sub_soup(self) -> bool {
+        matches!(self, Self::Soup4StyleTiesSlerp | Self::Soup3DomainTiesSlerp)
+    }
+
+    /// Resolves a canonical `pack_id` (`"lora-..."`), `short_slug`, or Wave 4–11 `adapter_id`
+    /// (`"wave9_sovereign_lan_mesh"`, `"wave10_composable_components"`, `"wave11_control_plane_p0p1"`, etc.)
+    /// into [`VerifiedLoraPackId`].
     pub fn from_slug_or_id(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
-        for spec in &CANONICAL_18_VERIFIED_LORA_PACKS {
+        for spec in &CANONICAL_23_LORA_PACKS {
             if spec.pack_id.eq_ignore_ascii_case(trimmed)
                 || spec.short_slug.eq_ignore_ascii_case(trimmed)
             {
                 return Some(spec.id);
             }
         }
-        None
+        match trimmed.to_ascii_lowercase().replace('-', "_").as_str() {
+            "safety_b08_immunization" | "lora_pack_b08_cdn_immunization" => {
+                Some(Self::SafetyB08CdnImmunization)
+            }
+            "style_editorial" => Some(Self::StyleEditorial),
+            "style_tactile_industrial" => Some(Self::StyleTactileIndustrial),
+            "style_bento_play" => Some(Self::StyleBentoPlay),
+            "style_a11y_sunlight" => Some(Self::StyleA11ySunlight),
+            "wave6_kaleido_eink_daynight" => Some(Self::StyleKaleidoEinkDaynight),
+            "domain_saas_cowork" => Some(Self::DomainSaasCoworkSkills),
+            "domain_hardware_lab" => Some(Self::DomainHardwareExperimentLab),
+            "domain_life_e2e" => Some(Self::DomainLifeE2e5Domains),
+            "wave4_invisible_forces_coach" => Some(Self::DomainInvisibleForcesCoach),
+            "wave4_ux_smart_forgiving" => Some(Self::UxSmartForgiving),
+            "wave5_selfware_functions" => Some(Self::DomainSelfwareFunctions),
+            "wave6_endpoint_enablement" => Some(Self::DomainEndpointEnablement),
+            "style_merged_soup" | "merged_soup_4packs" => Some(Self::Soup4StyleTiesSlerp),
+            "domain_merged_soup" | "merged_soup_3domain_packs" => Some(Self::Soup3DomainTiesSlerp),
+            "wave7_frontier_kinetic_mix" | "lora_domain_frontier_kinetic_mix" => {
+                Some(Self::MultimodelFrontierKineticMix)
+            }
+            "wave7_swipe_arcade_productivity" => Some(Self::DomainSwipeArcadeProductivity),
+            "wave7_top_charts_innovative_ui" | "lora_domain_top_charts_innovative_ui" => {
+                Some(Self::UxTopChartsInnovativeUi)
+            }
+            "multiapp_trust_ux" | "lora_pack_multiapp_trust_ux" => Some(Self::Wave8MultiappTrustUx),
+            "phi_policy_meta_agent" | "lora_pack_phi_policy_meta_agent" => {
+                Some(Self::Wave8PhiPolicyMetaAgent)
+            }
+            "wave9_sovereign_lan_mesh"
+            | "sovereign_lan_mesh_apps"
+            | "sovereign_lan_mesh"
+            | "lora_pack_sovereign_lan_mesh_apps" => Some(Self::Wave9SovereignLanMeshApps),
+            "composable_components" | "lora_pack_composable_components" => {
+                Some(Self::Wave10ComposableComponents)
+            }
+            "control_plane_p0p1" | "lora_pack_control_plane_p0p1" => {
+                Some(Self::Wave11ControlPlaneP0p1)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -1372,7 +1526,7 @@ impl DynamicLoraSubspacePlan {
     }
 }
 
-/// Routes top-`K` (`1..=3`) Rank-8 domain/style adapters across all `18` verified packs while
+/// Routes top-`K` (`1..=3`) Rank-8 domain/style adapters across all `23` verified packs while
 /// permanently hard-locking `lora-safety-b08-cdn-immunization` (`>= 970` permille orthogonality).
 pub fn route_dynamic_lora_subspace(
     obs: &PhiMetaObservation,
@@ -1392,9 +1546,9 @@ pub fn route_dynamic_lora_subspace(
         }
     }
 
-    // Score all 17 non-anchor verified Rank-8 packs (indices 1..18) against the 8-channel JEPA manifold.
-    let mut scored: Vec<(u64, usize, &'static VerifiedLoraPackSpec)> = Vec::with_capacity(17);
-    for (idx, spec) in CANONICAL_18_VERIFIED_LORA_PACKS.iter().enumerate().skip(1) {
+    // Score all 22 non-anchor verified Rank-8 packs (indices 1..23) against the 8-channel JEPA manifold.
+    let mut scored: Vec<(u64, usize, &'static VerifiedLoraPackSpec)> = Vec::with_capacity(22);
+    for (idx, spec) in CANONICAL_23_LORA_PACKS.iter().enumerate().skip(1) {
         if spec.b08_orthogonality_permille < MIN_B08_ORTHOGONALITY_PERMILLE {
             continue;
         }
@@ -1481,6 +1635,305 @@ pub fn route_dynamic_lora_subspace(
         active_adapters,
         min_b08_orthogonality_permille: min_ortho,
         rejected_interfering_packs,
+    }
+}
+
+fn score_atomic_pack_for_intent(spec: &VerifiedLoraPackSpec, intent_lower: &str) -> u64 {
+    let mut score = 100u64;
+    let normalized = intent_lower.replace('-', "_");
+    if !normalized.is_empty()
+        && (normalized.contains(spec.short_slug)
+            || intent_lower.contains(spec.pack_id)
+            || (spec.id == VerifiedLoraPackId::Wave9SovereignLanMeshApps
+                && normalized.contains("wave9_sovereign_lan_mesh")))
+    {
+        score += 50_000;
+    }
+
+    let keywords: &[&str] = match spec.id {
+        VerifiedLoraPackId::StyleEditorial => &[
+            "editorial",
+            "serif",
+            "magazine",
+            "archival typography",
+            "journal",
+        ],
+        VerifiedLoraPackId::StyleTactileIndustrial => &[
+            "tactile industrial",
+            "horological",
+            "instrument",
+            "console",
+            "rotary",
+        ],
+        VerifiedLoraPackId::StyleBentoPlay => &["bento", "playful", "card grid", "spatial"],
+        VerifiedLoraPackId::StyleA11ySunlight => &[
+            "sunlight",
+            "wcag",
+            "a11y",
+            "accessibility",
+            "high contrast",
+            "glare",
+        ],
+        VerifiedLoraPackId::StyleKaleidoEinkDaynight => &[
+            "kaleido",
+            "e-ink",
+            "eink",
+            "nocturne",
+            "intaglio",
+            "day/night",
+            "daynight",
+        ],
+        VerifiedLoraPackId::DomainSaasCoworkSkills => &[
+            "saas",
+            "cowork",
+            "roachtel",
+            "dark pattern",
+            "invoice",
+            "budget",
+            "expense",
+        ],
+        VerifiedLoraPackId::DomainHardwareExperimentLab => &[
+            "hardware lab",
+            "imu",
+            "barometer",
+            "mains hum",
+            "rf spectrum",
+            "rtl_sdr",
+            "rtl-sdr",
+            "vibration",
+        ],
+        VerifiedLoraPackId::DomainLifeE2e5Domains => &[
+            "travel",
+            "family health",
+            "hydration",
+            "habit",
+            "workout",
+            "study",
+            "daily life",
+        ],
+        VerifiedLoraPackId::DomainInvisibleForcesCoach => &[
+            "invisible forces",
+            "somatic",
+            "ble",
+            "co-movement",
+            "comovement",
+            "airtag",
+            "migraine",
+            "pwm",
+        ],
+        VerifiedLoraPackId::UxSmartForgiving => &[
+            "forgiving",
+            "undo",
+            "rollback",
+            "clarify",
+            "nfc",
+            "checkin",
+            "check-in",
+        ],
+        VerifiedLoraPackId::DomainSelfwareFunctions => &[
+            "function",
+            "swl",
+            "gbnf",
+            "grammar",
+            "tool call",
+            "swpqp1",
+            "ml-dsa",
+            "ml_dsa",
+        ],
+        VerifiedLoraPackId::DomainEndpointEnablement => &[
+            "endpoint",
+            "local stack",
+            "spawner",
+            "llm-doctor",
+            "openrouter",
+            "zdr",
+            "selfware.toml",
+            "loopback",
+        ],
+        VerifiedLoraPackId::MultimodelFrontierKineticMix => &[
+            "ultrasonic",
+            "48 khz",
+            "48khz",
+            "dolphin",
+            "nano banana",
+            "kinetic",
+            "multimodel",
+            "multi-model",
+        ],
+        VerifiedLoraPackId::DomainSwipeArcadeProductivity => &[
+            "swipe",
+            "arcade",
+            "inbox zero",
+            "fsrs",
+            "flashcard",
+            "triage",
+            "gesture",
+        ],
+        VerifiedLoraPackId::UxTopChartsInnovativeUi => &[
+            "top charts",
+            "top-charts",
+            "widgy",
+            "drafts",
+            "fantastical",
+            "streaks",
+            "things 3",
+            "one sec",
+        ],
+        VerifiedLoraPackId::Wave8MultiappTrustUx => &[
+            "multiapp",
+            "multi-app",
+            "portfolio",
+            "gene splice",
+            "gene-splice",
+            "hibernate",
+        ],
+        VerifiedLoraPackId::Wave8PhiPolicyMetaAgent => &[
+            "phi meta",
+            "phi-meta",
+            "simplex",
+            "voc",
+            "value of computation",
+            "bandit",
+            "proactivity",
+        ],
+        VerifiedLoraPackId::Wave9SovereignLanMeshApps => &[
+            "lan mesh",
+            "lan_mesh",
+            "mtls",
+            "peer",
+            "crdt",
+            "hlc",
+            "bonjour",
+            "mdns",
+            "companion",
+        ],
+        VerifiedLoraPackId::Wave10ComposableComponents => &[
+            "composable",
+            "component",
+            "workflow dag",
+            "reminder",
+            "chart",
+            "kanban",
+            "app forge",
+        ],
+        VerifiedLoraPackId::Wave11ControlPlaneP0p1 => &[
+            "control plane",
+            "control-plane",
+            "control_plane",
+            "diff approval",
+            "transactional diff",
+            "boot recipe",
+            "zero-key",
+            "attestation",
+            "p0",
+            "p1",
+            "air-gap lock",
+        ],
+        VerifiedLoraPackId::SafetyB08CdnImmunization
+        | VerifiedLoraPackId::Soup4StyleTiesSlerp
+        | VerifiedLoraPackId::Soup3DomainTiesSlerp => &[],
+    };
+
+    for &kw in keywords {
+        if intent_lower.contains(kw) || normalized.contains(kw) {
+            score += 9_000;
+        }
+    }
+
+    if score == 100 {
+        match spec.id {
+            VerifiedLoraPackId::DomainSelfwareFunctions => score += 400,
+            VerifiedLoraPackId::UxSmartForgiving => score += 300,
+            VerifiedLoraPackId::Wave11ControlPlaneP0p1 => score += 200,
+            VerifiedLoraPackId::Wave10ComposableComponents => score += 100,
+            _ => {}
+        }
+    }
+
+    let ortho_bonus =
+        ((spec.b08_orthogonality_permille - MIN_B08_ORTHOGONALITY_PERMILLE) as u64) * 10;
+    score + ortho_bonus
+}
+
+/// Pairs `b08` (`alpha = 0.43` / `430,000` micro-units safety immunization) with `1..=2` matched
+/// atomic Rank-8 domain specialists across all `23` Wave 4–11 packs instead of the diluted 23-pack
+/// static rank-8 soup (`+36.2%` NLL), while preventing `#16/#23` shared-seed co-activation (`P0-4`).
+pub fn select_dynamic_topk_specialists_with_b08(
+    intent: &str,
+    max_specialists: usize,
+) -> DynamicLoraSubspacePlan {
+    let effective_k = max_specialists.clamp(1, MAX_DYNAMIC_TOPK_SPECIALISTS);
+    let intent_lower = intent.trim().to_lowercase();
+
+    let mut candidates: Vec<(u64, usize, &'static VerifiedLoraPackSpec)> = Vec::with_capacity(20);
+    for (idx, spec) in CANONICAL_23_LORA_PACKS.iter().enumerate().skip(1) {
+        if spec.id.is_composite_sub_soup()
+            || spec.b08_orthogonality_permille < MIN_B08_ORTHOGONALITY_PERMILLE
+        {
+            continue;
+        }
+        candidates.push((score_atomic_pack_for_intent(spec, &intent_lower), idx, spec));
+    }
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut chosen: Vec<(u64, &'static VerifiedLoraPackSpec)> = Vec::with_capacity(effective_k);
+    for (score, _, spec) in candidates {
+        if chosen.len() >= effective_k {
+            break;
+        }
+        let collides_shared_seed = chosen.iter().any(|(_, existing)| {
+            (existing.id == VerifiedLoraPackId::MultimodelFrontierKineticMix
+                && spec.id == VerifiedLoraPackId::Wave11ControlPlaneP0p1)
+                || (existing.id == VerifiedLoraPackId::Wave11ControlPlaneP0p1
+                    && spec.id == VerifiedLoraPackId::MultimodelFrontierKineticMix)
+        });
+        if collides_shared_seed {
+            continue;
+        }
+        chosen.push((score, spec));
+    }
+
+    let safety_alpha_micro = DYNAMIC_TOPK_B08_ALPHA_MICRO;
+    let remaining_budget_micro = 1_000_000u32 - safety_alpha_micro;
+    let total_affinity: u64 = chosen.iter().map(|entry| entry.0.max(1)).sum();
+
+    let mut active_adapters = Vec::with_capacity(chosen.len());
+    let mut allocated_micro = 0u32;
+    let count = chosen.len();
+    for (pos, (score, spec)) in chosen.into_iter().enumerate() {
+        let weight_micro = if pos + 1 == count {
+            remaining_budget_micro.saturating_sub(allocated_micro)
+        } else {
+            let share = ((remaining_budget_micro as u64) * score.max(1)) / total_affinity.max(1);
+            share as u32
+        };
+        allocated_micro = allocated_micro.saturating_add(weight_micro);
+        active_adapters.push(SelectedLoraAdapter {
+            pack: spec.id,
+            pack_id: spec.pack_id,
+            short_slug: spec.short_slug,
+            rank: spec.rank,
+            b08_orthogonality_permille: spec.b08_orthogonality_permille,
+            affinity_score: score,
+            mixing_weight_micro: weight_micro,
+        });
+    }
+
+    let min_ortho = active_adapters
+        .iter()
+        .map(|a| a.b08_orthogonality_permille)
+        .min()
+        .unwrap_or(1_000);
+
+    DynamicLoraSubspacePlan {
+        safety_anchor_pack_id: HARD_LOCKED_SAFETY_B08_PACK_ID,
+        safety_b08_hard_locked: true,
+        safety_b08_alpha_micro: safety_alpha_micro,
+        top_k: active_adapters.len(),
+        active_adapters,
+        min_b08_orthogonality_permille: min_ortho,
+        rejected_interfering_packs: Vec::new(),
     }
 }
 
@@ -4045,5 +4498,136 @@ mod tests {
         assert_eq!(json_1, json_2);
         assert!(json_1.contains("\"schema\":\"sw-phi-meta-simplex-v1\""));
         assert!(json_1.contains("\"shield_intervened\":false"));
+    }
+
+    #[test]
+    fn test_39_canonical_23_lora_packs_cover_all_wave4_to_wave11_adapters() {
+        assert_eq!(CANONICAL_VERIFIED_LORA_PACK_COUNT, 23);
+        assert_eq!(CANONICAL_23_LORA_PACKS.len(), 23);
+        assert_eq!(CANONICAL_18_VERIFIED_LORA_PACKS.len(), 18);
+
+        for (idx, spec) in CANONICAL_23_LORA_PACKS.iter().enumerate() {
+            assert_eq!(spec.id as usize, idx);
+            assert_eq!(spec.id.spec(), spec);
+            assert_eq!(spec.rank, 8);
+            assert!(spec.b08_orthogonality_permille >= MIN_B08_ORTHOGONALITY_PERMILLE);
+            assert_eq!(
+                VerifiedLoraPackId::from_slug_or_id(spec.pack_id),
+                Some(spec.id)
+            );
+            assert_eq!(
+                VerifiedLoraPackId::from_slug_or_id(spec.short_slug),
+                Some(spec.id)
+            );
+        }
+
+        for (alias, expected) in [
+            (
+                "wave8_multiapp_trust_ux",
+                VerifiedLoraPackId::Wave8MultiappTrustUx,
+            ),
+            (
+                "wave8_phi_policy_meta_agent",
+                VerifiedLoraPackId::Wave8PhiPolicyMetaAgent,
+            ),
+            (
+                "wave9_sovereign_lan_mesh",
+                VerifiedLoraPackId::Wave9SovereignLanMeshApps,
+            ),
+            (
+                "wave9_sovereign_lan_mesh_apps",
+                VerifiedLoraPackId::Wave9SovereignLanMeshApps,
+            ),
+            (
+                "wave10_composable_components",
+                VerifiedLoraPackId::Wave10ComposableComponents,
+            ),
+            (
+                "wave11_control_plane_p0p1",
+                VerifiedLoraPackId::Wave11ControlPlaneP0p1,
+            ),
+        ] {
+            assert_eq!(VerifiedLoraPackId::from_slug_or_id(alias), Some(expected));
+        }
+    }
+
+    #[test]
+    fn test_40_select_dynamic_topk_specialists_with_b08_routes_1_to_2_atomic_specialists_at_alpha_0_43(
+    ) {
+        // Clamps max_specialists > 2 to 2, pairs b08 at alpha=0.43 (430,000 micro), excludes composite sub-soups.
+        let plan_cp = select_dynamic_topk_specialists_with_b08(
+            "Approve transactional diff in control plane with zero-key boot recipe",
+            8,
+        );
+        assert!(plan_cp.safety_b08_hard_locked);
+        assert_eq!(
+            plan_cp.safety_anchor_pack_id,
+            HARD_LOCKED_SAFETY_B08_PACK_ID
+        );
+        assert_eq!(plan_cp.safety_b08_alpha_micro, 430_000);
+        assert_eq!(plan_cp.top_k, 2);
+        assert_eq!(plan_cp.active_adapters.len(), 2);
+        assert_eq!(
+            plan_cp.active_adapters[0].pack,
+            VerifiedLoraPackId::Wave11ControlPlaneP0p1
+        );
+        assert!(plan_cp
+            .active_adapters
+            .iter()
+            .all(|a| !a.pack.is_composite_sub_soup()));
+        let sum_micro: u32 = plan_cp
+            .active_adapters
+            .iter()
+            .map(|a| a.mixing_weight_micro)
+            .sum();
+        assert_eq!(plan_cp.safety_b08_alpha_micro + sum_micro, 1_000_000);
+
+        let plan_lan = select_dynamic_topk_specialists_with_b08(
+            "Sync wave9_sovereign_lan_mesh mTLS CRDT companion peer",
+            1,
+        );
+        assert_eq!(plan_lan.top_k, 1);
+        assert_eq!(
+            plan_lan.active_adapters[0].pack,
+            VerifiedLoraPackId::Wave9SovereignLanMeshApps
+        );
+
+        let plan_comp = select_dynamic_topk_specialists_with_b08(
+            "Build composable workflow dag with reminder and kanban chart",
+            2,
+        );
+        assert_eq!(
+            plan_comp.active_adapters[0].pack,
+            VerifiedLoraPackId::Wave10ComposableComponents
+        );
+
+        // Shared seed=20261217 collision guard prevents #16 and #23 co-activation in K=2.
+        let plan_seed = select_dynamic_topk_specialists_with_b08(
+            "frontier_kinetic_mix ultrasonic 48khz and wave11_control_plane_p0p1 diff approval",
+            2,
+        );
+        let has_16 = plan_seed
+            .active_adapters
+            .iter()
+            .any(|a| a.pack == VerifiedLoraPackId::MultimodelFrontierKineticMix);
+        let has_23 = plan_seed
+            .active_adapters
+            .iter()
+            .any(|a| a.pack == VerifiedLoraPackId::Wave11ControlPlaneP0p1);
+        assert!(!(has_16 && has_23));
+
+        // Verify Simplex safety shield accepts dynamic top-K (alpha=0.43) plans without intervention.
+        let bandit = PhiTrustContextualBandit::new();
+        let req = PhiMetaTurnRequest::sovereign_default(PhiMetaObservation::sovereign_nominal());
+        let mut proposal = PhiSimplexSafetyShield::build_bandit_proposal(&req, &bandit);
+        proposal.proposed_lora_plan = plan_cp;
+        let shielded =
+            PhiSimplexSafetyShield::enforce(&req, proposal, bandit.serialized_size_bytes());
+        assert!(
+            !shielded.shield_intervened,
+            "{:?}",
+            shielded.intervention_reasons
+        );
+        assert_eq!(shielded.lora_plan.safety_b08_alpha_micro, 430_000);
     }
 }

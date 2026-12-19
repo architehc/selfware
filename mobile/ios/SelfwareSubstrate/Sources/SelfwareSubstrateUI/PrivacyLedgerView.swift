@@ -1,6 +1,54 @@
 import SelfwareCoreBridge
 import SwiftUI
 
+/// Explicit transactional privacy/network-isolation transition intent (`P0 #4`).
+/// Eliminates stale pre-toggle `!airGapHardLock` inversion bugs and guarantees `enablePrivateLanOnly`
+/// defaults `alsoAllowPinnedDownloads` to `false` so LAN pairing never silently opens public downloads.
+public enum PrivacyTransitionIntent: Equatable, Sendable {
+    case engageAirGapHardLock
+    case enablePrivateLanOnly(alsoAllowPinnedDownloads: Bool = false)
+    case enableVerifiedDownloadWindow
+    case enableLanAndDownloadWindow
+
+    public var targetPrivacyMode: PrivacyMode {
+        switch self {
+        case .engageAirGapHardLock, .enableVerifiedDownloadWindow:
+            return .sovereignDeviceOnly
+        case .enablePrivateLanOnly, .enableLanAndDownloadWindow:
+            return .allowPrivateLanPairing
+        }
+    }
+
+    public var targetAirGapHardLock: Bool {
+        switch self {
+        case .engageAirGapHardLock:
+            return true
+        case .enablePrivateLanOnly, .enableVerifiedDownloadWindow, .enableLanAndDownloadWindow:
+            return false
+        }
+    }
+
+    public var targetLanPairingEnabled: Bool {
+        switch self {
+        case .engageAirGapHardLock, .enableVerifiedDownloadWindow:
+            return false
+        case .enablePrivateLanOnly, .enableLanAndDownloadWindow:
+            return true
+        }
+    }
+
+    public var allowsPublicDownloads: Bool {
+        switch self {
+        case .engageAirGapHardLock:
+            return false
+        case .enablePrivateLanOnly(let alsoAllow):
+            return alsoAllow
+        case .enableVerifiedDownloadWindow, .enableLanAndDownloadWindow:
+            return true
+        }
+    }
+}
+
 /// Live sovereign Privacy Ledger & Peripherals view displaying zero-egress accounting,
 /// Air-Gap Hard Lock, SHA-256 verified active models, 4-bit `RotatedQ4_0` KV telemetry,
 /// 12-interface Apple hardware peripheral inventory, real-device condition monitor,
@@ -30,9 +78,11 @@ public struct PrivacyLedgerView: View {
     public let measuredFallbackFileModeOctal: Int?
     public let vaultCipherAttested: String?
     public let socketTelemetry: SocketTelemetrySnapshot?
+    public let lockWindowAppBytes: UInt64?
     public let onRefresh: () -> Void
     public let onPrivacyModeChanged: (PrivacyMode) -> Void
     public let onPrivacyModeTransition: ((PrivacyMode) -> Bool)?
+    public let onPrivacyIntentTransition: ((PrivacyTransitionIntent) -> Bool)?
     public let onSelectScopeApp: ((String) -> Void)?
     public let onToggleInterface: ((_ appId: String, _ interfaceId: String, _ enabled: Bool) -> Void)?
     public let onGrantInterface: ((_ appId: String, _ interfaceId: String) -> Void)?
@@ -63,16 +113,18 @@ public struct PrivacyLedgerView: View {
         rawLedgerJsonOverride: String? = nil,
         vaultKeyProvenance: VaultKeyProvenance? = nil,
         deviceConditions: DeviceConditionMonitor? = nil,
-        isNativeLedgerBacked: Bool = true,
+        isNativeLedgerBacked: Bool = false,
         vaultKeyBackedByKeychain: Bool? = nil,
         measuredKeychainAccessibleClass: String? = nil,
         measuredBackupExcluded: Bool? = nil,
         measuredFallbackFileModeOctal: Int? = nil,
         vaultCipherAttested: String? = nil,
         socketTelemetry: SocketTelemetrySnapshot? = nil,
+        lockWindowAppBytes: UInt64? = nil,
         onRefresh: @escaping () -> Void,
         onPrivacyModeChanged: @escaping (PrivacyMode) -> Void,
         onPrivacyModeTransition: ((PrivacyMode) -> Bool)? = nil,
+        onPrivacyIntentTransition: ((PrivacyTransitionIntent) -> Bool)? = nil,
         onSelectScopeApp: ((String) -> Void)? = nil,
         onToggleInterface: ((_ appId: String, _ interfaceId: String, _ enabled: Bool) -> Void)? = nil,
         onGrantInterface: ((_ appId: String, _ interfaceId: String) -> Void)? = nil,
@@ -105,9 +157,11 @@ public struct PrivacyLedgerView: View {
         self.measuredFallbackFileModeOctal = measuredFallbackFileModeOctal
         self.vaultCipherAttested = vaultCipherAttested
         self.socketTelemetry = socketTelemetry
+        self.lockWindowAppBytes = lockWindowAppBytes
         self.onRefresh = onRefresh
         self.onPrivacyModeChanged = onPrivacyModeChanged
         self.onPrivacyModeTransition = onPrivacyModeTransition
+        self.onPrivacyIntentTransition = onPrivacyIntentTransition
         self.onSelectScopeApp = onSelectScopeApp
         self.onToggleInterface = onToggleInterface
         self.onGrantInterface = onGrantInterface
@@ -347,44 +401,43 @@ public struct PrivacyLedgerView: View {
         return socketTelemetry?.blockedRequests ?? ledger.egressBlocks
     }
 
-    /// Executes a transactional privacy/pairing toggle update (`P1 #8`), rolling back UI flags,
-    /// `AirGapNetworkController.isHardLocked`, and `AirGapTransferPolicyController` windows if `commitCoreTransition` returns `false`.
+    public static let osKernelSocketTrafficLabel = "UNMEASURED (No iOS UID API)"
+
+    /// Executes an atomic 4-way privacy transition (`UI`, `PrivacyMode`, `AirGapNetworkController`, `AirGapTransferPolicyController`)
+    /// with full 4-way rollback on core transition failure (`P0 #4`).
     @discardableResult
-    public static func applyTransactionalPrivacyToggle(
-        newHardLock: Bool,
-        newLanPairingEnabled: Bool,
+    public static func applyTransactionalPrivacyIntent(
+        _ intent: PrivacyTransitionIntent,
         airGapHardLock: inout Bool,
         sovereignLanPairingEnabled: inout Bool,
         transferPolicy: AirGapTransferPolicyController,
         networkController: AirGapNetworkController?,
-        commitCoreTransition: (PrivacyMode) -> Bool
+        commitCoreTransition: (PrivacyTransitionIntent) -> Bool
     ) -> Bool {
         let prevHardLock = airGapHardLock
         let prevLanPairing = sovereignLanPairingEnabled
         let prevNetLocked = networkController?.isHardLocked
         let prevPolicySnapshot = transferPolicy.capturePolicyWindowSnapshot()
 
-        let effectiveLanPairing = newHardLock ? false : newLanPairingEnabled
-        let targetMode: PrivacyMode = (!newHardLock && effectiveLanPairing)
-            ? .allowPrivateLanPairing
-            : .sovereignDeviceOnly
+        airGapHardLock = intent.targetAirGapHardLock
+        sovereignLanPairingEnabled = intent.targetLanPairingEnabled
 
-        airGapHardLock = newHardLock
-        sovereignLanPairingEnabled = effectiveLanPairing
-
-        if newHardLock {
+        switch intent {
+        case .engageAirGapHardLock:
             _ = transferPolicy.engageAirGapHardLockImmediate()
             networkController?.setHardLocked(true)
-        } else {
+        case .enablePrivateLanOnly(let alsoAllowPinnedDownloads):
             networkController?.setHardLocked(false)
-            if effectiveLanPairing {
-                transferPolicy.unlockLanControlWindow(alsoAllowPinnedDownloads: true)
-            } else {
-                transferPolicy.unlockDownloadWindow()
-            }
+            transferPolicy.unlockLanControlWindow(alsoAllowPinnedDownloads: alsoAllowPinnedDownloads)
+        case .enableVerifiedDownloadWindow:
+            networkController?.setHardLocked(false)
+            transferPolicy.unlockDownloadWindow()
+        case .enableLanAndDownloadWindow:
+            networkController?.setHardLocked(false)
+            transferPolicy.unlockLanControlWindow(alsoAllowPinnedDownloads: true)
         }
 
-        guard commitCoreTransition(targetMode) else {
+        guard commitCoreTransition(intent) else {
             airGapHardLock = prevHardLock
             sovereignLanPairingEnabled = prevLanPairing
             if let prevNetLocked {
@@ -394,6 +447,41 @@ public struct PrivacyLedgerView: View {
             return false
         }
         return true
+    }
+
+    /// Executes a transactional privacy/pairing toggle update (`P0 #4` & `P1 #8`), defaulting LAN pairing
+    /// `alsoAllowPinnedDownloads` to `false` unless explicitly authorized, with full 4-way rollback on failure.
+    @discardableResult
+    public static func applyTransactionalPrivacyToggle(
+        newHardLock: Bool,
+        newLanPairingEnabled: Bool,
+        alsoAllowPinnedDownloads: Bool = false,
+        airGapHardLock: inout Bool,
+        sovereignLanPairingEnabled: inout Bool,
+        transferPolicy: AirGapTransferPolicyController,
+        networkController: AirGapNetworkController?,
+        commitCoreTransition: (PrivacyMode) -> Bool
+    ) -> Bool {
+        let effectiveLan = newHardLock ? false : newLanPairingEnabled
+        let intent: PrivacyTransitionIntent
+        if newHardLock {
+            intent = .engageAirGapHardLock
+        } else if effectiveLan {
+            intent = alsoAllowPinnedDownloads
+                ? .enableLanAndDownloadWindow
+                : .enablePrivateLanOnly(alsoAllowPinnedDownloads: false)
+        } else {
+            intent = .enableVerifiedDownloadWindow
+        }
+        return applyTransactionalPrivacyIntent(
+            intent,
+            airGapHardLock: &airGapHardLock,
+            sovereignLanPairingEnabled: &sovereignLanPairingEnabled,
+            transferPolicy: transferPolicy,
+            networkController: networkController
+        ) { resolvedIntent in
+            commitCoreTransition(resolvedIntent.targetPrivacyMode)
+        }
     }
 
     private var egressCounterCard: some View {
@@ -514,6 +602,20 @@ public struct PrivacyLedgerView: View {
                 }
 
                 HStack(alignment: .firstTextBaseline) {
+                    Text("Lock-Window App Socket Bytes")
+                        .font(SelfwareTypography.bodySecondary)
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                    Spacer()
+                    let windowBytes = lockWindowAppBytes
+                        ?? (sock.lanTxBytes + sock.lanRxBytes + sock.modelDownloadTxBytes + sock.modelDownloadRxBytes)
+                    Text("\(formatBytes(windowBytes)) (measured app layer)")
+                        .font(SelfwareTypography.monoCode.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .accessibilityIdentifier("sw.privacy.lockWindowAppBytes")
+                }
+
+                HStack(alignment: .firstTextBaseline) {
                     Text("TX Accounting Basis")
                         .font(SelfwareTypography.bodySecondary)
                         .foregroundStyle(SelfwarePalette.textSecondary)
@@ -543,7 +645,7 @@ public struct PrivacyLedgerView: View {
             }
 
             HStack(alignment: .firstTextBaseline) {
-                Text("OS UID TX Bytes")
+                Text("OS Kernel Socket Traffic")
                     .font(SelfwareTypography.bodySecondary)
                     .foregroundStyle(SelfwarePalette.textSecondary)
                 Spacer()
@@ -554,7 +656,7 @@ public struct PrivacyLedgerView: View {
                         .foregroundStyle(uidTxBytes == 0 ? SelfwarePalette.statusVerifiedInk : SelfwarePalette.statusBlockedInk)
                         .accessibilityIdentifier("sw.privacy.uidTxBytes")
                 } else {
-                    Text("UNMEASURED (No iOS UID API)")
+                    Text(Self.osKernelSocketTrafficLabel)
                         .font(SelfwareTypography.monoCode.weight(.semibold))
                         .foregroundStyle(SelfwarePalette.statusPartialInk)
                         .accessibilityIdentifier("sw.privacy.uidTxBytes")
@@ -586,18 +688,25 @@ public struct PrivacyLedgerView: View {
                     SelfwareHaptics.selection()
                     var nextHardLock = airGapHardLock
                     var nextLanPairing = sovereignLanPairingEnabled
-                    let committed = Self.applyTransactionalPrivacyToggle(
-                        newHardLock: newValue,
-                        newLanPairingEnabled: newValue ? false : sovereignLanPairingEnabled,
+                    let intent: PrivacyTransitionIntent = newValue
+                        ? .engageAirGapHardLock
+                        : (sovereignLanPairingEnabled
+                            ? .enablePrivateLanOnly(alsoAllowPinnedDownloads: false)
+                            : .enableVerifiedDownloadWindow)
+                    let committed = Self.applyTransactionalPrivacyIntent(
+                        intent,
                         airGapHardLock: &nextHardLock,
                         sovereignLanPairingEnabled: &nextLanPairing,
                         transferPolicy: transferPolicy,
                         networkController: networkController
-                    ) { targetMode in
-                        if let onPrivacyModeTransition {
-                            return onPrivacyModeTransition(targetMode)
+                    ) { resolvedIntent in
+                        if let onPrivacyIntentTransition {
+                            return onPrivacyIntentTransition(resolvedIntent)
                         }
-                        onPrivacyModeChanged(targetMode)
+                        if let onPrivacyModeTransition {
+                            return onPrivacyModeTransition(resolvedIntent.targetPrivacyMode)
+                        }
+                        onPrivacyModeChanged(resolvedIntent.targetPrivacyMode)
                         return true
                     }
                     airGapHardLock = nextHardLock
@@ -652,18 +761,31 @@ public struct PrivacyLedgerView: View {
                     SelfwareHaptics.selection()
                     var nextHardLock = airGapHardLock
                     var nextLanPairing = sovereignLanPairingEnabled
-                    let committed = Self.applyTransactionalPrivacyToggle(
-                        newHardLock: newValue ? false : airGapHardLock,
-                        newLanPairingEnabled: newValue,
+                    let hadExplicitDownloadConsent = transferPolicy.downloadWindowExplicitlyUnlocked && !airGapHardLock
+                    let intent: PrivacyTransitionIntent
+                    if newValue {
+                        intent = hadExplicitDownloadConsent
+                            ? .enableLanAndDownloadWindow
+                            : .enablePrivateLanOnly(alsoAllowPinnedDownloads: false)
+                    } else {
+                        intent = hadExplicitDownloadConsent
+                            ? .enableVerifiedDownloadWindow
+                            : .engageAirGapHardLock
+                    }
+                    let committed = Self.applyTransactionalPrivacyIntent(
+                        intent,
                         airGapHardLock: &nextHardLock,
                         sovereignLanPairingEnabled: &nextLanPairing,
                         transferPolicy: transferPolicy,
                         networkController: networkController
-                    ) { targetMode in
-                        if let onPrivacyModeTransition {
-                            return onPrivacyModeTransition(targetMode)
+                    ) { resolvedIntent in
+                        if let onPrivacyIntentTransition {
+                            return onPrivacyIntentTransition(resolvedIntent)
                         }
-                        onPrivacyModeChanged(targetMode)
+                        if let onPrivacyModeTransition {
+                            return onPrivacyModeTransition(resolvedIntent.targetPrivacyMode)
+                        }
+                        onPrivacyModeChanged(resolvedIntent.targetPrivacyMode)
                         return true
                     }
                     airGapHardLock = nextHardLock
@@ -1135,8 +1257,11 @@ public struct PrivacyLedgerView: View {
             case .keychainThisDeviceOnly:
                 let cleaned = measuredKeychainAccessibleClass?
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let cls = cleaned.isEmpty ? "AfterFirstUnlockThisDeviceOnly" : cleaned
-                return TelemetryBadgeResolution(label: cls, level: .verified)
+                guard !cleaned.isEmpty else {
+                    return TelemetryBadgeResolution(label: "UNMEASURED", level: .partial)
+                }
+                let level: HonestStatusBadge.Level = cleaned.hasSuffix("ThisDeviceOnly") ? .verified : .partial
+                return TelemetryBadgeResolution(label: cleaned, level: level)
             case .developmentFileFallback:
                 guard let mode = measuredFallbackFileModeOctal else {
                     return TelemetryBadgeResolution(label: "UNMEASURED", level: .partial)
@@ -1259,6 +1384,17 @@ public struct PrivacyLedgerView: View {
                 Spacer()
                 HonestStatusBadge(backupBadge.label, level: backupBadge.level)
                     .accessibilityIdentifier("sw.privacy.backupExclusionBadge")
+            }
+            HStack {
+                Text("Export Compliance Preflight")
+                    .font(SelfwareTypography.bodySecondary)
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+                Spacer()
+                HonestStatusBadge(
+                    SovereignExportComplianceDiagnostics.releasePreflightStatus.uppercased(),
+                    level: .partial
+                )
+                .accessibilityIdentifier("sw.privacy.exportComplianceBadge")
             }
 
             if let onOpenPqWallet {

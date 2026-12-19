@@ -526,6 +526,7 @@ class UiNodeParsingTest {
               "air_gap_locked": true,
               "cloud_bytes_sent": 0,
               "lan_bytes_sent": 0,
+              "lan_bytes_received": 0,
               "kv_precision": 1,
               "kv_cache_bytes": 50331648,
               "kv_compression_ratio": 3.56,
@@ -610,6 +611,7 @@ class UiNodeParsingTest {
                 "privacy_mode": "sovereign_device_only",
                 "cloud_bytes_sent": 0,
                 "lan_bytes_sent": 0,
+                "lan_bytes_received": 0,
                 "on_device_voice_only": true,
                 "egress_blocks": 3,
                 "verified_models": [
@@ -1072,6 +1074,7 @@ class UiNodeParsingTest {
               "privacy_mode": "sovereign_device_only",
               "cloud_bytes_sent": 0,
               "lan_bytes_sent": 0,
+              "lan_bytes_received": 0,
               "on_device_voice_only": true,
               "egress_blocks": 0,
               "verified_models": []
@@ -1089,6 +1092,7 @@ class UiNodeParsingTest {
               "privacy_mode": 0,
               "cloud_bytes_sent": 0,
               "lan_bytes_sent": 0,
+              "lan_bytes_received": 0,
               "kv_precision": "bogus_kv",
               "kv_cache_bytes": -5,
               "kv_compression_ratio": "not-a-double",
@@ -1106,6 +1110,7 @@ class UiNodeParsingTest {
               "privacy_mode": 0,
               "cloud_bytes_sent": 0,
               "lan_bytes_sent": 0,
+              "lan_bytes_received": 0,
               "kv_cache_bytes": true,
               "kv_compression_ratio": null,
               "vault_encrypted": 1

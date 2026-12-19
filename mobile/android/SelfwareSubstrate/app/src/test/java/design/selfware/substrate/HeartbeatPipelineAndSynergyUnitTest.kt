@@ -16,14 +16,19 @@ import design.selfware.substrate.ui.SovereignHeartbeatOutcome
 import design.selfware.substrate.ui.SynergyPolymorphicViewMode
 import design.selfware.substrate.ui.SynergyTaintState
 import design.selfware.substrate.ui.VerifiedEtlPipelineEngine
+import design.selfware.substrate.ui.VerifiedHeartbeatBiometricReceipt
 import design.selfware.substrate.ui.VerifiedPipelineDecision
 import design.selfware.substrate.ui.VerifiedPipelineLedger
 import design.selfware.substrate.ui.VerifiedPipelineRecord
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.security.KeyPairGenerator
+import java.security.spec.ECGenParameterSpec
 
 /**
  * JVM unit test suite verifying 1:1 cross-platform parity with iOS & Lean 4 (`HB1`, `ETL1`, `SPATIAL1`) for:
@@ -159,12 +164,25 @@ class HeartbeatPipelineAndSynergyUnitTest {
         assertEquals(0, taintedL1.llmTokensUsed)
         assertFalse(taintedL1.mutatedLocalState)
 
+        val p256Generator = KeyPairGenerator.getInstance("EC").apply {
+            initialize(ECGenParameterSpec("secp256r1"))
+        }
+        val p256Pair = p256Generator.generateKeyPair()
+        val verifiedP256Receipt = VerifiedHeartbeatBiometricReceipt.issueSignedReceipt(
+            challengeData = "hb1-android-p256-challenge".toByteArray(Charsets.UTF_8),
+            privateKey = p256Pair.private,
+            publicKey = p256Pair.public,
+            modality = "biometric_strong"
+        )
+        assertNotNull("Valid secp256r1 signature must create a verified receipt", verifiedP256Receipt)
+
         val taintedL3Bio = SovereignHeartbeatEvaluator.evaluate(
             SovereignHeartbeatContext(
                 inActiveHours = true, thermalState = 0, batteryPct = 90, pluggedIn = false,
                 prefilterDeltaDetected = true, taintPresent = true,
                 requestedLevel = HeartbeatAutonomyLevel.L3_IRREVERSIBLE_OR_VALUE,
-                liveHumanBiometricApproved = true, llmTokenCap = 256
+                liveHumanBiometricApproved = true, llmTokenCap = 256,
+                biometricReceipt = verifiedP256Receipt
             )
         )
         assertEquals(SovereignHeartbeatOutcome.BLOCKED_TAINT_INJECTION, taintedL3Bio.outcome)
@@ -208,12 +226,43 @@ class HeartbeatPipelineAndSynergyUnitTest {
         assertEquals(0, l0Active.llmTokensUsed)
         assertFalse(l0Active.mutatedLocalState)
 
+        // Rule-2 Documented Security Tightening (#2 Fake Live-Biometric UI Toggle Removal):
+        // Neither `liveHumanBiometricApproved = true` alone NOR an unsigned 64-hex string without a verified
+        // P-256 `VerifiedHeartbeatBiometricReceipt` may unlock L3; both fail closed as BLOCKED_AUTONOMOUS_L3!
+        val unverifiedToggleOnlyL3 = SovereignHeartbeatEvaluator.evaluate(
+            SovereignHeartbeatContext(
+                inActiveHours = true, thermalState = 0, batteryPct = 90, pluggedIn = false,
+                prefilterDeltaDetected = true, taintPresent = false,
+                requestedLevel = HeartbeatAutonomyLevel.L3_IRREVERSIBLE_OR_VALUE,
+                liveHumanBiometricApproved = true, llmTokenCap = 256,
+                cryptographicBiometricReceiptSha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                biometricReceipt = null
+            )
+        )
+        assertEquals(SovereignHeartbeatOutcome.BLOCKED_AUTONOMOUS_L3, unverifiedToggleOnlyL3.outcome)
+        assertEquals(0, unverifiedToggleOnlyL3.llmTokensUsed)
+        assertFalse(unverifiedToggleOnlyL3.mutatedLocalState)
+        assertFalse(unverifiedToggleOnlyL3.executedL3)
+        assertFalse(unverifiedToggleOnlyL3.secondaryReasonBadge.contains("L3 BIOMETRIC-VERIFIED"))
+
+        // Tampered challenge or signature MUST reject in VerifiedHeartbeatBiometricReceipt
+        assertNull(
+            VerifiedHeartbeatBiometricReceipt.createVerified(
+                challengeSha256Hex = "a".repeat(64),
+                publicKeyHex = verifiedP256Receipt!!.publicKeyHex,
+                signatureHex = verifiedP256Receipt.signatureHex
+            )
+        )
+
+        // With a real P-256 cryptographic BiometricPrompt receipt, untainted L3 executes locally
         val liveBioL3 = SovereignHeartbeatEvaluator.evaluate(
             SovereignHeartbeatContext(
                 inActiveHours = true, thermalState = 0, batteryPct = 90, pluggedIn = false,
                 prefilterDeltaDetected = true, taintPresent = false,
                 requestedLevel = HeartbeatAutonomyLevel.L3_IRREVERSIBLE_OR_VALUE,
-                liveHumanBiometricApproved = true, llmTokenCap = 256
+                liveHumanBiometricApproved = true, llmTokenCap = 256,
+                cryptographicBiometricReceiptSha256 = verifiedP256Receipt.challengeSha256Hex,
+                biometricReceipt = verifiedP256Receipt
             )
         )
         assertEquals(SovereignHeartbeatOutcome.EXECUTED_LOCAL_ZERO_EGRESS, liveBioL3.outcome)
@@ -221,6 +270,41 @@ class HeartbeatPipelineAndSynergyUnitTest {
         assertEquals(0, liveBioL3.ambientEgressBytes)
         assertTrue(liveBioL3.mutatedLocalState)
         assertTrue(liveBioL3.executedL3)
+        assertTrue(liveBioL3.secondaryReasonBadge.contains("L3 BIOMETRIC-VERIFIED"))
+
+        // UI state toggle attempts without a real hardware BiometricPrompt receipt NEVER set
+        // liveHumanBiometricApproved = true and NEVER render "YES (Live Biometric)" or "L3 BIOMETRIC-VERIFIED"
+        var gatedStudio = HeartbeatPipelineAndSynergyState.sampleDeterministicState()
+        gatedStudio = gatedStudio.copy(
+            heartbeatContext = gatedStudio.heartbeatContext.copy(
+                prefilterDeltaDetected = true,
+                requestedLevel = HeartbeatAutonomyLevel.L3_IRREVERSIBLE_OR_VALUE
+            )
+        )
+        gatedStudio = gatedStudio.attemptUiBiometricToggleWithoutHardware()
+        assertFalse(gatedStudio.heartbeatContext.liveHumanBiometricApproved)
+        assertFalse(gatedStudio.heartbeatContext.hasCryptographicBiometricReceipt)
+        assertFalse(gatedStudio.heartbeatResult.executedL3)
+        assertEquals(SovereignHeartbeatOutcome.BLOCKED_AUTONOMOUS_L3, gatedStudio.heartbeatResult.outcome)
+        assertEquals(
+            "Locked — requires live BiometricPrompt CryptoObject hardware prompt (no UI toggle override)",
+            gatedStudio.biometricGateSubtitle
+        )
+        assertFalse(gatedStudio.biometricGateSubtitle.contains("YES (Live Biometric)"))
+        val mdLocked = SovereignHeartbeatEvaluator.renderHeartbeatMarkdownSpec(
+            gatedStudio.heartbeatContext,
+            gatedStudio.heartbeatResult
+        )
+        assertTrue(mdLocked.contains("LOCKED_NO_HEADLESS_L3"))
+
+        // Applying a real verified P-256 receipt unlocks L3, and tapping the UI gate again revokes it
+        gatedStudio = gatedStudio.applyVerifiedBiometricReceipt(verifiedP256Receipt)
+        assertTrue(gatedStudio.heartbeatContext.hasCryptographicBiometricReceipt)
+        assertTrue(gatedStudio.heartbeatResult.executedL3)
+        gatedStudio = gatedStudio.attemptUiBiometricToggleWithoutHardware()
+        assertFalse(gatedStudio.heartbeatContext.liveHumanBiometricApproved)
+        assertFalse(gatedStudio.heartbeatContext.hasCryptographicBiometricReceipt)
+        assertFalse(gatedStudio.heartbeatResult.executedL3)
 
         // 7. All 4 One-Tap Quick-Test Presets match exact Lean HB1 outcomes
         assertEquals(4, HeartbeatQuickTestPreset.entries.size)

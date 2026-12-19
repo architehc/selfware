@@ -117,6 +117,8 @@ __pycache__/
 .claude/settings.local.json
 .zed/
 selfware.toml
+selfware.local.toml
+selfware.*.local.toml
 
 # system_tests: keep compact predictions/leaderboards/configs, ignore generated bulk
 system_tests/**/agent_data/

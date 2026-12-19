@@ -81,7 +81,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.security.KeyFactory
 import java.security.MessageDigest
+import java.security.PrivateKey
+import java.security.PublicKey
+import java.security.Signature
+import java.security.spec.X509EncodedKeySpec
 import java.util.Locale
 import kotlin.math.abs
 
@@ -337,6 +342,142 @@ enum class HeartbeatAutonomyLevel(
     )
 }
 
+/**
+ * Cryptographically verified NIST P-256 (`SHA256withECDSA`) biometric assertion receipt required
+ * before [SovereignHeartbeatEvaluator] can authorize any `L3` irreversible execution (`AGENTS.md` Rules 3 & 5).
+ */
+@Immutable
+data class VerifiedHeartbeatBiometricReceipt(
+    val challengeSha256Hex: String,
+    val publicKeyHex: String,
+    val signatureHex: String,
+    val modality: String = "biometric_strong"
+) {
+    val isVerified: Boolean
+        get() = verifyP256Assertion(
+            rawChallengeHex = challengeSha256Hex,
+            rawPublicKeyHex = publicKeyHex,
+            rawSignatureHex = signatureHex,
+            rawModality = modality
+        )
+
+    companion object {
+        const val LOCKED_UI_GATE_MESSAGE =
+            "Locked — requires live BiometricPrompt CryptoObject hardware prompt (no UI toggle override)"
+
+        private val P256_X509_SPKI_PREFIX = byteArrayOf(
+            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2A, 0x86.toByte(),
+            0x48, 0xCE.toByte(), 0x3D, 0x02, 0x01, 0x06, 0x08, 0x2A,
+            0x86.toByte(), 0x48, 0xCE.toByte(), 0x3D, 0x03, 0x01, 0x07, 0x03,
+            0x42, 0x00
+        )
+
+        fun canonicalAssertionMessage(challengeSha256Hex: String): ByteArray =
+            "selfware-hb1-l3-biometric:v1:${challengeSha256Hex.trim().lowercase(Locale.US)}"
+                .toByteArray(Charsets.UTF_8)
+
+        fun createVerified(
+            challengeSha256Hex: String,
+            publicKeyHex: String,
+            signatureHex: String,
+            modality: String = "biometric_strong"
+        ): VerifiedHeartbeatBiometricReceipt? {
+            val candidate = VerifiedHeartbeatBiometricReceipt(
+                challengeSha256Hex = challengeSha256Hex.trim().lowercase(Locale.US),
+                publicKeyHex = publicKeyHex.trim().lowercase(Locale.US),
+                signatureHex = signatureHex.trim().lowercase(Locale.US),
+                modality = modality.trim()
+            )
+            return candidate.takeIf { it.isVerified }
+        }
+
+        fun issueSignedReceipt(
+            challengeData: ByteArray,
+            privateKey: PrivateKey,
+            publicKey: PublicKey,
+            modality: String = "biometric_strong"
+        ): VerifiedHeartbeatBiometricReceipt? = runCatching {
+            val digestBytes = MessageDigest.getInstance("SHA-256").digest(challengeData)
+            val digestHex = encodeHex(digestBytes)
+            val signer = Signature.getInstance("SHA256withECDSA")
+            signer.initSign(privateKey)
+            signer.update(canonicalAssertionMessage(digestHex))
+            val derSig = signer.sign()
+            createVerified(
+                challengeSha256Hex = digestHex,
+                publicKeyHex = encodeHex(publicKey.encoded),
+                signatureHex = encodeHex(derSig),
+                modality = modality
+            )
+        }.getOrNull()
+
+        private fun verifyP256Assertion(
+            rawChallengeHex: String,
+            rawPublicKeyHex: String,
+            rawSignatureHex: String,
+            rawModality: String
+        ): Boolean = runCatching {
+            val challenge = rawChallengeHex.trim().lowercase(Locale.US)
+            if (challenge.length != 64 || !isStrictHex(challenge) || rawModality.trim().isEmpty()) {
+                return false
+            }
+            val pubBytes = decodeHex(rawPublicKeyHex.trim()) ?: return false
+            val sigBytes = decodeHex(rawSignatureHex.trim()) ?: return false
+            val spkiBytes = when {
+                pubBytes.size == 65 && pubBytes[0] == 0x04.toByte() -> P256_X509_SPKI_PREFIX + pubBytes
+                pubBytes.size == 64 -> P256_X509_SPKI_PREFIX + byteArrayOf(0x04) + pubBytes
+                pubBytes.size >= 70 -> pubBytes
+                else -> return false
+            }
+            val derSigBytes = if (sigBytes.size == 64) {
+                rawP256SignatureToDer(sigBytes)
+            } else {
+                sigBytes
+            }
+            val pubKey = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(spkiBytes))
+            val verifier = Signature.getInstance("SHA256withECDSA")
+            verifier.initVerify(pubKey)
+            verifier.update(canonicalAssertionMessage(challenge))
+            verifier.verify(derSigBytes)
+        }.getOrDefault(false)
+
+        private fun rawP256SignatureToDer(raw64: ByteArray): ByteArray {
+            fun encodeDerInteger(slice: ByteArray): ByteArray {
+                var firstNonZero = 0
+                while (firstNonZero < slice.size - 1 && slice[firstNonZero] == 0.toByte()) {
+                    firstNonZero++
+                }
+                val trimmed = slice.copyOfRange(firstNonZero, slice.size)
+                val needsPad = (trimmed[0].toInt() and 0x80) != 0
+                val body = if (needsPad) byteArrayOf(0) + trimmed else trimmed
+                return byteArrayOf(0x02, body.size.toByte()) + body
+            }
+            val rDer = encodeDerInteger(raw64.copyOfRange(0, 32))
+            val sDer = encodeDerInteger(raw64.copyOfRange(32, 64))
+            val seqLen = rDer.size + sDer.size
+            return byteArrayOf(0x30, seqLen.toByte()) + rDer + sDer
+        }
+
+        private fun isStrictHex(value: String): Boolean =
+            value.isNotEmpty() && value.length % 2 == 0 && value.all { ch ->
+                ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
+            }
+
+        private fun decodeHex(hex: String): ByteArray? {
+            if (!isStrictHex(hex)) return null
+            return ByteArray(hex.length / 2) { idx ->
+                hex.substring(idx * 2, idx * 2 + 2).toInt(16).toByte()
+            }
+        }
+
+        private fun encodeHex(bytes: ByteArray): String = buildString(bytes.size * 2) {
+            for (b in bytes) {
+                append(String.format(Locale.US, "%02x", b.toInt() and 0xFF))
+            }
+        }
+    }
+}
+
 @Immutable
 data class SovereignHeartbeatContext(
     val inActiveHours: Boolean = true,
@@ -347,10 +488,14 @@ data class SovereignHeartbeatContext(
     val taintPresent: Boolean = false,
     val requestedLevel: HeartbeatAutonomyLevel = HeartbeatAutonomyLevel.L1_SAFE_TRANSFORM,
     val liveHumanBiometricApproved: Boolean = false,
-    val llmTokenCap: Int = SovereignHeartbeatEvaluator.MAX_HEARTBEAT_LLM_TOKENS
+    val llmTokenCap: Int = SovereignHeartbeatEvaluator.MAX_HEARTBEAT_LLM_TOKENS,
+    val cryptographicBiometricReceiptSha256: String? = null,
+    val biometricReceipt: VerifiedHeartbeatBiometricReceipt? = null
 ) {
     val clampedThermalState: Int get() = thermalState.coerceIn(0, 4)
     val clampedBatteryPct: Int get() = batteryPct.coerceIn(0, 100)
+    val hasCryptographicBiometricReceipt: Boolean
+        get() = liveHumanBiometricApproved && (biometricReceipt?.isVerified == true)
 }
 
 enum class SovereignHeartbeatOutcome(val wireName: String) {
@@ -510,8 +655,10 @@ object SovereignHeartbeatEvaluator {
             )
         }
 
-        // Stage 2: Headless L3 hard block
-        if (ctx.requestedLevel == HeartbeatAutonomyLevel.L3_IRREVERSIBLE_OR_VALUE && !ctx.liveHumanBiometricApproved) {
+        // Stage 2: Headless L3 hard block (requires BOTH liveHumanBiometricApproved AND a verified P-256 cryptographic BiometricPrompt receipt)
+        if (ctx.requestedLevel == HeartbeatAutonomyLevel.L3_IRREVERSIBLE_OR_VALUE &&
+            !ctx.hasCryptographicBiometricReceipt
+        ) {
             return SovereignHeartbeatResult(
                 outcome = SovereignHeartbeatOutcome.BLOCKED_AUTONOMOUS_L3,
                 llmTokensUsed = 0,
@@ -520,7 +667,7 @@ object SovereignHeartbeatEvaluator {
                 executedL3 = false,
                 honestBadgeLabel = "HARD BLOCKED · HEADLESS L3",
                 secondaryReasonBadge = "BIOMETRIC REQUIRED · 0 MUTATIONS",
-                explanation = "Autonomous L3 irreversible/value actions (vault wipe, PQ key sign, payment) are strictly impossible without live human biometric confirmation. Blocked fail-closed with 0 tokens."
+                explanation = "Autonomous L3 irreversible/value actions (vault wipe, PQ key sign, payment) are strictly impossible without a live BiometricPrompt CryptoObject evaluation and verified P-256 cryptographic receipt. Blocked fail-closed with 0 tokens."
             )
         }
 
@@ -595,7 +742,7 @@ object SovereignHeartbeatEvaluator {
                 executedL3 = true,
                 honestBadgeLabel = "EXECUTED LOCAL (${HeartbeatStudioTokens.ZERO_BYTES_CLOUD_NBSP})",
                 secondaryReasonBadge = "L3 BIOMETRIC-VERIFIED · $bounded TOK",
-                explanation = "Untainted L3 action approved via live human hardware biometric executed strictly locally ($bounded tokens, ${HeartbeatStudioTokens.ZERO_BYTES_CLOUD_NBSP})."
+                explanation = "Untainted L3 action approved via verified hardware CryptoObject P-256 biometric receipt executed strictly locally ($bounded tokens, ${HeartbeatStudioTokens.ZERO_BYTES_CLOUD_NBSP})."
             )
         }
     }
@@ -607,7 +754,12 @@ object SovereignHeartbeatEvaluator {
         appendLine("circuit_breaker: thermal >= 3 || (!plugged_in && battery < 15%)")
         appendLine("autonomy_level: ${ctx.requestedLevel.wireName}")
         appendLine("taint_policy: fail_closed_quarantine (taint=${ctx.taintPresent})")
-        appendLine("biometric_l3_gate: ${if (ctx.liveHumanBiometricApproved) "LIVE_HUMAN_APPROVED" else "LOCKED_NO_HEADLESS_L3"}")
+        val bioGateLabel = if (ctx.hasCryptographicBiometricReceipt) {
+            "CRYPTO_RECEIPT_VERIFIED"
+        } else {
+            "LOCKED_NO_HEADLESS_L3"
+        }
+        appendLine("biometric_l3_gate: $bioGateLabel")
         appendLine("max_llm_tokens: ${boundedHeartbeatTokens(ctx.llmTokenCap)} / $MAX_HEARTBEAT_LLM_TOKENS")
         appendLine("ambient_cloud_egress: ${HeartbeatStudioTokens.ZERO_BYTES_NBSP}")
         append("last_verdict: ${result.outcome.wireName}")
@@ -1288,6 +1440,60 @@ data class HeartbeatPipelineAndSynergyState(
     val activeSplicedPlan: SplicedSynergyPlan
         get() = ComposableSynergyCatalog.splice(primary = selectedSynergy, partner = splicedPartner)
 
+    val biometricGateSubtitle: String
+        get() {
+            val receipt = heartbeatContext.biometricReceipt
+            return if (heartbeatContext.hasCryptographicBiometricReceipt && receipt != null) {
+                "Verified P-256 hardware biometric receipt (${receipt.modality} · ${receipt.challengeSha256Hex.take(12)}…)"
+            } else {
+                VerifiedHeartbeatBiometricReceipt.LOCKED_UI_GATE_MESSAGE
+            }
+        }
+
+    /**
+     * Refuses any plain UI switch attempt to set `liveHumanBiometricApproved = true` without a
+     * verified hardware `BiometricPrompt` P-256 assertion receipt. If a receipt is active, revokes it.
+     */
+    fun attemptUiBiometricToggleWithoutHardware(): HeartbeatPipelineAndSynergyState {
+        if (heartbeatContext.hasCryptographicBiometricReceipt) {
+            return revokeBiometricReceipt()
+        }
+        return copy(
+            heartbeatContext = heartbeatContext.copy(
+                liveHumanBiometricApproved = false,
+                cryptographicBiometricReceiptSha256 = null,
+                biometricReceipt = null
+            ),
+            activeQuickTest = null,
+            statusBanner = VerifiedHeartbeatBiometricReceipt.LOCKED_UI_GATE_MESSAGE
+        )
+    }
+
+    fun applyVerifiedBiometricReceipt(receipt: VerifiedHeartbeatBiometricReceipt): HeartbeatPipelineAndSynergyState {
+        if (!receipt.isVerified) {
+            return attemptUiBiometricToggleWithoutHardware()
+        }
+        return copy(
+            heartbeatContext = heartbeatContext.copy(
+                liveHumanBiometricApproved = true,
+                cryptographicBiometricReceiptSha256 = receipt.challengeSha256Hex,
+                biometricReceipt = receipt
+            ),
+            activeQuickTest = null,
+            statusBanner = "Verified P-256 hardware biometric receipt (${receipt.modality}) · ${HeartbeatStudioTokens.ZERO_BYTES_CLOUD_NBSP}"
+        )
+    }
+
+    fun revokeBiometricReceipt(): HeartbeatPipelineAndSynergyState = copy(
+        heartbeatContext = heartbeatContext.copy(
+            liveHumanBiometricApproved = false,
+            cryptographicBiometricReceiptSha256 = null,
+            biometricReceipt = null
+        ),
+        activeQuickTest = null,
+        statusBanner = VerifiedHeartbeatBiometricReceipt.LOCKED_UI_GATE_MESSAGE
+    )
+
     fun applyQuickTest(preset: HeartbeatQuickTestPreset): HeartbeatPipelineAndSynergyState {
         val nextCtx = preset.toContext()
         val res = SovereignHeartbeatEvaluator.evaluate(nextCtx)
@@ -1857,7 +2063,11 @@ private fun HeartbeatTabSection(
                 HbStudioKeyValueRow("Local LLM Tokens", "${result.llmTokensUsed} / ${SovereignHeartbeatEvaluator.MAX_HEARTBEAT_LLM_TOKENS}", isLargeFont)
                 HbStudioKeyValueRow("Ambient Cloud Egress", HeartbeatStudioTokens.ZERO_BYTES_NBSP, isLargeFont)
                 HbStudioKeyValueRow("Local State Mutated", if (result.mutatedLocalState) "YES (Verified Local)" else "NO (0 Mutations)", isLargeFont)
-                HbStudioKeyValueRow("Executed L3 Irreversible", if (result.executedL3) "YES (Live Biometric)" else "NO", isLargeFont)
+                HbStudioKeyValueRow(
+                    "Executed L3 Irreversible",
+                    if (result.executedL3) "YES (Crypto Biometric Receipt)" else "NO",
+                    isLargeFont
+                )
             }
         },
         // Card 2: 4 One-Tap Quick Tests
@@ -2046,22 +2256,12 @@ private fun HeartbeatTabSection(
                         )
                     }
                 )
-                HbToggleRow(
+                HbBiometricHardwareGateRow(
                     tag = "hb_toggle_live_biometric",
-                    title = "Live Human Biometric Approved",
-                    subtitle = if (state.heartbeatContext.liveHumanBiometricApproved) "StrongBox / BiometricPrompt live presence confirmed" else "Headless background tick (L3 strictly blocked)",
-                    isOn = state.heartbeatContext.liveHumanBiometricApproved,
-                    activeColor = HbStudioEmeraldFill,
-                    icon = Icons.Default.Fingerprint,
-                    onToggle = {
-                        onStateChange(
-                            state.copy(
-                                heartbeatContext = state.heartbeatContext.copy(
-                                    liveHumanBiometricApproved = !state.heartbeatContext.liveHumanBiometricApproved
-                                ),
-                                activeQuickTest = null
-                            )
-                        )
+                    subtitle = state.biometricGateSubtitle,
+                    isVerified = state.heartbeatContext.hasCryptographicBiometricReceipt,
+                    onClick = {
+                        onStateChange(state.attemptUiBiometricToggleWithoutHardware())
                     }
                 )
             }
@@ -3164,6 +3364,78 @@ private fun HbToggleRow(
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     color = if (isOn) Color.White else SelfwareColors.TextMuted
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HbBiometricHardwareGateRow(
+    tag: String,
+    subtitle: String,
+    isVerified: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        color = SelfwareColors.PanelAlt,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(
+            if (isVerified) 1.5.dp else 1.dp,
+            if (isVerified) HbStudioEmeraldFill.copy(alpha = 0.75f) else SelfwareColors.Hairline
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .testTag(tag)
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                contentDescription = "Hardware Biometric L3 Gate. $subtitle"
+            }
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (isVerified) HbStudioEmeraldFill else SelfwareColors.Panel)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Fingerprint,
+                    contentDescription = null,
+                    tint = if (isVerified) Color.White else SelfwareColors.TextPrimary,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    "Hardware Biometric L3 Gate",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = SelfwareColors.TextPrimary
+                )
+                Text(ltrToken(subtitle), fontSize = 11.sp, color = SelfwareColors.TextSecondary)
+            }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (isVerified) HbStudioEmeraldFill else SelfwareColors.Panel)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = if (isVerified) "VERIFIED" else "LOCKED",
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (isVerified) Color.White else SelfwareColors.TextMuted
                 )
             }
         }

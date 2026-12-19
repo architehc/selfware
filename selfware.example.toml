@@ -59,8 +59,16 @@ temperature = 0.1
 # shipping a five-figure default.
 max_iterations = 100
 step_timeout_secs = 600
+# Automatically fall back to local in-process FunctionGemma 270M on 127.0.0.1
+# loopback (0 off-device prompt bytes) whenever no primary endpoint is available:
+auto_offline_fallback = true
 # Uncomment for non-native XML servers (the default `boot-assistant` profile enables native_function_calling = true)
 # native_function_calling = false
+
+[phi.policy]
+# Keep local FunctionGemma 270M active as the zero-network fallback engine when
+# no external or LAN endpoint is reachable:
+offline_fallback_fg270m = true
 
 [continuous_work]
 enabled = true

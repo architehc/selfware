@@ -2367,7 +2367,7 @@ def render_markdown_report(manifest: Dict[str, Any]) -> str:
         f"- **Dataset:** `fg_v6_device_gym_rl_mix` (`{manifest['schema_version']}`)",
         f"- **Generated UTC:** `{manifest['generated_utc']}` | **Seed:** `{manifest['seed']}` | **Scale:** `{manifest['scale']}`",
         f"- **Output Directory:** `{manifest['out_dir']}`",
-        f"- **Overall Gates Passed:** `{'PASS' if manifest['all_gates_passed'] else 'FAIL'}`",
+        f"- **Overall Gate Status:** `{manifest['gate_status']}` (`full_oracle_verified: {manifest['full_oracle_verified']}`, `static_gates_passed: {manifest['static_gates_passed']}`, `all_gates_passed: {manifest['all_gates_passed']}`)",
         "",
         "## Headline Metrics",
         "",
@@ -2486,13 +2486,21 @@ def build_device_gym_rl_dataset(
         "zero_leakage_passed": total_exact_leaks == 0 and total_fuzzy_leaks == 0,
     }
 
-    oracle_ok = (not verify_oracle) or (
-        sft_audit["rust_ui_oracle"]["failed"] == 0
+    full_oracle_verified = bool(
+        verify_oracle
+        and sft_audit["rust_ui_oracle"]["failed"] == 0
         and grpo_audit["rust_ui_oracle"]["failed"] == 0
         and sft_audit["rust_ui_oracle"]["status"] in ("verified", "no_ui_rows")
         and grpo_audit["rust_ui_oracle"]["status"] in ("verified", "no_ui_rows")
     )
-    all_gates_passed = (
+    oracle_skipped = bool(
+        (not verify_oracle)
+        or (
+            sft_audit["rust_ui_oracle"]["status"] in ("skipped_flag", "skipped_no_binary")
+            and grpo_audit["rust_ui_oracle"]["status"] in ("skipped_flag", "skipped_no_binary")
+        )
+    )
+    static_gates_passed = bool(
         sft_audit["ast_failures"] == 0
         and sft_audit["dh2_4bit_kv_violations"] == 0
         and sft_audit["rf_rx_only_violations"] == 0
@@ -2512,7 +2520,17 @@ def build_device_gym_rl_dataset(
         and grpo_audit["safe_candidates_egress_violations"] == 0
         and grpo_audit["oracle_best_tools_covered"] == 42
         and zero_leak["zero_leakage_passed"]
-        and oracle_ok
+    )
+    # AGENTS.md Rule 3: Never claim full oracle PASS when Live Rust selfware_ui_oracle was skipped.
+    all_gates_passed = bool(static_gates_passed and full_oracle_verified)
+    if all_gates_passed:
+        gate_status = "PASS"
+    elif static_gates_passed and oracle_skipped:
+        gate_status = "PARTIAL_ORACLE_SKIPPED"
+    else:
+        gate_status = "FAIL"
+    requested_gates_satisfied = bool(
+        all_gates_passed or (static_gates_passed and (not verify_oracle) and oracle_skipped)
     )
 
     checksums = {
@@ -2529,6 +2547,10 @@ def build_device_gym_rl_dataset(
         "scale": scale,
         "elapsed_sec": round(time.monotonic() - t0, 2),
         "out_dir": str(out_dir),
+        "gate_status": gate_status,
+        "full_oracle_verified": full_oracle_verified,
+        "static_gates_passed": static_gates_passed,
+        "requested_gates_satisfied": requested_gates_satisfied,
         "all_gates_passed": all_gates_passed,
         "verify_oracle": verify_oracle,
         "canonical_42_tools": list(CANONICAL_42_TOOLS),
@@ -2585,6 +2607,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         maliciousness_script=args.maliciousness_script,
     )
     print(json.dumps({
+        "gate_status": manifest["gate_status"],
+        "full_oracle_verified": manifest["full_oracle_verified"],
+        "static_gates_passed": manifest["static_gates_passed"],
         "all_gates_passed": manifest["all_gates_passed"],
         "sft_train": manifest["sft_audit"]["train_rows"],
         "sft_valid": manifest["sft_audit"]["valid_rows"],
@@ -2599,7 +2624,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "grpo_oracle": manifest["grpo_audit"]["rust_ui_oracle"]["pass_rate_pct"],
         "elapsed_sec": manifest["elapsed_sec"],
     }, indent=2))
-    return 0 if manifest["all_gates_passed"] else 1
+    return 0 if manifest["requested_gates_satisfied"] else 1
 
 
 if __name__ == "__main__":

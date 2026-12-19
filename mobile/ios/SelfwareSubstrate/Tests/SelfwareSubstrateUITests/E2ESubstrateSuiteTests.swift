@@ -1011,7 +1011,7 @@ final class E2ESubstrateSuiteTests: XCTestCase {
                         bundle: bundle,
                         viewportOverride: vp,
                         appState: .constant([:]),
-                        onDispatchAction: { _, _, _, _ in },
+                        onDispatchAction: { _, _, _, _, _ in },
                         onVoicePrompt: { _ in },
                         onRollback: { _ in }
                     )

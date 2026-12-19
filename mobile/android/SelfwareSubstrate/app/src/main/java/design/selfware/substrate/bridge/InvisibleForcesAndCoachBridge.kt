@@ -1875,8 +1875,8 @@ class InvisibleForcesAndCoachBridge(
         val fallbackReceipt = fallbackCoach.burnVolatile()
         if (canUseNativeJni() && mode == CoachPersistenceMode.L3_BURNABLE) {
             runCatching {
-                client!!.onLifecycleEvent(MobileLifecycleEvent.BACKGROUND, MobileThermalLevel.NOMINAL)
-                client.onLifecycleEvent(MobileLifecycleEvent.FOREGROUND, MobileThermalLevel.NOMINAL)
+                client!!.onLifecycleEventNonBlocking(MobileLifecycleEvent.BACKGROUND, MobileThermalLevel.NOMINAL)
+                client.onLifecycleEventNonBlocking(MobileLifecycleEvent.FOREGROUND, MobileThermalLevel.NOMINAL)
             }
         }
         return fallbackReceipt

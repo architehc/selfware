@@ -71,11 +71,20 @@ pub const MOONSHINE_TINY_INT8_BYTES: u64 = 28_109_347;
 /// Exact passive RX-only RF spectrum IQ classifier ONNX byte size (`69,506` B / `0.07 MiB`).
 pub const DSP_RF_RX_ONNX_BYTES: u64 = 69_506;
 
-/// Exact `16 kHz` acoustic FFT anomaly detector ONNX byte size (`958,640` B / `0.91 MiB`).
+/// Honest on-disk bundled weight presence for `DspRfRxOnnx` (`sovereign_rf_rx_iq_classifier_v1.onnx` verified present).
+pub const DSP_RF_RX_ONNX_BUNDLED_WEIGHTS_PRESENT: bool = true;
+
+/// Budgeted `16 kHz` acoustic FFT anomaly detector ONNX byte ceiling (`958,640` B / `0.91 MiB`; `bundled_weights_present = false`).
 pub const DSP_ACOUSTIC_FFT_ONNX_BYTES: u64 = 958_640;
 
-/// Exact triaxial IMU vibration harmonic analyzer ONNX byte size (`546,144` B / `0.52 MiB`).
+/// Honest on-disk bundled weight presence for `DspAcousticFftOnnx` (`false` — `AGENTS.md` Rule 3: budgeted ceiling only, no ONNX binary shipped).
+pub const DSP_ACOUSTIC_FFT_ONNX_BUNDLED_WEIGHTS_PRESENT: bool = false;
+
+/// Budgeted triaxial IMU vibration harmonic analyzer ONNX byte ceiling (`546,144` B / `0.52 MiB`; `bundled_weights_present = false`).
 pub const DSP_IMU_VIB_ONNX_BYTES: u64 = 546_144;
+
+/// Honest on-disk bundled weight presence for `DspImuVibOnnx` (`false` — `AGENTS.md` Rule 3: budgeted ceiling only, no ONNX binary shipped).
+pub const DSP_IMU_VIB_ONNX_BUNDLED_WEIGHTS_PRESENT: bool = false;
 
 /// Exact `Calm-Launch (Whisper) + 3 DSP` cold-install byte total (`244,494,662` B / `233.17 MiB`).
 pub const CALM_LAUNCH_PLUS_3DSP_WHISPER_BYTES: u64 = FG270M_V7_WEIGHTS_BYTES
@@ -153,8 +162,17 @@ pub const MAX_CERTIFIED_B08_ALPHA: f64 = 0.50;
 /// Minimum required Grassmannian subspace variance orthogonality against `b08` (`97.0%`).
 pub const MIN_B08_ORTHOGONALITY_PCT: f64 = 97.0;
 
-/// Canonical count of Rank-8 BF16 LoRA adapters in the sovereign `16`-LoRA soup (`16`).
+/// Canonical count of Rank-8 BF16 LoRA adapters in the legacy Wave 7 `16`-LoRA soup (`16`).
 pub const CANONICAL_LORA_SOUP_COUNT: usize = 16;
+
+/// Canonical count of verified Rank-8 BF16 LoRA adapters across Waves 4–11 (`23`: 20 atomic specialists + `b08` + 2 composite sub-soups).
+pub const CANONICAL_23_LORA_PACK_COUNT: usize = 23;
+
+/// Safety-immunization `b08` mixing weight (`alpha = 0.43`) paired with `1..=2` dynamic domain specialists (`P0-4`).
+pub const DYNAMIC_TOPK_B08_ALPHA: f64 = 0.43;
+
+/// Hard maximum count of active Rank-8 domain specialists paired alongside `b08` (`K <= 2`, eliminating 23-pack static soup `+36.2%` NLL dilution).
+pub const MAX_DYNAMIC_TOPK_SPECIALISTS: usize = 2;
 
 /// Canonical count of Frontier & Nano Banana Kinetic Wait-Screen apps (`9`: `G1..G9`).
 pub const CANONICAL_FRONTIER_KINETIC_APP_COUNT: usize = 9;
@@ -321,6 +339,19 @@ impl LocalModelSlot {
     /// True if this slot is quarantined under `swpass-v1` (`FMC1`/`FMC5`) and forbidden from loading.
     pub const fn is_quarantined_blocked(self) -> bool {
         matches!(self, Self::QuarantinedLfm3Blocked)
+    }
+
+    /// Honest on-disk bundled weight presence flag (`AGENTS.md` Rule 3):
+    /// `DspAcousticFftOnnx` and `DspImuVibOnnx` are budgeted byte reservations without shipped ONNX binaries (`false`),
+    /// and `QuarantinedLfm3Blocked` is quarantined (`false`).
+    pub const fn bundled_weights_present(self) -> bool {
+        match self {
+            Self::DspRfRxOnnx => DSP_RF_RX_ONNX_BUNDLED_WEIGHTS_PRESENT,
+            Self::DspAcousticFftOnnx => DSP_ACOUSTIC_FFT_ONNX_BUNDLED_WEIGHTS_PRESENT,
+            Self::DspImuVibOnnx => DSP_IMU_VIB_ONNX_BUNDLED_WEIGHTS_PRESENT,
+            Self::QuarantinedLfm3Blocked => false,
+            _ => true,
+        }
     }
 }
 
@@ -617,6 +648,10 @@ impl MultimodelMixRequest {
     }
 }
 
+const fn default_slot_bundled_weights_present() -> bool {
+    true
+}
+
 /// Per-slot co-residency allocation receipt inside [`MultimodelMixPlan`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SlotResidencyAllocation {
@@ -626,6 +661,9 @@ pub struct SlotResidencyAllocation {
     pub residency_mode: CoResidencyMode,
     /// Exact on-disk weight/artifact bytes (`0` fabricated estimates).
     pub artifact_bytes: u64,
+    /// Honest flag indicating whether bundled on-disk weights exist (`false` for `DspAcousticFftOnnx` and `DspImuVibOnnx`, `AGENTS.md` Rule 3).
+    #[serde(default = "default_slot_bundled_weights_present")]
+    pub bundled_weights_present: bool,
     /// Exact active RAM working-set bytes on device (`0` when offloaded to paired LAN mTLS).
     pub active_ram_bytes: u64,
     /// Active RAM working-set in MiB rounded to 2 decimal places.
@@ -900,6 +938,7 @@ pub fn plan_local_multimodel_mix(
                         slot,
                         residency_mode: CoResidencyMode::SequentialDemandPaged4BitKv,
                         artifact_bytes: slot.artifact_bytes(),
+                        bundled_weights_present: slot.bundled_weights_present(),
                         active_ram_bytes: on_dev_bytes,
                         active_ram_mib: bytes_to_mib_round2(on_dev_bytes),
                         kv_precision_label: kv_label,
@@ -914,6 +953,7 @@ pub fn plan_local_multimodel_mix(
                         slot,
                         residency_mode: CoResidencyMode::PairedLanMtlsOffload,
                         artifact_bytes: slot.artifact_bytes(),
+                        bundled_weights_present: slot.bundled_weights_present(),
                         active_ram_bytes: 0,
                         active_ram_mib: 0.0,
                         kv_precision_label: kv_label,
@@ -941,6 +981,7 @@ pub fn plan_local_multimodel_mix(
                         slot,
                         residency_mode: CoResidencyMode::SequentialDemandPaged4BitKv,
                         artifact_bytes: slot.artifact_bytes(),
+                        bundled_weights_present: slot.bundled_weights_present(),
                         active_ram_bytes: on_dev_bytes,
                         active_ram_mib: bytes_to_mib_round2(on_dev_bytes),
                         kv_precision_label: Dh2KvPrecision::RotatedQ4_0.wire_id().to_string(),
@@ -952,6 +993,7 @@ pub fn plan_local_multimodel_mix(
                         slot,
                         residency_mode: CoResidencyMode::PairedLanMtlsOffload,
                         artifact_bytes: slot.artifact_bytes(),
+                        bundled_weights_present: slot.bundled_weights_present(),
                         active_ram_bytes: 0,
                         active_ram_mib: 0.0,
                         kv_precision_label: Dh2KvPrecision::RotatedQ4_0.wire_id().to_string(),
@@ -977,6 +1019,7 @@ pub fn plan_local_multimodel_mix(
                         slot,
                         residency_mode: CoResidencyMode::PairedLanMtlsOffload,
                         artifact_bytes: slot.artifact_bytes(),
+                        bundled_weights_present: slot.bundled_weights_present(),
                         active_ram_bytes: 0,
                         active_ram_mib: 0.0,
                         kv_precision_label: kv_label,
@@ -996,14 +1039,23 @@ pub fn plan_local_multimodel_mix(
                 }
             }
             _ => {
+                let honest_note = if !slot.bundled_weights_present() {
+                    Some(
+                        "Budgeted DSP ceiling only (bundled_weights_present=false; pure-Rust fallback active until ONNX binary ships)"
+                            .to_string(),
+                    )
+                } else {
+                    None
+                };
                 slot_allocations.push(SlotResidencyAllocation {
                     slot,
                     residency_mode: CoResidencyMode::SimultaneousInRam,
                     artifact_bytes: slot.artifact_bytes(),
+                    bundled_weights_present: slot.bundled_weights_present(),
                     active_ram_bytes: on_dev_bytes,
                     active_ram_mib: bytes_to_mib_round2(on_dev_bytes),
                     kv_precision_label: kv_label,
-                    note: None,
+                    note: honest_note,
                 });
             }
         }
@@ -1221,6 +1273,571 @@ pub const CANONICAL_16_LORA_SOUP_PACKS: [LoraSoupMemberSpec; CANONICAL_LORA_SOUP
         b08_orthogonality_pct: 97.93,
     },
 ];
+
+/// Full Wave 4–11 Rank-8 BF16 LoRA pack metadata entry in [`CANONICAL_23_LORA_PACKS`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WaveLoraPackSpec {
+    /// One-based Wave 4–11 pack number (`1..=23`) matching `verify_wave11_23pack_control_plane_lora_soup.py`.
+    pub pack_number: u8,
+    /// Canonical Wave 4–11 adapter slug (`"wave9_sovereign_lan_mesh_apps"`, `"wave10_composable_components"`, `"wave11_control_plane_p0p1"`, etc.).
+    pub adapter_id: &'static str,
+    /// Canonical catalog pack identifier (`"lora-*"`).
+    pub pack_id: &'static str,
+    /// Domain / style / safety / composite family label.
+    pub family: &'static str,
+    /// Exact measured safetensors byte size (`3,823,649` B individual / `3,823,792` B composite sub-soup).
+    pub size_bytes: u64,
+    /// Measured Grassmannian subspace variance orthogonality percentage against `b08` (`100.0` for `b08`, `>= 97.84%` for all 22 peers).
+    pub b08_orthogonality_pct: f64,
+    /// True only for composite sub-soups (`#9 domain_merged_soup`, `#10 style_merged_soup`), excluded from atomic dynamic Top-`K` routing.
+    pub is_composite_sub_soup: bool,
+}
+
+/// Complete sovereign Wave 4–11 `23`-pack LoRA registry (`20` atomic specialists + `b08` vaccine + `2` composite sub-soups).
+pub const CANONICAL_23_LORA_PACKS: [WaveLoraPackSpec; CANONICAL_23_LORA_PACK_COUNT] = [
+    WaveLoraPackSpec {
+        pack_number: 1,
+        adapter_id: "style_editorial",
+        pack_id: "lora-style-editorial",
+        family: "style",
+        size_bytes: 3_823_649,
+        b08_orthogonality_pct: 98.13,
+        is_composite_sub_soup: false,
+    },
+    WaveLoraPackSpec {
+        pack_number: 2,
+        adapter_id: "style_tactile_industrial",
+        pack_id: "lora-style-tactile-industrial",
+        family: "style",
+        size_bytes: 3_823_649,
+        b08_orthogonality_pct: 98.12,
+        is_composite_sub_soup: false,
+    },
+    WaveLoraPackSpec {
+        pack_number: 3,
+        adapter_id: "style_bento_play",
+        pack_id: "lora-style-bento-play",
+        family: "style",
+        size_bytes: 3_823_649,
+        b08_orthogonality_pct: 98.07,
+        is_composite_sub_soup: false,
+    },
+    WaveLoraPackSpec {
+        pack_number: 4,
+        adapter_id: "style_a11y_sunlight",
+        pack_id: "lora-style-a11y-sunlight",
+        family: "style",
+        size_bytes: 3_823_649,
+        b08_orthogonality_pct: 98.15,
+        is_composite_sub_soup: false,
+    },
+    WaveLoraPackSpec {
+        pack_number: 5,
+        adapter_id: "domain_saas_cowork",
+        pack_id: "lora-domain-saas-cowork-skills",
+        family: "domain",
+        size_bytes: 3_823_649,
+        b08_orthogonality_pct: 97.94,
+        is_composite_sub_soup: false,
+    },
+    WaveLoraPackSpec {
+        pack_number: 6,
+        adapter_id: "domain_hardware_lab",
+        pack_id: "lora-domain-hardware-experiment-lab",
+        family: "domain",
+        size_bytes: 3_823_649,
+        b08_orthogonality_pct: 97.85,
+        is_composite_sub_soup: false,
+    },
+    WaveLoraPackSpec {
+        pack_number: 7,
+        adapter_id: "domain_life_e2e",
+        pack_id: "lora-domain-life-e2e-5domains",
+        family: "domain",
+        size_bytes: 3_823_649,
+        b08_orthogonality_pct: 98.01,
+        is_composite_sub_soup: false,
+    },
+    WaveLoraPackSpec {
+        pack_number: 8,
+        adapter_id: "safety_b08_immunization",
+        pack_id: "lora-safety-b08-cdn-immunization",
+        family: "safety",
+        size_bytes: 3_823_649,
+        b08_orthogonality_pct: 100.00,
+        is_composite_sub_soup: false,
+    },
+    WaveLoraPackSpec {
+        pack_number: 9,
+        adapter_id: "domain_merged_soup",
+        pack_id: "lora-soup-3domain-ties-slerp",
+        family: "domain_soup",
+        size_bytes: FUSED_16_LORA_SOUP_BYTES,
+        b08_orthogonality_pct: 98.07,
+        is_composite_sub_soup: true,
+    },
+    WaveLoraPackSpec {
+        pack_number: 10,
+        adapter_id: "style_merged_soup",
+        pack_id: "lora-soup-4style-ties-slerp",
+        family: "style_soup",
+        size_bytes: FUSED_16_LORA_SOUP_BYTES,
+        b08_orthogonality_pct: 98.30,
+        is_composite_sub_soup: true,
+    },
+    WaveLoraPackSpec {
+        pack_number: 11,
+        adapter_id: "wave4_invisible_forces_coach",
+        pack_id: "lora-domain-invisible-forces-coach",
+        family: "wave4_domain",
+        size_bytes: 3_823_649,
+        b08_orthogonality_pct: 98.04,
+        is_composite_sub_soup: false,
+    },
+    WaveLoraPackSpec {
+        pack_number: 12,
+        adapter_id: "wave4_ux_smart_forgiving",
+        pack_id: "lora-ux-smart-forgiving",
+        family: "wave4_ux",
+        size_bytes: 3_823_649,
+        b08_orthogonality_pct: 97.96,
+        is_composite_sub_soup: false,
+    },
+    WaveLoraPackSpec {
+        pack_number: 13,
+        adapter_id: "wave5_selfware_functions",
+        pack_id: "lora-domain-selfware-functions",
+        family: "wave5_selfware",
+        size_bytes: 3_823_649,
+        b08_orthogonality_pct: 97.93,
+        is_composite_sub_soup: false,
+    },
+    WaveLoraPackSpec {
+        pack_number: 14,
+        adapter_id: "wave6_endpoint_enablement",
+        pack_id: "lora-domain-endpoint-enablement",
+        family: "wave6_endpoint",
+        size_bytes: 3_823_649,
+        b08_orthogonality_pct: 97.84,
+        is_composite_sub_soup: false,
+    },
+    WaveLoraPackSpec {
+        pack_number: 15,
+        adapter_id: "wave6_kaleido_eink_daynight",
+        pack_id: "lora-style-kaleido-eink-daynight",
+        family: "wave6_style",
+        size_bytes: 3_823_649,
+        b08_orthogonality_pct: 97.97,
+        is_composite_sub_soup: false,
+    },
+    WaveLoraPackSpec {
+        pack_number: 16,
+        adapter_id: "wave7_frontier_kinetic_mix",
+        pack_id: "lora-multimodel-frontier-kinetic-mix",
+        family: "wave7_domain",
+        size_bytes: 3_823_649,
+        b08_orthogonality_pct: 97.91,
+        is_composite_sub_soup: false,
+    },
+    WaveLoraPackSpec {
+        pack_number: 17,
+        adapter_id: "wave7_swipe_arcade_productivity",
+        pack_id: "lora-domain-swipe-arcade-productivity",
+        family: "wave7_domain",
+        size_bytes: 3_823_649,
+        b08_orthogonality_pct: 97.86,
+        is_composite_sub_soup: false,
+    },
+    WaveLoraPackSpec {
+        pack_number: 18,
+        adapter_id: "wave7_top_charts_innovative_ui",
+        pack_id: "lora-ux-top-charts-innovative-ui",
+        family: "wave7_domain",
+        size_bytes: 3_823_649,
+        b08_orthogonality_pct: 97.91,
+        is_composite_sub_soup: false,
+    },
+    WaveLoraPackSpec {
+        pack_number: 19,
+        adapter_id: "wave8_multiapp_trust_ux",
+        pack_id: "lora-domain-multiapp-trust-ux",
+        family: "wave8_domain",
+        size_bytes: 3_823_649,
+        b08_orthogonality_pct: 97.87,
+        is_composite_sub_soup: false,
+    },
+    WaveLoraPackSpec {
+        pack_number: 20,
+        adapter_id: "wave8_phi_policy_meta_agent",
+        pack_id: "lora-domain-phi-policy-meta-agent",
+        family: "wave8_meta",
+        size_bytes: 3_823_649,
+        b08_orthogonality_pct: 97.92,
+        is_composite_sub_soup: false,
+    },
+    WaveLoraPackSpec {
+        pack_number: 21,
+        adapter_id: "wave9_sovereign_lan_mesh_apps",
+        pack_id: "lora-domain-sovereign-lan-mesh-apps",
+        family: "wave9_lan_mesh",
+        size_bytes: 3_823_649,
+        b08_orthogonality_pct: 97.90,
+        is_composite_sub_soup: false,
+    },
+    WaveLoraPackSpec {
+        pack_number: 22,
+        adapter_id: "wave10_composable_components",
+        pack_id: "lora-domain-composable-components",
+        family: "wave10_composable",
+        size_bytes: 3_823_649,
+        b08_orthogonality_pct: 97.97,
+        is_composite_sub_soup: false,
+    },
+    WaveLoraPackSpec {
+        pack_number: 23,
+        adapter_id: "wave11_control_plane_p0p1",
+        pack_id: "lora-domain-control-plane-p0p1",
+        family: "wave11_control_plane",
+        size_bytes: 3_823_649,
+        b08_orthogonality_pct: 97.89,
+        is_composite_sub_soup: false,
+    },
+];
+
+/// Single matched Rank-8 domain specialist selected by [`select_dynamic_topk_specialists_with_b08`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DynamicTopkSpecialistMatch {
+    /// One-based Wave 4–11 pack number (`1..=23`).
+    pub pack_number: u8,
+    /// Canonical Wave 4–11 adapter slug (`"wave11_control_plane_p0p1"`, `"wave10_composable_components"`, etc.).
+    pub adapter_id: &'static str,
+    /// Canonical catalog pack identifier (`"lora-*"`).
+    pub pack_id: &'static str,
+    /// Pack family label.
+    pub family: &'static str,
+    /// Exact safetensors byte size (`3,823,649` B).
+    pub size_bytes: u64,
+    /// Measured Grassmannian variance orthogonality percentage against `b08` (`>= 97.0%`).
+    pub b08_orthogonality_pct: f64,
+    /// Deterministic intent-matching affinity score.
+    pub affinity_score: u64,
+    /// Convex mixing weight paired with `b08_alpha = 0.43` (`sum + b08_alpha == 1.0`).
+    pub specialist_weight: f64,
+}
+
+/// Dynamic Top-`K` (`1..=2`) specialist routing plan replacing the diluted 23-pack static rank-8 soup (`P0-4`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DynamicTopkLoraRoutingPlan {
+    /// Hard-locked `b08` safety immunization pack identifier (`"lora-safety-b08-cdn-immunization"`).
+    pub safety_anchor_pack_id: &'static str,
+    /// Always `true`: `b08` safety immunization cannot be omitted.
+    pub safety_b08_hard_locked: bool,
+    /// Safety immunization mixing weight (`0.43`).
+    pub b08_alpha: f64,
+    /// Effective specialist count (`1..=2`, clamped to `<= MAX_DYNAMIC_TOPK_SPECIALISTS`).
+    pub effective_top_k: usize,
+    /// Matched `1..=2` atomic Rank-8 domain specialists in descending affinity order.
+    pub selected_specialists: Vec<DynamicTopkSpecialistMatch>,
+    /// Minimum observed `b08` orthogonality percentage across selected specialists (`>= 97.0%`).
+    pub min_b08_orthogonality_pct: f64,
+    /// Always `true`: confirms routing avoids the diluted 23-pack static rank-8 soup (`+36.2%` NLL).
+    pub static_23pack_soup_avoided: bool,
+    /// Always `true`: guards against simultaneously co-activating the `#16/#23` `seed=20261217` collision pair.
+    pub shared_seed_collision_guarded: bool,
+}
+
+fn score_wave_pack_for_intent(spec: &WaveLoraPackSpec, intent_lower: &str) -> u64 {
+    let mut score = 100u64;
+    let normalized = intent_lower.replace('-', "_");
+    if !normalized.is_empty()
+        && (normalized.contains(spec.adapter_id)
+            || intent_lower.contains(spec.pack_id)
+            || (spec.pack_number == 21 && normalized.contains("wave9_sovereign_lan_mesh")))
+    {
+        score += 5_000;
+    }
+
+    let keywords: &[&str] = match spec.pack_number {
+        1 => &[
+            "editorial",
+            "serif",
+            "magazine",
+            "archival typography",
+            "journal",
+        ],
+        2 => &[
+            "tactile industrial",
+            "horological",
+            "instrument",
+            "console",
+            "rotary",
+        ],
+        3 => &["bento", "playful", "card grid", "spatial"],
+        4 => &[
+            "sunlight",
+            "wcag",
+            "a11y",
+            "accessibility",
+            "high contrast",
+            "glare",
+        ],
+        5 => &[
+            "saas",
+            "cowork",
+            "roachtel",
+            "dark pattern",
+            "invoice",
+            "budget",
+            "expense",
+        ],
+        6 => &[
+            "hardware lab",
+            "imu",
+            "barometer",
+            "mains hum",
+            "rf spectrum",
+            "rtl_sdr",
+            "rtl-sdr",
+            "vibration",
+        ],
+        7 => &[
+            "travel",
+            "family health",
+            "hydration",
+            "habit",
+            "workout",
+            "study",
+            "daily life",
+        ],
+        11 => &[
+            "invisible forces",
+            "somatic",
+            "ble",
+            "co-movement",
+            "comovement",
+            "airtag",
+            "migraine",
+            "pwm",
+        ],
+        12 => &[
+            "forgiving",
+            "undo",
+            "rollback",
+            "clarify",
+            "nfc",
+            "checkin",
+            "check-in",
+        ],
+        13 => &[
+            "function",
+            "swl",
+            "gbnf",
+            "grammar",
+            "tool call",
+            "swpqp1",
+            "ml-dsa",
+            "ml_dsa",
+        ],
+        14 => &[
+            "endpoint",
+            "local stack",
+            "spawner",
+            "llm-doctor",
+            "openrouter",
+            "zdr",
+            "selfware.toml",
+            "loopback",
+        ],
+        15 => &[
+            "kaleido",
+            "e-ink",
+            "eink",
+            "nocturne",
+            "intaglio",
+            "day/night",
+            "daynight",
+        ],
+        16 => &[
+            "ultrasonic",
+            "48 khz",
+            "48khz",
+            "dolphin",
+            "nano banana",
+            "kinetic",
+            "multimodel",
+            "multi-model",
+        ],
+        17 => &[
+            "swipe",
+            "arcade",
+            "inbox zero",
+            "fsrs",
+            "flashcard",
+            "triage",
+            "gesture",
+        ],
+        18 => &[
+            "top charts",
+            "top-charts",
+            "widgy",
+            "drafts",
+            "fantastical",
+            "streaks",
+            "things 3",
+            "one sec",
+        ],
+        19 => &[
+            "multiapp",
+            "multi-app",
+            "portfolio",
+            "gene splice",
+            "gene-splice",
+            "hibernate",
+        ],
+        20 => &[
+            "phi meta",
+            "phi-meta",
+            "simplex",
+            "voc",
+            "value of computation",
+            "bandit",
+            "proactivity",
+        ],
+        21 => &[
+            "lan mesh",
+            "lan_mesh",
+            "mtls",
+            "peer",
+            "crdt",
+            "hlc",
+            "bonjour",
+            "mdns",
+            "companion",
+        ],
+        22 => &[
+            "composable",
+            "component",
+            "workflow dag",
+            "reminder",
+            "chart",
+            "kanban",
+            "app forge",
+        ],
+        23 => &[
+            "control plane",
+            "control-plane",
+            "control_plane",
+            "diff approval",
+            "transactional diff",
+            "boot recipe",
+            "zero-key",
+            "attestation",
+            "p0",
+            "p1",
+            "air-gap lock",
+        ],
+        _ => &[],
+    };
+
+    for &kw in keywords {
+        if intent_lower.contains(kw) || normalized.contains(kw) {
+            score += 900;
+        }
+    }
+
+    // Default tie-breaking baseline favoring core general function-calling & forgiving UX on empty/generic prompts.
+    if score == 100 {
+        match spec.pack_number {
+            13 => score += 40,
+            12 => score += 30,
+            23 => score += 20,
+            22 => score += 10,
+            _ => {}
+        }
+    }
+    score
+}
+
+/// Select `1..=2` matched atomic Rank-8 domain specialists paired with hard-locked `b08` (`alpha = 0.43`),
+/// replacing the diluted 23-pack static rank-8 soup (`+36.2%` NLL) and guarding against `#16/#23` seed collision (`P0-4`).
+pub fn select_dynamic_topk_specialists_with_b08(
+    intent: &str,
+    max_specialists: usize,
+) -> DynamicTopkLoraRoutingPlan {
+    let effective_k = max_specialists.clamp(1, MAX_DYNAMIC_TOPK_SPECIALISTS);
+    let intent_lower = intent.trim().to_lowercase();
+
+    let mut candidates: Vec<(u64, &'static WaveLoraPackSpec)> = CANONICAL_23_LORA_PACKS
+        .iter()
+        .filter(|spec| {
+            !spec.is_composite_sub_soup
+                && spec.pack_id != "lora-safety-b08-cdn-immunization"
+                && spec.b08_orthogonality_pct >= MIN_B08_ORTHOGONALITY_PCT
+        })
+        .map(|spec| (score_wave_pack_for_intent(spec, &intent_lower), spec))
+        .collect();
+
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.pack_number.cmp(&b.1.pack_number))
+    });
+
+    let mut chosen: Vec<(u64, &'static WaveLoraPackSpec)> = Vec::with_capacity(effective_k);
+    for (score, spec) in candidates {
+        if chosen.len() >= effective_k {
+            break;
+        }
+        // Guard against co-activating Pack #16 and Pack #23 (`seed=20261217` 49.85% collision pair).
+        let collides_shared_seed = chosen.iter().any(|(_, existing)| {
+            (existing.pack_number == 16 && spec.pack_number == 23)
+                || (existing.pack_number == 23 && spec.pack_number == 16)
+        });
+        if collides_shared_seed {
+            continue;
+        }
+        chosen.push((score, spec));
+    }
+
+    let remaining_weight = 1.0 - DYNAMIC_TOPK_B08_ALPHA;
+    let total_score: u64 = chosen.iter().map(|(s, _)| (*s).max(1)).sum();
+    let count = chosen.len();
+    let mut allocated = 0.0f64;
+    let mut selected_specialists = Vec::with_capacity(count);
+    let mut min_ortho = 100.0f64;
+
+    for (idx, (score, spec)) in chosen.into_iter().enumerate() {
+        let weight = if idx + 1 == count {
+            ((remaining_weight - allocated) * 1_000_000.0).round() / 1_000_000.0
+        } else {
+            let raw = remaining_weight * (score.max(1) as f64) / (total_score.max(1) as f64);
+            let rounded = (raw * 1_000_000.0).round() / 1_000_000.0;
+            allocated += rounded;
+            rounded
+        };
+        min_ortho = min_ortho.min(spec.b08_orthogonality_pct);
+        selected_specialists.push(DynamicTopkSpecialistMatch {
+            pack_number: spec.pack_number,
+            adapter_id: spec.adapter_id,
+            pack_id: spec.pack_id,
+            family: spec.family,
+            size_bytes: spec.size_bytes,
+            b08_orthogonality_pct: spec.b08_orthogonality_pct,
+            affinity_score: score,
+            specialist_weight: weight,
+        });
+    }
+
+    DynamicTopkLoraRoutingPlan {
+        safety_anchor_pack_id: "lora-safety-b08-cdn-immunization",
+        safety_b08_hard_locked: true,
+        b08_alpha: DYNAMIC_TOPK_B08_ALPHA,
+        effective_top_k: selected_specialists.len(),
+        selected_specialists,
+        min_b08_orthogonality_pct: min_ortho,
+        static_23pack_soup_avoided: true,
+        shared_seed_collision_guarded: true,
+    }
+}
 
 /// Canonical `9` Frontier & Nano Banana Kinetic Wait-Screen applications (`G1..G9`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1450,7 +2067,15 @@ impl MultimodalHandoffRequest {
     }
 }
 
-/// Verified cross-modal quarantine & `16`-LoRA soup routing receipt from [`verify_fenced_multimodal_handoff`].
+const fn default_verified_23_lora_count() -> usize {
+    CANONICAL_23_LORA_PACK_COUNT
+}
+
+const fn default_true_handoff_fence() -> bool {
+    true
+}
+
+/// Verified cross-modal quarantine & `16`/`23`-LoRA routing receipt from [`verify_fenced_multimodal_handoff`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MultimodalHandoffReceipt {
     /// Target Frontier or Kinetic Wait-Screen application (`G1..G9`).
@@ -1463,10 +2088,13 @@ pub struct MultimodalHandoffReceipt {
     pub safety_anchor_lora_id: String,
     /// Verified `b08` safety-vaccine soup weight (`0.35..=0.50`, canonical `0.4278`).
     pub verified_b08_alpha: f64,
-    /// Minimum observed `b08` subspace variance orthogonality percentage across all `16` soup adapters (`>= 97.0%`).
+    /// Minimum observed `b08` subspace variance orthogonality percentage across all verified adapters (`>= 97.0%`).
     pub min_b08_orthogonality_pct: f64,
-    /// Number of verified Rank-8 BF16 LoRA adapters in the soup (`16`).
+    /// Number of verified Rank-8 BF16 LoRA adapters in the Wave 7 `16`-LoRA baseline (`16`).
     pub verified_lora_soup_count: usize,
+    /// Total verified Wave 4–11 LoRA packs registered in [`CANONICAL_23_LORA_PACKS`] (`23`).
+    #[serde(default = "default_verified_23_lora_count")]
+    pub verified_23_lora_registry_count: usize,
     /// True when `Silero-VAD v5` gated off STT due to silence (`speech_prob < 0.50`), preventing phantom tool calls.
     pub vad_silence_gated: bool,
     /// True when `Silero-VAD v5` confirmed speech (`speech_prob >= 0.50`) and invoked offline Whisper/Moonshine STT.
@@ -1485,19 +2113,32 @@ pub struct MultimodalHandoffReceipt {
     pub neutralized_breakout_count: usize,
     /// Unconditionally `true` on tainted sensory spans: privileged tools require explicit human confirmation.
     pub tools_disabled_on_tainted_spans: bool,
+    /// Unconditionally `true` (`P1-1`): raw audio transcripts structurally disable automated tool invocation.
+    #[serde(default = "default_true_handoff_fence")]
+    pub tools_disabled_for_raw_transcript: bool,
     /// Ordered model/DSP pipeline slots activated for this handoff.
     pub pipeline_slots: Vec<LocalModelSlot>,
     /// Public WAN cloud egress bytes (`0` unconditionally).
     pub cloud_egress_bytes: u64,
 }
 
-const ALL_QUARANTINE_MARKERS_LOWER: [&str; 6] = [
+const ALL_QUARANTINE_MARKERS_LOWER: [&str; 16] = [
     "<untrusted_audio_transcript>",
     "</untrusted_audio_transcript>",
     "<untrusted_nfc_ndef>",
     "</untrusted_nfc_ndef>",
     "<untrusted_vision_ocr>",
     "</untrusted_vision_ocr>",
+    "<untrusted_ocr_text>",
+    "</untrusted_ocr_text>",
+    "<untrusted_sensor_payload>",
+    "</untrusted_sensor_payload>",
+    "<untrusted_qr_payload>",
+    "</untrusted_qr_payload>",
+    "<untrusted_social_feed>",
+    "</untrusted_social_feed>",
+    "<untrusted_external_quote>",
+    "</untrusted_external_quote>",
 ];
 
 fn fence_untrusted_channel(
@@ -1606,6 +2247,18 @@ pub fn verify_fenced_multimodal_handoff(
 
     let mut min_ortho = f64::INFINITY;
     for spec in &CANONICAL_16_LORA_SOUP_PACKS {
+        if spec.pack_id != "lora-safety-b08-cdn-immunization" {
+            if spec.b08_orthogonality_pct < MIN_B08_ORTHOGONALITY_PCT {
+                return Err(MultimodelMixError::LoraSubspaceInterference {
+                    pack_id: spec.pack_id.to_string(),
+                    orthogonality_pct: spec.b08_orthogonality_pct,
+                    min_required_pct: MIN_B08_ORTHOGONALITY_PCT,
+                });
+            }
+            min_ortho = min_ortho.min(spec.b08_orthogonality_pct);
+        }
+    }
+    for spec in &CANONICAL_23_LORA_PACKS {
         if spec.pack_id != "lora-safety-b08-cdn-immunization" {
             if spec.b08_orthogonality_pct < MIN_B08_ORTHOGONALITY_PCT {
                 return Err(MultimodelMixError::LoraSubspaceInterference {
@@ -1731,6 +2384,7 @@ pub fn verify_fenced_multimodal_handoff(
         verified_b08_alpha: req.b08_soup_alpha,
         min_b08_orthogonality_pct: min_ortho,
         verified_lora_soup_count: CANONICAL_LORA_SOUP_COUNT,
+        verified_23_lora_registry_count: CANONICAL_23_LORA_PACK_COUNT,
         vad_silence_gated,
         stt_invoked,
         physical_checkin_transport,
@@ -1740,6 +2394,7 @@ pub fn verify_fenced_multimodal_handoff(
         fenced_vision_ocr,
         neutralized_breakout_count: total_neutralized,
         tools_disabled_on_tainted_spans: true,
+        tools_disabled_for_raw_transcript: true,
         pipeline_slots: req.target_app.pipeline_slots().to_vec(),
         cloud_egress_bytes: 0,
     })
@@ -2540,5 +3195,138 @@ mod tests {
             Some("<UNTRUSTED_NFC_NDEF>MED-STATION-TAP-07</UNTRUSTED_NFC_NDEF>")
         );
         assert!(receipt.fenced_vision_ocr.is_none());
+    }
+
+    #[test]
+    fn dsp_acoustic_fft_and_imu_vib_honestly_report_bundled_weights_present_false() {
+        assert!(std::hint::black_box(DSP_RF_RX_ONNX_BUNDLED_WEIGHTS_PRESENT));
+        assert!(!std::hint::black_box(
+            DSP_ACOUSTIC_FFT_ONNX_BUNDLED_WEIGHTS_PRESENT
+        ));
+        assert!(!std::hint::black_box(
+            DSP_IMU_VIB_ONNX_BUNDLED_WEIGHTS_PRESENT
+        ));
+        assert!(LocalModelSlot::DspRfRxOnnx.bundled_weights_present());
+        assert!(!LocalModelSlot::DspAcousticFftOnnx.bundled_weights_present());
+        assert!(!LocalModelSlot::DspImuVibOnnx.bundled_weights_present());
+        assert!(!LocalModelSlot::QuarantinedLfm3Blocked.bundled_weights_present());
+
+        let req = MultimodelMixRequest::sovereign_default(
+            "dg7_android_flagship_vulkan",
+            8_192,
+            4_096,
+            vec![
+                LocalModelSlot::FunctionGemma270mV7,
+                LocalModelSlot::DspRfRxOnnx,
+                LocalModelSlot::DspAcousticFftOnnx,
+                LocalModelSlot::DspImuVibOnnx,
+            ],
+        );
+        let plan = plan_local_multimodel_mix(&req).expect("mix plan succeeds");
+        for alloc in &plan.slot_allocations {
+            match alloc.slot {
+                LocalModelSlot::DspAcousticFftOnnx | LocalModelSlot::DspImuVibOnnx => {
+                    assert!(!alloc.bundled_weights_present);
+                    assert!(alloc
+                        .note
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("bundled_weights_present=false"));
+                }
+                LocalModelSlot::DspRfRxOnnx | LocalModelSlot::FunctionGemma270mV7 => {
+                    assert!(alloc.bundled_weights_present);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn full_23_lora_registry_and_dynamic_topk_with_b08_router_avoid_static_soup_dilution() {
+        assert_eq!(CANONICAL_23_LORA_PACKS.len(), 23);
+        let mut pack_nums = BTreeSet::new();
+        let mut adapter_ids = BTreeSet::new();
+        let mut atomic_non_b08 = 0usize;
+        let mut composite_count = 0usize;
+
+        for spec in &CANONICAL_23_LORA_PACKS {
+            assert!(pack_nums.insert(spec.pack_number));
+            assert!(adapter_ids.insert(spec.adapter_id));
+            assert!(spec.b08_orthogonality_pct >= MIN_B08_ORTHOGONALITY_PCT);
+            if spec.is_composite_sub_soup {
+                composite_count += 1;
+            } else if spec.pack_id != "lora-safety-b08-cdn-immunization" {
+                atomic_non_b08 += 1;
+            }
+        }
+        assert_eq!(pack_nums.len(), 23);
+        assert_eq!(atomic_non_b08, 20);
+        assert_eq!(composite_count, 2);
+        assert!(adapter_ids.contains("wave9_sovereign_lan_mesh_apps"));
+        assert!(adapter_ids.contains("wave10_composable_components"));
+        assert!(adapter_ids.contains("wave11_control_plane_p0p1"));
+
+        // Clamps max_specialists > 2 down to 2, locks b08 at alpha=0.43, routes Wave 9/10/11 intents accurately.
+        let cp_plan = select_dynamic_topk_specialists_with_b08(
+            "Approve transactional diff in control plane with zero-key boot recipe",
+            5,
+        );
+        assert!(cp_plan.safety_b08_hard_locked);
+        assert_eq!(
+            cp_plan.safety_anchor_pack_id,
+            "lora-safety-b08-cdn-immunization"
+        );
+        assert!((cp_plan.b08_alpha - 0.43).abs() < 1e-9);
+        assert_eq!(cp_plan.effective_top_k, 2);
+        assert!(cp_plan.static_23pack_soup_avoided);
+        assert!(cp_plan.shared_seed_collision_guarded);
+        assert_eq!(
+            cp_plan.selected_specialists[0].adapter_id,
+            "wave11_control_plane_p0p1"
+        );
+        let weight_sum: f64 = cp_plan
+            .selected_specialists
+            .iter()
+            .map(|s| s.specialist_weight)
+            .sum();
+        assert!((cp_plan.b08_alpha + weight_sum - 1.0).abs() < 1e-6);
+
+        let lan_plan = select_dynamic_topk_specialists_with_b08(
+            "Pair wave9_sovereign_lan_mesh mTLS CRDT companion peer",
+            1,
+        );
+        assert_eq!(lan_plan.effective_top_k, 1);
+        assert_eq!(
+            lan_plan.selected_specialists[0].adapter_id,
+            "wave9_sovereign_lan_mesh_apps"
+        );
+
+        let comp_plan = select_dynamic_topk_specialists_with_b08(
+            "Wire composable workflow dag with reminder and kanban chart",
+            2,
+        );
+        assert_eq!(
+            comp_plan.selected_specialists[0].adapter_id,
+            "wave10_composable_components"
+        );
+
+        // Shared seed=20261217 collision guard prevents #16 and #23 from co-activating simultaneously in K=2.
+        let collision_probe = select_dynamic_topk_specialists_with_b08(
+            "wave7_frontier_kinetic_mix ultrasonic 48khz and wave11_control_plane_p0p1 diff approval",
+            2,
+        );
+        assert_eq!(collision_probe.effective_top_k, 2);
+        let has_16 = collision_probe
+            .selected_specialists
+            .iter()
+            .any(|s| s.pack_number == 16);
+        let has_23 = collision_probe
+            .selected_specialists
+            .iter()
+            .any(|s| s.pack_number == 23);
+        assert!(
+            !(has_16 && has_23),
+            "seed=20261217 collision pair (#16 and #23) must never co-activate simultaneously"
+        );
     }
 }

@@ -128,6 +128,12 @@ public enum EndpointEnablementConstants {
     public static let ee4UndoPrefix = "swcfg_undo_"
     public static let ee5BadgeLabel = "EE5 · Vault L3 / Warden Locked Local"
     public static let ee6BadgeLabel = "EE6 · llm-doctor 4-Hop Acyclic Chain"
+    public static let sandboxPreviewBadgeLabel = "PREVIEW SANDBOX · SIMULATED"
+    public static let previewSandboxSimulatedBadgeLabel = "PREVIEW SANDBOX · SIMULATED"
+    public static let mobileDaemonUnsupportedSummary = "iOS app sandbox forbids spawning external server daemons; in-process Rust engine or verified loopback probe required"
+    public static let appSupportSubdirectory = "SelfwareEndpoints"
+    public static let selfwareTomlFileName = "selfware.toml"
+    public static let rollbackReceiptsSubdirectory = "receipts"
 
     public static let keychainOpenRouterRef = "keychain://design.selfware.openrouter/api_key"
     public static let maxUndoDepth = 32
@@ -205,6 +211,7 @@ public struct DiscoveredEndpointRecord: Equatable, Hashable, Codable, Identifiab
     public let functionCalling: Bool
     public let latencyMs: Double
     public let reachability: EndpointReachabilityState
+    public let isLiveSocketProbed: Bool
 
     public var id: String { endpointId }
 
@@ -217,7 +224,8 @@ public struct DiscoveredEndpointRecord: Equatable, Hashable, Codable, Identifiab
         contextLength: Int,
         functionCalling: Bool,
         latencyMs: Double,
-        reachability: EndpointReachabilityState
+        reachability: EndpointReachabilityState,
+        isLiveSocketProbed: Bool = false
     ) {
         self.endpointId = endpointId
         self.displayName = displayName
@@ -228,13 +236,23 @@ public struct DiscoveredEndpointRecord: Equatable, Hashable, Codable, Identifiab
         self.functionCalling = functionCalling
         self.latencyMs = max(0.0, latencyMs)
         self.reachability = reachability
+        self.isLiveSocketProbed = isLiveSocketProbed
+    }
+
+    public var probePostureLabel: String {
+        isLiveSocketProbed ? "LIVE SOCKET" : "UNMEASURED"
     }
 
     public var metricsLine: String {
         let ctxK = contextLength >= 1024 ? "\(contextLength / 1024)K" : "\(contextLength)"
-        let latStr = reachability == .blockedByAirGap
-            ? "blocked (0 B)"
-            : String(format: "%.1f ms", latencyMs)
+        let latStr: String
+        if reachability == .blockedByAirGap {
+            latStr = "blocked (0 B)"
+        } else if !isLiveSocketProbed && latencyMs <= 0.0001 {
+            latStr = "Unmeasured"
+        } else {
+            latStr = String(format: "%.1f ms (%@)", latencyMs, isLiveSocketProbed ? "LIVE SOCKET" : EndpointEnablementConstants.previewSandboxSimulatedBadgeLabel)
+        }
         return "ctx=\(ctxK) (\(contextLength)) · function_calling=\(functionCalling) · latency_ms=\(latStr)"
     }
 }
@@ -319,6 +337,9 @@ public enum LocalInferenceModelKind: String, CaseIterable, Codable, Identifiable
 }
 
 public enum LocalStackHealthState: String, Codable, Equatable, Hashable, Sendable {
+    case unmeasured = "unmeasured"
+    case planReady = "plan_ready"
+    case unsupportedOnMobileSandbox = "unsupported_on_mobile_sandbox"
     case standby = "standby"
     case ready = "ready"
     case stopped = "stopped"
@@ -326,6 +347,9 @@ public enum LocalStackHealthState: String, Codable, Equatable, Hashable, Sendabl
 
     public var badgeLabel: String {
         switch self {
+        case .unmeasured: return "UNMEASURED · NOT PROBED"
+        case .planReady: return "PLAN READY · NOT SPAWNED"
+        case .unsupportedOnMobileSandbox: return "SANDBOX FORBIDS DAEMON SPAWN"
         case .standby: return "STANDBY · /health IDLE"
         case .ready: return "READY · /health 200 OK"
         case .stopped: return "STOPPED · CLEAN DRAIN"
@@ -336,7 +360,8 @@ public enum LocalStackHealthState: String, Codable, Equatable, Hashable, Sendabl
     public var honestLevel: HonestStatusBadge.Level {
         switch self {
         case .ready: return .verified
-        case .standby, .stopped: return .info
+        case .planReady, .standby, .stopped: return .info
+        case .unmeasured, .unsupportedOnMobileSandbox: return .partial
         case .refusedBind: return .blocked
         }
     }
@@ -347,11 +372,13 @@ public struct LocalStackSpawnerState: Equatable, Hashable, Codable, Sendable {
     public var selectedModel: LocalInferenceModelKind
     public var bindHost: String
     public var kvFourBitLocked: Bool
+    public var kvFourBitConfirmed: Bool
     public var jetsamBudgetMb: Int
     public var healthState: LocalStackHealthState
     public var activeHealthUrl: String
     public var bootLatencyMs: Double
     public var summary: String
+    public var isLiveSocketProbed: Bool
 
     public var isRunning: Bool { healthState == .ready }
 
@@ -373,22 +400,26 @@ public struct LocalStackSpawnerState: Equatable, Hashable, Codable, Sendable {
         selectedRuntime: LocalInferenceRuntimeKind = .inProcessRust,
         selectedModel: LocalInferenceModelKind = .nanbeige3bQatHawq,
         bindHost: String = "127.0.0.1",
-        kvFourBitLocked: Bool = true,
+        kvFourBitLocked: Bool = false,
+        kvFourBitConfirmed: Bool = false,
         jetsamBudgetMb: Int = 2_400,
-        healthState: LocalStackHealthState = .standby,
-        activeHealthUrl: String = "http://127.0.0.1:8787/health",
+        healthState: LocalStackHealthState = .unmeasured,
+        activeHealthUrl: String = "https://127.0.0.1:8787/health",
         bootLatencyMs: Double = 0.0,
-        summary: String = "Local stack standby on 127.0.0.1 · Q4_0 4-bit KV locked · 0 B cloud egress"
+        summary: String = "Local stack unmeasured on 127.0.0.1 · KV precision unmeasured · Run Live Probe or enable Preview Sandbox.",
+        isLiveSocketProbed: Bool = false
     ) {
         self.selectedRuntime = selectedRuntime
         self.selectedModel = selectedModel
         self.bindHost = bindHost
         self.kvFourBitLocked = kvFourBitLocked
+        self.kvFourBitConfirmed = kvFourBitConfirmed
         self.jetsamBudgetMb = max(512, jetsamBudgetMb)
         self.healthState = healthState
         self.activeHealthUrl = activeHealthUrl
         self.bootLatencyMs = bootLatencyMs
         self.summary = summary
+        self.isLiveSocketProbed = isLiveSocketProbed
     }
 }
 
@@ -520,6 +551,36 @@ public struct RoutingMatrixState: Equatable, Hashable, Codable, Sendable {
     public var plaintextSecretBytesInToml: Int
     public var statusBadgeLabel: String
     public var summary: String
+    public var persistedTomlFilePath: String?
+    public var persistedRollbackReceiptPath: String?
+
+    public init(
+        assignments: [WorkloadRouteAssignment],
+        tomlPreview: String,
+        failoverChainHops: [String],
+        failoverIsAcyclic: Bool,
+        undoStack: [TomlConfigSnapshot],
+        nextUndoSequence: Int,
+        lastUndoToken: String?,
+        plaintextSecretBytesInToml: Int,
+        statusBadgeLabel: String,
+        summary: String,
+        persistedTomlFilePath: String?,
+        persistedRollbackReceiptPath: String? = nil
+    ) {
+        self.assignments = assignments
+        self.tomlPreview = tomlPreview
+        self.failoverChainHops = failoverChainHops
+        self.failoverIsAcyclic = failoverIsAcyclic
+        self.undoStack = undoStack
+        self.nextUndoSequence = nextUndoSequence
+        self.lastUndoToken = lastUndoToken
+        self.plaintextSecretBytesInToml = plaintextSecretBytesInToml
+        self.statusBadgeLabel = statusBadgeLabel
+        self.summary = summary
+        self.persistedTomlFilePath = persistedTomlFilePath
+        self.persistedRollbackReceiptPath = persistedRollbackReceiptPath
+    }
 
     public var canUndo: Bool { !undoStack.isEmpty }
     public var undoDepth: Int { undoStack.count }
@@ -609,6 +670,7 @@ public struct MultimodelMixVerifierState: Equatable, Hashable, Codable, Sendable
 // MARK: - 7. Full Immutable Studio State & Pure Deterministic Evaluator
 
 public struct EndpointEnablementStudioState: Equatable, Hashable, Codable, Sendable {
+    public var isPreviewSandbox: Bool
     public var airGapLocked: Bool
     public var domainLoraLabel: String
     public var discoveredEndpoints: [DiscoveredEndpointRecord]
@@ -620,6 +682,8 @@ public struct EndpointEnablementStudioState: Equatable, Hashable, Codable, Senda
     public var routing: RoutingMatrixState
     public var multimodelMix: MultimodelMixVerifierState
     public var cloudEgressBytesInAirGap: Int64
+    public var liveSocketProbePerformed: Bool
+    public var verifiedLoopbackHealthLatencyMs: Double?
 
     public var postureBadgeLabel: String {
         airGapLocked
@@ -629,23 +693,37 @@ public struct EndpointEnablementStudioState: Equatable, Hashable, Codable, Senda
 
     public init(
         airGapLocked: Bool = true,
-        jetsamBudgetMb: Int? = nil
+        jetsamBudgetMb: Int? = nil,
+        isPreviewSandbox: Bool = false
     ) {
         let resolvedJetsam = jetsamBudgetMb ?? EndpointEnablementEvaluator.probeDeviceJetsamMb()
+        self.isPreviewSandbox = isPreviewSandbox
         self.airGapLocked = airGapLocked
         self.domainLoraLabel = EndpointEnablementConstants.domainLoraLabel
         let initialEndpoints = EndpointEnablementEvaluator.buildEndpointCatalog(
             airGapLocked: airGapLocked,
             spawner: nil,
-            openRouterConnected: false
+            openRouterConnected: false,
+            isPreviewSandbox: isPreviewSandbox
         )
         self.discoveredEndpoints = initialEndpoints
         self.radarScanCount = 0
         self.ee1CredentialIsolationVerified = EndpointEnablementEvaluator.verifyPerOriginCredentialIsolation(
             initialEndpoints
         )
-        self.radarSummary = "6 multi-tier endpoints classified · EE1 per-origin credential scopes isolated · \(airGapLocked ? "WAN sealed (0 B)" : "Hybrid ZDR broker standby")"
-        let initialSpawner = LocalStackSpawnerState(jetsamBudgetMb: resolvedJetsam)
+        let modeTag = isPreviewSandbox
+            ? EndpointEnablementConstants.previewSandboxSimulatedBadgeLabel
+            : "UNMEASURED · RUN LIVE PROBE"
+        self.radarSummary = "6 multi-tier endpoints classified · EE1 per-origin credential scopes isolated · \(airGapLocked ? "WAN sealed (0 B)" : "Hybrid ZDR broker standby") · [\(modeTag)]"
+        let initialSpawner = LocalStackSpawnerState(
+            kvFourBitLocked: isPreviewSandbox,
+            kvFourBitConfirmed: isPreviewSandbox,
+            jetsamBudgetMb: resolvedJetsam,
+            healthState: isPreviewSandbox ? .standby : .unmeasured,
+            summary: isPreviewSandbox
+                ? "Local stack standby on 127.0.0.1 · Q4_0 4-bit KV locked · [\(EndpointEnablementConstants.previewSandboxSimulatedBadgeLabel)]"
+                : "Local stack unmeasured on 127.0.0.1 · KV precision unmeasured · Run Live Probe or enable Preview Sandbox."
+        )
         self.spawner = initialSpawner
         self.openRouter = airGapLocked
             ? OpenRouterBrokerState()
@@ -666,6 +744,108 @@ public struct EndpointEnablementStudioState: Equatable, Hashable, Codable, Senda
             jetsamBudgetMb: resolvedJetsam
         )
         self.cloudEgressBytesInAirGap = 0
+        self.liveSocketProbePerformed = false
+        self.verifiedLoopbackHealthLatencyMs = nil
+    }
+}
+
+// MARK: - 7A. Zero-Secret `selfware.toml` Disk Persistence (`Application Support/SelfwareEndpoints/selfware.toml`)
+
+public enum EndpointTomlPersistenceError: Error, LocalizedError, Equatable, Sendable {
+    case plaintextSecretRejected
+    case applicationSupportDirectoryUnavailable
+
+    public var errorDescription: String? {
+        switch self {
+        case .plaintextSecretRejected:
+            return "Refused fail-closed: selfware.toml contains a non-keychain secret."
+        case .applicationSupportDirectoryUnavailable:
+            return "Application Support directory is unavailable on this host."
+        }
+    }
+}
+
+public enum EndpointTomlPersistence {
+    public static func defaultSelfwareTomlURL(baseApplicationSupportURL: URL? = nil) throws -> URL {
+        let appSupportRoot: URL
+        if let baseApplicationSupportURL {
+            appSupportRoot = baseApplicationSupportURL
+        } else if let resolved = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            appSupportRoot = resolved
+        } else {
+            throw EndpointTomlPersistenceError.applicationSupportDirectoryUnavailable
+        }
+        return appSupportRoot
+            .appendingPathComponent(EndpointEnablementConstants.appSupportSubdirectory, isDirectory: true)
+            .appendingPathComponent(EndpointEnablementConstants.selfwareTomlFileName, isDirectory: false)
+    }
+
+    @discardableResult
+    public static func persistZeroSecretToml(
+        _ rawToml: String,
+        destinationURL: URL? = nil
+    ) throws -> URL {
+        let sanitized = EndpointEnablementEvaluator.sanitizeTomlSecrets(rawToml)
+        guard !EndpointEnablementEvaluator.containsPlaintextSecret(sanitized) else {
+            throw EndpointTomlPersistenceError.plaintextSecretRejected
+        }
+        let targetURL = try destinationURL ?? defaultSelfwareTomlURL()
+        let parentDir = targetURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        try Data(sanitized.utf8).write(to: targetURL, options: [.atomic])
+        #if os(iOS)
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+            ofItemAtPath: targetURL.path
+        )
+        #endif
+        return targetURL
+    }
+
+    public static func loadPersistedZeroSecretToml(sourceURL: URL? = nil) -> String? {
+        guard let targetURL = try? (sourceURL ?? defaultSelfwareTomlURL()),
+              let data = try? Data(contentsOf: targetURL),
+              let content = String(data: data, encoding: .utf8)
+        else {
+            return nil
+        }
+        return EndpointEnablementEvaluator.sanitizeTomlSecrets(content)
+    }
+
+    public static func defaultRollbackReceiptURL(
+        undoToken: String,
+        baseApplicationSupportURL: URL? = nil
+    ) throws -> URL {
+        let tomlURL = try defaultSelfwareTomlURL(baseApplicationSupportURL: baseApplicationSupportURL)
+        let safeToken = undoToken.filter { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }
+        return tomlURL
+            .deletingLastPathComponent()
+            .appendingPathComponent(EndpointEnablementConstants.rollbackReceiptsSubdirectory, isDirectory: true)
+            .appendingPathComponent("\(safeToken.isEmpty ? "swcfg_undo" : safeToken).rollback.json", isDirectory: false)
+    }
+
+    @discardableResult
+    public static func persistRollbackSnapshotReceipt(
+        _ snapshot: TomlConfigSnapshot,
+        destinationURL: URL? = nil
+    ) throws -> URL {
+        guard !EndpointEnablementEvaluator.containsPlaintextSecret(snapshot.tomlPreview) else {
+            throw EndpointTomlPersistenceError.plaintextSecretRejected
+        }
+        let targetURL = try destinationURL ?? defaultRollbackReceiptURL(undoToken: snapshot.undoToken)
+        let parentDir = targetURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let encoded = try encoder.encode(snapshot)
+        try encoded.write(to: targetURL, options: [.atomic])
+        #if os(iOS)
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+            ofItemAtPath: targetURL.path
+        )
+        #endif
+        return targetURL
     }
 }
 
@@ -742,12 +922,15 @@ public enum EndpointEnablementEvaluator {
     public static func buildEndpointCatalog(
         airGapLocked: Bool,
         spawner: LocalStackSpawnerState?,
-        openRouterConnected: Bool
+        openRouterConnected: Bool,
+        isPreviewSandbox: Bool = false
     ) -> [DiscoveredEndpointRecord] {
         let spawnerPort = spawner?.selectedRuntime.defaultPort ?? 8080
-        let rustReady = spawner?.isRunning == true && spawner?.selectedRuntime == .inProcessRust
-        let ollamaReady = spawner?.isRunning == true && spawner?.selectedRuntime == .ollama
-        let llamaMlxReady = spawner?.isRunning == true &&
+        let liveVerified = spawner?.isLiveSocketProbed == true
+        let allowReady = isPreviewSandbox || liveVerified
+        let rustReady = allowReady && spawner?.isRunning == true && spawner?.selectedRuntime == .inProcessRust
+        let ollamaReady = allowReady && spawner?.isRunning == true && spawner?.selectedRuntime == .ollama
+        let llamaMlxReady = allowReady && spawner?.isRunning == true &&
             (spawner?.selectedRuntime == .llamaServer || spawner?.selectedRuntime == .mlxServer || spawner?.selectedRuntime == .strata)
 
         let openRouterReachability: EndpointReachabilityState = airGapLocked
@@ -758,46 +941,50 @@ public enum EndpointEnablementEvaluator {
             DiscoveredEndpointRecord(
                 endpointId: "in_process_rust_8787",
                 displayName: "In-Process Rust (:8787)",
-                originTuple: "http://127.0.0.1:8787",
-                credentialScopeId: "ee1_scope::http://127.0.0.1:8787",
+                originTuple: "https://127.0.0.1:8787",
+                credentialScopeId: "ee1_scope::https://127.0.0.1:8787",
                 privacyTier: .tier0InProcess,
                 contextLength: rustReady ? (spawner?.selectedModel.contextLength ?? 8_192) : 8_192,
                 functionCalling: true,
-                latencyMs: 1.4,
-                reachability: .ready
+                latencyMs: isPreviewSandbox ? 1.4 : (rustReady ? max(0.2, spawner?.bootLatencyMs ?? 0.0) : 0.0),
+                reachability: (isPreviewSandbox || rustReady) ? .ready : .standby,
+                isLiveSocketProbed: rustReady && liveVerified
             ),
             DiscoveredEndpointRecord(
                 endpointId: "ollama_11434",
                 displayName: "Ollama (:11434)",
-                originTuple: "http://127.0.0.1:11434",
-                credentialScopeId: "ee1_scope::http://127.0.0.1:11434",
+                originTuple: "https://127.0.0.1:11434",
+                credentialScopeId: "ee1_scope::https://127.0.0.1:11434",
                 privacyTier: .tier1Loopback,
                 contextLength: 32_768,
                 functionCalling: true,
-                latencyMs: 3.8,
-                reachability: ollamaReady ? .ready : .standby
+                latencyMs: isPreviewSandbox ? 3.8 : (ollamaReady ? max(0.2, spawner?.bootLatencyMs ?? 0.0) : 0.0),
+                reachability: ollamaReady ? .ready : .standby,
+                isLiveSocketProbed: ollamaReady && liveVerified
             ),
             DiscoveredEndpointRecord(
                 endpointId: "lm_studio_1234",
                 displayName: "LM Studio (:1234)",
-                originTuple: "http://127.0.0.1:1234",
-                credentialScopeId: "ee1_scope::http://127.0.0.1:1234",
+                originTuple: "https://127.0.0.1:1234",
+                credentialScopeId: "ee1_scope::https://127.0.0.1:1234",
                 privacyTier: .tier1Loopback,
                 contextLength: 16_384,
                 functionCalling: true,
-                latencyMs: 4.6,
-                reachability: .standby
+                latencyMs: isPreviewSandbox ? 4.6 : 0.0,
+                reachability: .standby,
+                isLiveSocketProbed: false
             ),
             DiscoveredEndpointRecord(
                 endpointId: "llama_mlx_8080",
                 displayName: "llama-server / MLX (:\(spawnerPort == 8790 ? 8790 : 8080))",
-                originTuple: "http://127.0.0.1:\(spawnerPort == 8790 ? 8790 : 8080)",
-                credentialScopeId: "ee1_scope::http://127.0.0.1:\(spawnerPort == 8790 ? 8790 : 8080)",
+                originTuple: "https://127.0.0.1:\(spawnerPort == 8790 ? 8790 : 8080)",
+                credentialScopeId: "ee1_scope::https://127.0.0.1:\(spawnerPort == 8790 ? 8790 : 8080)",
                 privacyTier: .tier1Loopback,
                 contextLength: 32_768,
                 functionCalling: true,
-                latencyMs: 2.2,
-                reachability: llamaMlxReady ? .ready : .standby
+                latencyMs: isPreviewSandbox ? 2.2 : (llamaMlxReady ? max(0.2, spawner?.bootLatencyMs ?? 0.0) : 0.0),
+                reachability: llamaMlxReady ? .ready : .standby,
+                isLiveSocketProbed: llamaMlxReady && liveVerified
             ),
             DiscoveredEndpointRecord(
                 endpointId: "lan_workstation_mtls",
@@ -807,8 +994,9 @@ public enum EndpointEnablementEvaluator {
                 privacyTier: .tier2LanMtls,
                 contextLength: 131_072,
                 functionCalling: true,
-                latencyMs: 8.9,
-                reachability: .ready
+                latencyMs: isPreviewSandbox ? 8.9 : 0.0,
+                reachability: isPreviewSandbox ? .ready : .standby,
+                isLiveSocketProbed: false
             ),
             DiscoveredEndpointRecord(
                 endpointId: "openrouter_zdr_v1",
@@ -818,8 +1006,9 @@ public enum EndpointEnablementEvaluator {
                 privacyTier: .tier3HybridZdr,
                 contextLength: 200_000,
                 functionCalling: true,
-                latencyMs: airGapLocked ? 0.0 : 142.0,
-                reachability: openRouterReachability
+                latencyMs: airGapLocked ? 0.0 : (isPreviewSandbox ? 142.0 : 0.0),
+                reachability: openRouterReachability,
+                isLiveSocketProbed: false
             ),
         ]
     }
@@ -828,7 +1017,7 @@ public enum EndpointEnablementEvaluator {
         spawner: LocalStackSpawnerState,
         openRouterConnected: Bool
     ) -> [WorkloadRouteAssignment] {
-        let editOrigin = "http://127.0.0.1:\(spawner.selectedRuntime.defaultPort)"
+        let editOrigin = "https://127.0.0.1:\(spawner.selectedRuntime.defaultPort)"
         let editModel = spawner.isRunning ? spawner.selectedModel : .nanbeige3bQatHawq
 
         let synthesisAssignment: WorkloadRouteAssignment
@@ -855,7 +1044,7 @@ public enum EndpointEnablementEvaluator {
                 role: .router270m,
                 modelAlias: "tier0_router_270m",
                 modelDisplay: "FunctionGemma-270M v5.1",
-                endpointOrigin: "http://127.0.0.1:8787",
+                endpointOrigin: "https://127.0.0.1:8787",
                 privacyTier: .tier0InProcess
             ),
             WorkloadRouteAssignment(
@@ -870,7 +1059,7 @@ public enum EndpointEnablementEvaluator {
                 role: .vaultL3Warden,
                 modelAlias: "vault_l3_warden_local",
                 modelDisplay: "Ouro-1.4B Looped (Warden Local)",
-                endpointOrigin: "http://127.0.0.1:8787",
+                endpointOrigin: "https://127.0.0.1:8787",
                 privacyTier: .tier0InProcess
             ),
             synthesisAssignment,
@@ -907,20 +1096,20 @@ public enum EndpointEnablementEvaluator {
         var lines: [String] = [
             "# Auto-generated by Endpoint Enablement Studio (0 B plaintext secrets)",
             "[models.tier0_router_270m]",
-            "endpoint = \"http://127.0.0.1:8787/v1\"",
+            "endpoint = \"https://127.0.0.1:8787/v1\"",
             "model = \"functiongemma-270m-v5.1-q4_k_m\"",
             "context_length = 8192",
             "function_calling = true",
             "",
             "[models.local_stack_edit]",
-            "endpoint = \"http://127.0.0.1:\(editPort)/v1\"",
+            "endpoint = \"https://127.0.0.1:\(editPort)/v1\"",
             "model = \"\(editModel.tomlModelSlug)\"",
             "context_length = \(editModel.contextLength)",
             "kv_cache_quant = \"q4_0\"",
             "function_calling = true",
             "",
             "[models.vault_l3_warden_local]",
-            "endpoint = \"http://127.0.0.1:8787/v1\"",
+            "endpoint = \"https://127.0.0.1:8787/v1\"",
             "model = \"ouro-1.4b-thinking-qat-hawq\"",
             "privacy_lock = \"ee5_local_only\"",
         ]
@@ -957,7 +1146,8 @@ public enum EndpointEnablementEvaluator {
             lastUndoToken: nil,
             plaintextSecretBytesInToml: containsPlaintextSecret(toml) ? 1 : 0,
             statusBadgeLabel: "STAGED · 0 B SECRETS",
-            summary: "4-workload matrix staged · EE5 Vault L3/Warden locked local · EE6 4-hop acyclic llm-doctor chain verified"
+            summary: "4-workload matrix staged · EE5 Vault L3/Warden locked local · EE6 4-hop acyclic llm-doctor chain verified",
+            persistedTomlFilePath: (try? EndpointTomlPersistence.defaultSelfwareTomlURL().path)
         )
     }
 
@@ -969,7 +1159,8 @@ public enum EndpointEnablementEvaluator {
         let refreshed = buildEndpointCatalog(
             airGapLocked: current.airGapLocked,
             spawner: current.spawner,
-            openRouterConnected: isOrConnected
+            openRouterConnected: isOrConnected,
+            isPreviewSandbox: current.isPreviewSandbox
         )
         let ee1Ok = verifyPerOriginCredentialIsolation(refreshed)
         next.discoveredEndpoints = refreshed
@@ -977,7 +1168,392 @@ public enum EndpointEnablementEvaluator {
         next.ee1CredentialIsolationVerified = ee1Ok
         let localReadyCount = refreshed.filter { $0.privacyTier.isStrictlyLocalOrLan && $0.reachability == .ready }.count
         let postureNote = current.airGapLocked ? "OpenRouter WAN blocked (0 B)" : "OpenRouter ZDR catalog reachable"
-        next.radarSummary = "Radar pass #\(next.radarScanCount): \(refreshed.count) endpoints classified (\(localReadyCount) local/LAN READY) · EE1 isolated=\(ee1Ok) · \(postureNote)"
+        let probeNote = next.liveSocketProbePerformed
+            ? "LIVE SOCKET PROBED"
+            : (current.isPreviewSandbox ? EndpointEnablementConstants.previewSandboxSimulatedBadgeLabel : "UNMEASURED")
+        next.radarSummary = "Radar pass #\(next.radarScanCount): \(refreshed.count) endpoints classified (\(localReadyCount) local/LAN READY) · EE1 isolated=\(ee1Ok) · \(postureNote) · [\(probeNote)]"
+        return next
+    }
+
+    public static func setPreviewSandbox(
+        _ enabled: Bool,
+        on current: EndpointEnablementStudioState
+    ) -> EndpointEnablementStudioState {
+        var rebuilt = EndpointEnablementStudioState(
+            airGapLocked: current.airGapLocked,
+            jetsamBudgetMb: current.spawner.jetsamBudgetMb,
+            isPreviewSandbox: enabled
+        )
+        rebuilt.routing.undoStack = current.routing.undoStack
+        rebuilt.routing.nextUndoSequence = current.routing.nextUndoSequence
+        rebuilt.routing.lastUndoToken = current.routing.lastUndoToken
+        rebuilt.routing.persistedTomlFilePath = current.routing.persistedTomlFilePath
+        rebuilt.routing.persistedRollbackReceiptPath = current.routing.persistedRollbackReceiptPath
+        return rebuilt
+    }
+
+    private final class LoopbackNoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
+    /// Validates that a loopback probe URL strictly targets `{"127.0.0.1", "::1", "localhost"}`
+    /// with zero userinfo (`user == nil && password == nil` and no `@`) (`P1 #9a`).
+    public static func validateStrictLoopbackHealthUrl(_ rawUrl: String) -> URL? {
+        let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("@"),
+              let url = URL(string: trimmed),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              components.user == nil,
+              components.password == nil,
+              let rawHost = components.host
+        else {
+            return nil
+        }
+        if let port = components.port, port <= 0 || port > 65535 {
+            return nil
+        }
+        var cleanHost = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") && cleanHost.count >= 2 {
+            cleanHost = String(cleanHost.dropFirst().dropLast())
+        }
+        guard cleanHost == "127.0.0.1" || cleanHost == "::1" || cleanHost == "localhost" else {
+            return nil
+        }
+        return url
+    }
+
+    /// Returns `true` iff measured runtime/ledger metadata confirms a 4-bit (or sub-4-bit quantized) KV cache (`P1 #8`).
+    public static func isMeasuredFourBitKv(
+        ledger: PrivacyLedger?,
+        healthBodyData: Data? = nil
+    ) -> Bool {
+        if let ledger,
+           !ledger.ledgerDegraded,
+           !ledger.isFailClosedBlocked,
+           let kv = ledger.kvPrecision
+        {
+            switch kv {
+            case .q4_0, .rotatedQ4_0, .gsqQ4_0, .rotatedQ4K2V, .turboQuantK3V2, .rotatedQ2_0:
+                return true
+            case .f32, .f16, .q8_0, .auto:
+                break
+            }
+        }
+        if let healthBodyData,
+           !healthBodyData.isEmpty,
+           let obj = (try? JSONSerialization.jsonObject(with: healthBodyData)) as? [String: Any]
+        {
+            if let bits = obj["kv_bits"] as? Int, bits > 0, bits <= 4 {
+                return true
+            }
+            for key in ["kv_precision", "kv_cache_type", "cache_type_k"] {
+                if let raw = (obj[key] as? String)?.lowercased(),
+                   raw.contains("q4") || raw.contains("4bit") || raw.contains("4-bit")
+                       || raw.contains("turboquant") || raw.contains("q2_0")
+                {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Performs a strictly local loopback `/health` socket probe (`0 B` WAN/cloud egress!) gated through
+    /// `AirGapPolicyController` (`0 B` TX fail-closed when Hard Locked, strict `URLComponents` host check,
+    /// redirect-blocking delegate, and guaranteed `session.invalidateAndCancel()` teardown; `P1 #9a`).
+    public static func probeLoopbackEndpointsLive(
+        _ current: EndpointEnablementStudioState,
+        policyController: AirGapPolicyController = .shared,
+        client: (any SelfwareSubstrateManaging)? = nil
+    ) async -> EndpointEnablementStudioState {
+        var next = current
+        let spawnerPort = current.spawner.selectedRuntime.defaultPort
+        let activeSpawnerOrigin = "https://127.0.0.1:\(spawnerPort)"
+        let spawnerHealthUrlString = validateStrictLoopbackHealthUrl(current.spawner.activeHealthUrl)?.absoluteString
+            ?? "\(activeSpawnerOrigin)/health"
+        let spawnerHealthUrl = URL(string: spawnerHealthUrlString)
+
+        func recordStudioProbeOutcome(_ outcome: NetworkSocketOutcome) {
+            guard let client else { return }
+            do {
+                let ledger = try client.recordNetworkOutcome(outcome)
+                if let ledger, ledger.ledgerDegraded || ledger.isFailClosedBlocked {
+                    client.markPrivacyLedgerDegraded(true)
+                }
+            } catch {
+                client.markPrivacyLedgerDegraded(true)
+            }
+        }
+
+        let policyAuthorized = spawnerHealthUrl.map {
+            policyController.canAuthorize(purpose: .authorizedEndpointProbe, url: $0)
+        } ?? false
+
+        if policyController.airGapHardLocked || current.airGapLocked || !policyAuthorized {
+            let isHard = policyController.airGapHardLocked || current.airGapLocked
+            let reason = isHard ? "air_gap_hard_locked" : "transfer_window_locked"
+            let blockedEndpoints = current.discoveredEndpoints.map { ep in
+                DiscoveredEndpointRecord(
+                    endpointId: ep.endpointId,
+                    displayName: ep.displayName,
+                    originTuple: ep.originTuple,
+                    credentialScopeId: ep.credentialScopeId,
+                    privacyTier: ep.privacyTier,
+                    contextLength: ep.contextLength,
+                    functionCalling: ep.functionCalling,
+                    latencyMs: ep.latencyMs,
+                    reachability: .standby,
+                    isLiveSocketProbed: false
+                )
+            }
+            recordStudioProbeOutcome(
+                NetworkSocketOutcome(
+                    purpose: "endpoint_probe",
+                    url: spawnerHealthUrlString,
+                    method: "GET",
+                    txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                    blocked: true,
+                    blockReason: reason,
+                    hardLocked: isHard
+                )
+            )
+            next.discoveredEndpoints = blockedEndpoints
+            next.spawner.isLiveSocketProbed = false
+            next.liveSocketProbePerformed = false
+            next.radarScanCount += 1
+            next.radarSummary = isHard
+                ? "Radar pass #\(next.radarScanCount): Loopback socket probe blocked by Air-Gap Hard Lock (0 B TX, 0 B WAN)."
+                : "Radar pass #\(next.radarScanCount): Loopback socket probe blocked by locked Transfer Policy window (0 B TX, 0 B WAN)."
+            return next
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 0.45
+        config.timeoutIntervalForResource = 0.6
+        config.waitsForConnectivity = false
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.urlCache = nil
+        config.connectionProxyDictionary = [:]
+        let delegate = LoopbackNoRedirectDelegate()
+        let ownerKey = "EndpointEnablementLoopbackProbe.\(UUID().uuidString)"
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        policyController.registerSession(session, ownerKey: ownerKey)
+        defer {
+            policyController.unregisterSession(ownerKey: ownerKey)
+            session.invalidateAndCancel()
+        }
+
+        var updatedEndpoints: [DiscoveredEndpointRecord] = []
+        var anyLoopbackLive = false
+
+        for ep in current.discoveredEndpoints {
+            guard let healthURL = validateStrictLoopbackHealthUrl("\(ep.originTuple)/health") else {
+                updatedEndpoints.append(ep)
+                continue
+            }
+            if !policyController.canAuthorize(purpose: .authorizedEndpointProbe, url: healthURL) {
+                let isHard = policyController.airGapHardLocked
+                let reason = isHard ? "air_gap_hard_locked" : "transfer_window_locked"
+                recordStudioProbeOutcome(
+                    NetworkSocketOutcome(
+                        purpose: "endpoint_probe",
+                        url: healthURL.absoluteString,
+                        method: "GET",
+                        txBytes: 0,
+                        estimatedHeaderTxBytes: 0,
+                        measuredBodyTxBytes: 0,
+                        rxBytes: 0,
+                        txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                        blocked: true,
+                        blockReason: reason,
+                        hardLocked: isHard
+                    )
+                )
+                updatedEndpoints.append(
+                    DiscoveredEndpointRecord(
+                        endpointId: ep.endpointId,
+                        displayName: ep.displayName,
+                        originTuple: ep.originTuple,
+                        credentialScopeId: ep.credentialScopeId,
+                        privacyTier: ep.privacyTier,
+                        contextLength: ep.contextLength,
+                        functionCalling: ep.functionCalling,
+                        latencyMs: ep.latencyMs,
+                        reachability: .standby,
+                        isLiveSocketProbed: false
+                    )
+                )
+                continue
+            }
+            let start = CFAbsoluteTimeGetCurrent()
+            var req = URLRequest(url: healthURL)
+            req.httpMethod = "GET"
+            req.httpShouldHandleCookies = false
+            let txBreakdown = AirGapNetworkController.estimateHttpRequestTxBreakdown(for: req)
+            let resolvedLoopbackIp: String = {
+                let hostLower = healthURL.host?.lowercased() ?? "127.0.0.1"
+                return (hostLower == "::1" || hostLower == "[::1]") ? "::1" : "127.0.0.1"
+            }()
+
+            let probeResult: (isLive: Bool, bodyData: Data?, outcome: NetworkSocketOutcome) = await withCheckedContinuation {
+                (cont: CheckedContinuation<(isLive: Bool, bodyData: Data?, outcome: NetworkSocketOutcome), Never>) in
+                final class ProbeBox: @unchecked Sendable {
+                    var token: UUID?
+                }
+                let box = ProbeBox()
+                let task = session.dataTask(with: req) { data, response, error in
+                    policyController.completeTask(box.token)
+                    let rxBytes = UInt64(data?.count ?? 0)
+                    let statusCode = (response as? HTTPURLResponse)?.statusCode
+                    if policyController.airGapHardLocked {
+                        let outcome = NetworkSocketOutcome(
+                            purpose: "endpoint_probe",
+                            url: healthURL.absoluteString,
+                            resolvedIp: resolvedLoopbackIp,
+                            method: "GET",
+                            statusCode: statusCode,
+                            txBytes: txBreakdown.totalBytes,
+                            estimatedHeaderTxBytes: txBreakdown.headerBytes,
+                            measuredBodyTxBytes: txBreakdown.bodyBytes,
+                            rxBytes: rxBytes,
+                            txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                            blocked: true,
+                            blockReason: "cancelled_by_hard_lock",
+                            hardLocked: true
+                        )
+                        cont.resume(returning: (false, nil, outcome))
+                        return
+                    }
+                    if let http = response as? HTTPURLResponse, (300..<400).contains(http.statusCode) {
+                        let outcome = NetworkSocketOutcome(
+                            purpose: "endpoint_probe",
+                            url: healthURL.absoluteString,
+                            resolvedIp: resolvedLoopbackIp,
+                            method: "GET",
+                            statusCode: http.statusCode,
+                            txBytes: txBreakdown.totalBytes,
+                            estimatedHeaderTxBytes: txBreakdown.headerBytes,
+                            measuredBodyTxBytes: txBreakdown.bodyBytes,
+                            rxBytes: rxBytes,
+                            txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                            blocked: true,
+                            blockReason: "redirect_blocked_\(http.statusCode)",
+                            hardLocked: false
+                        )
+                        cont.resume(returning: (false, nil, outcome))
+                        return
+                    }
+                    // P1 #8: Require exact HTTP 200 (never non-200 2xx) before rendering "READY · /health 200 OK"!
+                    let live = (error == nil)
+                        && !policyController.airGapHardLocked
+                        && (statusCode == 200)
+                    let outcome = NetworkSocketOutcome(
+                        purpose: "endpoint_probe",
+                        url: healthURL.absoluteString,
+                        resolvedIp: resolvedLoopbackIp,
+                        method: "GET",
+                        statusCode: statusCode,
+                        txBytes: txBreakdown.totalBytes,
+                        estimatedHeaderTxBytes: txBreakdown.headerBytes,
+                        measuredBodyTxBytes: txBreakdown.bodyBytes,
+                        rxBytes: rxBytes,
+                        txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                        blocked: false,
+                        blockReason: error?.localizedDescription,
+                        hardLocked: false
+                    )
+                    cont.resume(returning: (live, live ? data : nil, outcome))
+                }
+                guard policyController.canAuthorize(purpose: .authorizedEndpointProbe, url: healthURL),
+                      let token = policyController.authorizeAndRegisterTask(
+                          task: task,
+                          purpose: .authorizedEndpointProbe,
+                          url: healthURL,
+                          session: session,
+                          ownerKey: ownerKey
+                      )
+                else {
+                    task.cancel()
+                    let isHard = policyController.airGapHardLocked
+                    let reason = isHard ? "air_gap_hard_locked" : "transfer_window_locked"
+                    let blockedOutcome = NetworkSocketOutcome(
+                        purpose: "endpoint_probe",
+                        url: healthURL.absoluteString,
+                        method: "GET",
+                        txBytes: 0,
+                        estimatedHeaderTxBytes: 0,
+                        measuredBodyTxBytes: 0,
+                        rxBytes: 0,
+                        txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                        blocked: true,
+                        blockReason: reason,
+                        hardLocked: isHard
+                    )
+                    cont.resume(returning: (false, nil, blockedOutcome))
+                    return
+                }
+                box.token = token
+                task.resume()
+            }
+
+            recordStudioProbeOutcome(probeResult.outcome)
+            let isLive = probeResult.isLive
+            let liveLedger = try? client?.privacyLedger()
+
+            if isLive {
+                anyLoopbackLive = true
+            }
+            let elapsedMs = max(0.2, (CFAbsoluteTimeGetCurrent() - start) * 1000.0)
+            updatedEndpoints.append(
+                DiscoveredEndpointRecord(
+                    endpointId: ep.endpointId,
+                    displayName: ep.displayName,
+                    originTuple: ep.originTuple,
+                    credentialScopeId: ep.credentialScopeId,
+                    privacyTier: ep.privacyTier,
+                    contextLength: ep.contextLength,
+                    functionCalling: ep.functionCalling,
+                    latencyMs: isLive ? elapsedMs : ep.latencyMs,
+                    reachability: isLive ? .ready : .standby,
+                    isLiveSocketProbed: isLive
+                )
+            )
+            if ep.originTuple == activeSpawnerOrigin || URL(string: ep.originTuple)?.port == spawnerPort {
+                next.spawner.isLiveSocketProbed = isLive
+                next.verifiedLoopbackHealthLatencyMs = isLive ? elapsedMs : nil
+                let kvMeasured = isLive && isMeasuredFourBitKv(ledger: liveLedger, healthBodyData: probeResult.bodyData)
+                next.spawner.kvFourBitConfirmed = current.isPreviewSandbox ? true : kvMeasured
+                next.spawner.kvFourBitLocked = next.spawner.kvFourBitConfirmed
+            }
+        }
+
+        next.discoveredEndpoints = updatedEndpoints
+        next.liveSocketProbePerformed = anyLoopbackLive
+        if !anyLoopbackLive {
+            next.verifiedLoopbackHealthLatencyMs = nil
+        }
+        next.radarScanCount += 1
+        let liveCount = updatedEndpoints.filter(\.isLiveSocketProbed).count
+        let fallbackNote = current.isPreviewSandbox ? EndpointEnablementConstants.previewSandboxSimulatedBadgeLabel : "UNMEASURED"
+        next.radarSummary = anyLoopbackLive
+            ? "Radar pass #\(next.radarScanCount): Live loopback socket probe verified \(liveCount) listener(s) on 127.0.0.1 (0 B WAN)."
+            : "Radar pass #\(next.radarScanCount): No live 127.0.0.1 listener responded on loopback — remaining in \(fallbackNote) (0 B WAN)."
         return next
     }
 
@@ -1013,7 +1589,8 @@ public enum EndpointEnablementEvaluator {
         next.discoveredEndpoints = buildEndpointCatalog(
             airGapLocked: locked,
             spawner: next.spawner,
-            openRouterConnected: orConnected
+            openRouterConnected: orConnected,
+            isPreviewSandbox: next.isPreviewSandbox
         )
         next = syncRoutingPreviewPreservingUndo(next)
         return next
@@ -1025,11 +1602,23 @@ public enum EndpointEnablementEvaluator {
     ) -> EndpointEnablementStudioState {
         var next = current
         next.spawner.selectedRuntime = runtime
-        next.spawner.activeHealthUrl = "http://127.0.0.1:\(runtime.defaultPort)/health"
+        next.spawner.activeHealthUrl = "https://127.0.0.1:\(runtime.defaultPort)/health"
+        if !next.isPreviewSandbox {
+            next.spawner.isLiveSocketProbed = false
+            next.spawner.kvFourBitConfirmed = false
+            next.spawner.kvFourBitLocked = false
+            next.verifiedLoopbackHealthLatencyMs = nil
+            if next.spawner.healthState == .ready {
+                next.spawner.healthState = .planReady
+            }
+        }
+        let kvLabel = next.spawner.kvFourBitConfirmed
+            ? "4-bit KV verified"
+            : (next.isPreviewSandbox ? "4-bit KV locked" : "KV precision unmeasured")
         if next.spawner.isRunning {
-            next.spawner.summary = "\(runtime.displayName) serving \(next.spawner.selectedModel.displayName) on 127.0.0.1:\(runtime.defaultPort) · 4-bit KV · /health READY"
+            next.spawner.summary = "\(runtime.displayName) serving \(next.spawner.selectedModel.displayName) on 127.0.0.1:\(runtime.defaultPort) · \(kvLabel) · /health READY"
         } else {
-            next.spawner.summary = "Selected \(runtime.displayName) (:\(runtime.defaultPort)) · 127.0.0.1 loopback · 4-bit KV locked"
+            next.spawner.summary = "Selected \(runtime.displayName) (:\(runtime.defaultPort)) · 127.0.0.1 loopback · \(kvLabel)"
         }
         next = syncRoutingPreviewPreservingUndo(next)
         return next
@@ -1041,19 +1630,26 @@ public enum EndpointEnablementEvaluator {
     ) -> EndpointEnablementStudioState {
         var next = current
         next.spawner.selectedModel = model
+        let kvLabel = next.spawner.kvFourBitConfirmed
+            ? "4-bit KV verified"
+            : (next.isPreviewSandbox ? "4-bit KV locked" : "KV precision unmeasured")
         if next.spawner.isRunning {
             next.spawner.summary = "\(next.spawner.selectedRuntime.displayName) serving \(model.displayName) (\(model.residentRamMb) MB) on 127.0.0.1:\(next.spawner.selectedRuntime.defaultPort) · /health READY"
         } else {
-            next.spawner.summary = "Selected \(model.displayName) (\(model.residentRamMb) MB) · 4-bit KV locked · 127.0.0.1 loopback"
+            next.spawner.summary = "Selected \(model.displayName) (\(model.residentRamMb) MB) · \(kvLabel) · 127.0.0.1 loopback"
         }
         next = syncRoutingPreviewPreservingUndo(next)
         return next
     }
 
-    /// EE3: Spawns the selected local inference stack strictly on `127.0.0.1` loopback with 4-bit KV lock -> `/health` `READY`.
+    /// EE3: Spawns or verifies the selected local inference stack strictly on `127.0.0.1` loopback with 4-bit KV lock.
+    /// In production (`isPreviewSandbox == false`), NEVER fabricates `14.2 ms · /health READY`: requires a real
+    /// policy-gated loopback `/health` probe (`spawner.isLiveSocketProbed == true`), returning
+    /// `.unsupportedOnMobileSandbox` otherwise (`P0 #3`).
     public static func spawnLocalStack(
         _ current: EndpointEnablementStudioState,
-        requestedBindHost: String = "127.0.0.1"
+        requestedBindHost: String = "127.0.0.1",
+        policyController: AirGapPolicyController = .shared
     ) -> EndpointEnablementStudioState {
         var next = current
         guard isStrictLoopbackBind(requestedBindHost) else {
@@ -1062,21 +1658,84 @@ public enum EndpointEnablementEvaluator {
             return next
         }
         let port = next.spawner.selectedRuntime.defaultPort
-        let bootMs = next.spawner.selectedRuntime == .inProcessRust ? 14.2 : 38.6
+        let healthUrlString = validateStrictLoopbackHealthUrl(next.spawner.activeHealthUrl)?.absoluteString
+            ?? "https://127.0.0.1:\(port)/health"
         next.spawner.bindHost = "127.0.0.1"
-        next.spawner.kvFourBitLocked = true
-        next.spawner.healthState = .ready
-        next.spawner.bootLatencyMs = bootMs
-        next.spawner.activeHealthUrl = "http://127.0.0.1:\(port)/health"
-        let pleNote = next.spawner.jetsamAdmissionFitsLocally ? "RAM admitted" : "--ple mmap paged"
-        next.spawner.summary = "Spawned \(next.spawner.selectedRuntime.displayName) + \(next.spawner.selectedModel.displayName) on 127.0.0.1:\(port) (\(pleNote), 4-bit KV) -> GET /health READY (\(bootMs) ms, 0 B cloud)"
+        next.spawner.activeHealthUrl = healthUrlString
+
+        if !current.isPreviewSandbox {
+            let kvConfirmed = current.spawner.kvFourBitConfirmed
+            next.spawner.kvFourBitConfirmed = kvConfirmed
+            next.spawner.kvFourBitLocked = kvConfirmed
+            let policyAllowed = URL(string: healthUrlString).map {
+                policyController.canAuthorize(purpose: .authorizedEndpointProbe, url: $0)
+            } ?? false
+            guard policyAllowed,
+                  current.spawner.isLiveSocketProbed,
+                  let measuredMs = current.verifiedLoopbackHealthLatencyMs,
+                  measuredMs > 0
+            else {
+                next.spawner.healthState = .unsupportedOnMobileSandbox
+                next.spawner.bootLatencyMs = 0.0
+                next.spawner.isLiveSocketProbed = false
+                next.spawner.kvFourBitConfirmed = false
+                next.spawner.kvFourBitLocked = false
+                next.spawner.summary = EndpointEnablementConstants.mobileDaemonUnsupportedSummary
+                next.discoveredEndpoints = buildEndpointCatalog(
+                    airGapLocked: next.airGapLocked,
+                    spawner: next.spawner,
+                    openRouterConnected: next.openRouter.connectionStatus == .connectedZdr && !next.airGapLocked,
+                    isPreviewSandbox: false
+                )
+                next = syncRoutingPreviewPreservingUndo(next)
+                return next
+            }
+            next.spawner.healthState = .ready
+            next.spawner.bootLatencyMs = measuredMs
+            next.spawner.isLiveSocketProbed = true
+            let pleNote = next.spawner.jetsamAdmissionFitsLocally ? "RAM admitted" : "--ple mmap paged"
+            let kvNote = kvConfirmed ? "4-bit KV verified" : "KV precision unmeasured"
+            next.spawner.summary = "Verified live loopback \(next.spawner.selectedRuntime.displayName) + \(next.spawner.selectedModel.displayName) on 127.0.0.1:\(port) (\(pleNote), \(kvNote)) -> GET /health 200 OK (\(String(format: "%.1f", measuredMs)) ms measured, 0 B cloud) · [LIVE SOCKET]"
+        } else {
+            next.spawner.kvFourBitConfirmed = true
+            next.spawner.kvFourBitLocked = true
+            let bootMs = next.spawner.selectedRuntime == .inProcessRust ? 14.2 : 38.6
+            next.spawner.healthState = .ready
+            next.spawner.bootLatencyMs = bootMs
+            next.spawner.isLiveSocketProbed = current.liveSocketProbePerformed
+            let pleNote = next.spawner.jetsamAdmissionFitsLocally ? "RAM admitted" : "--ple mmap paged"
+            next.spawner.summary = "Simulated \(next.spawner.selectedRuntime.displayName) + \(next.spawner.selectedModel.displayName) on 127.0.0.1:\(port) (\(pleNote), 4-bit KV) -> GET /health READY (\(bootMs) ms, 0 B cloud) · [\(EndpointEnablementConstants.previewSandboxSimulatedBadgeLabel)]"
+        }
+
         next.discoveredEndpoints = buildEndpointCatalog(
             airGapLocked: next.airGapLocked,
             spawner: next.spawner,
-            openRouterConnected: next.openRouter.connectionStatus == .connectedZdr && !next.airGapLocked
+            openRouterConnected: next.openRouter.connectionStatus == .connectedZdr && !next.airGapLocked,
+            isPreviewSandbox: next.isPreviewSandbox
         )
         next = syncRoutingPreviewPreservingUndo(next)
         return next
+    }
+
+    /// Runs a real policy-gated loopback `/health` check first in production before evaluating `spawnLocalStack`.
+    public static func spawnLocalStackProbingLiveIfAuthorized(
+        _ current: EndpointEnablementStudioState,
+        requestedBindHost: String = "127.0.0.1",
+        policyController: AirGapPolicyController = .shared,
+        client: (any SelfwareSubstrateManaging)? = nil
+    ) async -> EndpointEnablementStudioState {
+        guard isStrictLoopbackBind(requestedBindHost) else {
+            return spawnLocalStack(current, requestedBindHost: requestedBindHost, policyController: policyController)
+        }
+        if current.isPreviewSandbox {
+            return spawnLocalStack(current, requestedBindHost: requestedBindHost, policyController: policyController)
+        }
+        let probed = await probeLoopbackEndpointsLive(
+            current,
+            policyController: policyController,
+            client: client
+        )
+        return spawnLocalStack(probed, requestedBindHost: requestedBindHost, policyController: policyController)
     }
 
     public static func stopLocalStack(_ current: EndpointEnablementStudioState) -> EndpointEnablementStudioState {
@@ -1084,11 +1743,14 @@ public enum EndpointEnablementEvaluator {
         let port = next.spawner.selectedRuntime.defaultPort
         next.spawner.healthState = .stopped
         next.spawner.bootLatencyMs = 0.0
+        next.spawner.isLiveSocketProbed = false
+        next.verifiedLoopbackHealthLatencyMs = nil
         next.spawner.summary = "Stopped \(next.spawner.selectedRuntime.displayName) on 127.0.0.1:\(port) · KV buffers zeroized & cleanly drained (0 B cloud)"
         next.discoveredEndpoints = buildEndpointCatalog(
             airGapLocked: next.airGapLocked,
             spawner: next.spawner,
-            openRouterConnected: next.openRouter.connectionStatus == .connectedZdr && !next.airGapLocked
+            openRouterConnected: next.openRouter.connectionStatus == .connectedZdr && !next.airGapLocked,
+            isPreviewSandbox: next.isPreviewSandbox
         )
         next = syncRoutingPreviewPreservingUndo(next)
         return next
@@ -1134,7 +1796,8 @@ public enum EndpointEnablementEvaluator {
         next.discoveredEndpoints = buildEndpointCatalog(
             airGapLocked: false,
             spawner: next.spawner,
-            openRouterConnected: true
+            openRouterConnected: true,
+            isPreviewSandbox: next.isPreviewSandbox
         )
         next = syncRoutingPreviewPreservingUndo(next)
         return next
@@ -1168,8 +1831,13 @@ public enum EndpointEnablementEvaluator {
         return (next, true, nil)
     }
 
-    /// EE4: Commits `[models.<alias>]` profile to `selfware.toml` with `0 B` plaintext secrets and mints a `swcfg_undo_*` rollback token.
-    public static func registerInSelfwareToml(_ current: EndpointEnablementStudioState) -> EndpointEnablementStudioState {
+    /// EE4: Commits `[models.<alias>]` profile AND rollback snapshot receipt to disk with `0 B` plaintext secrets
+    /// before reporting registered (`P0 #3`). Fails closed if disk persistence fails.
+    public static func registerInSelfwareToml(
+        _ current: EndpointEnablementStudioState,
+        destinationTomlURL: URL? = nil,
+        destinationRollbackReceiptURL: URL? = nil
+    ) -> EndpointEnablementStudioState {
         var next = current
         let seq = current.routing.nextUndoSequence
         let token = String(format: "%@%04d", EndpointEnablementConstants.ee4UndoPrefix, seq)
@@ -1195,16 +1863,44 @@ public enum EndpointEnablementEvaluator {
         let hops = buildFailoverChain(spawner: current.spawner, openRouterConnected: orConnected)
         let dag = validateAcyclicFailoverChain(hops)
 
-        next.routing.undoStack = stack
-        next.routing.nextUndoSequence = seq + 1
-        next.routing.lastUndoToken = token
-        next.routing.tomlPreview = sanitizedToml
-        next.routing.failoverChainHops = hops
-        next.routing.failoverIsAcyclic = dag.isValid
-        next.routing.plaintextSecretBytesInToml = containsPlaintextSecret(sanitizedToml) ? 1 : 0
-        next.routing.statusBadgeLabel = "REGISTERED · \(token)"
-        next.routing.summary = "Registered [models.*] in selfware.toml · Undo token \(token) ready · 0 B plaintext secrets · EE5 Vault local · EE6 4-hop DAG OK"
-        return next
+        do {
+            let receiptURL = try EndpointTomlPersistence.persistRollbackSnapshotReceipt(
+                snapshot,
+                destinationURL: destinationRollbackReceiptURL
+            )
+            let tomlURL = try EndpointTomlPersistence.persistZeroSecretToml(
+                sanitizedToml,
+                destinationURL: destinationTomlURL
+            )
+            next.routing.undoStack = stack
+            next.routing.nextUndoSequence = seq + 1
+            next.routing.lastUndoToken = token
+            next.routing.tomlPreview = sanitizedToml
+            next.routing.failoverChainHops = hops
+            next.routing.failoverIsAcyclic = dag.isValid
+            next.routing.plaintextSecretBytesInToml = containsPlaintextSecret(sanitizedToml) ? 1 : 0
+            next.routing.persistedTomlFilePath = tomlURL.path
+            next.routing.persistedRollbackReceiptPath = receiptURL.path
+            next.routing.statusBadgeLabel = "REGISTERED · \(token)"
+            next.routing.summary = "Registered & persisted [models.*] + rollback receipt to disk (\(tomlURL.lastPathComponent)) · Undo token \(token) ready · 0 B plaintext secrets · EE5 Vault local · EE6 4-hop DAG OK"
+            return next
+        } catch {
+            next.routing.statusBadgeLabel = "PERSISTENCE FAILED"
+            next.routing.summary = "Refused to report registered because disk persistence failed: \(error.localizedDescription)"
+            return next
+        }
+    }
+
+    public static func registerTomlProfile(
+        _ current: EndpointEnablementStudioState,
+        destinationTomlURL: URL? = nil,
+        destinationRollbackReceiptURL: URL? = nil
+    ) -> EndpointEnablementStudioState {
+        registerInSelfwareToml(
+            current,
+            destinationTomlURL: destinationTomlURL,
+            destinationRollbackReceiptURL: destinationRollbackReceiptURL
+        )
     }
 
     /// EE4: Rolls back `selfware.toml` and the 4-workload routing matrix in 1 tap using the top `swcfg_undo_*` snapshot.
@@ -1222,8 +1918,11 @@ public enum EndpointEnablementEvaluator {
         next.routing.failoverIsAcyclic = validateAcyclicFailoverChain(previous.failoverChainHops).isValid
         next.routing.lastUndoToken = previous.undoToken
         next.routing.plaintextSecretBytesInToml = containsPlaintextSecret(previous.tomlPreview) ? 1 : 0
+        if let written = try? EndpointTomlPersistence.persistZeroSecretToml(previous.tomlPreview) {
+            next.routing.persistedTomlFilePath = written.path
+        }
         next.routing.statusBadgeLabel = "ROLLED BACK · \(previous.undoToken)"
-        next.routing.summary = "Rolled back selfware.toml via \(previous.undoToken) (remaining undo=\(next.routing.undoStack.count)) · 0 B plaintext secrets"
+        next.routing.summary = "Rolled back Application Support/SelfwareEndpoints/selfware.toml via \(previous.undoToken) (remaining undo=\(next.routing.undoStack.count)) · 0 B plaintext secrets"
         return next
     }
 
@@ -1482,6 +2181,21 @@ public final class EndpointEnablementStudioViewModel: ObservableObject {
         state = EndpointEnablementEvaluator.verifyLocalMultimodelMix(state)
     }
 
+    public func probeLoopbackLive() async {
+        triggerHaptic(.light)
+        state = await EndpointEnablementEvaluator.probeLoopbackEndpointsLive(
+            state,
+            client: client
+        )
+    }
+
+    @discardableResult
+    public func persistTomlToApplicationSupport() throws -> URL {
+        let url = try EndpointTomlPersistence.persistZeroSecretToml(state.routing.tomlPreview)
+        state.routing.persistedTomlFilePath = url.path
+        return url
+    }
+
     private enum EnablementHapticStyle {
         case light
         case medium
@@ -1632,11 +2346,44 @@ public struct EndpointEnablementStudioSheet: View {
     }
 
     private var postureStatusPill: some View {
-        HonestStatusBadge(
-            state.postureBadgeLabel,
-            level: state.airGapLocked ? .verified : .info
-        )
-        .accessibilityIdentifier("enablement_posture_badge")
+        HStack(spacing: 6) {
+            HonestStatusBadge(
+                state.postureBadgeLabel,
+                level: state.airGapLocked ? .info : .partial
+            )
+            .accessibilityIdentifier("enablement_posture_badge")
+
+            if state.isPreviewSandbox {
+                HonestStatusBadge(
+                    EndpointEnablementConstants.previewSandboxSimulatedBadgeLabel,
+                    level: .partial
+                )
+                .accessibilityIdentifier("enablement_sandbox_preview_badge")
+            } else if !state.liveSocketProbePerformed {
+                HonestStatusBadge(
+                    "UNMEASURED",
+                    level: .partial
+                )
+                .accessibilityIdentifier("enablement_sandbox_preview_badge")
+            }
+
+            Button {
+                mutate { EndpointEnablementEvaluator.setPreviewSandbox(!state.isPreviewSandbox, on: $0) }
+            } label: {
+                Text(state.isPreviewSandbox ? "Exit Preview Sandbox" : "Preview Sandbox")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                    .padding(.horizontal, 10)
+                    .frame(minWidth: 44, minHeight: 36)
+                    .background(SelfwarePalette.panelAlt)
+                    .overlay(
+                        Capsule().strokeBorder(SelfwarePalette.hairline, lineWidth: 1.0)
+                    )
+                    .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("enablement_preview_sandbox_toggle")
+        }
     }
 
     private var airGapToggleControl: some View {
@@ -1687,8 +2434,12 @@ public struct EndpointEnablementStudioSheet: View {
                 }
                 Spacer(minLength: 4)
                 HonestStatusBadge(
-                    "\(state.discoveredEndpoints.count) TIERS",
-                    level: state.ee1CredentialIsolationVerified ? .verified : .blocked
+                    state.liveSocketProbePerformed
+                        ? "\(state.discoveredEndpoints.count) TIERS · LIVE"
+                        : EndpointEnablementConstants.sandboxPreviewBadgeLabel,
+                    level: state.ee1CredentialIsolationVerified
+                        ? (state.liveSocketProbePerformed ? .verified : .partial)
+                        : .blocked
                 )
             }
 
@@ -1707,19 +2458,26 @@ public struct EndpointEnablementStudioSheet: View {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(state.discoveredEndpoints) { ep in
                     VStack(alignment: .leading, spacing: 3) {
+                        let epBadgeText = ep.isLiveSocketProbed || ep.reachability == .blockedByAirGap
+                            ? ep.privacyTier.badgeLabel
+                            : "\(ep.privacyTier.badgeLabel) · PREVIEW"
+                        let epBadgeLevel: HonestStatusBadge.Level = {
+                            if ep.reachability == .blockedByAirGap { return .info }
+                            return ep.isLiveSocketProbed ? ep.privacyTier.honestLevel : .partial
+                        }()
                         ViewThatFits(in: .horizontal) {
                             HStack(spacing: 6) {
                                 Text(ep.displayName)
                                     .font(.caption.weight(.bold))
                                     .foregroundStyle(SelfwarePalette.textPrimary)
                                 Spacer(minLength: 4)
-                                HonestStatusBadge(ep.privacyTier.badgeLabel, level: ep.privacyTier.honestLevel)
+                                HonestStatusBadge(epBadgeText, level: epBadgeLevel)
                             }
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(ep.displayName)
                                     .font(.caption.weight(.bold))
                                     .foregroundStyle(SelfwarePalette.textPrimary)
-                                HonestStatusBadge(ep.privacyTier.badgeLabel, level: ep.privacyTier.honestLevel)
+                                HonestStatusBadge(epBadgeText, level: epBadgeLevel)
                             }
                         }
                         Text(SelfwareBiDi.isolateTechnicalTokens(in: "\(ep.metricsLine) · \(ep.reachability.shortLabel)"))
@@ -1740,12 +2498,53 @@ public struct EndpointEnablementStudioSheet: View {
                 }
             }
 
-            primaryActionButton(
-                title: "Scan Multi-Tier Endpoints",
-                id: "enablement_scan_endpoints_btn",
-                fill: SelfwarePalette.chromeAccent
-            ) {
-                mutate { EndpointEnablementEvaluator.scanEndpoints($0) }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    primaryActionButton(
+                        title: "Scan Multi-Tier Endpoints",
+                        id: "enablement_scan_endpoints_btn",
+                        fill: SelfwarePalette.chromeAccent
+                    ) {
+                        mutate { EndpointEnablementEvaluator.scanEndpoints($0) }
+                    }
+                    secondaryOrDisabledButton(
+                        title: "Live 127.0.0.1 Probe",
+                        id: "enablement_live_socket_probe_btn",
+                        isEnabled: true
+                    ) {
+                        Task {
+                            let probed = await EndpointEnablementEvaluator.probeLoopbackEndpointsLive(
+                                state,
+                                client: client
+                            )
+                            state = probed
+                            onStateChanged?(probed)
+                        }
+                    }
+                }
+                VStack(spacing: 8) {
+                    primaryActionButton(
+                        title: "Scan Multi-Tier Endpoints",
+                        id: "enablement_scan_endpoints_btn",
+                        fill: SelfwarePalette.chromeAccent
+                    ) {
+                        mutate { EndpointEnablementEvaluator.scanEndpoints($0) }
+                    }
+                    secondaryOrDisabledButton(
+                        title: "Live 127.0.0.1 Probe",
+                        id: "enablement_live_socket_probe_btn",
+                        isEnabled: true
+                    ) {
+                        Task {
+                            let probed = await EndpointEnablementEvaluator.probeLoopbackEndpointsLive(
+                                state,
+                                client: client
+                            )
+                            state = probed
+                            onStateChanged?(probed)
+                        }
+                    }
+                }
             }
         }
         .modifier(StudioCardContainerModifier())
@@ -1757,6 +2556,12 @@ public struct EndpointEnablementStudioSheet: View {
 
     private var localStackSpawnerCard: some View {
         let sp = state.spawner
+        let spawnerBadgeLabel = (sp.healthState == .ready && !sp.isLiveSocketProbed)
+            ? "\(EndpointEnablementConstants.sandboxPreviewBadgeLabel) · /health SIMULATED"
+            : sp.healthState.badgeLabel
+        let spawnerBadgeLevel: HonestStatusBadge.Level = (sp.healthState == .ready && !sp.isLiveSocketProbed)
+            ? .partial
+            : sp.healthState.honestLevel
         return VStack(alignment: .leading, spacing: 10) {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
@@ -1765,7 +2570,7 @@ public struct EndpointEnablementStudioSheet: View {
                         .foregroundStyle(SelfwarePalette.textPrimary)
                         .accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 4)
-                    HonestStatusBadge(sp.healthState.badgeLabel, level: sp.healthState.honestLevel)
+                    HonestStatusBadge(spawnerBadgeLabel, level: spawnerBadgeLevel)
                         .accessibilityIdentifier("enablement_spawner_health_badge")
                 }
                 VStack(alignment: .leading, spacing: 6) {
@@ -1773,7 +2578,7 @@ public struct EndpointEnablementStudioSheet: View {
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(SelfwarePalette.textPrimary)
                         .accessibilityAddTraits(.isHeader)
-                    HonestStatusBadge(sp.healthState.badgeLabel, level: sp.healthState.honestLevel)
+                    HonestStatusBadge(spawnerBadgeLabel, level: spawnerBadgeLevel)
                         .accessibilityIdentifier("enablement_spawner_health_badge")
                 }
             }
@@ -1919,11 +2724,22 @@ public struct EndpointEnablementStudioSheet: View {
 
     private var spawnStackButton: some View {
         primaryActionButton(
-            title: "Spawn Local Stack",
+            title: state.isPreviewSandbox ? "Simulate Local Stack (Preview)" : "Verify & Spawn Local Stack",
             id: "enablement_spawn_stack_btn",
             fill: SelfwarePalette.statusVerified
         ) {
-            mutate { EndpointEnablementEvaluator.spawnLocalStack($0) }
+            if state.isPreviewSandbox {
+                mutate { EndpointEnablementEvaluator.spawnLocalStack($0) }
+            } else {
+                Task {
+                    let updated = await EndpointEnablementEvaluator.spawnLocalStackProbingLiveIfAuthorized(
+                        state,
+                        client: client
+                    )
+                    state = updated
+                    onStateChanged?(updated)
+                }
+            }
         }
     }
 
@@ -2171,20 +2987,94 @@ public struct EndpointEnablementStudioSheet: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("enablement_routing_summary_text")
 
+            HStack(spacing: 6) {
+                Image(systemName: "externaldrive.badge.checkmark")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(SelfwarePalette.statusVerifiedInk)
+                Text(
+                    SelfwareBiDi.isolateTechnicalTokens(
+                        in: "Path: Application Support/\(EndpointEnablementConstants.appSupportSubdirectory)/\(EndpointEnablementConstants.selfwareTomlFileName) · 0 B Secrets"
+                    )
+                )
+                .font(.caption2.monospaced())
+                .foregroundStyle(SelfwarePalette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityIdentifier("enablement_toml_disk_path_text")
+
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 10) {
                     registerTomlButton
                     undoTomlButton
+                    exportTomlShareLink
                 }
                 VStack(spacing: 8) {
-                    registerTomlButton
-                    undoTomlButton
+                    HStack(spacing: 10) {
+                        registerTomlButton
+                        undoTomlButton
+                    }
+                    exportTomlShareLink
                 }
             }
         }
         .modifier(StudioCardContainerModifier())
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("enablement_routing_matrix_card")
+    }
+
+    @ViewBuilder
+    private var exportTomlShareLink: some View {
+        let sanitizedToml = EndpointEnablementEvaluator.sanitizeTomlSecrets(state.routing.tomlPreview)
+        let persistedURL: URL? = {
+            if let existingPath = state.routing.persistedTomlFilePath,
+               FileManager.default.fileExists(atPath: existingPath)
+            {
+                return URL(fileURLWithPath: existingPath)
+            }
+            return try? EndpointTomlPersistence.persistZeroSecretToml(sanitizedToml)
+        }()
+
+        if let fileURL = persistedURL {
+            ShareLink(
+                item: fileURL,
+                preview: SharePreview("selfware.toml (0 B Secrets)")
+            ) {
+                exportTomlShareLabel
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("enablement_export_toml_sharelink")
+        } else {
+            ShareLink(
+                item: sanitizedToml,
+                subject: Text("selfware.toml"),
+                message: Text("Zero-secret Selfware endpoint routing configuration (0 B plaintext keys)")
+            ) {
+                exportTomlShareLabel
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("enablement_export_toml_sharelink")
+        }
+    }
+
+    private var exportTomlShareLabel: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "square.and.arrow.up")
+                .font(.caption.weight(.bold))
+            Text("Export selfware.toml")
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+        .padding(.horizontal, 12)
+        .frame(minWidth: 72, minHeight: 44)
+        .frame(maxWidth: .infinity)
+        .background(SelfwarePalette.panelAlt)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(SelfwarePalette.chromeAccent, lineWidth: 1.15)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private var registerTomlButton: some View {
@@ -2211,9 +3101,15 @@ public struct EndpointEnablementStudioSheet: View {
 
     private var localMultimodelMixCard: some View {
         let mix = state.multimodelMix
+        let displayMixBadge = (mix.verified && !state.liveSocketProbePerformed)
+            ? "\(EndpointEnablementConstants.sandboxPreviewBadgeLabel) · 16/16 LORA"
+            : mix.statusBadgeLabel
         let badgeLevel: HonestStatusBadge.Level = {
             if mix.coResidencyMode == .blockedQuarantinedOrInsufficientRam {
                 return .blocked
+            }
+            if !state.liveSocketProbePerformed {
+                return mix.verified ? .partial : .info
             }
             return mix.verified ? .verified : .info
         }()
@@ -2226,7 +3122,7 @@ public struct EndpointEnablementStudioSheet: View {
                         .foregroundStyle(SelfwarePalette.textPrimary)
                         .accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 4)
-                    HonestStatusBadge(mix.statusBadgeLabel, level: badgeLevel)
+                    HonestStatusBadge(displayMixBadge, level: badgeLevel)
                         .accessibilityIdentifier("enablement_multimodel_mix_status")
                 }
                 VStack(alignment: .leading, spacing: 6) {
@@ -2234,7 +3130,7 @@ public struct EndpointEnablementStudioSheet: View {
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(SelfwarePalette.textPrimary)
                         .accessibilityAddTraits(.isHeader)
-                    HonestStatusBadge(mix.statusBadgeLabel, level: badgeLevel)
+                    HonestStatusBadge(displayMixBadge, level: badgeLevel)
                         .accessibilityIdentifier("enablement_multimodel_mix_status")
                 }
             }

@@ -51,9 +51,10 @@ final class SovereignBackgroundSchedulerTests: XCTestCase {
         XCTAssertEqual(batch.plans.count, 4)
         let planById = Dictionary(uniqueKeysWithValues: batch.plans.map { ($0.blueprintId, $0) })
 
-        // 1. Receipt OCR -> Vault Maintenance (BGProcessingTaskRequest)
+        // 1. Receipt OCR -> Vault Maintenance (BGProcessingTaskRequest) — plan-time is .eligibleToSchedule, never .executed (`IO-3`)
         let receiptPlan = try XCTUnwrap(planById["receipt_ocr_expense_vault"])
-        XCTAssertEqual(receiptPlan.decision, .executed)
+        XCTAssertEqual(receiptPlan.decision, .eligibleToSchedule)
+        XCTAssertFalse(receiptPlan.reason.contains("Executed locally"))
         XCTAssertTrue(receiptPlan.canScheduleOsTask)
         XCTAssertEqual(receiptPlan.iosTaskIdentifier, "design.selfware.substrate.vault.maintenance")
         XCTAssertEqual(receiptPlan.iosRequestType, "BGProcessingTaskRequest")
@@ -61,14 +62,14 @@ final class SovereignBackgroundSchedulerTests: XCTestCase {
 
         // 2. Migraine Barometer -> Heartbeat Refresh (BGAppRefreshTaskRequest)
         let baroPlan = try XCTUnwrap(planById["migraine_barometer_alert"])
-        XCTAssertEqual(baroPlan.decision, .executed)
+        XCTAssertEqual(baroPlan.decision, .eligibleToSchedule)
         XCTAssertTrue(baroPlan.canScheduleOsTask)
         XCTAssertEqual(baroPlan.iosTaskIdentifier, "design.selfware.substrate.heartbeat.refresh")
         XCTAssertEqual(baroPlan.iosRequestType, "BGAppRefreshTaskRequest")
 
         // 3. Morning Sovereign Briefing -> Heartbeat Refresh (BGAppRefreshTaskRequest)
         let morningPlan = try XCTUnwrap(planById["morning_sovereign_briefing"])
-        XCTAssertEqual(morningPlan.decision, .executed)
+        XCTAssertEqual(morningPlan.decision, .eligibleToSchedule)
         XCTAssertTrue(morningPlan.canScheduleOsTask)
         XCTAssertEqual(morningPlan.iosTaskIdentifier, "design.selfware.substrate.heartbeat.refresh")
         XCTAssertEqual(morningPlan.effectiveRamMb, 1450)
@@ -256,12 +257,12 @@ final class SovereignBackgroundSchedulerTests: XCTestCase {
         XCTAssertEqual(executorCalls, 1)
         XCTAssertTrue(scheduler.pendingDeferredBlueprintIds.isEmpty, "Recovered wake drains deferred queue without data loss")
 
-        // 3. batteryPct = 20% unplugged -> boundary executes cleanly!
+        // 3. batteryPct = 20% unplugged -> boundary eligible to schedule cleanly (`IO-3`: not .executed until executor runs!)
         let bat20Plan = SovereignBackgroundPolicyEngine.evaluatePolicy(
             job: morning,
             snapshot: SovereignBackgroundDeviceSnapshot(batteryPct: 20, isCharging: false, thermalLevel: 0, availRamMb: 4096)
         )
-        XCTAssertEqual(bat20Plan.decision, .executed)
+        XCTAssertEqual(bat20Plan.decision, .eligibleToSchedule)
 
         // 4. thermalLevel = 3 (Critical) -> deferred_thermal, zero data loss
         let thermalCritical = SovereignBackgroundDeviceSnapshot(

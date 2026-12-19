@@ -49,12 +49,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
 use std::str::FromStr;
 
 use aes_gcm::{
     aead::{Aead, KeyInit as AeadKeyInit, Payload},
     Aes256Gcm, Nonce,
 };
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -70,6 +72,7 @@ use crate::pq_identity::{
     encapsulate_ml_kem_768, verify_pq_signature, PqIdentityMaterial, ML_DSA_65_SIG_BYTES,
     ML_DSA_65_VK_BYTES, ML_KEM_768_CT_BYTES, ML_KEM_768_EK_BYTES,
 };
+use crate::vault::EncryptedVault;
 
 // ============================================================================
 // Constants & Protocol Domain Separators
@@ -377,6 +380,12 @@ pub enum SovereignLanMeshError {
     PermanentDeleteRequiresHumanSignoff {
         /// Household deck card identifier.
         card_id: String,
+    },
+    /// Durable persistence or decryption of mesh/airlock state inside [`EncryptedVault`] failed.
+    #[error("REFUSED[vault_persistence_failed]: {reason}")]
+    VaultPersistenceFailed {
+        /// Detailed explanation of the encrypted vault persistence or integrity failure.
+        reason: String,
     },
 }
 
@@ -1244,19 +1253,18 @@ impl PqMutualLanPairingEngine {
         )?;
 
         // 7. Derive deterministic 6-word horological SAS + `SWQR1` frame and verify optional user pin.
+        //    Per `AGENTS.md` Rule 3, `sas_pin_verified` is `true` ONLY when actual SAS / `SWQR1`
+        //    proof material is supplied and matches the session transcript in constant time.
         let horological_sas_6words = derive_horological_sas_6words(&transcript_sha256);
         let session_id = transcript_sha256_hex[..32].to_string();
         let swqr1_pairing_frame = format_swqr1_sas_pin_frame(&session_id, &horological_sas_6words);
 
-        if let Some(raw_pin) = req.user_confirmed_sas_or_swqr1 {
-            let parsed_pin = extract_sas_from_pin_or_swqr1(raw_pin)?;
-            if !ct_bytes_eq(parsed_pin.as_bytes(), horological_sas_6words.as_bytes()) {
-                return Err(SovereignLanMeshError::SasPinMismatchBlocked {
-                    expected_sas: parsed_pin,
-                    computed_sas: horological_sas_6words,
-                });
-            }
-        }
+        let sas_pin_verified = if let Some(raw_pin) = req.user_confirmed_sas_or_swqr1 {
+            verify_sas_or_swqr1_for_session(&session_id, &horological_sas_6words, raw_pin)?;
+            true
+        } else {
+            false
+        };
 
         // 8. Derive 256-bit `Zeroizing<[u8; 32]>` `AES-256-GCM` tunnel session key.
         let mut key_hasher = Sha256::new();
@@ -1294,12 +1302,64 @@ impl PqMutualLanPairingEngine {
             swqr1_pairing_frame,
             session_key_fingerprint_hex,
             mutual_dsa_verified: true,
-            sas_pin_verified: true,
+            sas_pin_verified,
             wan_egress_bytes: 0,
         };
         self.verified_receipts.insert(session_id, receipt.clone());
         Ok(receipt)
     }
+
+    /// Confirms an established PQ pairing session's 6-word horological SAS or `SWQR1` optical frame
+    /// against its transcript digest in constant time, promoting `sas_pin_verified` to `true` only
+    /// on exact cryptographic transcript match.
+    pub fn confirm_session_sas_pin(
+        &mut self,
+        session_id: &str,
+        raw_pin_or_swqr1: &str,
+    ) -> Result<PqMutualHandshakeReceipt, SovereignLanMeshError> {
+        let expected_sas = self
+            .verified_receipts
+            .get(session_id)
+            .map(|r| r.horological_sas_6words.clone())
+            .ok_or_else(|| SovereignLanMeshError::NotFound {
+                entity: "pq_pairing_session".to_string(),
+                id: session_id.to_string(),
+            })?;
+        verify_sas_or_swqr1_for_session(session_id, &expected_sas, raw_pin_or_swqr1)?;
+        let receipt = self.verified_receipts.get_mut(session_id).ok_or_else(|| {
+            SovereignLanMeshError::NotFound {
+                entity: "pq_pairing_session".to_string(),
+                id: session_id.to_string(),
+            }
+        })?;
+        receipt.sas_pin_verified = true;
+        Ok(receipt.clone())
+    }
+}
+
+fn verify_sas_or_swqr1_for_session(
+    session_id: &str,
+    expected_sas_6words: &str,
+    raw_pin_or_frame: &str,
+) -> Result<(), SovereignLanMeshError> {
+    let parsed_pin = extract_sas_from_pin_or_swqr1(raw_pin_or_frame)?;
+    if let Some(rest) = raw_pin_or_frame.trim().strip_prefix("SWQR1|") {
+        let parts: Vec<&str> = rest.split('|').collect();
+        let expected_short: String = session_id.chars().take(16).collect();
+        if parts.len() != 3 || !ct_bytes_eq(parts[1].as_bytes(), expected_short.as_bytes()) {
+            return Err(SovereignLanMeshError::SasPinMismatchBlocked {
+                expected_sas: parsed_pin,
+                computed_sas: expected_sas_6words.to_string(),
+            });
+        }
+    }
+    if !ct_bytes_eq(parsed_pin.as_bytes(), expected_sas_6words.as_bytes()) {
+        return Err(SovereignLanMeshError::SasPinMismatchBlocked {
+            expected_sas: parsed_pin,
+            computed_sas: expected_sas_6words.to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Verifies a hex-encoded `ML-DSA-65` verifying key and signature over `message` + `ctx` fail-closed.
@@ -1399,9 +1459,37 @@ impl MeshDeviceGroup {
         }
     }
 
-    /// Returns `true` when this device group is an M-series tablet or Mac offload peer (`dg4` / `dg11`).
+    /// Returns `true` when this device group is an M-series tablet or Mac offload peer (`dg4` / `dg11`)
+    /// suitable for sub-4B Tier-2 LAN split routing.
     pub const fn is_heavy_peer_capable(self) -> bool {
         matches!(self, Self::Dg4IpadMSeries | Self::Dg11MacAppleSilicon)
+    }
+
+    /// Returns `true` ONLY when this device group is a desktop/workstation peer (`dg11`) capable of
+    /// hosting `12.5+ GiB` heavy MoE weights (`qwen4-35b-a3b-gsq-rco-iq2_s` `32.73 GiB` total flash)
+    /// without Jetsam page-thrash collapse (`P1-5`: 8 GB iPad `dg4` measured `0.66-0.95 tok/s`,
+    /// requiring `PAIRED_LAN_REQUIRED` Mac/workstation hosting unless >= 16 GiB RAM is verified).
+    pub const fn is_workstation_35b_moe_host_capable(self) -> bool {
+        matches!(self, Self::Dg11MacAppleSilicon)
+    }
+
+    /// Evaluates whether hosting `model_id` locally on `self` requires a paired desktop/workstation LAN host (`P1-5`).
+    pub fn requires_workstation_lan_host_for_model(
+        self,
+        model_id: &str,
+        measured_available_ram_mib: Option<u64>,
+    ) -> bool {
+        let lower = model_id.trim().to_ascii_lowercase().replace('_', "-");
+        let is_35b_moe = lower.contains("qwen4-35b") || lower.contains("35b-a3b");
+        if !is_35b_moe {
+            return !self.is_heavy_peer_capable();
+        }
+        if self.is_workstation_35b_moe_host_capable() {
+            return measured_available_ram_mib.is_some_and(|ram| ram < 14_336);
+        }
+        // On iPad (`dg4`) and phones (`dg3`/`dg5`/`dg7`), 35B MoE requires paired LAN workstation
+        // unless explicit >= 16 GiB available Jetsam headroom is measured.
+        measured_available_ram_mib.unwrap_or(0) < 16_384
     }
 }
 
@@ -1499,7 +1587,10 @@ impl SwpassV1SafetyPassport {
         let is_known_quarantined_slug = lower.contains("lfm3-1.7b")
             || lower.contains("lfm3-omni-2b")
             || lower.contains("quarantined-lfm3")
-            || lower == "lfm3";
+            || lower == "lfm3"
+            || lower.contains("ouro-1.4b-thinking-q4-k-m-stock-base")
+            || lower.contains("nanbeige4.3-3b")
+            || lower.contains("nanbeige-3b");
 
         if self.schema != "swpass-v1" {
             return Err(SovereignLanMeshError::SwpassQuarantinedModelBlocked {
@@ -2577,19 +2668,60 @@ struct QuarantinedDropRecord {
     mutating_tools_armed: bool,
 }
 
+const AIRLOCK_VAULT_STATE_REL_PATH: &str = "lan_mesh/airlock_drop_state_v1.enc";
+const AIRLOCK_VAULT_STATE_AAD: &str = "selfware-mobile:v1:lan-mesh:airlock-drop-state";
+const MAX_AIRLOCK_SEEN_NONCES: usize = 16_384;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedAirlockVaultState {
+    schema_version: u32,
+    nonce_counter: u64,
+    seen_nonces: Vec<String>,
+    accepted_vault_notes: BTreeMap<String, (String, String)>,
+}
+
 /// Peer-to-peer `AES-256-GCM` encrypted snippet/document drop engine with Simplex
-/// `<UNTRUSTED_LAN_PEER_PAYLOAD>` quarantine (`mutating_tools_armed = false`).
-#[derive(Debug, Default)]
+/// `<UNTRUSTED_LAN_PEER_PAYLOAD>` quarantine (`mutating_tools_armed = false`), CSPRNG + persisted
+/// monotonic nonces, replay-set enforcement, and [`EncryptedVault`] durable persistence.
+#[derive(Debug)]
 pub struct AirlockDropClipboardEngine {
     quarantine_queue: BTreeMap<String, QuarantinedDropRecord>,
     accepted_vault_notes: BTreeMap<String, (String, String)>,
+    seen_nonces: BTreeSet<String>,
+    seen_nonce_order: Vec<String>,
     nonce_counter: u64,
+    csprng_salt: [u8; 16],
+}
+
+impl Default for AirlockDropClipboardEngine {
+    fn default() -> Self {
+        let mut csprng_salt = [0u8; 16];
+        rand::rng().fill_bytes(&mut csprng_salt);
+        Self {
+            quarantine_queue: BTreeMap::new(),
+            accepted_vault_notes: BTreeMap::new(),
+            seen_nonces: BTreeSet::new(),
+            seen_nonce_order: Vec::new(),
+            nonce_counter: 0,
+            csprng_salt,
+        }
+    }
 }
 
 impl AirlockDropClipboardEngine {
-    /// Creates an empty [`AirlockDropClipboardEngine`].
+    /// Creates an empty [`AirlockDropClipboardEngine`] seeded with fresh OS CSPRNG instance entropy.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the monotonic outbound encryption counter (persisted across reloads via [`EncryptedVault`]).
+    pub const fn nonce_counter(&self) -> u64 {
+        self.nonce_counter
+    }
+
+    /// Returns the number of authenticated inbound airlock nonces tracked in the anti-replay set.
+    pub fn seen_nonce_count(&self) -> usize {
+        self.seen_nonces.len()
     }
 
     /// Returns the count of drops currently awaiting user decision in Simplex quarantine.
@@ -2600,6 +2732,81 @@ impl AirlockDropClipboardEngine {
     /// Reads an item previously accepted into the local vault via [`AirlockUserResolution::AcceptIntoVault`].
     pub fn accepted_vault_entry(&self, drop_id: &str) -> Option<&(String, String)> {
         self.accepted_vault_notes.get(drop_id)
+    }
+
+    /// Durably encrypts and persists `nonce_counter`, `seen_nonces`, and `accepted_vault_notes`
+    /// inside [`EncryptedVault`] with `O_NOFOLLOW` confinement and domain-separated AAD.
+    pub fn persist_to_vault(&self, vault: &EncryptedVault) -> Result<(), SovereignLanMeshError> {
+        let state = PersistedAirlockVaultState {
+            schema_version: 1,
+            nonce_counter: self.nonce_counter,
+            seen_nonces: self.seen_nonce_order.clone(),
+            accepted_vault_notes: self.accepted_vault_notes.clone(),
+        };
+        let encoded = Zeroizing::new(serde_json::to_vec(&state).map_err(|e| {
+            SovereignLanMeshError::VaultPersistenceFailed {
+                reason: format!("failed serializing airlock vault state: {e}"),
+            }
+        })?);
+        vault
+            .write_scoped_encrypted_bytes(
+                Path::new(AIRLOCK_VAULT_STATE_REL_PATH),
+                AIRLOCK_VAULT_STATE_AAD,
+                &encoded,
+            )
+            .map_err(|e| SovereignLanMeshError::VaultPersistenceFailed {
+                reason: e.to_string(),
+            })
+    }
+
+    /// Loads persisted `nonce_counter`, `seen_nonces`, and `accepted_vault_notes` from
+    /// [`EncryptedVault`], seeding a fresh OS CSPRNG instance salt on every load so outbound
+    /// `AES-256-GCM` nonces can never repeat even across crashes or unpersisted invocations.
+    pub fn load_from_vault(vault: &EncryptedVault) -> Result<Self, SovereignLanMeshError> {
+        let maybe_plain = vault
+            .read_scoped_encrypted_bytes(
+                Path::new(AIRLOCK_VAULT_STATE_REL_PATH),
+                AIRLOCK_VAULT_STATE_AAD,
+            )
+            .map_err(|e| SovereignLanMeshError::VaultPersistenceFailed {
+                reason: e.to_string(),
+            })?;
+        let Some(plain) = maybe_plain else {
+            return Ok(Self::new());
+        };
+        let parsed: PersistedAirlockVaultState = serde_json::from_slice(&plain).map_err(|e| {
+            SovereignLanMeshError::VaultPersistenceFailed {
+                reason: format!("corrupt persisted airlock vault state: {e}"),
+            }
+        })?;
+        if parsed.schema_version != 1 {
+            return Err(SovereignLanMeshError::VaultPersistenceFailed {
+                reason: format!(
+                    "unsupported airlock vault state schema_version {}",
+                    parsed.schema_version
+                ),
+            });
+        }
+
+        let mut engine = Self::new();
+        engine.nonce_counter = parsed.nonce_counter;
+        engine.accepted_vault_notes = parsed.accepted_vault_notes;
+        for key in parsed.seen_nonces {
+            engine.record_seen_nonce(key);
+        }
+        Ok(engine)
+    }
+
+    fn record_seen_nonce(&mut self, replay_key: String) {
+        if self.seen_nonces.contains(&replay_key) {
+            return;
+        }
+        if self.seen_nonce_order.len() >= MAX_AIRLOCK_SEEN_NONCES {
+            let evicted = self.seen_nonce_order.remove(0);
+            self.seen_nonces.remove(&evicted);
+        }
+        self.seen_nonces.insert(replay_key.clone());
+        self.seen_nonce_order.push(replay_key);
     }
 
     /// Encrypts an outbound snippet/document with `AES-256-GCM` under the paired `ML-KEM-768` tunnel key.
@@ -2641,9 +2848,21 @@ impl AirlockDropClipboardEngine {
                 id: pairing_session_id.to_string(),
             })?;
 
-        self.nonce_counter = self.nonce_counter.saturating_add(1);
-        let nonce_bytes =
-            derive_deterministic_96bit_nonce(&tunnel_key, drop_id, self.nonce_counter);
+        self.nonce_counter = self.nonce_counter.checked_add(1).ok_or_else(|| {
+            SovereignLanMeshError::InvalidInput {
+                field: "nonce_counter".to_string(),
+                reason: "airlock outbound nonce counter exhausted".to_string(),
+            }
+        })?;
+        let mut fresh_csprng = [0u8; 16];
+        rand::rng().fill_bytes(&mut fresh_csprng);
+        let nonce_bytes = derive_csprng_salted_96bit_nonce(
+            &tunnel_key,
+            &self.csprng_salt,
+            &fresh_csprng,
+            drop_id,
+            self.nonce_counter,
+        );
         let aad = airlock_drop_aad(
             pairing_session_id,
             drop_id,
@@ -2678,9 +2897,10 @@ impl AirlockDropClipboardEngine {
         })
     }
 
-    /// Decrypts and authenticates an inbound `AES-256-GCM` peer drop, neutralizes any fence-breakout
-    /// or BiDi smuggling tokens, wraps it in `<UNTRUSTED_LAN_PEER_PAYLOAD>...</UNTRUSTED_LAN_PEER_PAYLOAD>`,
-    /// and holds it in Simplex quarantine with `mutating_tools_armed = false`.
+    /// Decrypts and authenticates an inbound `AES-256-GCM` peer drop, enforces `seen_nonces`
+    /// anti-replay rejection, neutralizes any fence-breakout or BiDi smuggling tokens, wraps it in
+    /// `<UNTRUSTED_LAN_PEER_PAYLOAD>...</UNTRUSTED_LAN_PEER_PAYLOAD>`, and holds it in Simplex
+    /// quarantine with `mutating_tools_armed = false`.
     pub fn receive_encrypted_drop(
         &mut self,
         pairing_engine: &PqMutualLanPairingEngine,
@@ -2718,6 +2938,19 @@ impl AirlockDropClipboardEngine {
                 drop_id: packet.drop_id.clone(),
             });
         }
+        let canonical_nonce_hex = hex::encode(&nonce_vec);
+        let replay_key = format!("{}:{canonical_nonce_hex}", packet.pairing_session_id);
+        if self.seen_nonces.contains(&replay_key) {
+            let mut tag_bytes = [0u8; 8];
+            tag_bytes.copy_from_slice(&nonce_vec[..8]);
+            return Err(SovereignLanMeshError::ReplayNonceRejected {
+                peer_id: packet.sender_node_id.clone(),
+                session_epoch: 1,
+                nonce: u64::from_be_bytes(tag_bytes),
+                reason: "duplicate_airlock_drop_nonce".to_string(),
+            });
+        }
+
         let ct_vec = hex::decode(&packet.ciphertext_hex).map_err(|_| {
             SovereignLanMeshError::AirlockAeadAuthFailed {
                 drop_id: packet.drop_id.clone(),
@@ -2752,6 +2985,9 @@ impl AirlockDropClipboardEngine {
                 reason: "invalid UTF-8 in decrypted peer drop".to_string(),
             })?;
 
+        // Commit authenticated nonce to replay set strictly after AEAD + UTF-8 verification succeed.
+        self.record_seen_nonce(replay_key);
+
         let sanitized = sanitize_untrusted_lan_peer_text(decoded_str);
         let fenced = format!("{UNTRUSTED_LAN_PEER_OPEN}{sanitized}{UNTRUSTED_LAN_PEER_CLOSE}");
 
@@ -2775,6 +3011,19 @@ impl AirlockDropClipboardEngine {
             },
         );
 
+        Ok(view)
+    }
+
+    /// Receives an encrypted drop into Simplex quarantine and immediately persists the updated
+    /// anti-replay `seen_nonces` set into [`EncryptedVault`].
+    pub fn receive_encrypted_drop_with_vault(
+        &mut self,
+        pairing_engine: &PqMutualLanPairingEngine,
+        packet: &EncryptedAirlockDropPacket,
+        vault: &EncryptedVault,
+    ) -> Result<QuarantinedAirlockDropView, SovereignLanMeshError> {
+        let view = self.receive_encrypted_drop(pairing_engine, packet)?;
+        self.persist_to_vault(vault)?;
         Ok(view)
     }
 
@@ -2812,8 +3061,11 @@ impl AirlockDropClipboardEngine {
         Ok(())
     }
 
-    /// Resolves a quarantined drop via explicit user [`AirlockUserResolution::AcceptIntoVault`] or
-    /// [`AirlockUserResolution::BurnImmediately`].
+    /// Resolves a quarantined drop in memory via explicit user [`AirlockUserResolution::AcceptIntoVault`]
+    /// or [`AirlockUserResolution::BurnImmediately`].
+    ///
+    /// Note: Use [`Self::resolve_quarantined_drop_into_vault`] or follow with [`Self::persist_to_vault`]
+    /// to commit accepted notes and replay state durably to [`EncryptedVault`].
     pub fn resolve_quarantined_drop(
         &mut self,
         drop_id: &str,
@@ -2861,12 +3113,33 @@ impl AirlockDropClipboardEngine {
             }
         }
     }
+
+    /// Resolves a quarantined drop AND durably persists accepted vault notes, `seen_nonces`, and
+    /// `nonce_counter` into [`EncryptedVault`] before returning [`AirlockResolutionReceipt`].
+    pub fn resolve_quarantined_drop_into_vault(
+        &mut self,
+        drop_id: &str,
+        resolution: AirlockUserResolution,
+        vault: &EncryptedVault,
+    ) -> Result<AirlockResolutionReceipt, SovereignLanMeshError> {
+        let receipt = self.resolve_quarantined_drop(drop_id, resolution)?;
+        self.persist_to_vault(vault)?;
+        Ok(receipt)
+    }
 }
 
-fn derive_deterministic_96bit_nonce(key: &[u8; 32], drop_id: &str, counter: u64) -> [u8; 12] {
+fn derive_csprng_salted_96bit_nonce(
+    key: &[u8; 32],
+    instance_salt: &[u8; 16],
+    fresh_csprng: &[u8; 16],
+    drop_id: &str,
+    counter: u64,
+) -> [u8; 12] {
     let mut h = Sha256::new();
-    h.update(b"selfware:airlock-drop:nonce:v1:");
+    h.update(b"selfware:airlock-drop:nonce:v2:csprng:");
     h.update(key);
+    h.update(instance_salt);
+    h.update(fresh_csprng);
     h.update(drop_id.as_bytes());
     h.update(counter.to_be_bytes());
     let d = h.finalize();
@@ -4058,11 +4331,37 @@ mod tests {
         assert_eq!(first_receipt.dsa_algorithm, "ML-DSA-65");
         assert_eq!(first_receipt.aead_algorithm, "AES-256-GCM");
         assert!(first_receipt.mutual_dsa_verified);
-        assert!(first_receipt.sas_pin_verified);
+        // Without SAS / SWQR1 proof material (`user_confirmed_sas_or_swqr1: None`), `sas_pin_verified` MUST be `false`.
+        assert!(!first_receipt.sas_pin_verified);
         assert_eq!(first_receipt.wan_egress_bytes, 0);
         assert_eq!(engine.active_session_count(), 1);
 
-        // Verify SWQR1 pin confirmation succeeds on a fresh epoch when exact SAS frame is supplied.
+        // Wrong SWQR1 session_id prefix with matching words MUST fail closed.
+        let spoofed_sid_frame = format!(
+            "SWQR1|1/1|ffffffffffffffff|SAS:{}",
+            first_receipt.horological_sas_6words
+        );
+        assert!(matches!(
+            engine.confirm_session_sas_pin(&first_receipt.session_id, &spoofed_sid_frame),
+            Err(SovereignLanMeshError::SasPinMismatchBlocked { .. })
+        ));
+        assert!(
+            !engine
+                .receipt(&first_receipt.session_id)
+                .expect("stored receipt")
+                .sas_pin_verified
+        );
+
+        // Supplying the authentic transcript-derived SWQR1 frame promotes `sas_pin_verified` to `true`.
+        let confirmed = engine
+            .confirm_session_sas_pin(
+                &first_receipt.session_id,
+                &first_receipt.swqr1_pairing_frame,
+            )
+            .expect("confirm transcript-derived SWQR1 frame");
+        assert!(confirmed.sas_pin_verified);
+
+        // Verify SWQR1 pin confirmation also works inline when exact SAS proof is supplied during handshake.
         let preview_req = PqMutualPairingRequest {
             initiator_node_id: "phone-dg5-pocket",
             initiator_ip: "fe80::10%awdl0",
@@ -4080,11 +4379,16 @@ mod tests {
         let r2 = engine
             .execute_mutual_handshake(&preview_req)
             .expect("AWDL PQ pairing");
+        assert!(!r2.sas_pin_verified);
         assert_eq!(
             r2.initiator_addr.scope,
             LanIpScopeClass::LinkLocalAwdlWifiDirect
         );
         assert!(extract_sas_from_pin_or_swqr1(&r2.swqr1_pairing_frame).is_ok());
+        let r2_confirmed = engine
+            .confirm_session_sas_pin(&r2.session_id, &r2.horological_sas_6words)
+            .expect("confirm 6-word horological SAS");
+        assert!(r2_confirmed.sas_pin_verified);
     }
 
     #[test]
@@ -5091,6 +5395,133 @@ mod tests {
         assert_eq!(clip.quarantined_count(), 0);
     }
 
+    #[test]
+    fn airlock_drop_enforces_csprng_nonces_replay_rejection_and_encrypted_vault_persistence() {
+        let (pairing, receipt, _, _) = established_phone_ipad_mesh();
+
+        // 1. Two independent fresh `AirlockDropClipboardEngine` instances encrypting the exact same
+        //    `(session_id, drop_id, plaintext)` MUST never reuse 96-bit AES-256-GCM nonces!
+        let mut sender_a = AirlockDropClipboardEngine::new();
+        let mut sender_b = AirlockDropClipboardEngine::new();
+        let pkt_a = sender_a
+            .encrypt_outbound_drop(
+                &pairing,
+                &receipt.session_id,
+                "drop-reload-001",
+                "ipad-dg4-studio",
+                "phone-dg5-pocket",
+                "text/plain",
+                MeshDataPrivacyTier::L1PersonalEncrypted,
+                "Same drop_id after reload",
+            )
+            .expect("encrypt from sender_a");
+        let pkt_b = sender_b
+            .encrypt_outbound_drop(
+                &pairing,
+                &receipt.session_id,
+                "drop-reload-001",
+                "ipad-dg4-studio",
+                "phone-dg5-pocket",
+                "text/plain",
+                MeshDataPrivacyTier::L1PersonalEncrypted,
+                "Same drop_id after reload",
+            )
+            .expect("encrypt from sender_b");
+        assert_ne!(
+            pkt_a.nonce_96_hex, pkt_b.nonce_96_hex,
+            "fresh CSPRNG salt + per-packet entropy must prevent AES-256-GCM nonce reuse across engine reload"
+        );
+
+        // 2. Durable EncryptedVault persistence + replay protection across reload!
+        let mut rnd_dir_tag = [0u8; 8];
+        rand::rng().fill_bytes(&mut rnd_dir_tag);
+        let vault_dir = std::env::temp_dir().join(format!(
+            "sw_airlock_vault_test_{}_{}",
+            std::process::id(),
+            hex::encode(rnd_dir_tag)
+        ));
+        std::fs::create_dir_all(&vault_dir).expect("create temp vault dir");
+        let mut vault_key = [0u8; 32];
+        rand::rng().fill_bytes(&mut vault_key);
+        let vault = EncryptedVault::open(&vault_dir, vault_key).expect("open EncryptedVault");
+
+        let mut receiver =
+            AirlockDropClipboardEngine::load_from_vault(&vault).expect("load initial empty state");
+        assert_eq!(receiver.nonce_counter(), 0);
+        assert_eq!(receiver.seen_nonce_count(), 0);
+
+        // Receive `pkt_a` and accept into EncryptedVault.
+        receiver
+            .receive_encrypted_drop_with_vault(&pairing, &pkt_a, &vault)
+            .expect("first receive of pkt_a must succeed");
+        assert_eq!(receiver.seen_nonce_count(), 1);
+
+        // Immediate replay of `pkt_a` MUST fail closed with `ReplayNonceRejected`.
+        let replay_err = receiver
+            .receive_encrypted_drop(&pairing, &pkt_a)
+            .expect_err("replayed airlock packet must be rejected");
+        assert!(matches!(
+            replay_err,
+            SovereignLanMeshError::ReplayNonceRejected { .. }
+        ));
+
+        let res_receipt = receiver
+            .resolve_quarantined_drop_into_vault(
+                "drop-reload-001",
+                AirlockUserResolution::AcceptIntoVault {
+                    target_vault_folder: "mesh_inbox".to_string(),
+                },
+                &vault,
+            )
+            .expect("accept and persist to EncryptedVault");
+        assert!(res_receipt.vault_persisted);
+
+        // Also advance outbound counter and persist so reload preserves monotonic counter.
+        let _outbound = receiver
+            .encrypt_outbound_drop(
+                &pairing,
+                &receipt.session_id,
+                "drop-outbound-001",
+                "phone-dg5-pocket",
+                "ipad-dg4-studio",
+                "text/plain",
+                MeshDataPrivacyTier::L1PersonalEncrypted,
+                "Outbound note",
+            )
+            .expect("outbound encrypt");
+        receiver
+            .persist_to_vault(&vault)
+            .expect("persist updated counter");
+
+        // 3. Reload from EncryptedVault in a brand-new engine instance: accepted note,
+        //    monotonic `nonce_counter`, AND `seen_nonces` replay block must all survive!
+        let mut reloaded = AirlockDropClipboardEngine::load_from_vault(&vault)
+            .expect("reload from EncryptedVault");
+        assert_eq!(reloaded.nonce_counter(), 1);
+        assert_eq!(reloaded.seen_nonce_count(), 1);
+        assert_eq!(
+            reloaded.accepted_vault_entry("drop-reload-001"),
+            Some(&(
+                "mesh_inbox".to_string(),
+                "Same drop_id after reload".to_string()
+            ))
+        );
+        let post_reload_replay = reloaded
+            .receive_encrypted_drop(&pairing, &pkt_a)
+            .expect_err("replay after EncryptedVault reload must still fail closed");
+        assert!(matches!(
+            post_reload_replay,
+            SovereignLanMeshError::ReplayNonceRejected { .. }
+        ));
+
+        // Fresh `pkt_b` (distinct CSPRNG nonce) still succeeds cleanly after reload!
+        reloaded
+            .receive_encrypted_drop_with_vault(&pairing, &pkt_b, &vault)
+            .expect("distinct CSPRNG nonce pkt_b must succeed after reload");
+
+        let _ = std::fs::remove_dir_all(&vault_dir);
+    }
+
     // ------------------------------------------------------------------------
     // Subsystem 4B Tests: `DuoFolioCompanionCanvasEngine`
     // ------------------------------------------------------------------------
@@ -5549,5 +5980,23 @@ mod tests {
         .expect("booster start");
         let t_rec = booster_app.record_streamed_tokens(&["Mesh", "OK"]);
         assert_eq!(t_rec.wan_egress_bytes, 0);
+    }
+
+    #[test]
+    fn dg4_ipad_requires_paired_workstation_for_35b_moe_and_swpass_blocks_ouro_stock_and_nanbeige()
+    {
+        assert!(!MeshDeviceGroup::Dg4IpadMSeries.is_workstation_35b_moe_host_capable());
+        assert!(MeshDeviceGroup::Dg11MacAppleSilicon.is_workstation_35b_moe_host_capable());
+        assert!(MeshDeviceGroup::Dg4IpadMSeries
+            .requires_workstation_lan_host_for_model("qwen4-35b-a3b-gsq-rco-iq2_s", Some(8_192)));
+        assert!(!MeshDeviceGroup::Dg11MacAppleSilicon
+            .requires_workstation_lan_host_for_model("qwen4-35b-a3b-gsq-rco-iq2_s", Some(24_576)));
+        for bad in [
+            "ouro-1.4b-thinking-q4_k_m-stock-base",
+            "nanbeige4.3-3b-qat-hawq",
+        ] {
+            let forged = SwpassV1SafetyPassport::verified(bad, 992);
+            assert!(forged.verify_unbypassable("lan_peer").is_err());
+        }
     }
 }

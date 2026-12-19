@@ -728,6 +728,7 @@ class VoiceGuideManager private constructor(
         verifyUtteranceId = uid
         verifyLatch = latch
 
+        @Suppress("DEPRECATION")
         val params = Bundle().apply {
             putString(TextToSpeech.Engine.KEY_FEATURE_NETWORK_SYNTHESIS, "false")
         }
@@ -782,6 +783,7 @@ class VoiceGuideManager private constructor(
         if (updateStateToSpeaking) {
             _state.value = VoiceGuideState.Speaking(text)
         }
+        @Suppress("DEPRECATION")
         val params = Bundle().apply {
             // Explicitly prohibit network TTS synthesis.
             putString(TextToSpeech.Engine.KEY_FEATURE_NETWORK_SYNTHESIS, "false")
@@ -1154,7 +1156,7 @@ class VoiceGuideManager private constructor(
                     handleUtteranceDone(utteranceId)
                 }
 
-                @Deprecated("Deprecated in Android API")
+                @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
                 override fun onError(utteranceId: String?) {
                     handleUtteranceError(utteranceId, errorCode = null)
                 }

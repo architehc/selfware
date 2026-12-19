@@ -36,6 +36,7 @@ import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.PrivateKey
 import java.security.ProviderException
+import java.security.PublicKey
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import java.util.Locale
@@ -109,27 +110,8 @@ class AndroidBiometricGateManager(
     }
 
     override fun hardwarePostureLabel(): String {
-        val fromWrapping = runCatching {
-            strongBoxManager?.wrappingKeySecurityLevelName()
-        }.getOrNull()
-        if (!fromWrapping.isNullOrBlank() && fromWrapping != "UNKNOWN") {
-            return fromWrapping.lowercase(Locale.US)
-        }
-        val key = runCatching { loadExistingPrivateKey() }.getOrNull()
-        if (key != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val level = runCatching {
-                val kf = KeyFactory.getInstance(key.algorithm, ANDROID_KEYSTORE)
-                val info = kf.getKeySpec(key, KeyInfo::class.java)
-                when (info.securityLevel) {
-                    KeyProperties.SECURITY_LEVEL_STRONGBOX -> "strongbox"
-                    KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> "trusted_environment"
-                    KeyProperties.SECURITY_LEVEL_SOFTWARE -> "software"
-                    else -> "unknown"
-                }
-            }.getOrNull()
-            if (level != null) return level
-        }
-        return if (isStrongBoxSupportedByDevice) "strongbox_declared" else "trusted_environment"
+        val key = runCatching { loadExistingPrivateKey() }.getOrNull() ?: return "unmeasured"
+        return resolveKeyPosture(key)
     }
 
     override suspend fun authenticate(
@@ -240,7 +222,7 @@ class AndroidBiometricGateManager(
             try {
                 val sig = Signature.getInstance(SIGN_ALGORITHM)
                 sig.initSign(existingKey)
-                return sig to resolveKeyPosture(existingKey, strongBoxFallback = isStrongBoxSupportedByDevice)
+                return sig to resolveKeyPosture(existingKey)
             } catch (_: KeyPermanentlyInvalidatedException) {
                 deleteSigningKeyAlias()
             } catch (_: GeneralSecurityException) {
@@ -253,7 +235,7 @@ class AndroidBiometricGateManager(
                 val sbKey = generateSigningPrivateKey(useStrongBox = true)
                 val sig = Signature.getInstance(SIGN_ALGORITHM)
                 sig.initSign(sbKey)
-                return sig to resolveKeyPosture(sbKey, strongBoxFallback = true)
+                return sig to resolveKeyPosture(sbKey)
             } catch (_: StrongBoxUnavailableException) {
                 deleteSigningKeyAlias()
             } catch (_: ProviderException) {
@@ -266,7 +248,7 @@ class AndroidBiometricGateManager(
         val teeKey = generateSigningPrivateKey(useStrongBox = false)
         val sig = Signature.getInstance(SIGN_ALGORITHM)
         sig.initSign(teeKey)
-        return sig to resolveKeyPosture(teeKey, strongBoxFallback = false)
+        return sig to resolveKeyPosture(teeKey)
     }
 
     private fun loadExistingPrivateKey(): PrivateKey? {
@@ -306,20 +288,31 @@ class AndroidBiometricGateManager(
         return kpg.generateKeyPair().private
     }
 
-    private fun resolveKeyPosture(key: PrivateKey, strongBoxFallback: Boolean): String {
+    private fun resolveKeyPosture(key: PrivateKey): String {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             return runCatching {
                 val kf = KeyFactory.getInstance(key.algorithm, ANDROID_KEYSTORE)
                 val info = kf.getKeySpec(key, KeyInfo::class.java)
-                when (info.securityLevel) {
-                    KeyProperties.SECURITY_LEVEL_STRONGBOX -> "strongbox"
-                    KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> "trusted_environment"
-                    KeyProperties.SECURITY_LEVEL_SOFTWARE -> "software"
-                    else -> "unknown"
-                }
-            }.getOrDefault(if (strongBoxFallback) "strongbox" else "trusted_environment")
+                classifyMeasuredKeySecurityLevel(
+                    sdkInt = Build.VERSION.SDK_INT,
+                    probeSucceeded = true,
+                    measuredSecurityLevel = info.securityLevel,
+                    isInsideSecureHardwareLegacy = null
+                )
+            }.getOrDefault("unmeasured")
         }
-        return if (strongBoxFallback) "strongbox_declared" else "trusted_environment"
+        return runCatching {
+            val kf = KeyFactory.getInstance(key.algorithm, ANDROID_KEYSTORE)
+            val info = kf.getKeySpec(key, KeyInfo::class.java)
+            @Suppress("DEPRECATION")
+            val insideHardware = info.isInsideSecureHardware
+            classifyMeasuredKeySecurityLevel(
+                sdkInt = Build.VERSION.SDK_INT,
+                probeSucceeded = true,
+                measuredSecurityLevel = null,
+                isInsideSecureHardwareLegacy = insideHardware
+            )
+        }.getOrDefault("unmeasured")
     }
 
     private fun sha256Hex(input: String): String {
@@ -331,6 +324,80 @@ class AndroidBiometricGateManager(
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         const val BIOMETRIC_KEY_ALIAS = "design.selfware.substrate.biometric.gate.v1"
         private const val SIGN_ALGORITHM = "SHA256withECDSA"
+
+        /**
+         * Honest `KeyInfo` posture classifier (Concurrent `#14`, `AGENTS.md` Rule 3):
+         * NEVER reports `"strongbox"` or `"strongbox_declared"` from device feature capability or
+         * fallback defaults when `KeyInfo` probing fails or on API < 31 (`SDK_INT < 31`).
+         * Returns `"strongbox"` ONLY when `measuredSecurityLevel == SECURITY_LEVEL_STRONGBOX`.
+         */
+        fun classifyMeasuredKeySecurityLevel(
+            sdkInt: Int,
+            probeSucceeded: Boolean,
+            measuredSecurityLevel: Int?,
+            isInsideSecureHardwareLegacy: Boolean? = null
+        ): String {
+            if (!probeSucceeded) return "unmeasured"
+            if (sdkInt < Build.VERSION_CODES.S) {
+                return if (isInsideSecureHardwareLegacy == false) "software" else "unmeasured"
+            }
+            return when (measuredSecurityLevel) {
+                KeyProperties.SECURITY_LEVEL_STRONGBOX -> "strongbox"
+                KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> "trusted_environment"
+                KeyProperties.SECURITY_LEVEL_SOFTWARE -> "software"
+                null -> "unmeasured"
+                else -> "unknown"
+            }
+        }
+
+        private fun decodeHexBytesOrNull(hex: String): ByteArray? {
+            val trimmed = hex.trim()
+            if (trimmed.isEmpty() || trimmed.length % 2 != 0) return null
+            val out = ByteArray(trimmed.length / 2)
+            for (i in out.indices) {
+                val hi = Character.digit(trimmed[i * 2], 16)
+                val lo = Character.digit(trimmed[i * 2 + 1], 16)
+                if (hi < 0 || lo < 0) return null
+                out[i] = ((hi shl 4) or lo).toByte()
+            }
+            return out
+        }
+
+        /** Verifies a DER-hex `SHA256withECDSA` signature over UTF-8 `challengeSha256Hex` against [publicKey]. */
+        fun verifyEcdsaSignatureWithPublicKey(
+            publicKey: PublicKey,
+            challengeSha256Hex: String,
+            signatureHex: String
+        ): Boolean {
+            val sigBytes = decodeHexBytesOrNull(signatureHex) ?: return false
+            return runCatching {
+                val verifier = Signature.getInstance(SIGN_ALGORITHM)
+                verifier.initVerify(publicKey)
+                verifier.update(challengeSha256Hex.trim().toByteArray(Charsets.UTF_8))
+                verifier.verify(sigBytes)
+            }.getOrDefault(false)
+        }
+
+        /**
+         * When `AndroidKeyStore` is available and holds [BIOMETRIC_KEY_ALIAS], verifies [signatureHex]
+         * cryptographically against the hardware public key; throws [SecurityException] on mismatch.
+         */
+        fun verifySignatureAgainstKeystoreWhenPresentOrThrow(
+            challengeSha256Hex: String,
+            signatureHex: String
+        ) {
+            val publicKey: PublicKey = runCatching {
+                val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+                if (!ks.containsAlias(BIOMETRIC_KEY_ALIAS)) null
+                else ks.getCertificate(BIOMETRIC_KEY_ALIAS)?.publicKey
+            }.getOrNull() ?: return
+
+            if (!verifyEcdsaSignatureWithPublicKey(publicKey, challengeSha256Hex, signatureHex)) {
+                throw SecurityException(
+                    "Biometric ECDSA signature verification failed against AndroidKeyStore '$BIOMETRIC_KEY_ALIAS' public key."
+                )
+            }
+        }
     }
 }
 

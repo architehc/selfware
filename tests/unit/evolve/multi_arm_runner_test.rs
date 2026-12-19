@@ -487,17 +487,23 @@ mod quarantined {
         );
         let fake_home = tmp.join("host-home");
         std::fs::create_dir_all(fake_home.join(".cargo")).unwrap();
-        let out = Command::new("rustc")
-            .args(["--print", "sysroot"])
-            .output()
-            .unwrap();
-        let sysroot = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        let (sysroot, host_path) = {
+            let _env = crate::test_support::EnvGuard::capture(&["HOME", "PATH"]);
+            let out = Command::new("rustc")
+                .args(["--print", "sysroot"])
+                .output()
+                .unwrap();
+            (
+                PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()),
+                std::env::var_os("PATH").unwrap_or_default(),
+            )
+        };
         let host = HostToolchain {
             home: fake_home.clone(),
             cargo_home: fake_home.join(".cargo"),
             sysroot,
             parent_env: vec![
-                ("PATH".into(), std::env::var_os("PATH").unwrap_or_default()),
+                ("PATH".into(), host_path),
                 ("HOME".into(), OsString::from(&fake_home)),
                 ("SELFWARE_TEST_CANARY".into(), "canary-not-a-secret".into()),
             ],

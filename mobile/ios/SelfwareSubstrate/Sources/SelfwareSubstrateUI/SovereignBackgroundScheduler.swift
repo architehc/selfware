@@ -162,6 +162,7 @@ public enum SovereignNetworkType: String, CaseIterable, Codable, Hashable, Senda
 
 /// Deterministic decision recorded for every scheduler evaluation and `RUN_LEDGER.jsonl` entry.
 public enum SovereignScheduleDecision: String, CaseIterable, Codable, Hashable, Sendable {
+    case eligibleToSchedule = "eligible_to_schedule"
     case executed = "executed"
     case deferredLowBattery = "deferred_low_battery"
     case deferredThermal = "deferred_thermal"
@@ -170,9 +171,10 @@ public enum SovereignScheduleDecision: String, CaseIterable, Codable, Hashable, 
     case blockedKillSwitch = "blocked_kill_switch"
     case blockedMissingRequirement = "blocked_missing_requirement"
 
+    public var isEligibleToSchedule: Bool { self == .eligibleToSchedule || self == .executed }
     public var isExecuted: Bool { self == .executed }
     public var isDeferred: Bool { self == .deferredLowBattery || self == .deferredThermal }
-    public var isBlocked: Bool { !isExecuted && !isDeferred }
+    public var isBlocked: Bool { !isExecuted && !isEligibleToSchedule && !isDeferred }
 }
 
 /// Typed fail-closed errors returned by the background scheduler and run ledger.
@@ -393,6 +395,29 @@ public struct SovereignBackgroundDeviceSnapshot: Equatable, Hashable, Sendable {
         case .critical: return 3
         @unknown default: return 3
         }
+    }
+
+    /// Probes real host thermal, physical RAM, and Secure Enclave availability for live background wake policy evaluation.
+    public static func currentLiveHostSnapshot() -> SovereignBackgroundDeviceSnapshot {
+        let ramMb = max(512, Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024)))
+        let sepAvailable: Bool = {
+            #if targetEnvironment(simulator)
+            return false
+            #else
+            return SecureEnclave.isAvailable
+            #endif
+        }()
+        return SovereignBackgroundDeviceSnapshot(
+            batteryPct: 80,
+            isCharging: false,
+            thermalLevel: currentHostThermalLevel(),
+            availRamMb: ramMb,
+            airplaneModeEnabled: false,
+            globalKillSwitch: false,
+            hasBarometerSensor: true,
+            hasCameraSensor: true,
+            hasSecureEnclave: sepAvailable
+        )
     }
 }
 
@@ -1258,7 +1283,7 @@ public enum SovereignBackgroundPolicyEngine {
         let modeNote = needsDownshift ? "fallback (\(effectiveRam) MB)" : "native (\(effectiveRam) MB)"
         let offlineNote = snapshot.airplaneModeEnabled ? "Airplane Mode verified" : "offline airlocked"
         return makePlan(
-            decision: .executed,
+            decision: .eligibleToSchedule,
             canSchedule: true,
             shouldExecute: true,
             preservedPending: false,
@@ -1266,7 +1291,7 @@ public enum SovereignBackgroundPolicyEngine {
             delaySeconds: nominalDelay,
             downshifted: needsDownshift,
             effectiveRamMb: effectiveRam,
-            reason: "Executed locally in \(modeNote) mode (\(offlineNote), 0 B cloud egress)."
+            reason: "Eligible for local schedule in \(modeNote) mode (\(offlineNote), 0 B cloud egress policy — not yet executed)."
         )
     }
 
@@ -1327,6 +1352,38 @@ public enum SovereignBackgroundPolicyEngine {
 
 // MARK: - 5. Testable Apple BGTaskScheduler Protocol & Native iOS 16+ Adapter
 
+/// Thread-safe `NSLock`-protected single-shot completion guard (`P1 #9`) ensuring Apple's
+/// `BGTask.setTaskCompleted(success:)` can NEVER fire more than once even if `expirationHandler`
+/// races concurrently with `SovereignBackgroundWakeContext.markCompleted`.
+public final class SingleShotTaskCompletionGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var didComplete = false
+    private let onCompleteOnce: @Sendable (Bool) -> Void
+
+    public init(onCompleteOnce: @escaping @Sendable (Bool) -> Void) {
+        self.onCompleteOnce = onCompleteOnce
+    }
+
+    public var hasCompleted: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return didComplete
+    }
+
+    @discardableResult
+    public func completeOnce(_ success: Bool) -> Bool {
+        lock.lock()
+        if didComplete {
+            lock.unlock()
+            return false
+        }
+        didComplete = true
+        lock.unlock()
+        onCompleteOnce(success)
+        return true
+    }
+}
+
 /// Context handed to registered OS task wake callbacks.
 public struct SovereignBackgroundWakeContext: Sendable {
     public let identifier: String
@@ -1340,7 +1397,10 @@ public struct SovereignBackgroundWakeContext: Sendable {
     ) {
         self.identifier = identifier
         self.taskKind = taskKind
-        self.markCompleted = markCompleted
+        let singleShot = SingleShotTaskCompletionGate(onCompleteOnce: markCompleted)
+        self.markCompleted = { completed in
+            _ = singleShot.completeOnce(completed)
+        }
     }
 }
 
@@ -1496,11 +1556,14 @@ public final class AppleBGTaskSchedulerDriver: SovereignBackgroundTaskDriver, @u
             ? .vaultMaintenance
             : .heartbeatRefresh
         let ok = BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: nil) { task in
+            let completionGate = SingleShotTaskCompletionGate { success in
+                task.setTaskCompleted(success: success)
+            }
             task.expirationHandler = {
-                task.setTaskCompleted(success: false)
+                _ = completionGate.completeOnce(false)
             }
             let ctx = SovereignBackgroundWakeContext(identifier: identifier, taskKind: taskKind) { completed in
-                task.setTaskCompleted(success: completed)
+                _ = completionGate.completeOnce(completed)
             }
             handler(ctx)
         }
@@ -1595,6 +1658,52 @@ public final class SovereignBackgroundScheduler: @unchecked Sendable {
     private let lock = NSLock()
     private var deferredPendingIds: Set<String> = []
 
+    private static let appLaunchRegistrationLock = NSLock()
+    private static var didRegisterAppLaunchTasks = false
+    public private(set) static var sharedAppLaunchScheduler: SovereignBackgroundScheduler?
+
+    /// Thread-safe, one-time app-launch registration for Apple `BGTaskSchedulerPermittedIdentifiers` (`IO-3`).
+    /// `BGTaskScheduler.shared.register` traps if invoked more than once per identifier in a process, so this
+    /// helper guards registration with a process-wide lock and returns `true` once registered.
+    @discardableResult
+    public static func registerPermittedAppLaunchTasksIfNeeded(
+        driverOverride: SovereignBackgroundTaskDriver? = nil,
+        onWake: (@Sendable (SovereignBackgroundWakeContext) -> Void)? = nil
+    ) -> Bool {
+        appLaunchRegistrationLock.lock()
+        defer { appLaunchRegistrationLock.unlock() }
+        if didRegisterAppLaunchTasks, driverOverride == nil {
+            return true
+        }
+        let resolvedDriver: SovereignBackgroundTaskDriver
+        if let driverOverride {
+            resolvedDriver = driverOverride
+        } else {
+            #if os(iOS) && canImport(BackgroundTasks)
+            resolvedDriver = AppleBGTaskSchedulerDriver()
+            #else
+            resolvedDriver = InMemoryBackgroundTaskDriver()
+            #endif
+        }
+        let scheduler = SovereignBackgroundScheduler(driver: resolvedDriver)
+        let registered = scheduler.registerPermittedTasks { context in
+            _ = scheduler.resubmitNextPolicyEligibleRequest(
+                forIdentifier: context.identifier,
+                snapshot: .currentLiveHostSnapshot()
+            )
+            if let onWake {
+                onWake(context)
+            } else {
+                context.markCompleted(true)
+            }
+        }
+        if driverOverride == nil {
+            sharedAppLaunchScheduler = scheduler
+            didRegisterAppLaunchTasks = registered
+        }
+        return registered
+    }
+
     public init(
         driver: SovereignBackgroundTaskDriver = InMemoryBackgroundTaskDriver(),
         ledger: SovereignRunLedger = SovereignRunLedger()
@@ -1654,6 +1763,34 @@ public final class SovereignBackgroundScheduler: @unchecked Sendable {
         return batch
     }
 
+    /// Re-submits the next policy-eligible `BGTaskRequest` for `identifier` before completing an OS wake (`P1 #9`),
+    /// enforcing `requiresNetworkConnectivity == false` and cancelling if killed or no longer eligible.
+    @discardableResult
+    public func resubmitNextPolicyEligibleRequest(
+        forIdentifier identifier: String,
+        blueprints: [SovereignBackgroundBlueprintSpec] = SovereignBackgroundPolicyEngine.canonicalStarterBlueprints(),
+        snapshot: SovereignBackgroundDeviceSnapshot = .currentLiveHostSnapshot()
+    ) -> Bool {
+        let batch = planSchedule(for: blueprints, snapshot: snapshot)
+        if snapshot.globalKillSwitch {
+            driver.cancelAll()
+            return false
+        }
+        if batch.cancelledIdentifiers.contains(identifier) {
+            driver.cancel(identifier: identifier)
+            return false
+        }
+        guard let nextRequest = batch.osRequests.first(where: { $0.iosTaskIdentifier == identifier }) else {
+            return false
+        }
+        do {
+            try driver.submit(nextRequest)
+            return true
+        } catch {
+            return false
+        }
+    }
+
     /// Executes or defers/blocks a single blueprint wake fail-closed and appends a `0 B` receipt to `RUN_LEDGER.jsonl`.
     @discardableResult
     public func executeBackgroundWake(
@@ -1668,15 +1805,31 @@ public final class SovereignBackgroundScheduler: @unchecked Sendable {
         let plan = SovereignBackgroundPolicyEngine.evaluatePolicy(job: job, snapshot: snapshot)
 
         let durationMs: Int
+        let recordedDecision: SovereignScheduleDecision
+        let recordedReason: String
         switch plan.decision {
-        case .executed:
-            durationMs = max(0, localExecutor?(job, plan.downshiftedToFallback) ?? 0)
-            lock.lock()
-            deferredPendingIds.remove(job.blueprintId)
-            lock.unlock()
+        case .eligibleToSchedule, .executed:
+            if let localExecutor {
+                durationMs = max(0, localExecutor(job, plan.downshiftedToFallback))
+                lock.lock()
+                deferredPendingIds.remove(job.blueprintId)
+                lock.unlock()
+                let modeNote = plan.downshiftedToFallback
+                    ? "fallback (\(plan.effectiveRamMb) MB)"
+                    : "native (\(plan.effectiveRamMb) MB)"
+                let offlineNote = snapshot.airplaneModeEnabled ? "Airplane Mode verified" : "offline airlocked"
+                recordedDecision = .executed
+                recordedReason = "Executed locally in \(modeNote) mode (\(offlineNote), 0 B cloud egress)."
+            } else {
+                durationMs = 0
+                recordedDecision = .blockedMissingRequirement
+                recordedReason = "No local background executor attached; wake recorded without execution."
+            }
 
         case .deferredLowBattery, .deferredThermal:
             durationMs = 0
+            recordedDecision = plan.decision
+            recordedReason = plan.reason
             lock.lock()
             deferredPendingIds.insert(job.blueprintId)
             lock.unlock()
@@ -1701,6 +1854,8 @@ public final class SovereignBackgroundScheduler: @unchecked Sendable {
 
         case .blockedBurnableL3, .blockedCycleOrTaint, .blockedKillSwitch, .blockedMissingRequirement:
             durationMs = 0
+            recordedDecision = plan.decision
+            recordedReason = plan.reason
             if plan.decision == .blockedKillSwitch {
                 driver.cancelAll()
             }
@@ -1712,15 +1867,15 @@ public final class SovereignBackgroundScheduler: @unchecked Sendable {
             runId: SovereignRunLedgerEntry.deterministicRunId(seqNo: seq, blueprintId: job.blueprintId),
             blueprintId: job.blueprintId,
             triggerKind: job.triggerKind,
-            decision: plan.decision,
+            decision: recordedDecision,
             durationMs: durationMs,
             cloudEgressBytes: 0,
             biometricEgressBytes: 0,
             timestampUnixMs: nowUnixMs,
             policySha256: effectivePolicySha,
             downshiftedToFallback: plan.downshiftedToFallback,
-            effectiveRamMb: plan.effectiveRamMb,
-            reason: plan.reason
+            effectiveRamMb: recordedDecision == .executed ? plan.effectiveRamMb : 0,
+            reason: recordedReason
         )
         try ledger.append(entry)
         return entry

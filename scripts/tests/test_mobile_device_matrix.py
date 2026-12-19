@@ -1106,14 +1106,18 @@ class MobileDeviceMatrixTests(unittest.TestCase):
         sim_script = repo_root / "scripts" / "mobile_simulator_validation.sh"
         ci_workflow = repo_root / ".github" / "workflows" / "mobile-ci.yml"
 
-        # 1. mobile-ci.yml requires SelfwareSubstrateUITests and non-zero Executed test counts for both bundles.
+        # 1. mobile-ci.yml active steps require SelfwareSubstrateUITests and non-zero Executed test counts for both bundles.
+        import verify_mobile_artifact_bound_evidence as vma_ci
         ci_src = ci_workflow.read_text(encoding="utf-8")
-        self.assertIn('if [ "$HAS_UI_TEST_TARGET" != "1" ]; then', ci_src)
-        self.assertIn('"-only-testing:SelfwareSubstrateTests"', ci_src)
-        self.assertIn('"-only-testing:SelfwareSubstrateUITests"', ci_src)
-        self.assertIn("SelfwareSubstrateTests.xctest", ci_src)
-        self.assertIn("SelfwareSubstrateUITests.xctest", ci_src)
-        self.assertIn("Executed\\s+([1-9][0-9]*)\\s+tests?", ci_src)
+        parsed_ci = vma_ci.parse_github_workflow_active_steps(ci_src)
+        active_ci_runs = "\n".join(st["run_active"] for st in parsed_ci["active_steps"])
+        self.assertTrue(all(not st["is_disabled_if"] and not st["has_continue_on_error"] for st in parsed_ci["all_steps"]))
+        self.assertIn('if [ "$HAS_UI_TEST_TARGET" != "1" ]; then', active_ci_runs)
+        self.assertIn('"-only-testing:SelfwareSubstrateTests"', active_ci_runs)
+        self.assertIn('"-only-testing:SelfwareSubstrateUITests"', active_ci_runs)
+        self.assertIn("SelfwareSubstrateTests.xctest", active_ci_runs)
+        self.assertIn("SelfwareSubstrateUITests.xctest", active_ci_runs)
+        self.assertIn("Executed\\s+([1-9][0-9]*)\\s+tests?", active_ci_runs)
 
         # 2. release_device_validation.sh requires positive decode_tps, non-empty boot --auto model, and exits 2 on skips.
         with tempfile.TemporaryDirectory(prefix="sw_rel_val_test_") as td:
@@ -1257,7 +1261,11 @@ class MobileDeviceMatrixTests(unittest.TestCase):
                 path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
             write_stub(bin_dir / "sleep", "#!/usr/bin/env bash\nexit 0\n")
-            write_stub(bin_dir / "git", "#!/usr/bin/env bash\necho deadbeefcafe\n")
+            write_stub(
+                bin_dir / "git",
+                "#!/usr/bin/env bash\n"
+                "if [[ \"$*\" == *\"--short\"* ]]; then echo deadbeefcafe; else echo deadbeefcafedeadbeefcafedeadbeefcafe1234; fi\n",
+            )
             write_stub(
                 bin_dir / "gradle",
                 "#!/usr/bin/env bash\n"
@@ -1279,15 +1287,12 @@ class MobileDeviceMatrixTests(unittest.TestCase):
                 "    fi\n"
                 "  fi\n"
                 "  if [[ \"$arg\" == \":app:connectedDebugAndroidTest\" ]]; then\n"
-                "    if [[ \"${INSTR_MODE:-}\" == \"xml_pass\" ]]; then\n"
-                "      mkdir -p app/build/outputs/androidTest-results/connected\n"
-                "      printf '<testsuite name=\"Selfware\" tests=\"6\" skipped=\"0\" failures=\"0\" errors=\"0\"/>\\n' > app/build/outputs/androidTest-results/connected/TEST-emu.xml\n"
-                "    elif [[ \"${INSTR_MODE:-}\" == \"xml_zero\" ]]; then\n"
-                "      mkdir -p app/build/outputs/androidTest-results/connected\n"
-                "      printf '<testsuite name=\"Selfware\" tests=\"0\" skipped=\"0\" failures=\"0\" errors=\"0\"/>\\n' > app/build/outputs/androidTest-results/connected/TEST-emu.xml\n"
-                "    elif [[ \"${INSTR_MODE:-}\" == \"am_zero\" ]]; then\n"
-                "      echo 'OK (0 tests)'\n"
-                "    fi\n"
+                "    echo 'FORBIDDEN: connectedDebugAndroidTest must not run over staged APK (MC-2)' >&2\n"
+                "    exit 99\n"
+                "  fi\n"
+                "  if [[ \"$arg\" == \":app:assembleDebugAndroidTest\" ]]; then\n"
+                "    mkdir -p app/build/outputs/apk/androidTest/debug\n"
+                "    cp \"" + str(valid_apk) + "\" app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk\n"
                 "    exit 0\n"
                 "  fi\n"
                 "done\n"
@@ -1322,6 +1327,14 @@ class MobileDeviceMatrixTests(unittest.TestCase):
                 "if [[ \"${1:-}\" == \"shell\" ]]; then\n"
                 "  shift\n"
                 "  cmd=\"$*\"\n"
+                "  if [[ \"$cmd\" == *\"am instrument\"* ]]; then\n"
+                "    if [[ \"${INSTR_MODE:-}\" == \"xml_pass\" || \"${INSTR_MODE:-}\" == \"am_pass\" ]]; then\n"
+                "      printf 'INSTRUMENTATION_STATUS: numtests=6\\nOK (6 tests)\\n'\n"
+                "    elif [[ \"${INSTR_MODE:-}\" == \"xml_zero\" || \"${INSTR_MODE:-}\" == \"am_zero\" ]]; then\n"
+                "      echo 'OK (0 tests)'\n"
+                "    fi\n"
+                "    exit 0\n"
+                "  fi\n"
                 "  if [[ \"$cmd\" == \"pidof design.selfware.substrate\" ]]; then echo '4242'; exit 0; fi\n"
                 "  if [[ \"$cmd\" == *\"am start\"* ]]; then echo 'Status: ok'; exit 0; fi\n"
                 "  if [[ \"$cmd\" == *\"ls no_backup\"* ]]; then echo 'vault'; exit 0; fi\n"
@@ -1427,7 +1440,8 @@ class MobileDeviceMatrixTests(unittest.TestCase):
                 self.assertEqual(s1_u["status"], "FAIL", f"unit_mode={unit_bad}: {s1_u}")
                 self.assertFalse((stale_dir / "TEST-stale-green.xml").exists())
 
-            # 6. `rust.core` skips the 2 release-only microbenches and fails closed on 0 passed, ignored > 0, or unparsed summary.
+            # 6. `rust.core` runs without `--skip` filters (`MC-7`), fails closed on 0 passed / all-ignored / unparsed summary,
+            #    and explicitly reports `ignored_tests` as IGNORED/UNEXECUTED (never counting them in `executed_tests`).
             write_stub(
                 bin_dir / "cargo",
                 "#!/usr/bin/env bash\n"
@@ -1435,13 +1449,16 @@ class MobileDeviceMatrixTests(unittest.TestCase):
                 "case \"${RUST_MODE:-pass}\" in\n"
                 "  pass)\n"
                 "    echo 'running 42 tests'\n"
-                "    echo 'test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.05s'\n"
+                "    echo 'test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s'\n"
                 "    exit 0 ;;\n"
                 "  zero)\n"
                 "    echo 'running 0 tests'\n"
                 "    echo 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'\n"
                 "    exit 0 ;;\n"
-                "  ignored)\n"
+                "  all_ignored)\n"
+                "    echo 'test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out'\n"
+                "    exit 0 ;;\n"
+                "  ignored_reported)\n"
                 "    echo 'test result: ok. 10 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out'\n"
                 "    exit 0 ;;\n"
                 "  unparsed)\n"
@@ -1475,19 +1492,28 @@ class MobileDeviceMatrixTests(unittest.TestCase):
                 rep_r = json.loads((art_r / "mobile_validation_report.json").read_text(encoding="utf-8"))
                 return proc_r.returncode, rep_r
 
-            for bad_rust in ("zero", "ignored", "unparsed"):
+            for bad_rust in ("zero", "all_ignored", "unparsed"):
                 rc_r, rep_r = run_rust_stage(bad_rust)
                 self.assertNotEqual(rc_r, 0, f"rust_mode={bad_rust} must fail closed")
                 st_r = next(s for s in rep_r["stages"] if s["id"] == "rust.core")
                 self.assertEqual(st_r["status"], "FAIL", f"rust_mode={bad_rust}: {st_r}")
+
+            rc_r_ign, rep_r_ign = run_rust_stage("ignored_reported")
+            self.assertEqual(rc_r_ign, 0, rep_r_ign)
+            st_r_ign = next(s for s in rep_r_ign["stages"] if s["id"] == "rust.core")
+            self.assertEqual(st_r_ign["status"], "PASS")
+            self.assertEqual(st_r_ign["executed_tests"], 10)
+            self.assertEqual(st_r_ign["passed_tests"], 10)
+            self.assertEqual(st_r_ign.get("ignored_tests"), 2)
+            self.assertIn("2 ignored (IGNORED/UNEXECUTED)", st_r_ign["details"])
 
             rc_r_ok, rep_r_ok = run_rust_stage("pass")
             self.assertEqual(rc_r_ok, 0, rep_r_ok)
             st_r_ok = next(s for s in rep_r_ok["stages"] if s["id"] == "rust.core")
             self.assertEqual(st_r_ok["status"], "PASS")
             cargo_args_used = (root / "last_cargo_args.txt").read_text(encoding="utf-8")
-            self.assertIn("--skip bench_matvec_batch_q8_0_b8_vs_b1_speedup", cargo_args_used)
-            self.assertIn("--skip bench_kv_compression_and_flash_attention_matrix", cargo_args_used)
+            self.assertNotIn("--skip bench_matvec_batch_q8_0_b8_vs_b1_speedup", cargo_args_used)
+            self.assertNotIn("--skip bench_kv_compression_and_flash_attention_matrix", cargo_args_used)
 
     def test_mobile_web_receipt_copies_only_present_probe_keys_and_resets_unread_catalog_fields(self) -> None:
         fleet = mdm.default_mobile_fleet()
@@ -1722,7 +1748,15 @@ class MobileDeviceMatrixTests(unittest.TestCase):
         ci_src = (repo_root / ".github" / "workflows" / "mobile-ci.yml").read_text(encoding="utf-8")
         proj_src = (repo_root / "mobile" / "ios" / "SelfwareSubstrateApp" / "project.yml").read_text(encoding="utf-8")
 
-        # Verify mobile-ci.yml enforces 26 C99 / 25 JNI parity, SwiftPM swift test, connectedDebugAndroidTest, and SHA-256 binding.
+        # Verify mobile-ci.yml active steps (not commented out, not if:false, not continue-on-error:true)
+        # enforce C99/JNI parity, SwiftPM swift test, direct staged-APK am instrument (never connectedDebugAndroidTest), and SHA-256 binding.
+        import verify_mobile_artifact_bound_evidence as vma_ci
+        parsed_ci = vma_ci.parse_github_workflow_active_steps(ci_src)
+        self.assertTrue(parsed_ci["active_steps"])
+        for st in parsed_ci["all_steps"]:
+            self.assertFalse(st["is_disabled_if"], st)
+            self.assertFalse(st["has_continue_on_error"], st)
+        active_ci_runs = "\n".join(st["run_active"] for st in parsed_ci["active_steps"])
         for expected_c in (
             "sw_mobile_voice_command_v2",
             "sw_mobile_build_or_edit_micro_app_v2",
@@ -1731,7 +1765,7 @@ class MobileDeviceMatrixTests(unittest.TestCase):
             "sw_mobile_record_network_outcome",
             "sw_mobile_build_widget_action_json",
         ):
-            self.assertIn(expected_c, ci_src)
+            self.assertIn(expected_c, active_ci_runs)
         for expected_jni in (
             "nativeVoiceCommandV2",
             "nativeBuildOrEditMicroAppV2",
@@ -1740,10 +1774,11 @@ class MobileDeviceMatrixTests(unittest.TestCase):
             "nativeRecordNetworkOutcome",
             "nativeBuildWidgetActionJson",
         ):
-            self.assertIn(expected_jni, ci_src)
-        self.assertIn("swift test", ci_src)
-        self.assertIn("connectedDebugAndroidTest", ci_src)
-        self.assertIn("hash-artifact", ci_src)
+            self.assertIn(expected_jni, active_ci_runs)
+        self.assertIn("swift test", active_ci_runs)
+        self.assertIn("adb shell am instrument -w -r", active_ci_runs)
+        self.assertNotIn("connectedDebugAndroidTest", active_ci_runs)
+        self.assertIn("hash-artifact", active_ci_runs)
 
         # Verify project.yml targets iOS 17.0 across all targets and aligns MARKETING_VERSION to 0.9.22.
         self.assertIn('MARKETING_VERSION: "0.9.22"', proj_src)
@@ -1770,6 +1805,9 @@ class MobileDeviceMatrixTests(unittest.TestCase):
             self.assertEqual(len(apk_info["sha256"]), 64)
             self.assertEqual(xcfw_info["kind"], "directory_tree")
             self.assertEqual(xcfw_info["file_count"], 2)
+            import verify_mobile_artifact_bound_evidence as vma_parity
+            self.assertEqual(xcfw_info["sha256"], vma_parity.compute_artifact_sha256(xcfw))
+            self.assertEqual(apk_info["sha256"], vma_parity.compute_artifact_sha256(apk))
 
             # Mutating a nested file inside xcframework MUST change its directory tree SHA-256.
             (xcfw / "ios-arm64" / "libselfware_mobile.a").write_bytes(b"!<arch>\nrust_core_ios_v2")
@@ -1797,15 +1835,21 @@ class MobileDeviceMatrixTests(unittest.TestCase):
             ip16_inv["airgap_verified"] = True
             ip16_inv["probed_at_ms"] = 1765700600001
 
-            # Honest passing receipts require exit_code == 0, build_status == "passed", passed_tests > 0, failed_tests == 0, and measured hashes.
+            # Honest passing receipts require exit_code == 0, build_status == "passed", passed_tests > 0, failed_tests == 0, build/target identity, session log, and measured hashes.
+            ok_android_log = root / "bs_s24u_bound_ok.log"
+            ok_android_log.write_text("Ran 14 tests in 21.4s\n\nOK\n", encoding="utf-8")
+            ok_ios_log = root / "bs_ip16_bound_ok.log"
+            ok_ios_log.write_text("Ran 12 tests in 19.8s\n\nOK\n", encoding="utf-8")
             ok_android_rec = mdm.build_artifact_bound_browserstack_receipt(
                 slug="samsung_galaxy_s24_ultra",
                 session_id="bs_s24u_bound_ok",
+                build_id="bs_build_wave20_001",
                 exit_code=0,
                 build_status="passed",
                 passed_tests=14,
                 failed_tests=0,
                 artifacts={"apk": apk, "android_test_apk": test_apk},
+                session_log_path=ok_android_log,
                 probed_at_ms=1765700600000,
                 peripheral_inventory=s24u_inv,
             )
@@ -1817,11 +1861,13 @@ class MobileDeviceMatrixTests(unittest.TestCase):
             ok_ios_rec = mdm.build_artifact_bound_browserstack_receipt(
                 slug="iphone_16_pro",
                 session_id="bs_ip16_bound_ok",
+                build_id="bs_build_wave20_001",
                 exit_code=0,
                 build_status="passed",
                 passed_tests=12,
                 failed_tests=0,
                 artifacts={"ipa": ipa, "xcframework": xcfw},
+                session_log_path=ok_ios_log,
                 probed_at_ms=1765700600001,
                 peripheral_inventory=ip16_inv,
             )
@@ -1921,8 +1967,11 @@ class MobileDeviceMatrixTests(unittest.TestCase):
                 2,
                 f"Expected {required_ci_path} in both on.push.paths and on.pull_request.paths",
             )
-        self.assertIn("nm -gU", ci_src)
-        self.assertIn("--verify-nm-c99-exports", ci_src)
+        import verify_mobile_artifact_bound_evidence as vma_ci
+        parsed_ci = vma_ci.parse_github_workflow_active_steps(ci_src)
+        active_ci_runs = "\n".join(st["run_active"] for st in parsed_ci["active_steps"])
+        self.assertIn("nm -gU", active_ci_runs)
+        self.assertIn("--verify-nm-c99-exports", active_ci_runs)
 
         with tempfile.TemporaryDirectory(prefix="sw_explicit_apk_guard_") as td:
             root = Path(td)
@@ -1995,7 +2044,11 @@ class MobileDeviceMatrixTests(unittest.TestCase):
             cargo_invocations = root / "cargo_invocations.log"
 
             write_stub(bin_dir / "sleep", "#!/usr/bin/env bash\nexit 0\n")
-            write_stub(bin_dir / "git", "#!/usr/bin/env bash\necho cafe1234beef\n")
+            write_stub(
+                bin_dir / "git",
+                "#!/usr/bin/env bash\n"
+                "if [[ \"$*\" == *\"--short\"* ]]; then echo cafe1234beef; else echo cafe1234beefcafe1234beefcafe1234beef5678; fi\n",
+            )
             write_stub(
                 bin_dir / "cargo",
                 "#!/usr/bin/env bash\n"
@@ -2234,10 +2287,11 @@ class MobileDeviceMatrixTests(unittest.TestCase):
             s24u_inv["airgap_verified"] = True
             s24u_inv["probed_at_ms"] = 1765800000100
 
-            # Strictly passing session with real log, exit_code=0, assertions=True, and verified SHA-256 digests.
+            # Strictly passing session with real log, exit_code=0, assertions=True, build_id, and verified SHA-256 digests.
             rec_pass = mdm.derive_live_session_receipt(
                 slug="samsung_galaxy_s24_ultra",
                 session_id="bs_real_appium_001",
+                build_id="bs_build_wave20_appium_001",
                 exit_code=0,
                 artifacts=arts,
                 expected_artifact_hashes={"apk": apk_sha, "android_test_apk": test_apk_sha},
@@ -2389,6 +2443,461 @@ class MobileDeviceMatrixTests(unittest.TestCase):
                 )["status"],
                 "failed",
             )
+
+    def test_p1_p2_8_canonical_xcframework_fifo_refusal_release_receipt_gates_and_backups(self) -> None:
+        import verify_mobile_artifact_bound_evidence as vma
+
+        repo_root = Path(__file__).resolve().parents[2]
+        sim_script = repo_root / "scripts" / "mobile_simulator_validation.sh"
+        rel_script = repo_root / "scripts" / "release_device_validation.sh"
+
+        with tempfile.TemporaryDirectory(prefix="sw_p1_p2_8_") as td:
+            root = Path(td)
+
+            # 1. Canonical SELFWARE_DIR_BUNDLE_SHA256_V1 across all implementations + fail-closed FIFO refusal
+            xcfw = root / "SelfwareCore.xcframework"
+            (xcfw / "ios-arm64" / "Headers").mkdir(parents=True)
+            (xcfw / "Info.plist").write_text("<plist version=\"1.0\"></plist>\n", encoding="utf-8")
+            (xcfw / "ios-arm64" / "libselfware_mobile.a").write_bytes(b"!<arch>\ncanonical_archive_v1")
+            (xcfw / "ios-arm64" / "Headers" / "selfware_mobile.h").write_text("void sw_mobile_destroy(void*);\n", encoding="utf-8")
+
+            sha_mdm = mdm.compute_artifact_sha256(xcfw)["sha256"]
+            sha_vma = vma.compute_artifact_sha256(xcfw)
+            self.assertEqual(sha_mdm, sha_vma)
+
+            if hasattr(os, "mkfifo"):
+                fifo_path = xcfw / "ios-arm64" / "rogue.fifo"
+                os.mkfifo(fifo_path)
+                try:
+                    with self.assertRaises(ValueError):
+                        mdm.compute_artifact_sha256(xcfw)
+                    with self.assertRaises(ValueError):
+                        vma.compute_artifact_sha256(xcfw)
+
+                    fake_bin_log = root / "fake_bin_fifo.log"
+                    fake_bin = root / "fake_selfware_fifo"
+                    fake_bin.write_text(
+                        f"#!/usr/bin/env bash\necho ran > \"{fake_bin_log}\"\nexit 0\n",
+                        encoding="utf-8",
+                    )
+                    fake_bin.chmod(0o755)
+                    valid_ipa = root / "SelfwareSubstrate.ipa"
+                    valid_ipa.write_bytes(b"PK\x03\x04VALID_IPA_BYTES")
+                    proc_fifo_rel = subprocess.run(
+                        [
+                            "bash",
+                            str(rel_script),
+                            "--bin",
+                            str(fake_bin),
+                            "--with-ios",
+                            "--ipa",
+                            str(valid_ipa),
+                            "--xcframework",
+                            str(xcfw),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(proc_fifo_rel.returncode, 0)
+                    self.assertFalse(fake_bin_log.exists(), "release_device_validation.sh must reject FIFO inside --xcframework before running --bin")
+                finally:
+                    fifo_path.unlink(missing_ok=True)
+
+            # 2. release_device_validation.sh pre-flight refuses symlinked --ipa / --xcframework and missing --ipa on --with-ios
+            valid_ipa = root / "SelfwareSubstrate.ipa"
+            valid_ipa.write_bytes(b"PK\x03\x04SIGNED_IPA_PAYLOAD")
+            sym_ipa = root / "symlink.ipa"
+            sym_ipa.symlink_to(valid_ipa)
+            sym_xcfw = root / "symlink.xcframework"
+            sym_xcfw.symlink_to(xcfw)
+
+            for label, extra_flags in (
+                ("missing_ipa_on_with_ios", ["--with-ios", "--xcframework", str(xcfw)]),
+                ("symlink_ipa", ["--with-ios", "--ipa", str(sym_ipa), "--xcframework", str(xcfw)]),
+                ("symlink_xcframework", ["--with-ios", "--ipa", str(valid_ipa), "--xcframework", str(sym_xcfw)]),
+            ):
+                ran_marker = root / f"ran_{label}.log"
+                stub_bin = root / f"bin_{label}"
+                stub_bin.write_text(f"#!/usr/bin/env bash\necho ran > \"{ran_marker}\"\nexit 0\n", encoding="utf-8")
+                stub_bin.chmod(0o755)
+                proc_pre = subprocess.run(
+                    ["bash", str(rel_script), "--bin", str(stub_bin)] + extra_flags,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(proc_pre.returncode, 0, f"Expected fail-closed preflight for {label}")
+                self.assertFalse(ran_marker.exists(), f"--bin must not execute when {label} fails preflight")
+
+            # 3. Reject boolean "passed": True, missing build_id/target ID, missing session_log_sha256, and missing iOS xcframework in strict BrowserStack ingestion
+            apk = root / "app.apk"
+            test_apk = root / "app-androidTest.apk"
+            apk.write_bytes(b"PK\x03\x04APK_BYTES")
+            test_apk.write_bytes(b"PK\x03\x04TEST_APK_BYTES")
+            apk_sha = mdm.compute_artifact_sha256(apk)["sha256"]
+            test_apk_sha = mdm.compute_artifact_sha256(test_apk)["sha256"]
+            ipa_sha = mdm.compute_artifact_sha256(valid_ipa)["sha256"]
+            log_f = root / "bs_exec.log"
+            log_f.write_text("Ran 6 tests in 11.2s\n\nOK\n", encoding="utf-8")
+            fleet = mdm.default_mobile_fleet()
+            s24u_inv = fleet["samsung_galaxy_s24_ultra"].to_peripheral_inventory_json()
+            s24u_inv["verified_live"] = True
+            s24u_inv["airgap_verified"] = True
+            s24u_inv["probed_at_ms"] = 1765900000100
+            ip16_inv = fleet["iphone_16_pro"].to_peripheral_inventory_json()
+            ip16_inv["verified_live"] = True
+            ip16_inv["airgap_verified"] = True
+            ip16_inv["probed_at_ms"] = 1765900000101
+
+            good_bs_android = mdm.build_artifact_bound_browserstack_receipt(
+                slug="samsung_galaxy_s24_ultra",
+                session_id="bs_s24u_strict_01",
+                build_id="bs_build_strict_01",
+                exit_code=0,
+                build_status="passed",
+                passed_tests=6,
+                failed_tests=0,
+                artifacts={"apk": apk, "android_test_apk": test_apk},
+                session_log_path=log_f,
+                probed_at_ms=1765900000100,
+                peripheral_inventory=s24u_inv,
+            )
+            good_bs_ios = mdm.build_artifact_bound_browserstack_receipt(
+                slug="iphone_16_pro",
+                session_id="bs_ip16_strict_01",
+                build_id="bs_build_strict_01",
+                exit_code=0,
+                build_status="passed",
+                passed_tests=6,
+                failed_tests=0,
+                artifacts={"ipa": valid_ipa, "xcframework": xcfw},
+                session_log_path=log_f,
+                probed_at_ms=1765900000101,
+                peripheral_inventory=ip16_inv,
+            )
+            ing_rel_ok = mdm.ingest_browserstack_receipts(
+                mdm.default_mobile_fleet(),
+                [good_bs_android, good_bs_ios],
+                require_artifact_hashes=True,
+                require_release_grade_evidence=True,
+                expected_artifact_hashes={
+                    "apk": apk_sha,
+                    "android_test_apk": test_apk_sha,
+                    "ipa": ipa_sha,
+                    "xcframework": sha_mdm,
+                },
+            )
+            self.assertEqual(ing_rel_ok["accepted_count"], 2, ing_rel_ok["rejections"])
+
+            bool_passed_bs = dict(good_bs_android, session_id="bs_bool_passed")
+            bool_passed_bs.pop("passed_tests", None)
+            bool_passed_bs["passed"] = True
+            no_build_bs = dict(good_bs_android, session_id="bs_no_build", build_id=None)
+            no_log_sha_bs = dict(good_bs_android, session_id="bs_no_log_sha")
+            no_log_sha_bs.pop("session_log_sha256", None)
+            no_log_sha_bs.pop("session_log_path", None)
+            ios_no_xcfw_bs = dict(good_bs_ios, session_id="bs_ios_no_xcfw", artifacts={"ipa": {"sha256": ipa_sha}})
+
+            ing_rel_bad = mdm.ingest_browserstack_receipts(
+                mdm.default_mobile_fleet(),
+                [bool_passed_bs, no_build_bs, no_log_sha_bs, ios_no_xcfw_bs],
+                require_artifact_hashes=True,
+                require_release_grade_evidence=True,
+            )
+            self.assertEqual(ing_rel_bad["accepted_count"], 0, ing_rel_bad)
+            self.assertEqual(ing_rel_bad["rejected_count"], 4)
+
+            # 4. mobile_simulator_validation.sh backs up & restores pre-existing libselfware_mobile_jni.so + libselfware_mobile.so,
+            #    honors --keep-xcodeproj cleanly, and emits release-grade MS8 receipts verified by verify_mobile_artifact_bound_evidence.py!
+            sim_ws = root / "sim_workspace"
+            (sim_ws / "scripts").mkdir(parents=True)
+            shutil.copy2(sim_script, sim_ws / "scripts" / "mobile_simulator_validation.sh")
+
+            jni_arm64 = sim_ws / "mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a"
+            jni_arm64.mkdir(parents=True)
+            pre_core_bytes = b"\x7fELFPSEUDO_PREEXISTING_CORE_SO"
+            pre_jni_bytes = b"\x7fELFPSEUDO_PREEXISTING_JNI_SO"
+            (jni_arm64 / "libselfware_mobile.so").write_bytes(pre_core_bytes)
+            (jni_arm64 / "libselfware_mobile_jni.so").write_bytes(pre_jni_bytes)
+
+            sdk_dir = sim_ws / "sdk"
+            (sdk_dir / "platforms/android-35").mkdir(parents=True)
+            (sdk_dir / "ndk/27.0.0").mkdir(parents=True)
+
+            built_apk = sim_ws / "built-app-debug.apk"
+            with zipfile.ZipFile(built_apk, "w") as zf:
+                zf.writestr("lib/arm64-v8a/libselfware_mobile.so", b"BUILT_CORE")
+                zf.writestr("lib/arm64-v8a/libselfware_mobile_jni.so", b"BUILT_JNI")
+            built_test_apk = sim_ws / "built-androidTest.apk"
+            with zipfile.ZipFile(built_test_apk, "w") as zf:
+                zf.writestr("classes.dex", b"DEX_TEST")
+
+            bin_dir = sim_ws / "bin"
+            bin_dir.mkdir()
+            for tool in (
+                "bash", "sh", "env", "mktemp", "python3", "uname", "mkdir", "rm", "cp", "mv",
+                "cat", "dirname", "basename", "rmdir", "touch", "chmod", "date", "tr", "sed",
+                "awk", "grep", "find", "sort", "tail", "unzip", "shasum",
+            ):
+                found = shutil.which(tool)
+                if found and not (bin_dir / tool).exists():
+                    (bin_dir / tool).symlink_to(found)
+
+            def write_exe(p: Path, content: str) -> None:
+                if p.is_symlink() or p.exists():
+                    p.unlink()
+                p.write_text(content, encoding="utf-8")
+                p.chmod(0o755)
+
+            import struct
+            import zlib
+
+            def minimal_png() -> bytes:
+                sig = b"\x89PNG\r\n\x1a\n"
+                ihdr = struct.pack(">IIBBBBB", 16, 16, 8, 2, 0, 0, 0)
+
+                def chunk(tag: bytes, data: bytes) -> bytes:
+                    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+                raw = b"".join(b"\x00" + (b"\x10\x14\x18" * 16) for _ in range(16))
+                pad = chunk(b"tEXt", b"comment\x00" + (b"P" * 1100))
+                return sig + chunk(b"IHDR", ihdr) + pad + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+            png_path = sim_ws / "screen.png"
+            png_path.write_bytes(minimal_png())
+
+            write_exe(bin_dir / "sleep", "#!/usr/bin/env bash\nexit 0\n")
+            write_exe(
+                bin_dir / "git",
+                "#!/usr/bin/env bash\n"
+                "if [[ \"$*\" == *\"--short\"* ]]; then echo abcd1234ef56; else echo abcd1234ef56abcd1234ef56abcd1234ef569012; fi\n",
+            )
+            # Stub gradle overwrites both .so files during :app:assembleDebug to prove backup/restore restores pre-existing bytes!
+            write_exe(
+                bin_dir / "gradle",
+                "#!/usr/bin/env bash\n"
+                "for arg in \"$@\"; do\n"
+                "  if [[ \"$arg\" == \":app:testDebugUnitTest\" ]]; then\n"
+                "    mkdir -p app/build/test-results/testDebugUnitTest\n"
+                "    printf '<testsuite name=\"Unit\" tests=\"6\" skipped=\"0\" failures=\"0\" errors=\"0\"/>\\n' > app/build/test-results/testDebugUnitTest/TEST-unit.xml\n"
+                "  fi\n"
+                "  if [[ \"$arg\" == \":app:assembleDebug\" ]]; then\n"
+                "    printf 'OVERWRITTEN_CORE' > app/src/main/jniLibs/arm64-v8a/libselfware_mobile.so\n"
+                "    printf 'OVERWRITTEN_JNI' > app/src/main/jniLibs/arm64-v8a/libselfware_mobile_jni.so\n"
+                "    mkdir -p app/build/outputs/apk/debug app/build/outputs/apk/androidTest/debug\n"
+                f"    cp \"{built_apk}\" app/build/outputs/apk/debug/app-debug.apk\n"
+                f"    cp \"{built_test_apk}\" app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk\n"
+                "  fi\n"
+                "done\n"
+                "exit 0\n",
+            )
+            write_exe(
+                bin_dir / "adb",
+                "#!/usr/bin/env bash\n"
+                "if [[ \"${1:-}\" == \"version\" ]]; then echo 'Android Debug Bridge version 1.0.41'; exit 0; fi\n"
+                "if [[ \"${1:-}\" == \"start-server\" ]]; then exit 0; fi\n"
+                "if [[ \"${1:-}\" == \"devices\" ]]; then printf 'List of devices attached\\nemulator-5554\\tdevice\\n'; exit 0; fi\n"
+                "if [[ \"${1:-}\" == \"-s\" ]]; then shift 2; fi\n"
+                "if [[ \"${1:-}\" == \"get-state\" ]]; then echo 'device'; exit 0; fi\n"
+                "if [[ \"${1:-}\" == \"install\" ]]; then echo 'Success'; exit 0; fi\n"
+                "if [[ \"${1:-}\" == \"logcat\" ]]; then exit 0; fi\n"
+                f"if [[ \"${{1:-}}\" == \"exec-out\" && \"${{2:-}}\" == \"screencap\" ]]; then cat \"{png_path}\"; exit 0; fi\n"
+                "if [[ \"${1:-}\" == \"shell\" ]]; then\n"
+                "  shift\n"
+                "  cmd=\"$*\"\n"
+                "  if [[ \"$cmd\" == *\"am instrument\"* ]]; then printf 'OK (3 tests)\\n'; exit 0; fi\n"
+                "  if [[ \"$cmd\" == \"pidof design.selfware.substrate\" ]]; then echo '8888'; exit 0; fi\n"
+                "  if [[ \"$cmd\" == *\"am start\"* ]]; then echo 'Status: ok'; exit 0; fi\n"
+                "  if [[ \"$cmd\" == *\"ls no_backup\"* ]]; then echo 'vault'; exit 0; fi\n"
+                "  if [[ \"$cmd\" == *\"find no_backup/vault -type f\"* ]]; then echo 'no_backup/vault/apps/a/data.enc'; exit 0; fi\n"
+                "  if [[ \"$cmd\" == *\"head -c 4\"* ]]; then printf 'SWMV'; exit 0; fi\n"
+                "  if [[ \"$cmd\" == *\"-name '*.key'\"* ]]; then exit 0; fi\n"
+                "fi\n"
+                "exit 0\n",
+            )
+
+            sim_env = {
+                "PATH": str(bin_dir),
+                "HOME": str(sim_ws / "home"),
+                "ANDROID_HOME": str(sdk_dir),
+                "ANDROID_SDK_ROOT": str(sdk_dir),
+                "ANDROID_NDK_HOME": str(sdk_dir / "ndk/27.0.0"),
+            }
+            os.makedirs(sim_env["HOME"], exist_ok=True)
+            art_dir = sim_ws / "artifacts_android"
+            proc_android = subprocess.run(
+                [
+                    "bash",
+                    str(sim_ws / "scripts" / "mobile_simulator_validation.sh"),
+                    "--android",
+                    "--artifacts-dir",
+                    str(art_dir),
+                ],
+                env=sim_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_android.returncode, 0, proc_android.stderr or proc_android.stdout)
+            self.assertEqual((jni_arm64 / "libselfware_mobile.so").read_bytes(), pre_core_bytes)
+            self.assertEqual((jni_arm64 / "libselfware_mobile_jni.so").read_bytes(), pre_jni_bytes)
+            self.assertEqual(sorted(p.name for p in jni_arm64.iterdir()), ["libselfware_mobile.so", "libselfware_mobile_jni.so"])
+
+            rep_obj = json.loads((art_dir / "mobile_validation_report.json").read_text(encoding="utf-8"))
+            rec_obj = json.loads((art_dir / "mobile_artifact_bound_receipt.json").read_text(encoding="utf-8"))
+            for doc_obj in (rep_obj, rec_obj):
+                self.assertTrue(doc_obj["verified"])
+                self.assertEqual(doc_obj["device_serial"], "emulator-5554")
+                self.assertTrue(doc_obj["session_id"])
+                self.assertEqual(len(doc_obj["session_log_sha256"]), 64)
+                self.assertEqual(doc_obj["executed_tests"], 10)
+                self.assertEqual(doc_obj["passed_tests"], 10)
+                self.assertIn("android.s1", doc_obj["suite_evidence"])
+                self.assertIn("android.s3", doc_obj["suite_evidence"])
+
+            vma_ver = vma.verify_receipt_bound_to_artifacts(
+                rec_obj,
+                {
+                    "apk": sim_ws / "mobile/android/SelfwareSubstrate/app/build/outputs/apk/debug/app-debug.apk",
+                    "android_test_apk": sim_ws / "mobile/android/SelfwareSubstrate/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk",
+                },
+                required_artifacts=("apk", "android_test_apk"),
+                require_release_grade_evidence=True,
+            )
+            self.assertTrue(vma_ver["ok"], vma_ver)
+
+            # Also verify --keep-xcodeproj preserves newly generated .xcodeproj even when an older .xcodeproj pre-existed,
+            # while default mode restores the pre-existing .xcodeproj and both modes restore pre-existing SelfwareCore.xcframework!
+            ios_app_dir = sim_ws / "mobile/ios/SelfwareSubstrateApp"
+            (ios_app_dir / "Frameworks/SelfwareCore.xcframework").mkdir(parents=True)
+            (ios_app_dir / "project.yml").write_text("name: SelfwareSubstrate\n", encoding="utf-8")
+            (ios_app_dir / "Frameworks/SelfwareCore.xcframework/Info.plist").write_text("<plist>PREEXISTING_XCFW</plist>\n", encoding="utf-8")
+            (ios_app_dir / "SelfwareSubstrate.xcodeproj").mkdir(parents=True)
+            (ios_app_dir / "SelfwareSubstrate.xcodeproj/project.pbxproj").write_text("// PREEXISTING_PBXPROJ\n", encoding="utf-8")
+
+            write_exe(bin_dir / "uname", "#!/usr/bin/env bash\necho Darwin\n")
+            write_exe(bin_dir / "kill", "#!/usr/bin/env bash\nexit 0\n")
+            write_exe(
+                bin_dir / "xcodegen",
+                "#!/usr/bin/env bash\n"
+                f"mkdir -p \"{ios_app_dir}/SelfwareSubstrate.xcodeproj\"\n"
+                f"printf '// NEWLY_GENERATED_PBXPROJ\\n' > \"{ios_app_dir}/SelfwareSubstrate.xcodeproj/project.pbxproj\"\n"
+                "exit 0\n",
+            )
+            write_exe(
+                bin_dir / "xcodebuild",
+                "#!/usr/bin/env bash\n"
+                "if [[ \"${1:-}\" == \"-version\" ]]; then echo 'Xcode 16.2'; exit 0; fi\n"
+                "if [[ \"$*\" == *\"-list -json\"* ]]; then printf '{\"project\":{\"targets\":[\"SelfwareSubstrate\",\"SelfwareSubstrateTests\"]}}\\n'; exit 0; fi\n"
+                "if [[ \"$*\" == *\" test \"* || \"${1:-}\" == \"test\" ]]; then\n"
+                "  dd=\"\"\n"
+                "  prev=\"\"\n"
+                "  for a in \"$@\"; do\n"
+                "    if [[ \"$prev\" == \"-derivedDataPath\" ]]; then dd=\"$a\"; fi\n"
+                "    prev=\"$a\"\n"
+                "  done\n"
+                "  mkdir -p \"$dd/Build/Products/Debug-iphonesimulator/SelfwareSubstrate.app\"\n"
+                "  printf 'MACH_O_SIM_BIN' > \"$dd/Build/Products/Debug-iphonesimulator/SelfwareSubstrate.app/SelfwareSubstrate\"\n"
+                "  printf \"Test Suite 'Selected tests' passed at 2026-12-18.\\n\\t Executed 5 tests, with 0 failures (0 unexpected) in 0.42 (0.43) seconds\\n\"\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 0\n",
+            )
+            sim_container = sim_ws / "sim_installed_container/SelfwareSubstrate.app"
+            sim_container.mkdir(parents=True)
+            (sim_container / "SelfwareSubstrate").write_bytes(b"MACH_O_SIM_BIN")
+            write_exe(
+                bin_dir / "xcrun",
+                "#!/usr/bin/env bash\n"
+                "if [[ \"${1:-}\" == \"simctl\" ]]; then\n"
+                "  shift\n"
+                "  if [[ \"${1:-}\" == \"help\" ]]; then exit 0; fi\n"
+                "  if [[ \"${1:-}\" == \"list\" ]]; then\n"
+                "    printf '{\"devices\":{\"com.apple.CoreSimulator.SimRuntime.iOS-18-0\":[{\"udid\":\"SIM-UDID-1234\",\"name\":\"iPhone 16 Pro\",\"state\":\"Booted\",\"isAvailable\":true}]}}\\n'\n"
+                "    exit 0\n"
+                "  fi\n"
+                f"  if [[ \"${{1:-}}\" == \"get_app_container\" ]]; then echo \"{sim_container}\"; exit 0; fi\n"
+                f"  if [[ \"${{1:-}}\" == \"launch\" ]]; then echo 'design.selfware.substrate: {os.getpid()}'; exit 0; fi\n"
+                f"  if [[ \"${{1:-}}\" == \"spawn\" ]]; then echo '{os.getpid()} 0 UIKitApplication:design.selfware.substrate[1]'; exit 0; fi\n"
+                f"  if [[ \"${{1:-}}\" == \"io\" ]]; then cp \"{png_path}\" \"${{4}}\"; exit 0; fi\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 0\n",
+            )
+
+            # Default mode (no --keep-xcodeproj): restores pre-existing .xcodeproj and pre-existing .xcframework
+            art_ios_default = sim_ws / "artifacts_ios_default"
+            proc_ios_def = subprocess.run(
+                [
+                    "bash",
+                    str(sim_ws / "scripts" / "mobile_simulator_validation.sh"),
+                    "--ios",
+                    "--xcframework",
+                    str(xcfw),
+                    "--ipa",
+                    str(valid_ipa),
+                    "--artifacts-dir",
+                    str(art_ios_default),
+                ],
+                env=sim_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_ios_def.returncode, 0, proc_ios_def.stderr or proc_ios_def.stdout)
+            self.assertEqual(
+                (ios_app_dir / "SelfwareSubstrate.xcodeproj/project.pbxproj").read_text(encoding="utf-8"),
+                "// PREEXISTING_PBXPROJ\n",
+            )
+            self.assertEqual(
+                (ios_app_dir / "Frameworks/SelfwareCore.xcframework/Info.plist").read_text(encoding="utf-8"),
+                "<plist>PREEXISTING_XCFW</plist>\n",
+            )
+
+            # --keep-xcodeproj mode: keeps newly generated .xcodeproj while still restoring pre-existing .xcframework and leaving 0 backup dotfiles
+            art_ios_keep = sim_ws / "artifacts_ios_keep"
+            proc_ios_keep = subprocess.run(
+                [
+                    "bash",
+                    str(sim_ws / "scripts" / "mobile_simulator_validation.sh"),
+                    "--ios",
+                    "--keep-xcodeproj",
+                    "--xcframework",
+                    str(xcfw),
+                    "--ipa",
+                    str(valid_ipa),
+                    "--artifacts-dir",
+                    str(art_ios_keep),
+                ],
+                env=sim_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_ios_keep.returncode, 0, proc_ios_keep.stderr or proc_ios_keep.stdout)
+            self.assertEqual(
+                (ios_app_dir / "SelfwareSubstrate.xcodeproj/project.pbxproj").read_text(encoding="utf-8"),
+                "// NEWLY_GENERATED_PBXPROJ\n",
+            )
+            self.assertEqual(
+                (ios_app_dir / "Frameworks/SelfwareCore.xcframework/Info.plist").read_text(encoding="utf-8"),
+                "<plist>PREEXISTING_XCFW</plist>\n",
+            )
+            self.assertEqual(
+                [p.name for p in ios_app_dir.iterdir() if p.name.startswith(".")],
+                [],
+            )
+
+            ios_rec_obj = json.loads((art_ios_keep / "mobile_artifact_bound_receipt.json").read_text(encoding="utf-8"))
+            self.assertEqual(ios_rec_obj["simulator_udid"], "SIM-UDID-1234")
+            ios_vma_ver = vma.verify_receipt_bound_to_artifacts(
+                ios_rec_obj,
+                {"xcframework": xcfw, "ipa": valid_ipa},
+                required_artifacts=("xcframework", "ipa"),
+                require_release_grade_evidence=True,
+            )
+            self.assertTrue(ios_vma_ver["ok"], ios_vma_ver)
 
 
 if __name__ == "__main__":

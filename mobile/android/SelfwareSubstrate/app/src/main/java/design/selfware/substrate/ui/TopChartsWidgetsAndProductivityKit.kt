@@ -1,6 +1,7 @@
 package design.selfware.substrate.ui
 
 import android.app.Activity
+import android.content.Context
 import android.content.ContextWrapper
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -56,6 +57,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -68,10 +70,13 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
+import org.json.JSONArray
+import org.json.JSONObject
 import java.security.MessageDigest
 import java.util.Locale
 import kotlin.math.PI
@@ -1270,6 +1275,229 @@ data class TopChartsProductivityStudioState(
 }
 
 /**
+ * Local `SharedPreferences` JSON snapshot persistence for Mononote (<= 1 active pin + archive),
+ * Streaks 24-habit matrix, Drafts 0 ms scratchpad/dispatches/voice memos, and Things 3 Magic-Plus
+ * checklist so user state survives sheet dismissal (`0 B` cloud egress).
+ */
+object TopChartsSnapshotStore {
+    const val PREFS_NAME: String = "selfware_top_charts_studio_v1"
+    const val KEY_SNAPSHOT_JSON: String = "top_charts_snapshot_json"
+    private const val SNAPSHOT_SCHEMA: String = "selfware.top_charts_snapshot.v1"
+
+    fun encodeSnapshotJson(state: TopChartsProductivityStudioState): String {
+        val mononoteObj = JSONObject().apply {
+            put("active_pins", JSONArray().apply { state.mononote.activePins.take(1).forEach { put(it) } })
+            put("archived_pins", JSONArray().apply { state.mononote.archivedPins.take(32).forEach { put(it) } })
+            put("candidate_queue", JSONArray().apply { state.mononote.candidateQueue.forEach { put(it) } })
+            put("cursor_index", state.mononote.cursorIndex)
+        }
+        val streaksArr = JSONArray().apply {
+            state.streaksHabits.forEach { cell ->
+                put(
+                    JSONObject()
+                        .put("index", cell.index)
+                        .put("code", cell.code)
+                        .put("title", cell.title)
+                        .put("target_spec", cell.targetSpec)
+                        .put("streak_days", cell.streakDays)
+                        .put("completed_today", cell.completedToday)
+                )
+            }
+        }
+        val draftsObj = JSONObject().apply {
+            put("scratchpad_text", state.draftsCapture.scratchpadText)
+            put("wiki_dispatch_count", state.draftsCapture.wikiDispatchCount)
+            put("keep_dispatch_count", state.draftsCapture.keepDispatchCount)
+            put("voice_transcription_count", state.draftsCapture.voiceTranscriptionCount)
+            put("last_route_uri", state.draftsCapture.lastRouteUri)
+            put("last_voice_transcript", state.draftsCapture.lastVoiceTranscript)
+        }
+        val thingsItemsArr = JSONArray().apply {
+            state.thingsMagicPlus.items.forEach { item ->
+                put(
+                    JSONObject()
+                        .put("id", item.id)
+                        .put("title", item.title)
+                        .put("area_badge", item.areaBadge)
+                        .put("completed", item.completed)
+                        .put("inserted_via_magic_plus", item.insertedViaMagicPlus)
+                )
+            }
+        }
+        val thingsObj = JSONObject().apply {
+            put("items", thingsItemsArr)
+            put("magic_plus_slot_index", state.thingsMagicPlus.magicPlusSlotIndex)
+            if (state.thingsMagicPlus.lastInsertedSlotIndex != null) {
+                put("last_inserted_slot_index", state.thingsMagicPlus.lastInsertedSlotIndex)
+            }
+            put("magic_plus_insert_count", state.thingsMagicPlus.magicPlusInsertCount)
+        }
+        return JSONObject()
+            .put("schema", SNAPSHOT_SCHEMA)
+            .put("mononote", mononoteObj)
+            .put("streaks_habits", streaksArr)
+            .put("streaks_baseline_extra", state.streaksBaselineExtraCompleted)
+            .put("drafts_capture", draftsObj)
+            .put("things_magic_plus", thingsObj)
+            .put("cloud_egress_bytes", 0L)
+            .toString()
+    }
+
+    fun decodeSnapshotJson(
+        rawJson: String,
+        baseState: TopChartsProductivityStudioState = TopChartsProductivityStudioState()
+    ): TopChartsProductivityStudioState = runCatching {
+        val root = JSONObject(rawJson)
+        val restoredMononote = root.optJSONObject("mononote")?.let { mObj ->
+            val activeArr = mObj.optJSONArray("active_pins")
+            val activePins = buildList {
+                if (activeArr != null) {
+                    for (i in 0 until min(1, activeArr.length())) {
+                        val pin = activeArr.optString(i).trim()
+                        if (pin.isNotEmpty()) add(pin)
+                    }
+                }
+            }
+            val archivedArr = mObj.optJSONArray("archived_pins")
+            val archivedPins = buildList {
+                if (archivedArr != null) {
+                    for (i in 0 until archivedArr.length()) {
+                        val pin = archivedArr.optString(i).trim()
+                        if (pin.isNotEmpty()) add(pin)
+                    }
+                }
+            }
+            val queueArr = mObj.optJSONArray("candidate_queue")
+            val queue = buildList {
+                if (queueArr != null) {
+                    for (i in 0 until queueArr.length()) {
+                        val pin = queueArr.optString(i).trim()
+                        if (pin.isNotEmpty()) add(pin)
+                    }
+                }
+            }.ifEmpty { TopChartsMononoteState.defaultCandidates }
+            val cursor = mObj.optInt("cursor_index", 0).coerceIn(0, max(0, queue.size - 1))
+            TopChartsMononoteState(
+                activePins = activePins,
+                archivedPins = archivedPins,
+                candidateQueue = queue,
+                cursorIndex = cursor
+            )
+        } ?: baseState.mononote
+
+        val restoredStreaks = root.optJSONArray("streaks_habits")?.let { arr ->
+            val parsed = buildList {
+                for (i in 0 until arr.length()) {
+                    val c = arr.optJSONObject(i) ?: continue
+                    add(
+                        TopChartsStreaksHabitCell(
+                            index = c.optInt("index", i),
+                            code = c.optString("code", "H${i + 1}"),
+                            title = c.optString("title", "HABIT"),
+                            targetSpec = c.optString("target_spec", ""),
+                            streakDays = c.optInt("streak_days", 0).coerceAtLeast(0),
+                            completedToday = c.optBoolean("completed_today", false)
+                        )
+                    )
+                }
+            }
+            if (parsed.size == TopChartsStudioConstants.STREAKS_WIDGET_CELL_COUNT) parsed else null
+        } ?: baseState.streaksHabits
+
+        val restoredDrafts = root.optJSONObject("drafts_capture")?.let { dObj ->
+            TopChartsDraftsCaptureState(
+                coldOpenLatencyMs = TopChartsStudioConstants.DRAFTS_COLD_OPEN_LATENCY_MS,
+                scratchpadText = dObj.optString("scratchpad_text", baseState.draftsCapture.scratchpadText),
+                wikiDispatchCount = dObj.optInt("wiki_dispatch_count", 0).coerceAtLeast(0),
+                keepDispatchCount = dObj.optInt("keep_dispatch_count", 0).coerceAtLeast(0),
+                voiceTranscriptionCount = dObj.optInt("voice_transcription_count", 0).coerceAtLeast(0),
+                lastRouteUri = dObj.optString("last_route_uri", baseState.draftsCapture.lastRouteUri),
+                lastVoiceTranscript = dObj.optString("last_voice_transcript", baseState.draftsCapture.lastVoiceTranscript),
+                cloudEgressBytes = 0L
+            )
+        } ?: baseState.draftsCapture
+
+        val restoredThings = root.optJSONObject("things_magic_plus")?.let { tObj ->
+            val itemsArr = tObj.optJSONArray("items")
+            val items = buildList {
+                if (itemsArr != null) {
+                    for (i in 0 until itemsArr.length()) {
+                        val itemObj = itemsArr.optJSONObject(i) ?: continue
+                        val id = itemObj.optString("id").trim()
+                        val title = itemObj.optString("title").trim()
+                        if (id.isNotEmpty() && title.isNotEmpty()) {
+                            add(
+                                TopChartsThingsTaskItem(
+                                    id = id,
+                                    title = title,
+                                    areaBadge = itemObj.optString("area_badge", "TODAY"),
+                                    completed = itemObj.optBoolean("completed", false),
+                                    insertedViaMagicPlus = itemObj.optBoolean("inserted_via_magic_plus", false)
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            if (items.isEmpty()) {
+                null
+            } else {
+                val slot = tObj.optInt("magic_plus_slot_index", 1).coerceIn(0, items.size)
+                val lastInserted = if (tObj.has("last_inserted_slot_index")) {
+                    tObj.optInt("last_inserted_slot_index").coerceIn(0, items.size - 1)
+                } else {
+                    null
+                }
+                TopChartsThingsMagicPlusState(
+                    items = items,
+                    magicPlusSlotIndex = slot,
+                    lastInsertedSlotIndex = lastInserted,
+                    magicPlusInsertCount = tObj.optInt("magic_plus_insert_count", 0).coerceAtLeast(0)
+                )
+            }
+        } ?: baseState.thingsMagicPlus
+
+        baseState.copy(
+            mononote = restoredMononote,
+            streaksHabits = restoredStreaks,
+            streaksBaselineExtraCompleted = root.optInt(
+                "streaks_baseline_extra",
+                baseState.streaksBaselineExtraCompleted
+            ).coerceAtLeast(0),
+            draftsCapture = restoredDrafts,
+            thingsMagicPlus = restoredThings,
+            cloudEgressBytes = 0L
+        )
+    }.getOrDefault(baseState)
+
+    fun load(
+        context: Context,
+        initialMode: KaleidoEditionMode,
+        initialTab: TopChartsStudioTab
+    ): TopChartsProductivityStudioState {
+        val base = TopChartsProductivityStudioState(
+            editionMode = initialMode,
+            selectedTab = initialTab
+        )
+        val raw = runCatching {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_SNAPSHOT_JSON, null)
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: return base
+        return decodeSnapshotJson(raw, baseState = base)
+    }
+
+    fun save(context: Context, state: TopChartsProductivityStudioState) {
+        runCatching {
+            val encoded = encodeSnapshotJson(state)
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_SNAPSHOT_JSON, encoded)
+                .apply()
+        }
+    }
+}
+
+/**
  * Deterministic public ViewModel driving [TopChartsProductivityStudioSheet] for hermetic JUnit
  * verification with zero JNI or network dependencies (`cloudEgressBytes == 0`).
  */
@@ -1458,7 +1686,10 @@ private fun TopChartsSharpTagChip(
             style = TopChartsMonospaceStyle,
             fontWeight = FontWeight.Bold,
             fontSize = 10.sp,
-            color = inkColor
+            color = inkColor,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -1501,13 +1732,19 @@ fun TopChartsProductivityStudioSheet(
     onClose: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     var studioState by remember(initialMode, initialTab) {
         mutableStateOf(
-            TopChartsProductivityStudioState(
-                editionMode = initialMode,
-                selectedTab = initialTab
+            TopChartsSnapshotStore.load(
+                context = context,
+                initialMode = initialMode,
+                initialTab = initialTab
             )
         )
+    }
+    fun commitState(next: TopChartsProductivityStudioState) {
+        studioState = next
+        TopChartsSnapshotStore.save(context, next)
     }
     val palette = studioState.palette
     val density = LocalDensity.current
@@ -1588,13 +1825,13 @@ fun TopChartsProductivityStudioSheet(
                                 isTwoColumnFolioSpread = isTwoColumnFolioSpread,
                                 isLargeFontScale = isLargeFontScale,
                                 onCycleMononotePin = {
-                                    studioState = studioState.cycleMononotePin()
+                                    commitState(studioState.cycleMononotePin())
                                 },
                                 onToggleStreaksCell = { cellIndex ->
-                                    studioState = studioState.toggleStreaksHabit(cellIndex)
+                                    commitState(studioState.toggleStreaksHabit(cellIndex))
                                 },
                                 onRunShortcutsMacro = {
-                                    studioState = studioState.runShortcutsFocusMacro()
+                                    commitState(studioState.runShortcutsFocusMacro())
                                 }
                             )
                         }
@@ -1606,25 +1843,25 @@ fun TopChartsProductivityStudioSheet(
                                 isTwoColumnFolioSpread = isTwoColumnFolioSpread,
                                 isLargeFontScale = isLargeFontScale,
                                 onDispatchWiki = {
-                                    studioState = studioState.dispatchDraftToWiki()
+                                    commitState(studioState.dispatchDraftToWiki())
                                 },
                                 onDispatchKeep = {
-                                    studioState = studioState.dispatchDraftToKeep()
+                                    commitState(studioState.dispatchDraftToKeep())
                                 },
                                 onVoiceTranscribe = {
-                                    studioState = studioState.transcribeDraftVoiceMemo()
+                                    commitState(studioState.transcribeDraftVoiceMemo())
                                 },
                                 onSelectMagicPlusSlot = { slot ->
-                                    studioState = studioState.selectThingsMagicPlusSlot(slot)
+                                    commitState(studioState.selectThingsMagicPlusSlot(slot))
                                 },
                                 onInsertMagicPlus = {
-                                    studioState = studioState.insertThingsMagicPlusTask()
+                                    commitState(studioState.insertThingsMagicPlusTask())
                                 },
                                 onToggleThingsItem = { taskId ->
-                                    studioState = studioState.toggleThingsTask(taskId)
+                                    commitState(studioState.toggleThingsTask(taskId))
                                 },
                                 onParseFantasticalNlp = {
-                                    studioState = studioState.parseFantasticalNlp()
+                                    commitState(studioState.parseFantasticalNlp())
                                 }
                             )
                         }
@@ -1949,10 +2186,10 @@ private fun TopChartsTab1WidgetsBentoSection(
             .testTag(TopChartsStudioConstants.WIDGY_BENTO_GRID_CARD)
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            FlowRow(
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
                     text = "WIDGY 4-COLUMN ENGRAVED HOME & LOCK BENTO",
@@ -1960,7 +2197,9 @@ private fun TopChartsTab1WidgetsBentoSection(
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     color = palette.accentInk,
-                    modifier = Modifier.semantics { heading() }
+                    modifier = Modifier
+                        .weight(1f)
+                        .semantics { heading() }
                 )
                 TopChartsSharpTagChip(
                     label = "4-COL BENTO · 0 B EGRESS",
@@ -3192,7 +3431,7 @@ private fun TopChartsTab4SixteenAppMatrixSection(
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Row(

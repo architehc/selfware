@@ -139,7 +139,7 @@ pub const PINNED_MOBILE_MODELS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/unsloth/functiongemma-270m-it-GGUF/resolve/main/functiongemma-270m-it-UD-Q6_K_XL.gguf",
         sha256: "906f29fc5343b33a8d7d5ccd7433a82d8d3cefe61893825ca0e504c402add759",
         size_bytes: 286_162_144,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
     },
     PinnedModelArtifact {
         model_id: "lfm3-1.7b-gsq-1gb",
@@ -388,8 +388,24 @@ pub const PINNED_FUNCTIONGEMMA_ONNX_GQA_QUARTET: &[PinnedOnnxQuartetFile; 4] = &
     },
 ];
 
+/// Canonical quant format tag for `functiongemma-270m-v5.0-master` (`AWQ-RCO-MXFP4-EMBQ4`).
+pub const FUNCTIONGEMMA_V5_0_MASTER_QUANT_FORMAT: &str = "SELFWARE-V5_0-MASTER-AWQ-RCO-MXFP4-EMBQ4";
+
+/// Canonical quant format tag for `functiongemma-270m-v5.0-master` (`Q8L-EMBQ4`).
+pub const FUNCTIONGEMMA_V5_0_MASTER_Q8L_EMBQ4_QUANT_FORMAT: &str = "SELFWARE-V5_0-MASTER-Q8L-EMBQ4";
+
+/// Canonical quant format tag for `functiongemma-270m-v5.1-awq-rco-mxfp4-embq8`.
+pub const FUNCTIONGEMMA_V5_1_MXFP4_EMBQ8_QUANT_FORMAT: &str = "SELFWARE-V5_1-AWQ-RCO-MXFP4-EMBQ8";
+
+/// Canonical quant format tag for `functiongemma-270m-v5.1-q8l-embq4`.
+pub const FUNCTIONGEMMA_V5_1_Q8L_EMBQ4_QUANT_FORMAT: &str = "SELFWARE-V5_1-Q8L-EMBQ4";
+
+/// Canonical quant format tag for `functiongemma-270m-v5.1-q8l-embq8`.
+pub const FUNCTIONGEMMA_V5_1_Q8L_EMBQ8_QUANT_FORMAT: &str = "SELFWARE-V5_1-Q8L-EMBQ8";
+
 /// Pinned deterministic surgical GGUF bundles for FunctionGemma 270M staged inside iOS
-/// `.app/Models/` or Android `assets/models/` (`scripts/stage_bundled_functiongemma.sh`).
+/// `.app/Models/` or Android `assets/models/` (`scripts/stage_bundled_functiongemma.sh`,
+/// `scripts/verified_model_catalog.py`), enforcing Lean `DH2` 4-bit `"Q4_0"` KV precision.
 pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
     PinnedModelArtifact {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
@@ -397,7 +413,7 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/onnx-community/functiongemma-270m-it-ONNX-GQA/resolve/main/onnx/model_q4f16.onnx",
         sha256: "bdc090fddfcad12081bc415c0a007ccb49d581a38a1256f338dd70a9f32f8edc",
         size_bytes: 249_612_768,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
     },
     PinnedModelArtifact {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
@@ -405,7 +421,7 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/onnx-community/functiongemma-270m-it-ONNX-GQA/resolve/main/onnx/model_q4f16.onnx",
         sha256: "9a686451669d94adffb93640f100c2a1b1a2ac6c35310cdcc12a675f4a218378",
         size_bytes: 165_726_688,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
     },
     PinnedModelArtifact {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
@@ -413,7 +429,7 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/onnx-community/functiongemma-270m-it-ONNX-GQA/resolve/main/onnx/model_q4f16.onnx",
         sha256: "3a09d2d03dcc19e78ad9710a305a24594d78b5520523c383b9cbf2ebcf8477b0",
         size_bytes: 406_899_168,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
     },
     PinnedModelArtifact {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
@@ -421,7 +437,7 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/unsloth/functiongemma-270m-it",
         sha256: "b307b9bedd1fe4f2d4f57f58ffe2cc55bba795dce334f5ca29a331115d53660e",
         size_bytes: 165_726_688,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
     },
     PinnedModelArtifact {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
@@ -429,7 +445,7 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/unsloth/functiongemma-270m-it",
         sha256: "28a27299e84dc4637b8850b74ff958a5d45938bf619833574260c1494942b6e1",
         size_bytes: 165_726_688,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
     },
     PinnedModelArtifact {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
@@ -437,7 +453,7 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/unsloth/functiongemma-270m-it",
         sha256: "672680bec7796859a998af4b181ccc19bd87ce878b977cbcf003186f72439a58",
         size_bytes: 215_861_728,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
     },
     PinnedModelArtifact {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
@@ -445,7 +461,7 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/unsloth/functiongemma-270m-it",
         sha256: "2531e4147c6b819fd7017778b3f7df9ecf8e5b1b7f467ba98454ffcbbbd6134c",
         size_bytes: 215_861_728,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
     },
     PinnedModelArtifact {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
@@ -453,7 +469,7 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/unsloth/functiongemma-270m-it",
         sha256: "07d8c94db9c5753ec87d951b1cfc7c508c3eadd305f228f23892d2f7928a88f6",
         size_bytes: 195_755_488,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
     },
     PinnedModelArtifact {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
@@ -461,7 +477,7 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/unsloth/functiongemma-270m-it",
         sha256: "3217d5d585f3da1fcd4f824993756a844de9f0ea93e43e033a9ad2917a10bb68",
         size_bytes: 215_861_728,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
     },
     PinnedModelArtifact {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
@@ -469,7 +485,7 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/unsloth/functiongemma-270m-it",
         sha256: "ee2c72d58363b18cf49a120c3a260a5760e99d8b6f4ee3af950800c85cbc4c44",
         size_bytes: 192_360_928,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
     },
     PinnedModelArtifact {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
@@ -477,7 +493,7 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/unsloth/functiongemma-270m-it",
         sha256: "32c993823a9d3fb19cc5d177204b6481f3ac844c893c53fea49606d3111585c6",
         size_bytes: 215_861_728,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
     },
     PinnedModelArtifact {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
@@ -485,9 +501,91 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/unsloth/functiongemma-270m-it",
         sha256: "189437c06e4884a498c6d9ad7b1c6cf4924e63c19d501e512f1d15b45b4244d4",
         size_bytes: 193_753_568,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
+    },
+    PinnedModelArtifact {
+        model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
+        quant_format: FUNCTIONGEMMA_V5_0_MASTER_QUANT_FORMAT,
+        url: "https://huggingface.co/unsloth/functiongemma-270m-it",
+        sha256: "bb7a275603d52ade3ef86a4158ce762b14d8354f436707efcf1b2a8628c52202",
+        size_bytes: 190_794_208,
+        kv_precision: "Q4_0",
+    },
+    PinnedModelArtifact {
+        model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
+        quant_format: FUNCTIONGEMMA_V5_0_MASTER_Q8L_EMBQ4_QUANT_FORMAT,
+        url: "https://huggingface.co/unsloth/functiongemma-270m-it",
+        sha256: "30361a77e08b2117d1c62400e8f62e677018fa7b570d91309f71defed6cbdd3e",
+        size_bytes: 215_861_728,
+        kv_precision: "Q4_0",
+    },
+    PinnedModelArtifact {
+        model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
+        quant_format: FUNCTIONGEMMA_V5_1_MXFP4_EMBQ8_QUANT_FORMAT,
+        url: "https://huggingface.co/unsloth/functiongemma-270m-it",
+        sha256: "90b3d8b7b7142d19560d2b5d5aac6041210d6018b30b59a7be396da52105cf92",
+        size_bytes: 278_335_904,
+        kv_precision: "Q4_0",
+    },
+    PinnedModelArtifact {
+        model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
+        quant_format: FUNCTIONGEMMA_V5_1_Q8L_EMBQ4_QUANT_FORMAT,
+        url: "https://huggingface.co/unsloth/functiongemma-270m-it",
+        sha256: "aed372650153c6757fadb6709d9fb27571c763804057dade836771e86a18aac9",
+        size_bytes: 215_861_664,
+        kv_precision: "Q4_0",
+    },
+    PinnedModelArtifact {
+        model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
+        quant_format: FUNCTIONGEMMA_V5_1_Q8L_EMBQ8_QUANT_FORMAT,
+        url: "https://huggingface.co/unsloth/functiongemma-270m-it",
+        sha256: "792d9a7e9c872b9a0a4af6430f1c7bed5d336d17a053216b164c964ec93ac8dc",
+        size_bytes: 299_747_744,
+        kv_precision: "Q4_0",
     },
 ];
+
+/// Look up a pinned bundled FunctionGemma 270M variant by catalog slug
+/// (`functiongemma-270m-v5.0-master`, `functiongemma-270m-v5.1-awq-rco-mxfp4-embq8`,
+/// `functiongemma-270m-v5.1-q8l-embq8`, `functiongemma-270m-v5.1-q8l-embq4`),
+/// exact `quant_format`, GGUF filename, or lowercase SHA-256 digest.
+pub fn find_pinned_bundled_functiongemma_variant(
+    id_or_quant: &str,
+) -> Option<&'static PinnedModelArtifact> {
+    let trimmed = id_or_quant.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(exact) = PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS.iter().find(|v| {
+        v.quant_format.eq_ignore_ascii_case(trimmed) || v.sha256.eq_ignore_ascii_case(trimmed)
+    }) {
+        return Some(exact);
+    }
+    let target_quant = match trimmed.to_ascii_lowercase().as_str() {
+        "functiongemma-270m-v5.0-master"
+        | "functiongemma-270m-selfware-v5_0-master-awq-rco-mxfp4.gguf"
+        | "v5.0-master" => FUNCTIONGEMMA_V5_0_MASTER_QUANT_FORMAT,
+        "functiongemma-270m-v5.0-master-q8l-embq4"
+        | "functiongemma-270m-selfware-v5_0-master-q8layers-embq4.gguf" => {
+            FUNCTIONGEMMA_V5_0_MASTER_Q8L_EMBQ4_QUANT_FORMAT
+        }
+        "functiongemma-270m-v5.1-promoted"
+        | "functiongemma-270m-v5.1-awq-rco-mxfp4-embq8"
+        | "functiongemma-270m-selfware-v5_1-awq-rco-mxfp4-embq8.gguf"
+        | "v5.1-awq-rco-mxfp4-embq8" => FUNCTIONGEMMA_V5_1_MXFP4_EMBQ8_QUANT_FORMAT,
+        "functiongemma-270m-v5.1-q8l-embq4"
+        | "functiongemma-270m-selfware-v5_1-q8layers-embq4.gguf"
+        | "v5.1-q8l-embq4" => FUNCTIONGEMMA_V5_1_Q8L_EMBQ4_QUANT_FORMAT,
+        "functiongemma-270m-v5.1-q8l-embq8"
+        | "functiongemma-270m-selfware-v5_1-q8layers-embq8.gguf"
+        | "q8l-embq8"
+        | "v5.1-q8l-embq8" => FUNCTIONGEMMA_V5_1_Q8L_EMBQ8_QUANT_FORMAT,
+        _ => return None,
+    };
+    PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS
+        .iter()
+        .find(|v| v.quant_format == target_quant)
+}
 
 /// Canonical Selfware model identifier for MedGemma 2 4B (E4B).
 pub const MEDGEMMA_E4B_MODEL_ID: &str = "medgemma-2-e4b-it";
@@ -707,19 +805,46 @@ pub enum OsSocketMeasurementState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TxAccountingBasis {
-    /// Bytes were observed directly from an OS socket transport reporter (`URLSession` / `OkHttp`).
-    #[default]
+    /// Zero socket bytes transmitted (e.g. blocked pre-connect or initial 0 B ledger before opening an OS socket).
+    #[serde(rename = "zero_egress_blocked", alias = "blocked_pre_connect")]
+    ZeroEgressBlocked,
+    /// Bytes were observed directly from an OS socket transport reporter (`URLSession` / `OkHttp`, `os_socket_measured == Some(true)`).
     Measured,
+    /// HTTP request headers were estimated while request/response body bytes were directly measured on the socket (`URLSession` / `OkHttp`).
+    #[serde(
+        alias = "mixed_estimated_header_measured_body",
+        alias = "mixed_estimated_headers_measured_body"
+    )]
+    EstimatedHeadersMeasuredBody,
     /// Bytes were projected via non-socket estimation fallback rather than direct OS socket telemetry.
+    #[default]
     Estimated,
 }
 
 impl TxAccountingBasis {
-    /// Canonical snake_case wire label (`"measured"` or `"estimated"`).
+    /// Canonical snake_case wire label (`"zero_egress_blocked"`, `"measured"`, `"estimated_headers_measured_body"`, or `"estimated"`).
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::ZeroEgressBlocked => "zero_egress_blocked",
             Self::Measured => "measured",
+            Self::EstimatedHeadersMeasuredBody => "estimated_headers_measured_body",
             Self::Estimated => "estimated",
+        }
+    }
+
+    /// Merge an observed accounting basis sticky (`ZeroEgressBlocked < Measured < EstimatedHeadersMeasuredBody < Estimated`)
+    /// so `EstimatedHeadersMeasuredBody` (or `Estimated`) is never silently overwritten back to `Measured`,
+    /// while `ZeroEgressBlocked` (`0` TX bytes) never downgrades `Measured` when real sockets were measured.
+    pub const fn merge_sticky(self, incoming: Self) -> Self {
+        match (self, incoming) {
+            (Self::Estimated, _) | (_, Self::Estimated) => Self::Estimated,
+            (Self::EstimatedHeadersMeasuredBody, _) | (_, Self::EstimatedHeadersMeasuredBody) => {
+                Self::EstimatedHeadersMeasuredBody
+            }
+            (Self::Measured, Self::Measured)
+            | (Self::Measured, Self::ZeroEgressBlocked)
+            | (Self::ZeroEgressBlocked, Self::Measured) => Self::Measured,
+            (Self::ZeroEgressBlocked, Self::ZeroEgressBlocked) => Self::ZeroEgressBlocked,
         }
     }
 }
@@ -735,11 +860,43 @@ pub struct NetworkSocketOutcome {
     #[serde(default)]
     pub purpose: Option<EgressPurpose>,
     /// Actual bytes transmitted over the OS socket.
-    #[serde(default, alias = "bytes_sent", alias = "sent_bytes")]
+    #[serde(
+        default,
+        alias = "bytes_sent",
+        alias = "sent_bytes",
+        alias = "verified_download_bytes_sent"
+    )]
     pub tx_bytes: u64,
     /// Actual bytes received over the OS socket.
-    #[serde(default, alias = "bytes_received", alias = "received_bytes")]
+    #[serde(
+        default,
+        alias = "bytes_received",
+        alias = "received_bytes",
+        alias = "verified_download_bytes_received",
+        alias = "pinned_download_bytes_received"
+    )]
     pub rx_bytes: u64,
+    /// Estimated outbound HTTP request header bytes (when headers could not be directly socket-measured).
+    #[serde(
+        default,
+        alias = "estimated_tx_bytes",
+        alias = "estimated_header_bytes",
+        alias = "verified_download_estimated_header_tx_bytes",
+        alias = "total_estimated_header_tx_bytes"
+    )]
+    pub estimated_header_tx_bytes: u64,
+    /// Directly measured outbound HTTP request body bytes observed on the OS socket.
+    #[serde(
+        default,
+        alias = "measured_tx_bytes",
+        alias = "measured_body_bytes",
+        alias = "verified_download_measured_body_tx_bytes",
+        alias = "total_measured_body_tx_bytes"
+    )]
+    pub measured_body_tx_bytes: u64,
+    /// Explicit platform flag indicating whether OS socket bytes were directly measured (`Some(false)` forces `Estimated`).
+    #[serde(default)]
+    pub os_socket_measured: Option<bool>,
     /// Observed HTTP response status code (if an HTTP response arrived).
     #[serde(default, alias = "status_code")]
     pub http_status: Option<u16>,
@@ -766,9 +923,43 @@ pub struct NetworkSocketOutcome {
     /// when `Some(false)`, closes it immediately.
     #[serde(default)]
     pub unlock_verified_download_window: Option<bool>,
-    /// Explicit TX accounting basis (`Some(Measured)` by default for authoritative socket outcomes).
-    #[serde(default)]
+    /// Explicit TX accounting basis (`None` is resolved honestly from `os_socket_measured` and `estimated_header_tx_bytes` / `measured_body_tx_bytes`).
+    #[serde(default, alias = "accounting_basis")]
     pub tx_accounting_basis: Option<TxAccountingBasis>,
+}
+
+/// Compute a deterministic lower-bound byte length for an HTTP/1.1 `GET` request header from `url`
+/// (`"GET <path> HTTP/1.1\r\nHost: <host>\r\n\r\n"`), ensuring completed HTTP responses or
+/// verified model downloads never falsely report `0` outbound TX bytes (`P1 #5`).
+pub fn estimate_min_http_get_header_tx_bytes(url: Option<&str>) -> u64 {
+    let trimmed = url.map(str::trim).unwrap_or("");
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let (host, path) = match without_scheme.find('/') {
+        Some(idx) => {
+            let h = &without_scheme[..idx];
+            let p = &without_scheme[idx..];
+            (
+                if h.is_empty() { "localhost" } else { h },
+                if p.is_empty() { "/" } else { p },
+            )
+        }
+        None => (
+            if without_scheme.is_empty() {
+                "localhost"
+            } else {
+                without_scheme
+            },
+            "/",
+        ),
+    };
+    // Exact wire length of `"GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n"`:
+    // 4 ("GET ") + path.len() + 11 (" HTTP/1.1\r\n") + 6 ("Host: ") + host.len() + 4 ("\r\n\r\n")
+    (25usize
+        .saturating_add(path.len())
+        .saturating_add(host.len())) as u64
 }
 
 const fn default_quiescent_true() -> bool {
@@ -1070,9 +1261,9 @@ impl AirGapPolicyController {
             .unwrap_or_else(|e| e.into_inner());
         self.inner.hard_locked.store(false, Ordering::SeqCst);
         let epoch = self.inner.policy_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        ledger.hard_lock_engaged = false;
         ledger.attach_policy_controller(self);
-        ledger.verified_download_window_unlocked = true;
-        ledger.sync_telemetry_invariants();
+        let _ = ledger.set_verified_download_window_unlocked(true);
         drop(table);
         epoch
     }
@@ -1136,9 +1327,10 @@ impl AirGapPolicyController {
             .unwrap_or_else(|e| e.into_inner());
         self.inner.hard_locked.store(true, Ordering::SeqCst);
         let epoch = self.inner.policy_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        ledger.hard_lock_engaged = true;
         ledger.attach_policy_controller(self);
         ledger.set_privacy_mode(PrivacyMode::SovereignDeviceOnly);
-        ledger.verified_download_window_unlocked = false;
+        let _ = ledger.set_verified_download_window_unlocked(false);
         ledger.sync_telemetry_invariants();
 
         let cancelled_transfers = table.active.len();
@@ -1309,47 +1501,152 @@ pub struct StrictPrivacySnapshot {
     pub privacy_mode: PrivacyMode,
     /// Verified Rust-core cloud bytes counter explicitly present in JSON.
     pub cloud_bytes_sent: u64,
+    /// Total cloud bytes received across reported OS sockets.
+    #[serde(default)]
+    pub cloud_bytes_received: u64,
+    /// Total bytes transmitted to user-paired private LAN nodes.
+    #[serde(default)]
+    pub lan_bytes_sent: u64,
+    /// Total bytes received from user-paired private LAN nodes.
+    #[serde(default)]
+    pub lan_bytes_received: u64,
+    /// Total outbound HTTP request bytes transmitted for explicit user-unlocked pinned SHA-256 model downloads.
+    #[serde(default, alias = "bytes_sent")]
+    pub verified_download_bytes_sent: u64,
+    /// Total inbound bytes received from explicit user-unlocked pinned SHA-256 model downloads.
+    #[serde(
+        default,
+        alias = "pinned_download_bytes_received",
+        alias = "bytes_received"
+    )]
+    pub verified_download_bytes_received: u64,
+    /// Cumulative bytes ingested via explicit opt-in read-only Social Airlock digests.
+    #[serde(default)]
+    pub social_readonly_bytes_received: u64,
     /// Verified Air-Gap Hard Lock state explicitly present in JSON.
     pub air_gap_locked: bool,
+    /// Whether the temporary verified HuggingFace download window is currently unlocked.
+    #[serde(default)]
+    pub verified_download_window_unlocked: bool,
     /// Verified OS-level whole-app socket measurement state explicitly present in JSON.
     pub os_socket_measurement_state: OsSocketEgressState,
     /// Core-only cloud bytes alias (`== cloud_bytes_sent`).
     pub core_only_cloud_bytes_sent: u64,
-    /// Honest whole-app zero-egress verification badge (`true` **iff**
-    /// `privacy_mode == SovereignDeviceOnly && cloud_bytes_sent == 0 && os_socket_measurement_state.is_verified_zero()`).
+    /// Honest whole-app zero-egress verification badge (`true` **iff** `SovereignDeviceOnly`,
+    /// `air_gap_locked && !verified_download_window_unlocked`, ALL TX and RX counters `== 0`,
+    /// and `os_socket_measurement_state == MeasuredZero { os_tx_bytes: 0 }`).
     pub whole_app_zero_egress_verified: bool,
-    /// Explicit accounting basis of reported TX counters (`"measured"` vs `"estimated"`).
-    #[serde(default)]
+    /// Explicit accounting basis of reported TX counters (`"zero_egress_blocked"`, `"measured"`, `"estimated_headers_measured_body"`, or `"estimated"`).
+    #[serde(default, alias = "accounting_basis")]
     pub tx_accounting_basis: TxAccountingBasis,
+    /// Cumulative estimated outbound HTTP header bytes reported across OS socket outcomes.
+    #[serde(
+        default,
+        alias = "estimated_tx_bytes",
+        alias = "total_estimated_header_tx_bytes",
+        alias = "estimated_header_bytes"
+    )]
+    pub estimated_header_tx_bytes: u64,
+    /// Cumulative directly measured outbound HTTP body bytes reported across OS socket outcomes.
+    #[serde(
+        default,
+        alias = "measured_tx_bytes",
+        alias = "total_measured_body_tx_bytes",
+        alias = "measured_body_bytes"
+    )]
+    pub measured_body_tx_bytes: u64,
+    /// Cumulative estimated outbound HTTP header bytes for verified pinned model downloads.
+    #[serde(default)]
+    pub verified_download_estimated_header_tx_bytes: u64,
+    /// Cumulative directly measured outbound HTTP body bytes for verified pinned model downloads.
+    #[serde(default)]
+    pub verified_download_measured_body_tx_bytes: u64,
+    /// `true` when encrypted vault persistence of the privacy ledger failed (`AGENTS.md` Rule 3).
+    #[serde(default)]
+    pub ledger_degraded: bool,
 }
 
 impl StrictPrivacySnapshot {
+    /// Returns `true` **iff** `privacy_mode == SovereignDeviceOnly`,
+    /// `air_gap_locked && !verified_download_window_unlocked`, ALL TX and RX counters `== 0`,
+    /// `os_socket_measurement_state == MeasuredZero { os_tx_bytes: 0 }`, and
+    /// `whole_app_zero_egress_verified == true`.
+    pub fn is_whole_app_zero_egress_verified(&self) -> bool {
+        self.whole_app_zero_egress_verified
+            && self.privacy_mode == PrivacyMode::SovereignDeviceOnly
+            && self.air_gap_locked
+            && !self.verified_download_window_unlocked
+            && self.cloud_bytes_sent == 0
+            && self.cloud_bytes_received == 0
+            && self.core_only_cloud_bytes_sent == 0
+            && self.lan_bytes_sent == 0
+            && self.lan_bytes_received == 0
+            && self.verified_download_bytes_sent == 0
+            && self.verified_download_bytes_received == 0
+            && self.social_readonly_bytes_received == 0
+            && self.estimated_header_tx_bytes == 0
+            && self.measured_body_tx_bytes == 0
+            && self.verified_download_estimated_header_tx_bytes == 0
+            && self.verified_download_measured_body_tx_bytes == 0
+            && self.os_socket_measurement_state.is_verified_zero()
+    }
+
     /// Construct an honest [`StrictPrivacySnapshot`] directly from a live [`PrivacyLedger`].
     pub fn from_ledger(ledger: &PrivacyLedger) -> Self {
-        let os_state = ledger.os_socket_measurement_state.normalized();
-        let whole_app_verified = ledger.privacy_mode == PrivacyMode::SovereignDeviceOnly
-            && ledger.cloud_bytes_sent == 0
-            && ledger.cloud_bytes_received == 0
-            && ledger.lan_bytes_sent == 0
-            && ledger.lan_bytes_received == 0
-            && ledger.pinned_download_bytes_received == 0
-            && os_state.is_verified_zero();
+        let verified_dl_rx = ledger
+            .verified_download_bytes_received
+            .max(ledger.pinned_download_bytes_received);
+        let total_tx = ledger
+            .cloud_bytes_sent
+            .saturating_add(ledger.lan_bytes_sent)
+            .saturating_add(ledger.verified_download_bytes_sent)
+            .saturating_add(ledger.total_estimated_header_tx_bytes)
+            .saturating_add(ledger.total_measured_body_tx_bytes)
+            .saturating_add(ledger.verified_download_estimated_header_tx_bytes)
+            .saturating_add(ledger.verified_download_measured_body_tx_bytes);
+        let raw_os_state = ledger.os_socket_measurement_state.normalized();
+        let os_state = if total_tx > 0 && raw_os_state.is_verified_zero() {
+            OsSocketEgressState::MeasuredNonZero {
+                os_tx_bytes: ledger
+                    .cloud_bytes_sent
+                    .saturating_add(ledger.lan_bytes_sent)
+                    .saturating_add(ledger.verified_download_bytes_sent)
+                    .max(1),
+            }
+        } else {
+            raw_os_state
+        };
+        let whole_app_verified = ledger.is_whole_app_zero_egress_verified();
         Self {
             privacy_mode: ledger.privacy_mode,
             cloud_bytes_sent: ledger.cloud_bytes_sent,
+            cloud_bytes_received: ledger.cloud_bytes_received,
+            lan_bytes_sent: ledger.lan_bytes_sent,
+            lan_bytes_received: ledger.lan_bytes_received,
+            verified_download_bytes_sent: ledger.verified_download_bytes_sent,
+            verified_download_bytes_received: verified_dl_rx,
+            social_readonly_bytes_received: ledger.social_readonly_bytes_received,
             air_gap_locked: ledger.air_gap_locked,
+            verified_download_window_unlocked: ledger.verified_download_window_unlocked,
             os_socket_measurement_state: os_state,
             core_only_cloud_bytes_sent: ledger.core_only_cloud_bytes_sent,
             whole_app_zero_egress_verified: whole_app_verified,
             tx_accounting_basis: ledger.tx_accounting_basis,
+            estimated_header_tx_bytes: ledger.total_estimated_header_tx_bytes,
+            measured_body_tx_bytes: ledger.total_measured_body_tx_bytes,
+            verified_download_estimated_header_tx_bytes: ledger
+                .verified_download_estimated_header_tx_bytes,
+            verified_download_measured_body_tx_bytes: ledger
+                .verified_download_measured_body_tx_bytes,
+            ledger_degraded: ledger.ledger_degraded,
         }
     }
 
     /// Decode a privacy snapshot from JSON in strict fail-closed mode.
     ///
     /// Rejects any payload missing `privacy_mode`, `cloud_bytes_sent`, `air_gap_locked`,
-    /// or `os_socket_measurement_state`, as well as null/wrongly-typed values or internally
-    /// contradictory `whole_app_zero_egress_verified` claims.
+    /// or `os_socket_measurement_state`, as well as null/wrongly-typed values, contradictory
+    /// `MeasuredZero(0)` with non-zero TX counters, or dishonest `whole_app_zero_egress_verified` claims.
     pub fn from_json_fail_closed(raw: &str) -> Result<Self, PrivacyError> {
         let root: serde_json::Value =
             serde_json::from_str(raw).map_err(|e| PrivacyError::InvalidPrivacySnapshot {
@@ -1359,6 +1656,33 @@ impl StrictPrivacySnapshot {
             return Err(PrivacyError::InvalidPrivacySnapshot {
                 reason: "privacy snapshot root must be a JSON object".to_string(),
             });
+        };
+
+        let read_opt_u64 = |keys: &[&str], label: &str| -> Result<Option<u64>, PrivacyError> {
+            let mut resolved: Option<u64> = None;
+            for &k in keys {
+                if let Some(v) = obj.get(k) {
+                    let Some(num) = v.as_u64() else {
+                        return Err(PrivacyError::InvalidPrivacySnapshot {
+                            reason: format!(
+                                "field '{k}' ({label}) must be an unsigned u64 integer"
+                            ),
+                        });
+                    };
+                    if let Some(prev) = resolved {
+                        if prev != num {
+                            return Err(PrivacyError::InvalidPrivacySnapshot {
+                                reason: format!(
+                                    "conflicting alias values for '{label}': {prev} vs {num}"
+                                ),
+                            });
+                        }
+                    } else {
+                        resolved = Some(num);
+                    }
+                }
+            }
+            Ok(resolved)
         };
 
         let mode_val =
@@ -1399,6 +1723,19 @@ impl StrictPrivacySnapshot {
             });
         };
 
+        let verified_download_window_unlocked =
+            if let Some(win_val) = obj.get("verified_download_window_unlocked") {
+                let Some(b) = win_val.as_bool() else {
+                    return Err(PrivacyError::InvalidPrivacySnapshot {
+                        reason: "field 'verified_download_window_unlocked' must be a boolean"
+                            .to_string(),
+                    });
+                };
+                b
+            } else {
+                false
+            };
+
         let os_val = obj.get("os_socket_measurement_state").ok_or_else(|| {
             PrivacyError::InvalidPrivacySnapshot {
                 reason: "missing required field 'os_socket_measurement_state'".to_string(),
@@ -1434,8 +1771,89 @@ impl StrictPrivacySnapshot {
             }
         }
 
+        let cloud_bytes_received =
+            read_opt_u64(&["cloud_bytes_received"], "cloud_bytes_received")?.unwrap_or(0);
+        let lan_bytes_sent = read_opt_u64(&["lan_bytes_sent"], "lan_bytes_sent")?.unwrap_or(0);
+        let lan_bytes_received =
+            read_opt_u64(&["lan_bytes_received"], "lan_bytes_received")?.unwrap_or(0);
+        let verified_download_bytes_sent = read_opt_u64(
+            &["verified_download_bytes_sent", "bytes_sent"],
+            "verified_download_bytes_sent",
+        )?
+        .unwrap_or(0);
+        let verified_download_bytes_received = read_opt_u64(
+            &[
+                "verified_download_bytes_received",
+                "pinned_download_bytes_received",
+                "bytes_received",
+            ],
+            "verified_download_bytes_received",
+        )?
+        .unwrap_or(0);
+        let social_readonly_bytes_received = read_opt_u64(
+            &["social_readonly_bytes_received"],
+            "social_readonly_bytes_received",
+        )?
+        .unwrap_or(0);
+
+        let verified_download_estimated_header_tx_bytes = read_opt_u64(
+            &["verified_download_estimated_header_tx_bytes"],
+            "verified_download_estimated_header_tx_bytes",
+        )?
+        .unwrap_or(0);
+        let verified_download_measured_body_tx_bytes = read_opt_u64(
+            &["verified_download_measured_body_tx_bytes"],
+            "verified_download_measured_body_tx_bytes",
+        )?
+        .unwrap_or(0);
+        let estimated_header_tx_bytes = read_opt_u64(
+            &[
+                "estimated_header_tx_bytes",
+                "estimated_tx_bytes",
+                "total_estimated_header_tx_bytes",
+                "estimated_header_bytes",
+            ],
+            "estimated_header_tx_bytes",
+        )?
+        .unwrap_or(verified_download_estimated_header_tx_bytes)
+        .max(verified_download_estimated_header_tx_bytes);
+        let measured_body_tx_bytes = read_opt_u64(
+            &[
+                "measured_body_tx_bytes",
+                "measured_tx_bytes",
+                "total_measured_body_tx_bytes",
+                "measured_body_bytes",
+            ],
+            "measured_body_tx_bytes",
+        )?
+        .unwrap_or(verified_download_measured_body_tx_bytes)
+        .max(verified_download_measured_body_tx_bytes);
+
+        let total_tx = cloud_bytes_sent
+            .saturating_add(lan_bytes_sent)
+            .saturating_add(verified_download_bytes_sent)
+            .saturating_add(estimated_header_tx_bytes)
+            .saturating_add(measured_body_tx_bytes)
+            .saturating_add(verified_download_estimated_header_tx_bytes)
+            .saturating_add(verified_download_measured_body_tx_bytes);
+        let total_rx = cloud_bytes_received
+            .saturating_add(lan_bytes_received)
+            .saturating_add(verified_download_bytes_received)
+            .saturating_add(social_readonly_bytes_received);
+
+        if os_socket_measurement_state.is_verified_zero() && total_tx > 0 {
+            return Err(PrivacyError::InvalidPrivacySnapshot {
+                reason: format!(
+                    "contradictory 'os_socket_measurement_state' MeasuredZero(0) with non-zero TX bytes ({total_tx})"
+                ),
+            });
+        }
+
+        let all_counters_zero = total_tx == 0 && total_rx == 0;
         let computed_whole_app_verified = privacy_mode == PrivacyMode::SovereignDeviceOnly
-            && cloud_bytes_sent == 0
+            && air_gap_locked
+            && !verified_download_window_unlocked
+            && all_counters_zero
             && os_socket_measurement_state.is_verified_zero();
 
         if let Some(claimed_val) = obj.get("whole_app_zero_egress_verified") {
@@ -1447,43 +1865,145 @@ impl StrictPrivacySnapshot {
             if claimed && !computed_whole_app_verified {
                 return Err(PrivacyError::InvalidPrivacySnapshot {
                     reason:
-                        "dishonest 'whole_app_zero_egress_verified: true' without SovereignDeviceOnly, 0 cloud_bytes_sent, and MeasuredZero OS sockets"
+                        "dishonest 'whole_app_zero_egress_verified: true' without SovereignDeviceOnly, air_gap_locked && !verified_download_window_unlocked, 0 TX/RX bytes, and MeasuredZero OS sockets"
                             .to_string(),
                 });
             }
         }
 
-        let tx_accounting_basis = if let Some(basis_val) = obj.get("tx_accounting_basis") {
-            serde_json::from_value(basis_val.clone()).map_err(|e| {
-                PrivacyError::InvalidPrivacySnapshot {
-                    reason: format!("invalid 'tx_accounting_basis': {e}"),
-                }
-            })?
+        let ledger_degraded = if let Some(deg_val) = obj.get("ledger_degraded") {
+            let Some(b) = deg_val.as_bool() else {
+                return Err(PrivacyError::InvalidPrivacySnapshot {
+                    reason: "field 'ledger_degraded' must be a boolean".to_string(),
+                });
+            };
+            b
         } else {
+            false
+        };
+
+        let explicit_os_measured = match obj.get("os_socket_measured") {
+            Some(v) => Some(
+                v.as_bool()
+                    .ok_or_else(|| PrivacyError::InvalidPrivacySnapshot {
+                        reason: "field 'os_socket_measured' must be a boolean".to_string(),
+                    })?,
+            ),
+            None => None,
+        };
+        let os_is_measured = explicit_os_measured == Some(true)
+            || (explicit_os_measured != Some(false)
+                && os_socket_measurement_state != OsSocketEgressState::UnmeasuredPlatform);
+
+        let basis_val_opt = obj
+            .get("tx_accounting_basis")
+            .or_else(|| obj.get("accounting_basis"));
+        if obj.contains_key("tx_accounting_basis") && obj.contains_key("accounting_basis") {
+            let a: TxAccountingBasis = serde_json::from_value(obj["tx_accounting_basis"].clone())
+                .map_err(|e| PrivacyError::InvalidPrivacySnapshot {
+                reason: format!("invalid 'tx_accounting_basis': {e}"),
+            })?;
+            let b: TxAccountingBasis = serde_json::from_value(obj["accounting_basis"].clone())
+                .map_err(|e| PrivacyError::InvalidPrivacySnapshot {
+                    reason: format!("invalid 'accounting_basis': {e}"),
+                })?;
+            if a != b {
+                return Err(PrivacyError::InvalidPrivacySnapshot {
+                    reason: "conflicting 'tx_accounting_basis' and 'accounting_basis' values"
+                        .to_string(),
+                });
+            }
+        }
+
+        let tx_accounting_basis = if let Some(basis_val) = basis_val_opt {
+            let parsed: TxAccountingBasis =
+                serde_json::from_value(basis_val.clone()).map_err(|e| {
+                    PrivacyError::InvalidPrivacySnapshot {
+                        reason: format!("invalid 'tx_accounting_basis': {e}"),
+                    }
+                })?;
+            if estimated_header_tx_bytes > 0 && parsed == TxAccountingBasis::Measured {
+                if measured_body_tx_bytes > 0 || total_rx > 0 {
+                    TxAccountingBasis::EstimatedHeadersMeasuredBody
+                } else {
+                    TxAccountingBasis::Estimated
+                }
+            } else if parsed == TxAccountingBasis::Measured && !os_is_measured {
+                if all_counters_zero {
+                    TxAccountingBasis::ZeroEgressBlocked
+                } else {
+                    TxAccountingBasis::Estimated
+                }
+            } else if parsed == TxAccountingBasis::ZeroEgressBlocked && !all_counters_zero {
+                TxAccountingBasis::Estimated
+            } else {
+                parsed
+            }
+        } else if estimated_header_tx_bytes > 0 {
+            if measured_body_tx_bytes > 0 || total_rx > 0 {
+                TxAccountingBasis::EstimatedHeadersMeasuredBody
+            } else {
+                TxAccountingBasis::Estimated
+            }
+        } else if explicit_os_measured == Some(true) {
             TxAccountingBasis::Measured
+        } else if all_counters_zero {
+            TxAccountingBasis::ZeroEgressBlocked
+        } else {
+            TxAccountingBasis::Estimated
         };
 
         Ok(Self {
             privacy_mode,
             cloud_bytes_sent,
+            cloud_bytes_received,
+            lan_bytes_sent,
+            lan_bytes_received,
+            verified_download_bytes_sent,
+            verified_download_bytes_received,
+            social_readonly_bytes_received,
             air_gap_locked,
+            verified_download_window_unlocked,
             os_socket_measurement_state,
             core_only_cloud_bytes_sent: cloud_bytes_sent,
             whole_app_zero_egress_verified: computed_whole_app_verified,
             tx_accounting_basis,
+            estimated_header_tx_bytes,
+            measured_body_tx_bytes,
+            verified_download_estimated_header_tx_bytes,
+            verified_download_measured_body_tx_bytes,
+            ledger_degraded,
         })
     }
 
     /// Classify raw JSON into a fail-closed [`StrictPrivacyClassification`], mapping any
-    /// missing or malformed field to [`StrictPrivacyClassification::UnknownBlocked`].
+    /// missing, malformed, or contradictory field to [`StrictPrivacyClassification::UnknownBlocked`].
     pub fn classify_fail_closed(raw: &str) -> StrictPrivacyClassification {
         match Self::from_json_fail_closed(raw) {
             Ok(snap) => {
-                if snap.whole_app_zero_egress_verified && snap.air_gap_locked {
+                let all_zero = snap.cloud_bytes_sent == 0
+                    && snap.cloud_bytes_received == 0
+                    && snap.lan_bytes_sent == 0
+                    && snap.lan_bytes_received == 0
+                    && snap.verified_download_bytes_sent == 0
+                    && snap.verified_download_bytes_received == 0
+                    && snap.social_readonly_bytes_received == 0
+                    && snap.estimated_header_tx_bytes == 0
+                    && snap.measured_body_tx_bytes == 0
+                    && snap.verified_download_estimated_header_tx_bytes == 0
+                    && snap.verified_download_measured_body_tx_bytes == 0;
+                if snap.whole_app_zero_egress_verified
+                    && snap.privacy_mode == PrivacyMode::SovereignDeviceOnly
+                    && snap.air_gap_locked
+                    && !snap.verified_download_window_unlocked
+                    && all_zero
+                    && snap.os_socket_measurement_state.is_verified_zero()
+                {
                     StrictPrivacyClassification::VerifiedWholeAppZeroEgress
                 } else if snap.privacy_mode == PrivacyMode::SovereignDeviceOnly
                     && snap.air_gap_locked
-                    && snap.cloud_bytes_sent == 0
+                    && !snap.verified_download_window_unlocked
+                    && all_zero
                     && snap.os_socket_measurement_state == OsSocketEgressState::UnmeasuredPlatform
                 {
                     StrictPrivacyClassification::CoreOnlyZeroUnmeasuredOsSockets
@@ -1516,9 +2036,15 @@ pub struct PrivacyLedger {
     /// Total bytes received from user-paired private LAN nodes.
     #[serde(default)]
     pub lan_bytes_received: u64,
+    /// Total outbound HTTP request bytes transmitted for explicit user-unlocked pinned SHA-256 model downloads.
+    #[serde(default)]
+    pub verified_download_bytes_sent: u64,
     /// Total bytes received from explicit user-unlocked pinned SHA-256 model downloads.
     #[serde(default)]
     pub pinned_download_bytes_received: u64,
+    /// Canonical mirror of [`Self::pinned_download_bytes_received`] exposed across all FFI responses (`P1 #5`).
+    #[serde(default)]
+    pub verified_download_bytes_received: u64,
     /// Enforces on-device speech recognition / TTS only (`true` by default).
     pub on_device_voice_only: bool,
     /// Cryptographically verified on-device models registered on this device.
@@ -1544,6 +2070,10 @@ pub struct PrivacyLedger {
     /// Whether the authoritative Air-Gap Hard Lock is active (`privacy_mode == SovereignDeviceOnly && !verified_download_window_unlocked`).
     #[serde(default = "default_air_gap_locked")]
     pub air_gap_locked: bool,
+    /// Sticky explicit hard-lock latch persisted across restarts; once engaged (or loaded from a persisted
+    /// `air_gap_locked == true` ledger), socket outcomes cannot reopen the download window.
+    #[serde(default)]
+    pub hard_lock_engaged: bool,
     /// Count of currently active OS socket transfers reported to this ledger.
     #[serde(default)]
     pub active_socket_transfers: u64,
@@ -1565,9 +2095,38 @@ pub struct PrivacyLedger {
     /// Cumulative count of peripheral consent requests blocked by foreground/sensitive gates.
     #[serde(default)]
     pub consent_blocks: u64,
-    /// Explicit accounting basis of outbound TX counters (`"measured"` vs `"estimated"`).
-    #[serde(default)]
+    /// Explicit accounting basis of outbound TX counters (`"zero_egress_blocked"`, `"measured"`, `"estimated_headers_measured_body"`, or `"estimated"`).
+    #[serde(default, alias = "accounting_basis")]
     pub tx_accounting_basis: TxAccountingBasis,
+    /// Cumulative estimated outbound HTTP header bytes across all recorded socket outcomes.
+    #[serde(
+        default,
+        alias = "estimated_header_tx_bytes",
+        alias = "estimated_tx_bytes",
+        alias = "estimated_header_bytes"
+    )]
+    pub total_estimated_header_tx_bytes: u64,
+    /// Cumulative directly measured outbound HTTP body bytes across all recorded socket outcomes.
+    #[serde(
+        default,
+        alias = "measured_body_tx_bytes",
+        alias = "measured_tx_bytes",
+        alias = "measured_body_bytes"
+    )]
+    pub total_measured_body_tx_bytes: u64,
+    /// Cumulative estimated outbound HTTP header bytes for verified pinned model downloads.
+    #[serde(default)]
+    pub verified_download_estimated_header_tx_bytes: u64,
+    /// Cumulative directly measured outbound HTTP body bytes for verified pinned model downloads.
+    #[serde(default)]
+    pub verified_download_measured_body_tx_bytes: u64,
+    /// `true` when encrypted vault persistence of this ledger failed (`AGENTS.md` Rule 3).
+    #[serde(default)]
+    pub ledger_degraded: bool,
+    /// Tracks whether at least one real OS socket measurement (`tx_bytes > 0`, `rx_bytes > 0`,
+    /// `os_socket_measured == Some(true)`, or `os_socket_measured_zero == Some(true)`) was observed.
+    #[serde(default)]
+    real_socket_measured: bool,
     /// Per-pinned-model cumulative download bytes enforcing exact `expected_size_bytes` ceilings.
     #[serde(default)]
     pub pinned_download_bytes_by_model: BTreeMap<String, u64>,
@@ -1593,7 +2152,9 @@ impl PrivacyLedger {
             cloud_bytes_received: 0,
             lan_bytes_sent: 0,
             lan_bytes_received: 0,
+            verified_download_bytes_sent: 0,
             pinned_download_bytes_received: 0,
+            verified_download_bytes_received: 0,
             on_device_voice_only: true,
             verified_models: Vec::new(),
             egress_blocks: 0,
@@ -1603,6 +2164,7 @@ impl PrivacyLedger {
             dns_rebind_blocks: 0,
             verified_download_window_unlocked: false,
             air_gap_locked: privacy_mode == PrivacyMode::SovereignDeviceOnly,
+            hard_lock_engaged: false,
             active_socket_transfers: 0,
             air_gap_quiescent: true,
             os_socket_measurement_state: OsSocketEgressState::UnmeasuredPlatform,
@@ -1610,12 +2172,112 @@ impl PrivacyLedger {
             whole_app_zero_egress_verified: false,
             granted_interfaces: Vec::new(),
             consent_blocks: 0,
-            tx_accounting_basis: TxAccountingBasis::Measured,
+            tx_accounting_basis: TxAccountingBasis::ZeroEgressBlocked,
+            total_estimated_header_tx_bytes: 0,
+            total_measured_body_tx_bytes: 0,
+            verified_download_estimated_header_tx_bytes: 0,
+            verified_download_measured_body_tx_bytes: 0,
+            ledger_degraded: false,
+            real_socket_measured: false,
             pinned_download_bytes_by_model: BTreeMap::new(),
             attached_controller: None,
         };
         ledger.sync_telemetry_invariants();
         ledger
+    }
+
+    fn resolve_outcome_accounting_basis(
+        outcome: &NetworkSocketOutcome,
+        effective_tx: u64,
+        effective_est_hdr: u64,
+    ) -> TxAccountingBasis {
+        if outcome.os_socket_measured == Some(false) {
+            if effective_tx == 0
+                && outcome.rx_bytes == 0
+                && outcome.tx_accounting_basis == Some(TxAccountingBasis::ZeroEgressBlocked)
+            {
+                return TxAccountingBasis::ZeroEgressBlocked;
+            }
+            if outcome.tx_accounting_basis == Some(TxAccountingBasis::EstimatedHeadersMeasuredBody)
+                && (effective_est_hdr > 0 || outcome.measured_body_tx_bytes > 0)
+            {
+                return TxAccountingBasis::EstimatedHeadersMeasuredBody;
+            }
+            return TxAccountingBasis::Estimated;
+        }
+        if effective_est_hdr > 0 {
+            if outcome.tx_accounting_basis == Some(TxAccountingBasis::Estimated) {
+                return TxAccountingBasis::Estimated;
+            }
+            // Preserve `EstimatedHeadersMeasuredBody` (`MixedEstimatedHeaderMeasuredBody`) when
+            // `os_socket_measured` is `None` or `Some(true)` and `estimated_header_tx_bytes > 0` (`P1 #5`).
+            return TxAccountingBasis::EstimatedHeadersMeasuredBody;
+        }
+        if outcome.measured_body_tx_bytes > 0 {
+            if effective_tx > outcome.measured_body_tx_bytes {
+                return match outcome.tx_accounting_basis {
+                    Some(TxAccountingBasis::Estimated) => TxAccountingBasis::Estimated,
+                    _ => TxAccountingBasis::EstimatedHeadersMeasuredBody,
+                };
+            }
+            return if outcome.os_socket_measured == Some(true) {
+                TxAccountingBasis::Measured
+            } else {
+                match outcome.tx_accounting_basis {
+                    Some(TxAccountingBasis::Estimated) => TxAccountingBasis::Estimated,
+                    _ => TxAccountingBasis::EstimatedHeadersMeasuredBody,
+                }
+            };
+        }
+        if let Some(explicit_basis) = outcome.tx_accounting_basis {
+            match explicit_basis {
+                TxAccountingBasis::Measured => {
+                    // Explicit `tx_accounting_basis: Measured` is honored when `os_socket_measured != Some(false)`
+                    // (handled above) and `effective_est_hdr == 0` (handled above); we never *default* to
+                    // `Measured` when `outcome.tx_accounting_basis` is `None` unless `os_socket_measured == Some(true)`.
+                    return if effective_tx == 0
+                        && outcome.rx_bytes == 0
+                        && outcome.os_socket_measured != Some(true)
+                        && outcome.os_socket_measured_zero != Some(true)
+                    {
+                        TxAccountingBasis::ZeroEgressBlocked
+                    } else {
+                        TxAccountingBasis::Measured
+                    };
+                }
+                TxAccountingBasis::ZeroEgressBlocked => {
+                    if effective_tx > 0 || outcome.rx_bytes > 0 {
+                        return if outcome.os_socket_measured == Some(true) {
+                            TxAccountingBasis::Measured
+                        } else {
+                            TxAccountingBasis::Estimated
+                        };
+                    }
+                    return TxAccountingBasis::ZeroEgressBlocked;
+                }
+                TxAccountingBasis::EstimatedHeadersMeasuredBody | TxAccountingBasis::Estimated => {
+                    return explicit_basis;
+                }
+            }
+        }
+        if outcome.os_socket_measured == Some(true)
+            || (outcome.os_socket_measured_zero == Some(true)
+                && effective_tx == 0
+                && outcome.rx_bytes == 0)
+        {
+            return TxAccountingBasis::Measured;
+        }
+        if effective_tx == 0 && outcome.rx_bytes == 0 {
+            return TxAccountingBasis::ZeroEgressBlocked;
+        }
+        TxAccountingBasis::Estimated
+    }
+
+    fn apply_accounting_basis(&mut self, incoming: TxAccountingBasis, real_measured: bool) {
+        if real_measured {
+            self.real_socket_measured = true;
+        }
+        self.tx_accounting_basis = self.tx_accounting_basis.merge_sticky(incoming);
     }
 
     fn is_policy_controller_hard_locked(&self) -> bool {
@@ -1624,17 +2286,51 @@ impl PrivacyLedger {
             .is_some_and(|link| link.0.is_hard_locked())
     }
 
-    fn sync_telemetry_invariants(&mut self) {
+    /// Synchronize derived invariants across TX/RX counters, download RX mirrors, air-gap lock,
+    /// and whole-app zero-egress verification (`P1 #5`).
+    pub fn sync_telemetry_invariants(&mut self) {
+        let dl_rx = self
+            .pinned_download_bytes_received
+            .max(self.verified_download_bytes_received);
+        self.pinned_download_bytes_received = dl_rx;
+        self.verified_download_bytes_received = dl_rx;
         self.os_socket_measurement_state = self.os_socket_measurement_state.normalized();
+        let total_observed_tx = self
+            .cloud_bytes_sent
+            .saturating_add(self.lan_bytes_sent)
+            .saturating_add(self.verified_download_bytes_sent);
+        let total_observed_rx = self
+            .cloud_bytes_received
+            .saturating_add(self.lan_bytes_received)
+            .saturating_add(self.pinned_download_bytes_received)
+            .saturating_add(self.social_readonly_bytes_received);
+        let any_split_tx = self.total_estimated_header_tx_bytes > 0
+            || self.total_measured_body_tx_bytes > 0
+            || self.verified_download_estimated_header_tx_bytes > 0
+            || self.verified_download_measured_body_tx_bytes > 0;
+        if (total_observed_tx > 0 || total_observed_rx > 0 || any_split_tx)
+            && self.tx_accounting_basis == TxAccountingBasis::ZeroEgressBlocked
+        {
+            self.tx_accounting_basis = TxAccountingBasis::Estimated;
+        }
+        if (total_observed_tx > 0 || any_split_tx)
+            && self.os_socket_measurement_state.is_verified_zero()
+        {
+            self.os_socket_measurement_state = OsSocketEgressState::MeasuredNonZero {
+                os_tx_bytes: total_observed_tx.max(1),
+            };
+        }
         self.core_only_cloud_bytes_sent = self.cloud_bytes_sent;
         self.air_gap_quiescent = self.active_socket_transfers == 0;
         self.air_gap_locked = (self.privacy_mode == PrivacyMode::SovereignDeviceOnly
             && !self.verified_download_window_unlocked)
+            || self.hard_lock_engaged
             || self.is_policy_controller_hard_locked();
         if self.cloud_bytes_sent > 0 || self.cloud_bytes_received > 0 {
             self.os_socket_posture = OsSocketMeasurementState::MeasuredCloudNonZero;
         } else if (self.lan_bytes_sent > 0
             || self.lan_bytes_received > 0
+            || self.verified_download_bytes_sent > 0
             || self.pinned_download_bytes_received > 0)
             && self.os_socket_posture == OsSocketMeasurementState::MeasuredZero
         {
@@ -1646,8 +2342,17 @@ impl PrivacyLedger {
     /// Attach an [`AirGapPolicyController`] so hard-lock transitions prevent unlocking
     /// the verified download window and block new transfers immediately.
     pub fn attach_policy_controller(&mut self, controller: &AirGapPolicyController) {
+        if self.hard_lock_engaged && !controller.is_hard_locked() {
+            controller.inner.hard_locked.store(true, Ordering::SeqCst);
+            controller.inner.policy_epoch.fetch_add(1, Ordering::SeqCst);
+            if let Ok(table) = controller.inner.transfers.try_lock() {
+                for entry in &table.active {
+                    entry.cancel_token.store(true, Ordering::Release);
+                }
+            }
+        }
         self.attached_controller = Some(AttachedControllerLink(controller.clone()));
-        if controller.is_hard_locked() {
+        if controller.is_hard_locked() || self.hard_lock_engaged {
             self.verified_download_window_unlocked = false;
         }
         self.sync_telemetry_invariants();
@@ -1657,12 +2362,12 @@ impl PrivacyLedger {
     /// model download window.
     ///
     /// Refuses to unlock (returning `false` and keeping `verified_download_window_unlocked == false`)
-    /// whenever an attached [`AirGapPolicyController`] has `hard_locked == true`.
+    /// whenever an attached [`AirGapPolicyController`] has `hard_locked == true` or `hard_lock_engaged == true`.
     pub fn set_verified_download_window_unlocked(&mut self, unlocked: bool) -> bool {
-        if unlocked && self.is_policy_controller_hard_locked() {
+        if unlocked && (self.is_policy_controller_hard_locked() || self.hard_lock_engaged) {
             self.verified_download_window_unlocked = false;
             self.sync_telemetry_invariants();
-            warn!("refused to unlock verified download window while AirGapPolicyController is hard-locked");
+            warn!("refused to unlock verified download window while Air-Gap Hard Lock is engaged");
             return false;
         }
         self.verified_download_window_unlocked = unlocked;
@@ -1674,11 +2379,11 @@ impl PrivacyLedger {
     /// `verified_download_window_unlocked = false`, plus locking any attached policy controller).
     pub fn engage_air_gap_hard_lock(&mut self) {
         self.privacy_mode = PrivacyMode::SovereignDeviceOnly;
-        self.verified_download_window_unlocked = false;
+        self.hard_lock_engaged = true;
         if let Some(link) = &self.attached_controller {
             link.0.set_hard_locked(true);
         }
-        self.sync_telemetry_invariants();
+        let _ = self.set_verified_download_window_unlocked(false);
     }
 
     /// Update the measured OS-level whole-app socket egress state and recompute
@@ -1693,6 +2398,7 @@ impl PrivacyLedger {
                     OsSocketMeasurementState::MeasuredCloudNonZero
                 } else if self.lan_bytes_sent > 0
                     || self.lan_bytes_received > 0
+                    || self.verified_download_bytes_sent > 0
                     || self.pinned_download_bytes_received > 0
                 {
                     OsSocketMeasurementState::MeasuredLanOrPinnedOnly
@@ -1711,36 +2417,47 @@ impl PrivacyLedger {
         self.sync_telemetry_invariants();
     }
 
-    /// Returns `true` **iff** `privacy_mode == SovereignDeviceOnly`, zero cloud/LAN/pinned bytes
-    /// were observed, and `os_socket_measurement_state` is `MeasuredZero { os_tx_bytes: 0 }`.
+    /// Returns `true` **iff** `privacy_mode == SovereignDeviceOnly`, `air_gap_locked && !verified_download_window_unlocked`,
+    /// ALL TX and RX counters are `0`, and `os_socket_measurement_state` is `MeasuredZero { os_tx_bytes: 0 }`.
     pub fn is_whole_app_zero_egress_verified(&self) -> bool {
         self.privacy_mode == PrivacyMode::SovereignDeviceOnly
+            && self.air_gap_locked
+            && !self.verified_download_window_unlocked
             && self.cloud_bytes_sent == 0
+            && self.core_only_cloud_bytes_sent == 0
             && self.cloud_bytes_received == 0
             && self.lan_bytes_sent == 0
             && self.lan_bytes_received == 0
+            && self.verified_download_bytes_sent == 0
             && self.pinned_download_bytes_received == 0
+            && self.verified_download_bytes_received == 0
+            && self.social_readonly_bytes_received == 0
+            && self.total_estimated_header_tx_bytes == 0
+            && self.total_measured_body_tx_bytes == 0
+            && self.verified_download_estimated_header_tx_bytes == 0
+            && self.verified_download_measured_body_tx_bytes == 0
             && self.os_socket_measurement_state.is_verified_zero()
     }
 
     fn recompute_zero_egress_posture(&mut self) {
+        let total_observed_tx = self
+            .cloud_bytes_sent
+            .saturating_add(self.lan_bytes_sent)
+            .saturating_add(self.verified_download_bytes_sent);
         match self.os_socket_posture {
             OsSocketMeasurementState::Unmeasured => {}
             OsSocketMeasurementState::MeasuredZero => {
                 self.os_socket_measurement_state =
-                    OsSocketEgressState::MeasuredZero { os_tx_bytes: 0 };
+                    OsSocketEgressState::from_measured_tx_bytes(total_observed_tx);
             }
             OsSocketMeasurementState::MeasuredLanOrPinnedOnly => {
-                let tx = self.cloud_bytes_sent.saturating_add(self.lan_bytes_sent);
-                self.os_socket_measurement_state = OsSocketEgressState::from_measured_tx_bytes(tx);
+                self.os_socket_measurement_state =
+                    OsSocketEgressState::from_measured_tx_bytes(total_observed_tx);
             }
             OsSocketMeasurementState::MeasuredCloudNonZero => {
-                let tx = self
-                    .cloud_bytes_sent
-                    .saturating_add(self.lan_bytes_sent)
-                    .max(1);
-                self.os_socket_measurement_state =
-                    OsSocketEgressState::MeasuredNonZero { os_tx_bytes: tx };
+                self.os_socket_measurement_state = OsSocketEgressState::MeasuredNonZero {
+                    os_tx_bytes: total_observed_tx.max(1),
+                };
             }
         }
         self.sync_telemetry_invariants();
@@ -1820,20 +2537,57 @@ impl PrivacyLedger {
         &mut self,
         outcome: &NetworkSocketOutcome,
     ) -> Result<(), PrivacyError> {
-        if let Some(unlock) = outcome.unlock_verified_download_window {
-            self.verified_download_window_unlocked = unlock;
-        }
         if outcome.air_gap_hard_lock_transition == Some(true) {
             self.lock_air_gap();
+        }
+        if let Some(unlock) = outcome.unlock_verified_download_window {
+            let _ = self.set_verified_download_window_unlocked(unlock);
         }
         if let Some(active) = outcome.active_transfers {
             self.active_socket_transfers = active;
             self.air_gap_quiescent = active == 0;
         }
 
+        let raw_split_tx = outcome
+            .estimated_header_tx_bytes
+            .saturating_add(outcome.measured_body_tx_bytes);
+        let raw_effective_tx = outcome.tx_bytes.max(raw_split_tx);
+
+        // When a non-blocked VerifiedModelDownload or completed HTTP outcome (`rx_bytes > 0 || http_status.is_some()`)
+        // reports `effective_tx == 0`, deterministically compute minimum HTTP `GET` request header TX bytes (`P1 #5`).
+        let is_non_blocked_http_or_download = !outcome.blocked_redirect
+            && !outcome.blocked_dns_rebind
+            && outcome.os_socket_measured_zero != Some(true)
+            && outcome.tx_accounting_basis != Some(TxAccountingBasis::ZeroEgressBlocked)
+            && (outcome.rx_bytes > 0
+                || outcome.http_status.is_some()
+                || (outcome.purpose == Some(EgressPurpose::VerifiedModelDownload)
+                    && outcome
+                        .endpoint_url
+                        .as_deref()
+                        .is_some_and(|u| !u.trim().is_empty())
+                    && (self.privacy_mode != PrivacyMode::SovereignDeviceOnly
+                        || self.verified_download_window_unlocked)
+                    && !self.is_policy_controller_hard_locked()));
+        let effective_est_hdr = if raw_effective_tx == 0 && is_non_blocked_http_or_download {
+            estimate_min_http_get_header_tx_bytes(outcome.endpoint_url.as_deref())
+        } else {
+            outcome.estimated_header_tx_bytes
+        };
+        let split_tx = effective_est_hdr.saturating_add(outcome.measured_body_tx_bytes);
+        let effective_tx = outcome.tx_bytes.max(split_tx);
+        let effective_basis =
+            Self::resolve_outcome_accounting_basis(outcome, effective_tx, effective_est_hdr);
+        let real_measured = outcome.os_socket_measured != Some(false)
+            && (outcome.os_socket_measured == Some(true)
+                || outcome.os_socket_measured_zero == Some(true)
+                || outcome.measured_body_tx_bytes > 0
+                || outcome.tx_accounting_basis == Some(TxAccountingBasis::Measured));
+
         if outcome.blocked_redirect {
             self.redirect_blocks = self.redirect_blocks.saturating_add(1);
             self.egress_blocks = self.egress_blocks.saturating_add(1);
+            self.apply_accounting_basis(effective_basis, real_measured);
             self.recompute_zero_egress_posture();
             return Err(PrivacyError::SocketPolicyViolation {
                 kind: "redirect_blocked",
@@ -1844,6 +2598,7 @@ impl PrivacyLedger {
         if outcome.blocked_dns_rebind {
             self.dns_rebind_blocks = self.dns_rebind_blocks.saturating_add(1);
             self.egress_blocks = self.egress_blocks.saturating_add(1);
+            self.apply_accounting_basis(effective_basis, real_measured);
             self.recompute_zero_egress_posture();
             return Err(PrivacyError::SocketPolicyViolation {
                 kind: "dns_rebind_blocked",
@@ -1889,14 +2644,19 @@ impl PrivacyLedger {
             .filter(|s| !s.is_empty())
             .map(classify_endpoint_privacy_tier);
 
-        if let Some(basis) = outcome.tx_accounting_basis {
-            self.tx_accounting_basis = basis;
+        self.apply_accounting_basis(effective_basis, real_measured);
+        if effective_est_hdr > 0 {
+            self.total_estimated_header_tx_bytes = self
+                .total_estimated_header_tx_bytes
+                .saturating_add(effective_est_hdr);
+        }
+        if outcome.measured_body_tx_bytes > 0 {
+            self.total_measured_body_tx_bytes = self
+                .total_measured_body_tx_bytes
+                .saturating_add(outcome.measured_body_tx_bytes);
         }
 
-        if outcome.tx_bytes > 0 || outcome.rx_bytes > 0 {
-            let effective_basis = outcome
-                .tx_accounting_basis
-                .unwrap_or(TxAccountingBasis::Measured);
+        if effective_tx > 0 || outcome.rx_bytes > 0 {
             match (outcome.purpose, classified_tier) {
                 (
                     Some(EgressPurpose::VerifiedModelDownload),
@@ -1906,13 +2666,12 @@ impl PrivacyLedger {
                         && !self.verified_download_window_unlocked)
                         || self.is_policy_controller_hard_locked()
                     {
-                        self.cloud_bytes_sent =
-                            self.cloud_bytes_sent.saturating_add(outcome.tx_bytes);
+                        self.cloud_bytes_sent = self.cloud_bytes_sent.saturating_add(effective_tx);
                         self.cloud_bytes_received =
                             self.cloud_bytes_received.saturating_add(outcome.rx_bytes);
                         self.egress_blocks = self.egress_blocks.saturating_add(1);
                         self.os_socket_posture = OsSocketMeasurementState::MeasuredCloudNonZero;
-                        self.tx_accounting_basis = effective_basis;
+                        self.apply_accounting_basis(effective_basis, real_measured);
                         self.recompute_zero_egress_posture();
                         return Err(PrivacyError::AirGapBlocked {
                             purpose: EgressPurpose::VerifiedModelDownload,
@@ -1920,13 +2679,12 @@ impl PrivacyLedger {
                     }
                     let trimmed_url = outcome.endpoint_url.as_deref().map(str::trim).unwrap_or("");
                     let Some(spec) = find_pinned_model_by_url(trimmed_url) else {
-                        self.cloud_bytes_sent =
-                            self.cloud_bytes_sent.saturating_add(outcome.tx_bytes);
+                        self.cloud_bytes_sent = self.cloud_bytes_sent.saturating_add(effective_tx);
                         self.cloud_bytes_received =
                             self.cloud_bytes_received.saturating_add(outcome.rx_bytes);
                         self.egress_blocks = self.egress_blocks.saturating_add(1);
                         self.os_socket_posture = OsSocketMeasurementState::MeasuredCloudNonZero;
-                        self.tx_accounting_basis = effective_basis;
+                        self.apply_accounting_basis(effective_basis, real_measured);
                         self.recompute_zero_egress_posture();
                         return Err(PrivacyError::UnpinnedModelDownload);
                     };
@@ -1936,9 +2694,34 @@ impl PrivacyLedger {
                         .copied()
                         .unwrap_or(0);
                     let next_model_rx = prev_model_rx.saturating_add(outcome.rx_bytes);
+                    // Record traversed TX/RX bytes unconditionally (including when `model_size_ceiling_exceeded` aborts!).
+                    if effective_tx > 0 {
+                        self.verified_download_bytes_sent = self
+                            .verified_download_bytes_sent
+                            .saturating_add(effective_tx);
+                    }
+                    if effective_est_hdr > 0 {
+                        self.verified_download_estimated_header_tx_bytes = self
+                            .verified_download_estimated_header_tx_bytes
+                            .saturating_add(effective_est_hdr);
+                    }
+                    if outcome.measured_body_tx_bytes > 0 {
+                        self.verified_download_measured_body_tx_bytes = self
+                            .verified_download_measured_body_tx_bytes
+                            .saturating_add(outcome.measured_body_tx_bytes);
+                    }
+                    self.pinned_download_bytes_by_model
+                        .insert(spec.model_id.to_string(), next_model_rx);
+                    self.pinned_download_bytes_received = self
+                        .pinned_download_bytes_received
+                        .saturating_add(outcome.rx_bytes);
+                    self.verified_download_bytes_received = self.pinned_download_bytes_received;
+                    self.apply_accounting_basis(effective_basis, real_measured);
+                    if self.os_socket_posture != OsSocketMeasurementState::MeasuredCloudNonZero {
+                        self.os_socket_posture = OsSocketMeasurementState::MeasuredLanOrPinnedOnly;
+                    }
                     if outcome.rx_bytes > spec.size_bytes || next_model_rx > spec.size_bytes {
                         self.egress_blocks = self.egress_blocks.saturating_add(1);
-                        self.tx_accounting_basis = effective_basis;
                         self.recompute_zero_egress_posture();
                         return Err(PrivacyError::SocketPolicyViolation {
                             kind: "model_size_ceiling_exceeded",
@@ -1947,15 +2730,6 @@ impl PrivacyLedger {
                                 spec.size_bytes, spec.model_id
                             ),
                         });
-                    }
-                    self.pinned_download_bytes_by_model
-                        .insert(spec.model_id.to_string(), next_model_rx);
-                    self.pinned_download_bytes_received = self
-                        .pinned_download_bytes_received
-                        .saturating_add(outcome.rx_bytes);
-                    self.tx_accounting_basis = effective_basis;
-                    if self.os_socket_posture != OsSocketMeasurementState::MeasuredCloudNonZero {
-                        self.os_socket_posture = OsSocketMeasurementState::MeasuredLanOrPinnedOnly;
                     }
                 }
                 (
@@ -1973,10 +2747,10 @@ impl PrivacyLedger {
                         self.recompute_zero_egress_posture();
                         return Err(PrivacyError::LanEgressDisabled);
                     }
-                    self.lan_bytes_sent = self.lan_bytes_sent.saturating_add(outcome.tx_bytes);
+                    self.lan_bytes_sent = self.lan_bytes_sent.saturating_add(effective_tx);
                     self.lan_bytes_received =
                         self.lan_bytes_received.saturating_add(outcome.rx_bytes);
-                    self.tx_accounting_basis = effective_basis;
+                    self.apply_accounting_basis(effective_basis, real_measured);
                     if self.os_socket_posture != OsSocketMeasurementState::MeasuredCloudNonZero {
                         self.os_socket_posture = OsSocketMeasurementState::MeasuredLanOrPinnedOnly;
                     }
@@ -1984,12 +2758,12 @@ impl PrivacyLedger {
                 _ => {
                     // Honest telemetry (`AGENTS.md` Rule 3): record observed external cloud bytes
                     // immediately and mark `MeasuredCloudNonZero` before returning an error.
-                    self.cloud_bytes_sent = self.cloud_bytes_sent.saturating_add(outcome.tx_bytes);
+                    self.cloud_bytes_sent = self.cloud_bytes_sent.saturating_add(effective_tx);
                     self.cloud_bytes_received =
                         self.cloud_bytes_received.saturating_add(outcome.rx_bytes);
                     self.egress_blocks = self.egress_blocks.saturating_add(1);
                     self.os_socket_posture = OsSocketMeasurementState::MeasuredCloudNonZero;
-                    self.tx_accounting_basis = effective_basis;
+                    self.apply_accounting_basis(effective_basis, real_measured);
                     self.recompute_zero_egress_posture();
                     return Err(PrivacyError::SocketPolicyViolation {
                         kind: "unexpected_cloud_egress",
@@ -2002,11 +2776,10 @@ impl PrivacyLedger {
             && self.cloud_bytes_sent == 0
             && self.cloud_bytes_received == 0
         {
-            self.tx_accounting_basis = outcome
-                .tx_accounting_basis
-                .unwrap_or(TxAccountingBasis::Measured);
+            self.apply_accounting_basis(effective_basis, true);
             if self.lan_bytes_sent == 0
                 && self.lan_bytes_received == 0
+                && self.verified_download_bytes_sent == 0
                 && self.pinned_download_bytes_received == 0
             {
                 self.os_socket_posture = OsSocketMeasurementState::MeasuredZero;
@@ -2285,7 +3058,7 @@ pub fn verify_functiongemma_onnx_gqa_dir(dir: &Path) -> Result<VerifiedModelBadg
         let badge = verify_model_file_against_digest(
             FUNCTIONGEMMA_ONNX_GQA_MODEL_ID,
             "ONNX-GQA-Q4F16",
-            "Q8_0",
+            "Q4_0",
             &candidate,
             entry.sha256,
             entry.size_bytes,
@@ -2298,7 +3071,7 @@ pub fn verify_functiongemma_onnx_gqa_dir(dir: &Path) -> Result<VerifiedModelBadg
         quant_format: "ONNX-GQA-Q4F16".to_string(),
         sha256_verified: all_verified,
         size_bytes: total_bytes,
-        kv_precision: "Q8_0".to_string(),
+        kv_precision: "Q4_0".to_string(),
     })
 }
 
@@ -2335,7 +3108,7 @@ pub fn open_and_verify_bundled_functiongemma_fd(
         return Err(PrivacyError::ChecksumMismatch {
             model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID.to_string(),
             expected:
-                "pinned FunctionGemma bundled size (249612768, 215861728, 165726688, or 406899168 bytes)"
+                "pinned FunctionGemma bundled size (165726688, 190794208, 192360928, 193753568, 195755488, 215861664, 215861728, 249612768, 278335904, 299747744, or 406899168 bytes)"
                     .to_string(),
             actual: format!("size mismatch ({size} bytes)"),
         });
@@ -14474,10 +15247,12 @@ mod tests {
         let expected_sha = hex::encode(Sha256::digest(expected_bytes));
         fs::write(&model_path, expected_bytes).expect("write test gguf");
 
+        // AGENTS.md Rule 2 note: updated FunctionGemma test badge kv_precision from "Q8_0"
+        // to Lean-DH2-compliant 4-bit "Q4_0" (`P0-3`).
         let (mut verified_fd, badge) = open_and_verify_model_file_against_digest(
             "functiongemma-270m-it",
             "UD-Q6_K_XL",
-            "Q8_0",
+            "Q4_0",
             &model_path,
             &expected_sha,
             expected_bytes.len() as u64,
@@ -14508,7 +15283,7 @@ mod tests {
                 open_and_verify_model_file_against_digest(
                     "functiongemma-270m-it",
                     "UD-Q6_K_XL",
-                    "Q8_0",
+                    "Q4_0",
                     &link_path,
                     &expected_sha,
                     expected_bytes.len() as u64,
@@ -16473,15 +17248,20 @@ mod airlock_tests {
     #[test]
     fn p1_5_and_p1_6_tx_accounting_basis_size_ceiling_and_immutable_model_reverify() {
         let mut ledger = PrivacyLedger::new(PrivacyMode::AllowPrivateLanPairing);
-        assert_eq!(ledger.tx_accounting_basis, TxAccountingBasis::Measured);
+        assert_eq!(
+            ledger.tx_accounting_basis,
+            TxAccountingBasis::ZeroEgressBlocked,
+            "PrivacyLedger::new with 0 B must NOT claim Measured on UnmeasuredPlatform"
+        );
 
-        // 1. Authoritative socket outcome tags `Measured`; non-socket `record_lan_egress` tags `Estimated`.
+        // 1. Authoritative socket outcome (`os_socket_measured: Some(true)`) tags `Measured`; non-socket `record_lan_egress` tags `Estimated`.
         ledger
             .record_socket_outcome(&NetworkSocketOutcome {
                 endpoint_url: Some("http://192.168.1.42:7777/api/mesh/pair".to_string()),
                 purpose: Some(EgressPurpose::LanPairing),
                 tx_bytes: 512,
                 rx_bytes: 256,
+                os_socket_measured: Some(true),
                 http_status: Some(200),
                 resolved_ip: Some("192.168.1.42".to_string()),
                 ..Default::default()
@@ -16513,6 +17293,73 @@ mod airlock_tests {
                 ..Default::default()
             })
             .expect("exact pinned size_bytes ceiling permitted");
+        assert_eq!(ledger.verified_download_bytes_sent, 256);
+        assert_eq!(
+            ledger.os_socket_measurement_state,
+            OsSocketEgressState::MeasuredNonZero {
+                os_tx_bytes: 512 + 64 + 256,
+            }
+        );
+
+        // Sticky `EstimatedHeadersMeasuredBody` merging + backward-compatible `verified_download_bytes_sent` serde!
+        let mut dl_ledger = PrivacyLedger::new(PrivacyMode::SovereignDeviceOnly);
+        dl_ledger
+            .set_os_socket_measurement_state(OsSocketEgressState::MeasuredZero { os_tx_bytes: 0 });
+        assert!(dl_ledger.is_whole_app_zero_egress_verified());
+        let legacy_json = serde_json::to_value(&dl_ledger).unwrap();
+        let mut legacy_obj = legacy_json.as_object().unwrap().clone();
+        legacy_obj.remove("verified_download_bytes_sent");
+        let compat_deser: PrivacyLedger =
+            serde_json::from_value(serde_json::Value::Object(legacy_obj))
+                .expect("backward-compatible PrivacyLedger deserialization without verified_download_bytes_sent");
+        assert_eq!(compat_deser.verified_download_bytes_sent, 0);
+
+        dl_ledger.unlock_verified_download_window();
+        dl_ledger
+            .record_socket_outcome(&NetworkSocketOutcome {
+                endpoint_url: Some(pinned_fg.url.to_string()),
+                purpose: Some(EgressPurpose::VerifiedModelDownload),
+                tx_bytes: 184,
+                rx_bytes: 1_024,
+                http_status: Some(200),
+                tx_accounting_basis: Some(TxAccountingBasis::EstimatedHeadersMeasuredBody),
+                ..Default::default()
+            })
+            .expect("record verified download with EstimatedHeadersMeasuredBody");
+        assert_eq!(dl_ledger.verified_download_bytes_sent, 184);
+        assert_eq!(dl_ledger.cloud_bytes_sent, 0);
+        assert_eq!(
+            dl_ledger.tx_accounting_basis,
+            TxAccountingBasis::EstimatedHeadersMeasuredBody
+        );
+        assert_eq!(
+            dl_ledger.os_socket_measurement_state,
+            OsSocketEgressState::MeasuredNonZero { os_tx_bytes: 184 }
+        );
+        assert!(!dl_ledger.is_whole_app_zero_egress_verified());
+
+        // Subsequent `Measured` outcome must NOT overwrite sticky `EstimatedHeadersMeasuredBody` back to `Measured`!
+        dl_ledger
+            .record_socket_outcome(&NetworkSocketOutcome {
+                endpoint_url: Some(pinned_fg.url.to_string()),
+                purpose: Some(EgressPurpose::VerifiedModelDownload),
+                tx_bytes: 16,
+                rx_bytes: 2_048,
+                http_status: Some(200),
+                tx_accounting_basis: Some(TxAccountingBasis::Measured),
+                ..Default::default()
+            })
+            .expect("second verified download chunk");
+        assert_eq!(dl_ledger.verified_download_bytes_sent, 200);
+        assert_eq!(
+            dl_ledger.tx_accounting_basis,
+            TxAccountingBasis::EstimatedHeadersMeasuredBody,
+            "EstimatedHeadersMeasuredBody must remain sticky across subsequent Measured chunks"
+        );
+        assert_eq!(
+            dl_ledger.os_socket_measurement_state,
+            OsSocketEgressState::MeasuredNonZero { os_tx_bytes: 200 }
+        );
 
         let ceiling_err = ledger
             .record_socket_outcome(&NetworkSocketOutcome {
@@ -16531,6 +17378,24 @@ mod airlock_tests {
                 ..
             }
         ));
+        let min_hdr = estimate_min_http_get_header_tx_bytes(Some(pinned_fg.url));
+        assert!(
+            min_hdr > 0,
+            "minimum HTTP GET request header bytes must be > 0"
+        );
+        assert_eq!(
+            ledger.verified_download_bytes_sent,
+            256 + min_hdr,
+            "ceiling abort + 0-TX download must still record traversed RX and minimum HTTP GET header TX"
+        );
+        assert_eq!(
+            ledger.verified_download_bytes_received,
+            pinned_fg.size_bytes + 1
+        );
+        assert_eq!(
+            ledger.pinned_download_bytes_received,
+            ledger.verified_download_bytes_received
+        );
 
         // 3. Capped model write + immutable `Arc<[u8]>` FD read + post-relocation SHA-256 re-verification.
         let dir =
@@ -16543,11 +17408,13 @@ mod airlock_tests {
         let staged_path = dir.join("staged.gguf");
         let final_path = dir.join("final.gguf");
 
+        // AGENTS.md Rule 2 note: updated capped/immutable FD test kv_precision arguments
+        // from "Q8_0" to Lean-DH2-compliant 4-bit "Q4_0" (`P0-3`).
         // Oversized stream (> expected_size_bytes) is rejected before replacing target.
         let over_err = write_and_verify_model_artifact_capped(
             "test-model",
             "Q6_K",
-            "Q8_0",
+            "Q4_0",
             &mut std::io::Cursor::new(b"GGUF-IMMUTABLE-PINNED-WEIGHTS-V1-EXTRA"),
             &staged_path,
             &expected_sha,
@@ -16560,7 +17427,7 @@ mod airlock_tests {
         write_and_verify_model_artifact_capped(
             "test-model",
             "Q6_K",
-            "Q8_0",
+            "Q4_0",
             &mut std::io::Cursor::new(payload.as_slice()),
             &staged_path,
             &expected_sha,
@@ -16571,7 +17438,7 @@ mod airlock_tests {
         let (_relocated_fd, relocated_badge) = relocate_and_reverify_model_file(
             "test-model",
             "Q6_K",
-            "Q8_0",
+            "Q4_0",
             &staged_path,
             &final_path,
             &expected_sha,
@@ -16584,7 +17451,7 @@ mod airlock_tests {
         let (immutable_buf, fd_badge) = read_and_verify_model_fd_immutable(
             "test-model",
             "Q6_K",
-            "Q8_0",
+            "Q4_0",
             &mut fd,
             &expected_sha,
             payload.len() as u64,
@@ -16607,5 +17474,240 @@ mod airlock_tests {
         assert_eq!(&*immutable_buf, payload.as_slice());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_functiongemma_v5_variants_and_lean_dh2_4bit_kv_enforced() {
+        let fg_it = find_pinned_model("functiongemma-270m-it").expect("functiongemma-270m-it");
+        assert_eq!(fg_it.kv_precision, "Q4_0");
+
+        for spec in PINNED_MOBILE_MODELS {
+            let low = spec.kv_precision.to_ascii_lowercase();
+            assert!(
+                !matches!(low.as_str(), "q8_0" | "f16" | "f32" | "bf16"),
+                "Lean DH2 violation in PINNED_MOBILE_MODELS[{}]: kv_precision='{}'",
+                spec.model_id,
+                spec.kv_precision
+            );
+        }
+
+        assert_eq!(PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS.len(), 17);
+        let mut seen_pairs = BTreeSet::new();
+        for variant in PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS {
+            assert_eq!(variant.model_id, FUNCTIONGEMMA_BUNDLED_MODEL_ID);
+            assert_eq!(variant.kv_precision, "Q4_0");
+            assert_eq!(variant.sha256.len(), 64);
+            assert!(variant
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+            assert!(
+                seen_pairs.insert((variant.quant_format, variant.size_bytes)),
+                "duplicate (quant_format, size_bytes) in PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: {:?}",
+                (variant.quant_format, variant.size_bytes)
+            );
+        }
+
+        let v50 = find_pinned_bundled_functiongemma_variant("functiongemma-270m-v5.0-master")
+            .expect("v5.0-master pinned");
+        assert_eq!(v50.quant_format, FUNCTIONGEMMA_V5_0_MASTER_QUANT_FORMAT);
+        assert_eq!(v50.size_bytes, 190_794_208);
+        assert_eq!(
+            v50.sha256,
+            "bb7a275603d52ade3ef86a4158ce762b14d8354f436707efcf1b2a8628c52202"
+        );
+        assert_eq!(v50.kv_precision, "Q4_0");
+
+        let v51_mxfp4 = find_pinned_bundled_functiongemma_variant(
+            "functiongemma-270m-v5.1-awq-rco-mxfp4-embq8",
+        )
+        .expect("v5.1 awq-rco-mxfp4-embq8 pinned");
+        assert_eq!(
+            v51_mxfp4.quant_format,
+            FUNCTIONGEMMA_V5_1_MXFP4_EMBQ8_QUANT_FORMAT
+        );
+        assert_eq!(v51_mxfp4.size_bytes, 278_335_904);
+        assert_eq!(
+            v51_mxfp4.sha256,
+            "90b3d8b7b7142d19560d2b5d5aac6041210d6018b30b59a7be396da52105cf92"
+        );
+        assert_eq!(v51_mxfp4.kv_precision, "Q4_0");
+
+        let v51_q8l =
+            find_pinned_bundled_functiongemma_variant("q8l-embq8").expect("v5.1 q8l-embq8 pinned");
+        assert_eq!(
+            v51_q8l.quant_format,
+            FUNCTIONGEMMA_V5_1_Q8L_EMBQ8_QUANT_FORMAT
+        );
+        assert_eq!(v51_q8l.size_bytes, 299_747_744);
+        assert_eq!(
+            v51_q8l.sha256,
+            "792d9a7e9c872b9a0a4af6430f1c7bed5d336d17a053216b164c964ec93ac8dc"
+        );
+        assert_eq!(v51_q8l.kv_precision, "Q4_0");
+    }
+
+    #[test]
+    fn p1_6_zero_egress_blocked_and_header_body_split_accounting_basis() {
+        // 1. Both Android (`"zero_egress_blocked"`) and iOS (`"blocked_pre_connect"`) deserialize cleanly.
+        let android_basis: TxAccountingBasis =
+            serde_json::from_str("\"zero_egress_blocked\"").expect("android zero_egress_blocked");
+        let ios_basis: TxAccountingBasis =
+            serde_json::from_str("\"blocked_pre_connect\"").expect("ios blocked_pre_connect");
+        assert_eq!(android_basis, TxAccountingBasis::ZeroEgressBlocked);
+        assert_eq!(ios_basis, TxAccountingBasis::ZeroEgressBlocked);
+        assert_eq!(android_basis.as_str(), "zero_egress_blocked");
+
+        // 2. On an unmeasured ledger, `ZeroEgressBlocked` with 0 TX bytes sets `ZeroEgressBlocked` (never claims `Measured`).
+        let mut unmeasured = PrivacyLedger::new(PrivacyMode::AllowPrivateLanPairing);
+        unmeasured
+            .record_socket_outcome(&NetworkSocketOutcome {
+                tx_bytes: 0,
+                rx_bytes: 0,
+                tx_accounting_basis: Some(TxAccountingBasis::ZeroEgressBlocked),
+                ..Default::default()
+            })
+            .expect("zero egress blocked on unmeasured ledger");
+        assert_eq!(
+            unmeasured.tx_accounting_basis,
+            TxAccountingBasis::ZeroEgressBlocked
+        );
+
+        // 3. Once a real socket is measured, subsequent `ZeroEgressBlocked` (0 TX bytes) does NOT downgrade `Measured`.
+        unmeasured
+            .record_socket_outcome(&NetworkSocketOutcome {
+                endpoint_url: Some("http://192.168.1.10:7777/api/mesh/approvals".to_string()),
+                purpose: Some(EgressPurpose::LanPairing),
+                tx_bytes: 256,
+                rx_bytes: 128,
+                os_socket_measured: Some(true),
+                http_status: Some(200),
+                resolved_ip: Some("192.168.1.10".to_string()),
+                ..Default::default()
+            })
+            .expect("measured socket upgrades ZeroEgressBlocked to Measured");
+        assert_eq!(unmeasured.tx_accounting_basis, TxAccountingBasis::Measured);
+        unmeasured
+            .record_socket_outcome(&NetworkSocketOutcome {
+                tx_bytes: 0,
+                rx_bytes: 0,
+                tx_accounting_basis: Some(TxAccountingBasis::ZeroEgressBlocked),
+                ..Default::default()
+            })
+            .expect("subsequent blocked pre-connect keeps Measured");
+        assert_eq!(unmeasured.tx_accounting_basis, TxAccountingBasis::Measured);
+
+        // 4. `estimated_header_tx_bytes > 0` + `measured_body_tx_bytes > 0` forces `EstimatedHeadersMeasuredBody`
+        //    even if caller passed `tx_accounting_basis: None` or `Some(Measured)`!
+        unmeasured
+            .record_socket_outcome(&NetworkSocketOutcome {
+                endpoint_url: Some("http://192.168.1.10:7777/api/mesh/pair".to_string()),
+                purpose: Some(EgressPurpose::LanPairing),
+                tx_bytes: 400,
+                rx_bytes: 200,
+                estimated_header_tx_bytes: 120,
+                measured_body_tx_bytes: 280,
+                tx_accounting_basis: None,
+                http_status: Some(200),
+                resolved_ip: Some("192.168.1.10".to_string()),
+                ..Default::default()
+            })
+            .expect("split header+body forces EstimatedHeadersMeasuredBody");
+        assert_eq!(
+            unmeasured.tx_accounting_basis,
+            TxAccountingBasis::EstimatedHeadersMeasuredBody
+        );
+        assert_eq!(unmeasured.total_estimated_header_tx_bytes, 120);
+        assert_eq!(unmeasured.total_measured_body_tx_bytes, 280);
+
+        // 5. `os_socket_measured == Some(false)` forces `Estimated`.
+        unmeasured
+            .record_socket_outcome(&NetworkSocketOutcome {
+                endpoint_url: Some("http://192.168.1.10:7777/api/mesh/pair".to_string()),
+                purpose: Some(EgressPurpose::LanPairing),
+                tx_bytes: 100,
+                rx_bytes: 50,
+                os_socket_measured: Some(false),
+                tx_accounting_basis: Some(TxAccountingBasis::Measured),
+                http_status: Some(200),
+                resolved_ip: Some("192.168.1.10".to_string()),
+                ..Default::default()
+            })
+            .expect("os_socket_measured=false forces Estimated");
+        assert_eq!(unmeasured.tx_accounting_basis, TxAccountingBasis::Estimated);
+        unmeasured.ledger_degraded = true;
+        let snap = StrictPrivacySnapshot::from_ledger(&unmeasured);
+        assert_eq!(snap.tx_accounting_basis, TxAccountingBasis::Estimated);
+        assert_eq!(snap.estimated_header_tx_bytes, 120);
+        assert_eq!(snap.measured_body_tx_bytes, 280);
+        assert!(snap.ledger_degraded);
+    }
+
+    #[test]
+    fn p0_2_fresh_privacy_ledger_and_strict_snapshot_never_claim_measured_when_unmeasured() {
+        for mode in [
+            PrivacyMode::SovereignDeviceOnly,
+            PrivacyMode::AllowPrivateLanPairing,
+        ] {
+            let ledger = PrivacyLedger::new(mode);
+            assert_eq!(
+                ledger.os_socket_posture,
+                OsSocketMeasurementState::Unmeasured
+            );
+            assert_eq!(
+                ledger.os_socket_measurement_state,
+                OsSocketEgressState::UnmeasuredPlatform
+            );
+            assert!(!ledger.whole_app_zero_egress_verified);
+            assert!(!ledger.is_whole_app_zero_egress_verified());
+            assert_eq!(
+                ledger.tx_accounting_basis,
+                TxAccountingBasis::ZeroEgressBlocked
+            );
+            assert_ne!(ledger.tx_accounting_basis, TxAccountingBasis::Measured);
+
+            let snap = StrictPrivacySnapshot::from_ledger(&ledger);
+            assert_eq!(
+                snap.os_socket_measurement_state,
+                OsSocketEgressState::UnmeasuredPlatform
+            );
+            assert!(!snap.whole_app_zero_egress_verified);
+            assert!(!snap.is_whole_app_zero_egress_verified());
+            assert_eq!(
+                snap.tx_accounting_basis,
+                TxAccountingBasis::ZeroEgressBlocked
+            );
+            assert_ne!(snap.tx_accounting_basis, TxAccountingBasis::Measured);
+
+            let serialized = serde_json::to_string(&snap).expect("serialize StrictPrivacySnapshot");
+            let roundtrip = StrictPrivacySnapshot::from_json_fail_closed(&serialized)
+                .expect("decode StrictPrivacySnapshot fail-closed");
+            assert!(!roundtrip.whole_app_zero_egress_verified);
+            assert_ne!(roundtrip.tx_accounting_basis, TxAccountingBasis::Measured);
+            assert_eq!(
+                roundtrip.tx_accounting_basis,
+                TxAccountingBasis::ZeroEgressBlocked
+            );
+        }
+
+        // Forged JSON claiming `"tx_accounting_basis": "measured"` while `unmeasured_platform`
+        // must never survive as `TxAccountingBasis::Measured`.
+        let forged_measured_unmeasured = serde_json::json!({
+            "privacy_mode": "sovereign_device_only",
+            "cloud_bytes_sent": 0,
+            "air_gap_locked": true,
+            "os_socket_measurement_state": { "state": "unmeasured_platform" },
+            "whole_app_zero_egress_verified": false,
+            "tx_accounting_basis": "measured"
+        })
+        .to_string();
+        let decoded =
+            StrictPrivacySnapshot::from_json_fail_closed(&forged_measured_unmeasured).unwrap();
+        assert!(!decoded.whole_app_zero_egress_verified);
+        assert_ne!(decoded.tx_accounting_basis, TxAccountingBasis::Measured);
+        assert_eq!(
+            decoded.tx_accounting_basis,
+            TxAccountingBasis::ZeroEgressBlocked
+        );
     }
 }

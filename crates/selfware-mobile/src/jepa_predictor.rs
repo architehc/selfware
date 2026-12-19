@@ -17,10 +17,14 @@
 //!    scores every candidate via cosine energy `energy = 1.0 - dot(z_hat, z_tgt)`,
 //!    suppresses redundant widgets/actions/themes, and emits an immediate
 //!    prosody-planned conversational acknowledgment (`NaturalVoicePlan`) so iOS/Android
-//!    can begin speaking in `< 250 ms` TTFA while LFM3 streams.
+//!    can begin speaking in `< 250 ms` TTFA while Tier-2 streams.
 //! 3. [`plan_natural_voice_clauses`]: Segments arbitrary spoken replies into natural
 //!    breath clauses with warm opening pitch (`1.04`), calm confirmation pitch (`0.98`),
 //!    crisp inter-clause pauses (`60–140 ms`), and Preston Blair viseme hints.
+//! 4. **Honest Prior Provenance (`AGENTS.md` Rule 3)**: Weights are deterministic
+//!    `SplitMix64` / lexical-hash / AST subspace priors (`learned_weights_loaded == false`),
+//!    so every [`JepaPredictionReport`] and JSON receipt explicitly reports
+//!    `"execution_posture": "deterministic_prior_only"` and `"learned_weights_loaded": false`.
 
 use std::collections::HashSet;
 use std::mem::size_of_val;
@@ -42,6 +46,19 @@ pub const JEPA_TARGET_BANK_SIZE: usize = 24;
 
 /// Hard memory footprint budget for the compact JEPA predictor weights (128 KiB).
 pub const JEPA_MAX_FOOTPRINT_BYTES: usize = 128 * 1024;
+
+/// Honest execution posture reported by [`JepaPredictionReport`] (`AGENTS.md` Rule 3).
+pub const JEPA_EXECUTION_POSTURE: &str = "deterministic_prior_only";
+
+/// Honest flag confirming no trained neural checkpoint weights are loaded (`SplitMix64` / lexical priors only).
+pub const JEPA_LEARNED_WEIGHTS_LOADED: bool = false;
+
+/// Honest provenance label describing the deterministic `SplitMix64` + lexical/AST `i8`/`q4` prior tensors.
+pub const JEPA_WEIGHT_INIT_MODE: &str = "deterministic_splitmix64_lexical_prior_i8_q4";
+
+fn default_jepa_execution_posture() -> String {
+    JEPA_EXECUTION_POSTURE.to_string()
+}
 
 /// Number of hashed text feature rows in `W_text` (`160` lexical trigram buckets + `32` semantic channels).
 const TEXT_FEATURE_ROWS: usize = 192;
@@ -237,6 +254,20 @@ pub struct JepaPredictionReport {
     pub neural_fusion_used: bool,
     /// Latent space dimensionality (`128`).
     pub latent_dim: usize,
+    /// Honest execution posture tag (`"deterministic_prior_only"` — `AGENTS.md` Rule 3; heuristic `SplitMix64`/lexical prior, never impersonates trained neural weights).
+    #[serde(default = "default_jepa_execution_posture")]
+    pub execution_posture: String,
+    /// Whether learned/trained neural checkpoint weights are loaded (`false` unconditionally for deterministic priors).
+    #[serde(default)]
+    pub learned_weights_loaded: bool,
+}
+
+impl JepaPredictionReport {
+    /// Serialize this prediction report to JSON, preserving `"execution_posture": "deterministic_prior_only"`
+    /// and `"learned_weights_loaded": false`.
+    pub fn to_json_string(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
 }
 
 /// Structured context snapshot passed to [`JepaContextEncoder::encode`] and [`JepaNextStepPredictor::predict`].
@@ -1279,6 +1310,8 @@ impl JepaNextStepPredictor {
             model_footprint_bytes: self.footprint_bytes,
             neural_fusion_used,
             latent_dim: JEPA_LATENT_DIM,
+            execution_posture: JEPA_EXECUTION_POSTURE.to_string(),
+            learned_weights_loaded: JEPA_LEARNED_WEIGHTS_LOADED,
         }
     }
 
@@ -2186,5 +2219,44 @@ mod tests {
         assert_eq!(plan.clauses[2].pause_after_ms, 0);
         assert_eq!(plan.clauses[0].viseme_hint, "mbp");
         assert!(plan.estimated_total_ms > 1_000);
+    }
+
+    #[test]
+    fn jepa_report_and_json_explicitly_tag_deterministic_prior_only_and_no_learned_weights() {
+        let predictor = JepaNextStepPredictor::global();
+        let report = predictor.predict(
+            &JepaContextInput {
+                user_transcript: "Become a private budget tracker",
+                existing_widget_kinds: &[],
+                existing_action_kinds: &[],
+                record_count: 0,
+                active_theme_hex: None,
+                neural_hidden_state: None,
+            },
+            3,
+        );
+        assert_eq!(report.execution_posture, "deterministic_prior_only");
+        assert!(!report.learned_weights_loaded);
+        assert_eq!(JEPA_EXECUTION_POSTURE, "deterministic_prior_only");
+        assert!(!std::hint::black_box(JEPA_LEARNED_WEIGHTS_LOADED));
+
+        let json_str = report.to_json_string().expect("serialize JEPA report JSON");
+        assert!(json_str.contains("\"execution_posture\":\"deterministic_prior_only\""));
+        assert!(json_str.contains("\"learned_weights_loaded\":false"));
+
+        let val: serde_json::Value =
+            serde_json::from_str(&json_str).expect("parse JEPA report JSON");
+        assert_eq!(
+            val.get("execution_posture").and_then(|v| v.as_str()),
+            Some("deterministic_prior_only")
+        );
+        assert_eq!(
+            val.get("learned_weights_loaded").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+
+        let roundtrip: JepaPredictionReport =
+            serde_json::from_str(&json_str).expect("deserialize JEPA report JSON");
+        assert_eq!(roundtrip, report);
     }
 }

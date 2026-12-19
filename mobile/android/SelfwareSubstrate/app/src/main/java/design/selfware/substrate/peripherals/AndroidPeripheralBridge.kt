@@ -359,7 +359,7 @@ object AndroidPeripheralBridge {
         val thermalLabel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             mapThermalStatus(safeCall { powerManager?.currentThermalStatus } ?: -1)
         } else {
-            "nominal"
+            "Unmeasured"
         }
         val batteryManager = safeCall { appContext.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager }
         val batteryPct = safeCall {
@@ -1005,7 +1005,7 @@ object AndroidPeripheralBridge {
             val thermalStatus = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 mapThermalStatus(safeCall { powerManager?.currentThermalStatus } ?: -1)
             } else {
-                "nominal"
+                "Unmeasured"
             }
             val powerSaveMode = safeCall { powerManager?.isPowerSaveMode } == true
 
@@ -1487,13 +1487,14 @@ object AndroidPeripheralBridge {
         return (bytes / (1024L * 1024L)).coerceAtLeast(0L)
     }
 
-    /** Normalizes Android `PowerManager` thermal labels onto Rust's `ThermalState` (`nominal|fair|serious|critical`). */
+    /** Normalizes Android `PowerManager` thermal labels onto Rust's `ThermalState` (`nominal|fair|serious|critical|Unmeasured`). */
     fun normalizeAndroidThermalToRustState(thermalStatus: String): String =
         when (thermalStatus.trim().lowercase(Locale.US)) {
-            "light", "fair" -> "fair"
-            "moderate", "severe", "serious" -> "serious"
-            "critical", "emergency", "shutdown" -> "critical"
-            else -> "nominal"
+            "none", "nominal", "0" -> "nominal"
+            "light", "fair", "1" -> "fair"
+            "moderate", "severe", "serious", "2", "3" -> "serious"
+            "critical", "emergency", "shutdown", "4", "5", "6" -> "critical"
+            else -> "Unmeasured"
         }
 
     /** Builds a pure-Kotlin `CompatibilityProbeOverride` JSON payload (JVM unit-testable). */
@@ -1514,8 +1515,11 @@ object AndroidPeripheralBridge {
             .put("total_ram_mb", totalRamMb.coerceAtLeast(0L))
             .put("available_ram_mb", availableRamMb.coerceAtLeast(0L))
             .put("free_storage_mb", freeStorageMb.coerceAtLeast(0L))
-            .put("thermal_state", normalizeAndroidThermalToRustState(thermalStatus))
             .put("is_simulator", isSimulator)
+        val normalizedThermal = normalizeAndroidThermalToRustState(thermalStatus)
+        if (normalizedThermal != "Unmeasured") {
+            root.put("thermal_state", normalizedThermal)
+        }
         if (!soc.isNullOrBlank()) {
             root.put("soc", soc)
         }
@@ -1564,7 +1568,7 @@ object AndroidPeripheralBridge {
             payload.optLong("available_ram_mb", 0L)
         }
         val freeStorageMb = probeModelsDirFreeStorageMb(modelsDir)
-        val thermalStatus = payload.optString("thermal_status", "nominal")
+        val thermalStatus = payload.optString("thermal_status", "Unmeasured")
 
         return buildCompatibilityProbeJson(
             platform = platform,
@@ -2505,15 +2509,28 @@ object AndroidPeripheralBridge {
         return if (granted) "granted" else "denied"
     }
 
-    private fun blePermissionStatus(context: Context): String {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val scan = runtimePermissionStatus(context, Manifest.permission.BLUETOOTH_SCAN)
-            val connect = runtimePermissionStatus(context, Manifest.permission.BLUETOOTH_CONNECT)
-            if (scan == "granted" && connect == "granted") "granted" else "denied"
+    internal fun evaluateBlePermissionStatus(
+        sdkInt: Int,
+        isGranted: (String) -> Boolean
+    ): String {
+        return if (sdkInt >= Build.VERSION_CODES.S) {
+            val scan = isGranted(Manifest.permission.BLUETOOTH_SCAN)
+            val connect = isGranted(Manifest.permission.BLUETOOTH_CONNECT)
+            if (scan && connect) "granted" else "denied"
         } else {
-            runtimePermissionStatus(context, Manifest.permission.ACCESS_FINE_LOCATION)
+            @Suppress("DEPRECATION")
+            val bt = isGranted(Manifest.permission.BLUETOOTH)
+            @Suppress("DEPRECATION")
+            val btAdmin = isGranted(Manifest.permission.BLUETOOTH_ADMIN)
+            val fineLoc = isGranted(Manifest.permission.ACCESS_FINE_LOCATION)
+            if (bt && btAdmin && fineLoc) "granted" else "denied"
         }
     }
+
+    private fun blePermissionStatus(context: Context): String =
+        evaluateBlePermissionStatus(Build.VERSION.SDK_INT) { perm ->
+            runtimePermissionStatus(context, perm) == "granted"
+        }
 
     @Suppress("DEPRECATION")
     private fun resolveVibrator(context: Context): Vibrator? {

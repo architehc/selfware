@@ -29,14 +29,46 @@ android {
         }
     }
 
+    val releaseStorePath = System.getenv("SELFWARE_UPLOAD_STORE_FILE")?.takeIf { it.isNotBlank() }
+        ?: System.getenv("SELFWARE_RELEASE_STORE_FILE")?.takeIf { it.isNotBlank() }
+    val releaseStorePassword = System.getenv("SELFWARE_UPLOAD_STORE_PASSWORD")?.takeIf { it.isNotBlank() }
+        ?: System.getenv("SELFWARE_RELEASE_STORE_PASSWORD")?.takeIf { it.isNotBlank() }
+    val releaseKeyAlias = System.getenv("SELFWARE_UPLOAD_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+        ?: System.getenv("SELFWARE_RELEASE_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+    val releaseKeyPassword = System.getenv("SELFWARE_UPLOAD_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+        ?: System.getenv("SELFWARE_RELEASE_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+    val hasCompleteReleaseSigning = releaseStorePath != null &&
+        file(releaseStorePath).isFile &&
+        releaseStorePassword != null &&
+        releaseKeyAlias != null &&
+        releaseKeyPassword != null
+
+    val requireReleaseSigningFlag = System.getenv("SELFWARE_REQUIRE_RELEASE_SIGNING")?.trim()
+    val githubRef = System.getenv("GITHUB_REF")?.trim()
+    val requireReleaseSigning = requireReleaseSigningFlag == "1" ||
+        requireReleaseSigningFlag.equals("true", ignoreCase = true) ||
+        githubRef?.startsWith("refs/tags/") == true ||
+        project.findProperty("selfwareRequireReleaseSigning")?.toString()?.trim() == "1"
+    val releaseTaskPrefixes = listOf("assembleRelease", "bundleRelease", "packageRelease", "publishRelease")
+    val isReleaseBuildRequested = gradle.startParameter.taskNames.any { rawTask ->
+        val taskLeaf = rawTask.substringAfterLast(':')
+        releaseTaskPrefixes.any { prefix -> taskLeaf.startsWith(prefix, ignoreCase = true) }
+    }
+    if (isReleaseBuildRequested && requireReleaseSigning && !hasCompleteReleaseSigning) {
+        throw GradleException(
+            "Release signing keystore env vars (SELFWARE_UPLOAD_STORE_FILE / SELFWARE_RELEASE_STORE_FILE, " +
+                "SELFWARE_UPLOAD_STORE_PASSWORD, SELFWARE_UPLOAD_KEY_ALIAS, SELFWARE_UPLOAD_KEY_PASSWORD) " +
+                "pointing to an existing keystore file are required for release tag builds"
+        )
+    }
+
     signingConfigs {
-        val storePath = System.getenv("SELFWARE_RELEASE_STORE_FILE")?.takeIf { it.isNotBlank() }
-        if (storePath != null && file(storePath).exists()) {
+        if (hasCompleteReleaseSigning) {
             create("release") {
-                storeFile = file(storePath)
-                storePassword = System.getenv("SELFWARE_RELEASE_STORE_PASSWORD") ?: ""
-                keyAlias = System.getenv("SELFWARE_RELEASE_KEY_ALIAS") ?: ""
-                keyPassword = System.getenv("SELFWARE_RELEASE_KEY_PASSWORD") ?: ""
+                storeFile = file(requireNotNull(releaseStorePath))
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
             }
         }
     }
@@ -56,6 +88,14 @@ android {
         }
         debug {
             isMinifyEnabled = false
+            // Include x86_64 alongside arm64-v8a only when CI pre-stages jniLibs/x86_64/
+            // so the exact SHA-256-bound staged debug APK executes natively under Linux KVM
+            // while release builds remain strictly arm64-v8a-only.
+            if (file("src/main/jniLibs/x86_64/libselfware_mobile_jni.so").exists()) {
+                ndk {
+                    abiFilters += "x86_64"
+                }
+            }
         }
     }
 
@@ -163,4 +203,15 @@ dependencies {
 
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
+}
+
+tasks.withType<Test>().configureEach {
+    val hostJniDir = (project.findProperty("selfwareHostJniDir") as? String)
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?: System.getProperty("selfware.host.jni.dir")?.trim()?.takeIf { it.isNotEmpty() }
+        ?: System.getenv("SELFWARE_HOST_JNI_DIR")?.trim()?.takeIf { it.isNotEmpty() }
+    if (hostJniDir != null) {
+        systemProperty("selfware.host.jni.dir", hostJniDir)
+    }
 }

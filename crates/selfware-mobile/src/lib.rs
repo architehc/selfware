@@ -83,6 +83,13 @@
 //!   components across `workflows`, `reminders`, `productivity`, and `general_charts`, port-typed
 //!   over [`formal_conformance::CompositionPortType`], Kaleido Day/Night WCAG contrast audits, and
 //!   Phone/Tablet 1:1 Android Compose & iOS SwiftUI contracts with `0 B` cloud egress).
+//! - [`context_interaction_engine`]: Multimodal Context-Aware Smartphone Interaction Engine
+//!   (`7` postures, human-attention objective function, AI-Summary Factual Distortion Guard,
+//!   `12`-event consistent notification vocabulary, `11` setup guides, `40` Android/iOS high-impact
+//!   interactions, `5` multimodal combinations, and `13` Trebuchet market/duel events with `0 B` egress).
+//! - [`closed_loop_preference_engine`]: Closed-Loop 5-Channel Interaction Engine & Preference
+//!   Learning Feedback Loop (`Incoming event -> Importance & urgency + User context + User preferences
+//!   -> Interaction engine -> 5 Output Channels -> User response -> Preference learning -> Interaction engine`).
 //! - [`ffi`]: Crash-safe `extern "C"` bridge (`catch_unwind`, null-safe, C99 header in
 //!   `include/selfware_mobile.h`).
 
@@ -92,7 +99,9 @@ pub mod app_archetype_catalog;
 pub mod assistant;
 pub mod automation_graph;
 pub mod clarification;
+pub mod closed_loop_preference_engine;
 pub mod composable_component_pipeline;
+pub mod context_interaction_engine;
 pub mod default_app_scaffolds;
 pub mod delegate_coder;
 pub mod device_probe;
@@ -134,6 +143,7 @@ pub mod sovereign_lan_mesh_apps;
 pub mod sovereign_vfs;
 pub mod speech_transcribe;
 pub mod swipe_arcade_and_productivity;
+pub mod tool_inventory;
 pub mod top_charts_widgets_and_productivity;
 pub mod use_case_catalog;
 pub mod user_prefs;
@@ -170,6 +180,40 @@ pub use clarification::{
     apply_clarification_choice, detect_ambiguity, normalize_locale_currency, AmbiguityDomain,
     ClarificationOption, ClarificationPatchReceipt, ClarificationPrompt, CurrencyMode,
 };
+pub use closed_loop_preference_engine::{
+    apply_preference_learning_step, assess_importance_and_urgency,
+    canonical_studio_trajectory_turns, derive_category_and_tier_keys,
+    dispatch_closed_loop_sub_op_json, evaluate_closed_loop_interaction,
+    is_immutable_safety_critical_event, record_user_response_closed_loop,
+    reset_learned_preferences, simulate_closed_loop_trajectory, undo_last_learning_step,
+    ChannelUtilityScore, ClosedLoopDecisionReport, ClosedLoopFeedbackReport,
+    ClosedLoopTrajectoryReport, ClosedLoopTrajectoryTurnReport, ImportanceAndUrgencyAssessment,
+    IncomingEventSignal, LearnedPreferenceSnapshot, LearnedPreferenceState, MissedEventConsequence,
+    OutputDeliveryChannel, PreferenceLearningEngine, PreferenceLearningReceipt,
+    ResetLearningReceipt, SimulateTrajectoryRequest, TrajectoryTurnSpec, UndoLearningReceipt,
+    UserInteractionPreferences, UserResponseOutcome, CLOSED_LOOP_LEARNING_VAULT_AAD,
+    CLOSED_LOOP_LEARNING_VAULT_KEY, CLOSED_LOOP_LEARNING_VAULT_REL_PATH,
+    CLOSED_LOOP_PREFERENCE_SCHEMA_VERSION, EXPRESS_LOW_BATTERY_THRESHOLD_PCT,
+    LEARNED_PREFERENCE_STATE_SCHEMA_V1, MAX_EXPLICIT_CHANNEL_BIAS_PERMILLE,
+    MAX_LEARNED_WEIGHT_PERMILLE, MAX_LEARNING_UNDO_SNAPSHOTS, MIN_EXPLICIT_CHANNEL_BIAS_PERMILLE,
+    MIN_LEARNED_WEIGHT_PERMILLE,
+};
+pub use context_interaction_engine::{
+    all_40_smartphone_interactions, build_context_interaction_catalog_summary_json,
+    contains_untrusted_taint_tag, dispatch_high_impact_interaction_json,
+    evaluate_context_interaction, find_multimodal_combo, find_notification_event, find_setup_guide,
+    find_smartphone_interaction, find_trebuchet_event, is_ai_summary_allowed_for_domain,
+    resolve_notification_envelope, select_batch_3x_daily_slot, AuditoryCue, BatchDeliveryPolicy,
+    EvaluateInteractionRequest, InteractionCoachPill, InteractionDeviceContext,
+    InteractionEvaluationReport, InteractionExecutionStatus, InteractionUserPosture,
+    InterruptionTier, MultimodalComboSpec, NotificationEventSpec, ObjectiveEvaluation,
+    ResolvedNotificationEnvelope, SemanticHaptic, SetupGuideSpec, SmartphoneInteractionSpec,
+    TrebuchetEventSpec, TrustLifecycleRecord, VisualSurface, AI_SUMMARY_BLOCKED_DOMAINS,
+    ANDROID_TOP20_INTERACTIONS, BLURRED_PING_STROOP_DRAG_SECONDS,
+    CONTEXT_INTERACTION_SCHEMA_VERSION, DEEP_WORK_RECOVERY_SECONDS, IOS_TOP20_INTERACTIONS,
+    MAX_INTERACTION_COACH_PILLS, MULTIMODAL_COMBOS_5, NOTIFICATION_LANGUAGE_12,
+    PASSIVE_BATCH_3X_DAILY_SLOTS, SETUP_GUIDES_11, TREBUCHET_EVENTS_13,
+};
 pub use default_app_scaffolds::{
     active_pathways_on_bundle, adapt_bundle_to_device_inventory, apply_direct_user_edit_in_vault,
     apply_direct_user_edit_to_bundle, apply_evolution_pathway_to_bundle, build_scaffold_bundle,
@@ -201,17 +245,21 @@ pub use device_probe::{
     KV_BENCHMARK_TOKENS,
 };
 pub use ed25519_mesh::{
-    build_approval_decision_transcript, build_hardware_biometric_attestation_transcript,
+    build_app_attest_key_bind_transcript, build_approval_decision_transcript,
+    build_decide_ack_transcript, build_hardware_biometric_attestation_transcript,
     build_offload_transcript, build_pair_transcript, build_paired_ack_transcript,
-    build_poll_approvals_transcript, build_vault_sync_transcript,
-    canonicalize_hardware_key_provenance, ct_eq, ed25519_fingerprint_hex, ed25519_public_key,
+    build_poll_approvals_ack_transcript, build_poll_approvals_transcript,
+    build_vault_sync_transcript, canonicalize_hardware_key_provenance,
+    compute_poll_approvals_digest_sha256, ct_eq, ed25519_fingerprint_hex, ed25519_public_key,
     ed25519_sign, ed25519_verify, hmac_sha256, is_supported_p256_biometric_algorithm,
     is_valid_ed25519_public_key, is_valid_p256_public_key, p256_encode_der_signature,
     p256_normalize_uncompressed_pubkey, p256_public_key_compressed, p256_public_key_uncompressed,
     p256_sign_sha256_rfc6979, p256_verify_sha256, parse_and_verify_mesh_decide_response,
-    parse_mesh_pending_approval_card_toctou_mode, totp_6digit, verify_totp_window,
-    HardwareBiometricAttestationProof, MeshApprovalToctouMode, MeshCryptoError, MeshPairingUri,
-    VerifiedMeshApprovalDecisionAck, ALLOWED_HARDWARE_KEY_PROVENANCE,
+    parse_and_verify_mesh_decide_response_with_binding_policy, parse_and_verify_mesh_poll_response,
+    parse_mesh_pending_approval_card_toctou_mode, totp_6digit, validate_apple_app_id,
+    verify_apple_app_attest_assertion, verify_totp_window, HardwareBiometricAttestationProof,
+    MeshApprovalToctouMode, MeshCryptoError, MeshPairingUri, VerifiedMeshApprovalDecisionAck,
+    VerifiedMeshPendingApprovalCard, VerifiedMeshPollApprovalsAck, ALLOWED_HARDWARE_KEY_PROVENANCE,
     BIOMETRIC_ALG_P256_ECDSA_SHA256, DEFAULT_TOTP_SKEW_STEPS, DEFAULT_TOTP_STEP_SECS,
     ED25519_PUBLIC_KEY_LEN, ED25519_SEED_LEN, ED25519_SIGNATURE_LEN, MESH_PAIRING_URI_PREFIX,
     MESH_PAIRING_URI_VERSION, P256_COMPRESSED_PUBLIC_KEY_LEN, P256_RAW_SIGNATURE_LEN,
@@ -269,7 +317,8 @@ pub use experiment_lab::{
 pub use ffi::{
     build_biometric_assertion_transcript, build_biometric_key_bind_transcript, LifecycleEvent,
     LifecycleSnapshot, RegisteredOpRecord, SwMobileHandle, SwMobileTokenCallback,
-    SwMobileTokenCallbackV2, MAX_AIRLOCK_SHARE_BYTES,
+    SwMobileTokenCallbackV2, MAX_ACTION_PAYLOAD_JSON_BYTES, MAX_AIRLOCK_SHARE_BYTES,
+    MAX_APP_ID_UTF8_BYTES, MAX_PROMPT_UTF8_BYTES,
 };
 pub use formal_conformance::{
     allow_boundary_crossing, apply_canonical_core_op, apply_canonical_sculpt_ops,
@@ -332,18 +381,21 @@ pub use frontier_wave5_microapps::{
     WCAG_AAA_MIN_CONTRAST_RATIO, WCAG_CARE_MIN_HIT_TARGET_DP,
 };
 pub use grammar::{
-    normalize_lfm3_bundle_json, GrammarMaskStats, MicroAppGrammarMask, MicroAppGrammarVocab,
+    build_functiongemma_v7_strict_gbnf, normalize_lfm3_bundle_json, FunctionGemmaGrammarMask,
+    FunctionGemmaMaskVocab, GrammarMaskStats, MicroAppGrammarMask, MicroAppGrammarVocab,
     ALLOWED_EXPORT_FORMATS, ALLOWED_GUARDRAIL_CHECK_TYPES, ALLOWED_LAYOUT_TEMPLATES,
     ALLOWED_SUMMARY_OPS, ALLOWED_SWL_ACTION_TYPES, ALLOWED_SWL_TRIGGER_TYPES,
-    ALLOWED_UI_NODE_TYPES, CANONICAL_FG_SURFACE_MATERIALS,
+    ALLOWED_UI_NODE_TYPES, CANONICAL_FG_SURFACE_MATERIALS, FUNCTIONGEMMA_V7_REFUSAL_CODES,
+    FUNCTIONGEMMA_V7_TOOLS,
 };
 pub use health_diagnostics::{
+    migrate_legacy_pq_recovery_snapshot_to_v2, open_pq_recovery_snapshot_with_legacy_migration,
     BiomedicalEvidenceItem, CalibrationProfile, DeterministicOverviewBuilder,
     EncryptedTimelineStore, EphemeralHealthSession, EvidenceRegulatoryStatus,
     HealthDiagnosticsError, HealthPersistenceMode, HealthTimelineRecord, HkdfSha256AesGcmPqAdapter,
     MedGemmaCapabilityGate, PostQuantumRecoveryProvider, RedFlagUrgencyEvaluator, UrgentEscalation,
-    ValidatedMultimodalParams, HEALTH_APP_ID, PQ_RECOVERY_TRAIT_DESCRIPTOR,
-    PQ_RECOVERY_TRAIT_PREFIX,
+    ValidatedMultimodalParams, HEALTH_APP_ID, LEGACY_PQ_SNAPSHOT_KDF_V1_ID,
+    PQ_RECOVERY_TRAIT_DESCRIPTOR, PQ_RECOVERY_TRAIT_PREFIX,
 };
 pub use jepa_predictor::{
     plan_natural_voice_clauses, JepaContextEncoder, JepaContextInput, JepaNextStepPredictor,
@@ -423,7 +475,9 @@ pub use micro_app::{
     CANONICAL_CURVE_POLARITIES, CANONICAL_EXPORT_FORMATS, CANONICAL_GUARDRAIL_CHECK_TYPES,
     CANONICAL_LAYOUT_TEMPLATES, CANONICAL_MICRO_APP_ROOT_KEYS, CANONICAL_SUMMARY_OPS,
     CANONICAL_SWL_ACTION_TYPES, CANONICAL_SWL_TRIGGER_TYPES, CANONICAL_UI_NODE_TYPES, FSRS5_DECAY,
-    FSRS5_DEFAULT_WEIGHTS, FSRS5_FACTOR, MAX_UI_NODE_COUNT, MAX_UI_TREE_DEPTH,
+    FSRS5_DEFAULT_WEIGHTS, FSRS5_FACTOR, MAX_ACTION_ARRAY_ITEMS, MAX_ACTION_FIELDS,
+    MAX_ACTION_ID_BYTES, MAX_ACTION_JSON_DEPTH, MAX_ACTION_STRING_BYTES, MAX_UI_NODE_COUNT,
+    MAX_UI_TREE_DEPTH,
 };
 pub use model_compatibility::{
     evaluate_model_compatibility, probe_accelerators, probe_free_storage_mb, probe_soc_name,
@@ -490,22 +544,23 @@ pub use pq_singularity_proof::{
 pub use privacy::{
     airlock_sanitize_outbound_share, airlock_sanitize_outbound_share_text,
     airlock_sanitize_outbound_share_tool_schema, check_ssrf_metadata_url,
-    classify_endpoint_privacy_tier, contains_disallowed_secret_or_config_export, find_pinned_model,
-    find_pinned_model_by_url, find_pinned_model_or_alias, is_desktop_only_model,
-    open_and_verify_pinned_model_fd, pinned_model_filename, read_and_verify_model_fd_immutable,
-    relocate_and_reverify_model_file, scan_json_value_for_ssrf_metadata,
-    verify_bundled_functiongemma_file, verify_functiongemma_onnx_gqa_dir,
-    verify_model_artifact_bytes, verify_model_file, verify_model_file_against_digest,
-    write_and_verify_model_artifact_capped, ActiveTransferEntry, ActiveTransferGuard,
-    AirGapPolicyController, AirGapQuiescenceReceipt, AirlockFinding, AirlockFindingCode,
-    AirlockShareReport, AirlockShareRequest, EgressPurpose, EndpointPrivacyTier,
-    MedGemmaProfileMetadata, NetworkSocketOutcome, OsSocketEgressState, OsSocketMeasurementState,
-    PinnedModelArtifact, PinnedOnnxQuartetFile, PrivacyError, PrivacyLedger, PrivacyMode,
-    ScopedAirGapTransferGuard, StrictPrivacyClassification, StrictPrivacyMetric,
-    StrictPrivacySnapshot, TxAccountingBasis, VerifiedModelBadge, ALL_PERIPHERAL_INTERFACES,
-    FOREGROUND_ONLY_INTERFACES, FUNCTIONGEMMA_BUNDLED_MODEL_ID, FUNCTIONGEMMA_ONNX_GQA_MODEL_ID,
-    HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER, INKLING_2_MINI_PINNED_MODEL_ID, MEDGEMMA_E4B_IQ2_M_MODEL_ID,
-    MEDGEMMA_E4B_MMPROJ_F16_MODEL_ID, MEDGEMMA_E4B_MODEL_CARD_URL, MEDGEMMA_E4B_MODEL_ID,
+    classify_endpoint_privacy_tier, contains_disallowed_secret_or_config_export,
+    find_pinned_bundled_functiongemma_variant, find_pinned_model, find_pinned_model_by_url,
+    find_pinned_model_or_alias, is_desktop_only_model, open_and_verify_pinned_model_fd,
+    pinned_model_filename, read_and_verify_model_fd_immutable, relocate_and_reverify_model_file,
+    scan_json_value_for_ssrf_metadata, verify_bundled_functiongemma_file,
+    verify_functiongemma_onnx_gqa_dir, verify_model_artifact_bytes, verify_model_file,
+    verify_model_file_against_digest, write_and_verify_model_artifact_capped, ActiveTransferEntry,
+    ActiveTransferGuard, AirGapPolicyController, AirGapQuiescenceReceipt, AirlockFinding,
+    AirlockFindingCode, AirlockShareReport, AirlockShareRequest, EgressPurpose,
+    EndpointPrivacyTier, MedGemmaProfileMetadata, NetworkSocketOutcome, OsSocketEgressState,
+    OsSocketMeasurementState, PinnedModelArtifact, PinnedOnnxQuartetFile, PrivacyError,
+    PrivacyLedger, PrivacyMode, ScopedAirGapTransferGuard, StrictPrivacyClassification,
+    StrictPrivacyMetric, StrictPrivacySnapshot, TxAccountingBasis, VerifiedModelBadge,
+    ALL_PERIPHERAL_INTERFACES, FOREGROUND_ONLY_INTERFACES, FUNCTIONGEMMA_BUNDLED_MODEL_ID,
+    FUNCTIONGEMMA_ONNX_GQA_MODEL_ID, HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER,
+    INKLING_2_MINI_PINNED_MODEL_ID, MEDGEMMA_E4B_IQ2_M_MODEL_ID, MEDGEMMA_E4B_MMPROJ_F16_MODEL_ID,
+    MEDGEMMA_E4B_MODEL_CARD_URL, MEDGEMMA_E4B_MODEL_ID,
     MEDGEMMA_E4B_POST_DOWNLOAD_CLOUD_EGRESS_BYTES, MEDGEMMA_E4B_PROFILE,
     MEDGEMMA_E4B_Q2_K_XL_MODEL_ID, MEDGEMMA_E4B_Q3_K_XL_MODEL_ID, MEDGEMMA_E4B_Q4_K_XL_MODEL_ID,
     MEDGEMMA_E4B_UPSTREAM_CHECKPOINT, MEDGEMMA_E4B_VERSION, PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS,
@@ -548,6 +603,16 @@ pub use sovereign_vfs::{
     MOUNT_VAULT_WORKSPACES, TRUST_BADGE_NO_EVIDENCE_FOUND, TRUST_BADGE_PARTIAL_UNVERIFIED,
     TRUST_BADGE_VERIFIED_GROUNDED, UNTRUSTED_VFS_CLOSE_TAG, UNTRUSTED_VFS_OPEN_TAG,
 };
+pub use tool_inventory::{
+    all_20_mobile_tool_declarations, core_8_mobile_tool_declarations,
+    cross_device_12_mobile_tool_declarations, export_executable_tool_inventory_manifest_json,
+    fg_dh2_kv_tool_allowlist, fg_standard_other_tool_allowlist, fg_v5_tool_allowlist,
+    fg_v6_tool_allowlist, fg_v7_tool_allowlist, generate_gbnf_tool_call_rules_for_version,
+    generate_gbnf_tool_call_rules_from_slices, lookup_executable_tool, lookup_mobile_tool_spec,
+    lookup_substrate_tool_spec, ExecutableToolSpec, HostApprovalPolicy, ToolGbnfRuleKind,
+    ToolGrammarVersion, ToolGuardrailRule, ToolParamDescriptor, ToolSurfaceTier,
+    EXECUTABLE_TOOL_INVENTORY,
+};
 pub use use_case_catalog::{
     adapt_blueprint_for_inventory, build_use_case_bundle, list_use_case_blueprints,
     match_and_build_use_case_blueprint, match_use_case_blueprint_id,
@@ -567,15 +632,16 @@ pub use vault::{
 };
 pub use vault_backup::{
     compute_backup_intent_sha256, confirm_and_seal_swbk1_backup, derive_backup_recovery_key_v2,
-    list_swbk1_backups, prepare_export_backup_preview,
-    prepare_export_backup_preview_with_destination, restore_dry_run_swbk1_backup,
+    list_swbk1_backups, migrate_legacy_swbk1_backup_to_v2, open_swbk1_recovery_envelope_v2,
+    prepare_export_backup_preview, prepare_export_backup_preview_with_destination,
+    restore_dry_run_swbk1_backup, seal_swbk1_recovery_envelope_v2,
     transcript_requests_cloud_backup, validate_archive_id, verify_swbk1_backup,
     BackupArchiveSummary, BackupDestination, BackupError, BackupScope, BackupVersionConflict,
     ExportBackupDryRunPreview, RestoreDryRunReport, SealedBackupReceipt, Swbk1BackupFile,
     Swbk1BackupManifest, VerifyBackupReport, DEFAULT_BIOMETRIC_MAX_AGE_SECS,
     MAX_SWBK1_BACKUP_FILE_BYTES, SWBK1_CIPHER_SUITE_FIPS, SWBK1_ENVELOPE_AAD_LABEL,
-    SWBK1_FORMAT_TAG, SWBK1_MANIFEST_SIGNING_CONTEXT, SWBK1_RECOVERY_KDF_ID,
-    SWBK1_RECOVERY_KDF_ITERATIONS,
+    SWBK1_FORMAT_TAG, SWBK1_LEGACY_KDF_V1_ID, SWBK1_MANIFEST_SIGNING_CONTEXT,
+    SWBK1_RECOVERY_KDF_ID, SWBK1_RECOVERY_KDF_ITERATIONS,
 };
 pub use vault_query::{
     execute_vault_query, transcript_requests_external_share, VaultGroupBy, VaultQueryError,
@@ -588,8 +654,8 @@ pub use voice_router::{
     build_or_edit_with_rollback, build_phone_tooling_prompt,
     build_phone_tooling_prompt_with_policy, build_phone_tooling_prompt_with_policy_and_metadata,
     build_phone_tooling_prompt_with_policy_and_metadata_at, build_promptless_v4_router_prompt,
-    build_promptless_v4_router_prompt_with_ux_vision, classify_device_capability_tier,
-    classify_device_group_id, classify_device_group_id_with_hints,
+    build_promptless_v4_router_prompt_with_ux_vision, classify_deterministic_coaching_or_creation,
+    classify_device_capability_tier, classify_device_group_id, classify_device_group_id_with_hints,
     dispatch_archetype_or_sculpt_tool, estimate_prompt_tokens, extract_accent_hex,
     extract_first_json_object, functiongemma_cross_device_tool_request_payload,
     functiongemma_mobile_tools_json, functiongemma_tool_request_payload,
@@ -600,27 +666,29 @@ pub use voice_router::{
     resolve_effective_service_map, resolve_effective_service_map_at, resolve_peripheral_tool_alias,
     route_voice_intent_deterministic, route_voice_intent_deterministic_with_active,
     synthesize_micro_app, validate_mobile_tool_call, CapabilityPromptBudget, ComputeBackend,
-    DeviceCapabilityTier, DevicePromptMetadata, DevicePromptReport, MobileDeviceProfile,
-    MobilePlatform, MobileRuntimePlan, MobileToolName, ModelTier, ParsedFunctionGemmaCall,
-    RoutedSubstrateCommand, RoutedVoiceCommand, SubstrateToolName, ThermalState, UxContextSnapshot,
-    VisionContextDigest, VoiceRouterError, COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT,
-    FUNCTIONGEMMA_CORE_MOBILE_TOOLS, FUNCTIONGEMMA_CROSS_DEVICE_MOBILE_TOOLS,
-    FUNCTIONGEMMA_MOBILE_TOOLS, MAX_COMPACT_BUILDER_PROMPT_TOKENS, MOBILE_KV_PRECISION,
-    TIER1_ROUTER_MODEL_ID, TIER2_BUILDER_MODEL_ID,
+    DeterministicCoachIntent, DeviceCapabilityTier, DevicePromptMetadata, DevicePromptReport,
+    MobileDeviceProfile, MobilePlatform, MobileRuntimePlan, MobileToolName, ModelTier,
+    ParsedFunctionGemmaCall, RoutedSubstrateCommand, RoutedVoiceCommand, SubstrateToolName,
+    ThermalState, UxContextSnapshot, VisionContextDigest, VoiceRouterError,
+    COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT, FUNCTIONGEMMA_CORE_MOBILE_TOOLS,
+    FUNCTIONGEMMA_CROSS_DEVICE_MOBILE_TOOLS, FUNCTIONGEMMA_MOBILE_TOOLS,
+    MAX_COMPACT_BUILDER_PROMPT_TOKENS, MOBILE_KV_PRECISION, TIER1_ROUTER_MODEL_ID,
+    TIER2_BUILDER_MODEL_ID,
 };
 pub use workspace_bundle::{
     classify_bundle_path_exclusion, crc32_ieee, inspect_workspace_zip,
-    inspect_workspace_zip_with_limits, is_blocked_executable_extension, open_workspace_swzip,
-    package_bundle_entries, package_entries_swzip, package_entries_zip, package_workspace_swzip,
-    package_workspace_zip, read_stored_zip_entry, scan_text_for_secrets, scrub_secrets_in_text,
-    seal_zip_to_swzip, verify_workspace_zip_manifest, BundleInputEntry, BundlePackageOptions,
-    BundlePackageReceipt, ExcludedPathRecord, ManifestFileEntry, ManifestPqSignature,
-    ManifestVerificationReport, OpenedSwzipArchive, PackagedEncryptedBundle,
-    PackagedWorkspaceBundle, SecretScanViolation, WorkspaceBundleError, WorkspaceBundleManifest,
-    ZipEntrySummary, ZipInspectionLimits, ZipInspectionReport, BLOCKED_EXECUTABLE_EXTENSIONS,
-    BUNDLE_DENIED_PATHS, MANIFEST_FILENAME, MANIFEST_SCHEMA_VERSION, MANIFEST_SIGNING_CONTEXT,
-    MAX_ZIP_COMPRESSION_RATIO, MAX_ZIP_ENTRIES, MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES, SWZIP_MAGIC,
-    TRUST_STATE_HASH_VERIFIED_UNSIGNED, TRUST_STATE_PQ_VERIFIED_MANIFEST,
+    inspect_workspace_zip_pinned, inspect_workspace_zip_with_limits,
+    is_blocked_executable_extension, open_workspace_swzip, package_bundle_entries,
+    package_entries_swzip, package_entries_zip, package_workspace_swzip, package_workspace_zip,
+    read_stored_zip_entry, scan_text_for_secrets, scrub_secrets_in_text, seal_zip_to_swzip,
+    verify_workspace_zip_manifest, BundleInputEntry, BundlePackageOptions, BundlePackageReceipt,
+    ExcludedPathRecord, ManifestFileEntry, ManifestPqSignature, ManifestVerificationReport,
+    OpenedSwzipArchive, PackagedEncryptedBundle, PackagedWorkspaceBundle, SecretScanViolation,
+    WorkspaceBundleError, WorkspaceBundleManifest, ZipEntrySummary, ZipInspectionLimits,
+    ZipInspectionReport, BLOCKED_EXECUTABLE_EXTENSIONS, BUNDLE_DENIED_PATHS, MANIFEST_FILENAME,
+    MANIFEST_SCHEMA_VERSION, MANIFEST_SIGNING_CONTEXT, MAX_ZIP_COMPRESSION_RATIO, MAX_ZIP_ENTRIES,
+    MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES, SWZIP_MAGIC, TRUST_STATE_HASH_VERIFIED_UNSIGNED,
+    TRUST_STATE_PQ_VERIFIED_MANIFEST, TRUST_STATE_SELF_SIGNED_UNPINNED,
     TRUST_STATE_UNVERIFIED_PLAIN_ZIP,
 };
 pub use workspace_scm::{
@@ -1488,10 +1556,54 @@ mod tests {
         };
         assert!(!handle.is_null(), "sw_mobile_init must succeed");
 
-        // 2. Probe device capabilities & verify RotatedQ4_0 KV plan.
+        // 2. Probe device capabilities & verify adaptive 4-bit/sub-4-bit KV plan (`AGENTS.md` Rules 2 & 4).
+        // Independent pinned threshold contract (not derived from `plan_mobile_runtime`):
+        // `total_ram_mb > 6_144 && available_ram_mb >= 3_584 && !low_power_mode && thermal <= Fair`
+        // selects `"RotatedQ4_0"`; constrained/throttled hosts select `"TurboQuantK3V2"`.
         let probe = take_c_json(unsafe { ffi::sw_mobile_probe_device_json(handle) });
         assert_eq!(probe["ok"], true);
-        assert_eq!(probe["plan"]["kv_precision"], "RotatedQ4_0");
+        let probed_profile: MobileDeviceProfile =
+            serde_json::from_value(probe["profile"].clone()).unwrap();
+        let pinned_expected_kv = if probed_profile.total_ram_mb > 6_144
+            && probed_profile.available_ram_mb >= 3_584
+            && !probed_profile.low_power_mode
+            && !matches!(
+                probed_profile.thermal_state,
+                ThermalState::Serious | ThermalState::Critical
+            ) {
+            "RotatedQ4_0"
+        } else {
+            "TurboQuantK3V2"
+        };
+        assert_eq!(
+            probe["plan"]["kv_precision"].as_str(),
+            Some(pinned_expected_kv),
+            "expected independent pinned KV precision threshold match for {probed_profile:?}"
+        );
+        assert_eq!(
+            plan_mobile_runtime(&MobileDeviceProfile {
+                available_ram_mb: 8_192,
+                total_ram_mb: 8_192,
+                ram_measured: true,
+                low_power_mode: false,
+                thermal_state: ThermalState::Nominal,
+                ..probed_profile.clone()
+            })
+            .kv_precision,
+            "RotatedQ4_0"
+        );
+        assert_eq!(
+            plan_mobile_runtime(&MobileDeviceProfile {
+                available_ram_mb: 3_583,
+                total_ram_mb: 8_192,
+                ram_measured: true,
+                low_power_mode: false,
+                thermal_state: ThermalState::Nominal,
+                ..probed_profile.clone()
+            })
+            .kv_precision,
+            "TurboQuantK3V2"
+        );
         assert_eq!(probe["plan"]["router_model_id"], TIER1_ROUTER_MODEL_ID);
         assert_eq!(probe["lifecycle"]["last_event"], "foreground");
 
@@ -5930,9 +6042,11 @@ mod tests {
     #[test]
     fn onnx_gqa_and_bundled_functiongemma_verification_and_symlink_rejection() {
         assert_eq!(PINNED_FUNCTIONGEMMA_ONNX_GQA_QUARTET.len(), 4);
-        assert_eq!(PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS.len(), 12);
+        // AGENTS.md Rule 2: expanded from 12 -> 17 with 5 verified v5.0-master/v5.1 bundled variants,
+        // and promoted kv_precision from "Q8_0" -> "Q4_0" per Lean DH2 4-bit KV enforcement.
+        assert_eq!(PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS.len(), 17);
         let fg_spec = find_pinned_model("functiongemma-270m-it").unwrap();
-        assert_eq!(fg_spec.kv_precision, "Q8_0");
+        assert_eq!(fg_spec.kv_precision, "Q4_0");
 
         let tmp = TestTempDir::new("onnx_gqa_verify");
         let bad_bundled = tmp.path().join(ROUTER_BUNDLED_GGUF_FILENAME);
@@ -7433,13 +7547,32 @@ mod tests {
         assert_eq!(bg_resp["ok"], false);
         assert_eq!(bg_resp["app_in_foreground"], false);
 
-        // Return to Foreground(0) and verify consent succeeds.
+        // Return to Foreground(0): model/voice text claiming "confirm yes" MUST stage a host-owned
+        // proposal (`status: "authorization_pending", granted: false`) without mutating persisted
+        // consent until host approval (`AGENTS.md` Rule 2 documented Pass-2 P0 host-owned approval gate)!
         assert_eq!(unsafe { ffi::sw_mobile_on_lifecycle_event(handle, 0) }, 0);
         let fg_resp = take_c_json(unsafe {
             ffi::sw_mobile_voice_command(handle, cmd_c.as_ptr(), ptr::null(), None, ptr::null_mut())
         });
-        assert_eq!(fg_resp["ok"], true);
-        assert_eq!(fg_resp["granted"], true);
+        assert_eq!(fg_resp["ok"], true, "{fg_resp}");
+        assert_eq!(fg_resp["status"], "authorization_pending");
+        assert_eq!(fg_resp["granted"], false);
+        let proposal_id = fg_resp["proposal"]["proposal_id"]
+            .as_str()
+            .expect("staged proposal_id");
+        let approve_c = CString::new(
+            json!({
+                "action": "approve_proposal",
+                "proposal_id": proposal_id,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let approved = take_c_json(unsafe {
+            ffi::sw_mobile_smart_coach_turn_json(handle, approve_c.as_ptr())
+        });
+        assert_eq!(approved["ok"], true, "{approved}");
+        assert_eq!(approved["granted"], true);
 
         unsafe { ffi::sw_mobile_destroy(handle) };
     }
@@ -7488,11 +7621,17 @@ mod tests {
         ));
         assert_eq!(ledger.egress_blocks, 1);
 
-        // AllowPrivateLanPairing allows paired_lan_offload.
+        // AllowPrivateLanPairing without authenticated paired session still rejects paired_lan_offload (`P0 #4`),
+        // and allows paired_lan_offload once `authenticated_lan_session` (`desktop_ack_verified == true`) is established.
         ledger.set_privacy_mode(PrivacyMode::AllowPrivateLanPairing);
+        assert!(matches!(
+            rt.switch_model_tier(ModelTier::PairedLanOffload, &dev_8gb, &mut ledger),
+            Err(NeuralError::TierSwitchRejected { .. })
+        ));
+        rt.set_authenticated_lan_session(true);
         let lan_rep = rt
             .switch_model_tier(ModelTier::PairedLanOffload, &dev_8gb, &mut ledger)
-            .expect("paired_lan_offload allowed when AllowPrivateLanPairing enabled");
+            .expect("paired_lan_offload allowed when AllowPrivateLanPairing + authenticated session active");
         assert_eq!(lan_rep.active_tier, ModelTier::PairedLanOffload);
         assert_eq!(lan_rep.router_kv_precision, "Q8_0");
 
@@ -7528,10 +7667,10 @@ mod tests {
             Err(NeuralError::BuilderUnavailable(_))
         ));
 
-        // Serious thermal halves builder_max_context; Critical downgrades to Tier1RouterOnly.
+        // Serious thermal clamps builder_max_context to 2048 (`ThermalInferenceClamp::for_state`); Critical downgrades to Tier1RouterOnly.
         rt.set_builder_max_context(16_384);
         let _ = rt.on_thermal_change(ThermalState::Serious);
-        assert_eq!(rt.builder_max_context(), 8_192);
+        assert_eq!(rt.builder_max_context(), 2_048);
         let _ = rt.on_thermal_change(ThermalState::Critical);
         assert_eq!(rt.active_tier(), ModelTier::Tier1RouterOnly);
     }
@@ -8641,15 +8780,80 @@ mod tests {
         assert_eq!(blocked_pair["ok"], false);
         unsafe { ffi::sw_mobile_destroy(airgap_handle) };
 
-        // LAN-enabled handle (mode 1) signs valid HMAC + TOTP + Ed25519 handshake and remote approval.
+        // LAN-enabled handle (mode 1): unattested pairing (`hardware_attestation: None`) MUST fail closed (`P0 #1`),
+        // and native Android StrongBox X.509 attestation signs valid canonical `PairDeviceRequest` handshake!
         let lan_handle = unsafe { ffi::sw_mobile_init(vault_cstr.as_ptr(), key.as_ptr(), 32, 1) };
         assert!(!lan_handle.is_null());
-        let ok_pair = take_c_json(unsafe {
+        let missing_att_pair = take_c_json(unsafe {
             ffi::sw_mobile_pair_lan_node(lan_handle, pair_req_cstr.as_ptr())
         });
-        assert_eq!(ok_pair["ok"], true);
+        assert_eq!(missing_att_pair["ok"], false, "{missing_att_pair}");
+        assert_eq!(
+            missing_att_pair["error"],
+            "biometric_hardware_attestation_required"
+        );
+
+        let seeker_bio_sk = [0x42u8; 32];
+        let seeker_x509_proof = ed25519_mesh::tests::test_make_android_strongbox_attestation_proof(
+            "seeker-01",
+            "seeker",
+            &seeker_bio_sk,
+        );
+        // Mixed nested `hardware_attestation` + flattened top-level `biometric_pubkey_hex` MUST ALSO fail closed!
+        let mixed_pair_cstr = CString::new(
+            json!({
+                "pairing_uri": uri.format_uri(),
+                "device_id": "seeker-01",
+                "device_name": "Solana Seeker",
+                "platform": "seeker",
+                "timestamp_ms": 1_234_567_890_000u64,
+                "biometric_pubkey_hex": seeker_x509_proof.biometric_pubkey_hex,
+                "hardware_attestation": seeker_x509_proof,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mixed_pair = take_c_json(unsafe {
+            ffi::sw_mobile_pair_lan_node(lan_handle, mixed_pair_cstr.as_ptr())
+        });
+        assert_eq!(mixed_pair["ok"], false, "{mixed_pair}");
+        assert_eq!(
+            mixed_pair["error"],
+            "biometric_hardware_attestation_required"
+        );
+
+        let valid_seeker_pair_cstr = CString::new(
+            json!({
+                "pairing_uri": uri.format_uri(),
+                "device_id": "seeker-01",
+                "device_name": "Solana Seeker",
+                "platform": "seeker",
+                "timestamp_ms": 1_234_567_890_000u64,
+                "hardware_attestation": seeker_x509_proof,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ok_pair = take_c_json(unsafe {
+            ffi::sw_mobile_pair_lan_node(lan_handle, valid_seeker_pair_cstr.as_ptr())
+        });
+        assert_eq!(ok_pair["ok"], true, "{ok_pair}");
         assert_eq!(ok_pair["totp_code"], "819424");
         assert_eq!(ok_pair["cloud_bytes_sent"], 0);
+        // Canonical `request_body` MUST NOT contain flattened `biometric_pubkey_hex` or `biometric_key_algorithm`!
+        let req_body_obj = ok_pair["request_body"].as_object().unwrap();
+        assert!(!req_body_obj.contains_key("biometric_pubkey_hex"));
+        assert!(!req_body_obj.contains_key("biometric_key_algorithm"));
+        assert!(req_body_obj.contains_key("biometric_key_bind_sig_hex"));
+        assert!(req_body_obj.contains_key("biometric_hardware_attestation"));
+        assert!(!ok_pair
+            .as_object()
+            .unwrap()
+            .contains_key("biometric_pubkey_hex"));
+        assert!(!ok_pair
+            .as_object()
+            .unwrap()
+            .contains_key("biometric_key_algorithm"));
 
         let dev_pk_hex = ok_pair["device_public_key_hex"].as_str().unwrap();
         let dev_pk = ed25519_mesh::hex_decode_exact::<32>(dev_pk_hex).unwrap();
@@ -8770,9 +8974,9 @@ mod tests {
         assert_eq!(seed_once_out["ok"], false);
         assert_eq!(seed_once_out["error"], "software_biometric_seed_forbidden");
 
-        // Enroll a hardware-attested NIST P-256 (`secp256r1`) biometric key signed by a platform
-        // hardware attestation root, verify desktop `POST /api/mesh/pair` ack signature via
-        // `sw_mobile_record_network_outcome`, sign poll headers via `sw_mobile_sign_mesh_poll_headers`,
+        // Enroll a hardware-attested NIST P-256 (`secp256r1`) biometric key via native Android Key Attestation X.509
+        // (`p256_root_transcript_v1` MUST fail closed on mobile platforms!), verify desktop `POST /api/mesh/pair` ack
+        // signature via `sw_mobile_record_network_outcome`, sign poll headers via `sw_mobile_sign_mesh_poll_headers`,
         // and approve `once` with a fresh P-256 `ECDSA-SHA256` signature over `biometric_challenge_nonce`!
         let hw_root_sk = [0x31u8; 32];
         let hw_root_pk = p256_public_key_uncompressed(&hw_root_sk).expect("root P-256 pk");
@@ -8793,7 +8997,7 @@ mod tests {
         let attest_sig_der = p256_encode_der_signature(&attest_sig_raw);
         let attest_sig_hex = ed25519_mesh::hex_encode(&attest_sig_der);
 
-        let attested_pair_cstr = CString::new(
+        let fallback_pair_cstr = CString::new(
             json!({
                 "pairing_uri": uri.format_uri(),
                 "device_id": "seeker-01",
@@ -8808,6 +9012,32 @@ mod tests {
                     "key_provenance": "strongbox",
                     "hardware_backed": true,
                 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let fallback_pair_out = take_c_json(unsafe {
+            ffi::sw_mobile_pair_lan_node(lan_handle, fallback_pair_cstr.as_ptr())
+        });
+        assert_eq!(fallback_pair_out["ok"], false, "{fallback_pair_out}");
+        assert_eq!(
+            fallback_pair_out["error"],
+            "biometric_hardware_attestation_required"
+        );
+
+        let android_x509_proof = ed25519_mesh::tests::test_make_android_strongbox_attestation_proof(
+            "seeker-01",
+            "android",
+            &hw_bio_sk,
+        );
+        let attested_pair_cstr = CString::new(
+            json!({
+                "pairing_uri": uri.format_uri(),
+                "device_id": "seeker-01",
+                "device_name": "Solana Seeker",
+                "platform": "android",
+                "timestamp_ms": 1_234_567_890_000u64,
+                "hardware_attestation": android_x509_proof,
             })
             .to_string(),
         )
@@ -8941,10 +9171,27 @@ mod tests {
             &req_bio_sig_bytes
         ));
 
-        // P1 #7b: Verify `sw_mobile_record_network_outcome` + `parse_and_verify_mesh_decide_response`
-        // accept BOTH `"workspace_files"` and `"closure"` TOCTOU modes honestly (without claiming
-        // `workspace_toctou_verified` when mode is `"closure"`), accept `"idempotent_replay": true`,
-        // and reject `"none"` or `toctou_verified == false`!
+        // P0 #3 & P1 #7b: Verify signed `selfware-mesh-decide-ack:v2` and `selfware-mesh-poll-ack:v1`
+        // via `sw_mobile_record_network_outcome` (including when top-level `desktop_signature_hex` is ALSO present!).
+        let desktop_pk_hex = ed25519_mesh::hex_encode(&desktop_pk);
+        let desktop_fp_hex = ed25519_fingerprint_hex(&desktop_pk);
+        let closure_tx = build_decide_ack_transcript(
+            "appr_0001",
+            "seeker-01",
+            "once",
+            "once",
+            &payload_sha,
+            "closure",
+            true,
+            false,
+            true,
+            false,
+            true,
+            1_234_567_890_555,
+            0,
+        );
+        let closure_sig_hex =
+            ed25519_mesh::hex_encode(&ed25519_sign(&desktop_sk, closure_tx.as_bytes()));
         let closure_decide_ack = json!({
             "status": "decided",
             "idempotent_replay": false,
@@ -8961,14 +9208,21 @@ mod tests {
             "biometric_verified": true,
             "decided_by_device_id": "seeker-01",
             "server_commit_timestamp_ms": 1_234_567_890_555u64,
+            "decided_at_unix_ms": 1_234_567_890_555u64,
+            "desktop_public_key_hex": desktop_pk_hex,
+            "desktop_fingerprint_hex": desktop_fp_hex,
+            "desktop_signature_hex": closure_sig_hex,
             "cloud_bytes_sent": 0,
         });
         let parsed_closure = parse_and_verify_mesh_decide_response(
             &closure_decide_ack.to_string(),
+            &desktop_pk_hex,
             Some("appr_0001"),
-            Some("seeker-01"),
+            "seeker-01",
             Some("once"),
             Some(&payload_sha),
+            Some(1_234_567_950_000),
+            Some(1_234_567_891_000),
         )
         .expect("closure decide ack must be accepted on mobile");
         assert_eq!(parsed_closure.toctou_mode, MeshApprovalToctouMode::Closure);
@@ -8977,7 +9231,96 @@ mod tests {
         assert!(parsed_closure.closure_toctou_verified);
         assert!(!parsed_closure.idempotent_replay);
 
-        // Idempotent network-retry replay via C-FFI `sw_mobile_record_network_outcome` succeeds!
+        // Missing explicit `cloud_bytes_sent` MUST fail closed (no `#[serde(default)]`!).
+        let mut missing_cloud = closure_decide_ack.clone();
+        missing_cloud
+            .as_object_mut()
+            .unwrap()
+            .remove("cloud_bytes_sent");
+        assert!(parse_and_verify_mesh_decide_response(
+            &missing_cloud.to_string(),
+            &desktop_pk_hex,
+            Some("appr_0001"),
+            "seeker-01",
+            Some("once"),
+            Some(&payload_sha),
+            None,
+            None,
+        )
+        .is_err());
+
+        // `"deny"` ALLOWS `toctou_mode == "none"` with `toctou_verified == false` when properly signed!
+        let deny_tx = build_decide_ack_transcript(
+            "appr_0002",
+            "seeker-01",
+            "deny",
+            "deny",
+            &payload_sha,
+            "none",
+            false,
+            false,
+            false,
+            false,
+            true,
+            1_234_567_890_600,
+            0,
+        );
+        let deny_sig_hex = ed25519_mesh::hex_encode(&ed25519_sign(&desktop_sk, deny_tx.as_bytes()));
+        let deny_ack = json!({
+            "status": "decided",
+            "idempotent_replay": false,
+            "approval_id": "appr_0002",
+            "decision": "deny",
+            "permission_answer": "deny",
+            "payload_sha256": payload_sha,
+            "toctou_mode": "none",
+            "toctou_verified": false,
+            "workspace_toctou_verified": false,
+            "closure_toctou_verified": false,
+            "hardware_attestation_verified": true,
+            "biometric_verified": true,
+            "decided_by_device_id": "seeker-01",
+            "server_commit_timestamp_ms": 1_234_567_890_600u64,
+            "decided_at_unix_ms": 1_234_567_890_600u64,
+            "desktop_public_key_hex": desktop_pk_hex,
+            "desktop_fingerprint_hex": desktop_fp_hex,
+            "desktop_signature_hex": deny_sig_hex,
+            "cloud_bytes_sent": 0,
+        });
+        let parsed_deny = parse_and_verify_mesh_decide_response(
+            &deny_ack.to_string(),
+            &desktop_pk_hex,
+            Some("appr_0002"),
+            "seeker-01",
+            Some("deny"),
+            Some(&payload_sha),
+            Some(1_234_567_950_000),
+            Some(1_234_567_890_600),
+        )
+        .expect("signed deny ack with toctou_mode=none must verify");
+        assert_eq!(parsed_deny.decision, "deny");
+        assert_eq!(parsed_deny.toctou_mode, MeshApprovalToctouMode::None);
+        assert!(!parsed_deny.toctou_verified);
+
+        // Idempotent network-retry replay via C-FFI `sw_mobile_record_network_outcome` succeeds —
+        // EVEN WHEN `desktop_signature_hex` is ALSO supplied at top level (MUST NOT trigger pairing rollback)!
+        let replay_tx = build_decide_ack_transcript(
+            "appr_0001",
+            "seeker-01",
+            "once",
+            "once",
+            &payload_sha,
+            "closure",
+            true,
+            false,
+            true,
+            true,
+            true,
+            1_234_567_890_555,
+            0,
+        );
+        let replay_sig_hex =
+            ed25519_mesh::hex_encode(&ed25519_sign(&desktop_sk, replay_tx.as_bytes()));
         let replay_closure_ack = json!({
             "status": "decided",
             "idempotent_replay": true,
@@ -8994,19 +9337,26 @@ mod tests {
             "biometric_verified": true,
             "decided_by_device_id": "seeker-01",
             "server_commit_timestamp_ms": 1_234_567_890_555u64,
+            "decided_at_unix_ms": 1_234_567_890_555u64,
+            "desktop_public_key_hex": desktop_pk_hex,
+            "desktop_fingerprint_hex": desktop_fp_hex,
+            "desktop_signature_hex": replay_sig_hex,
             "cloud_bytes_sent": 0,
         });
         let decide_outcome_cstr = CString::new(
             json!({
-                "purpose": "mesh_decide_ack",
+                "purpose": "lan_pairing",
                 "url": "http://192.168.1.42:7777/api/mesh/approvals/appr_0001/decide",
                 "resolved_ip": "192.168.1.42",
                 "status_code": 200,
                 "tx_bytes": 640,
                 "rx_bytes": 420,
+                "desktop_signature_hex": replay_sig_hex,
                 "expected_approval_id": "appr_0001",
                 "expected_decision": "once",
                 "expected_payload_sha256": payload_sha,
+                "expected_approval_expires_at_ms": 1_234_567_950_000u64,
+                "client_now_unix_ms": 1_234_567_891_000u64,
                 "decide_response_json": replay_closure_ack,
             })
             .to_string(),
@@ -9017,6 +9367,11 @@ mod tests {
         });
         assert_eq!(decide_outcome["ok"], true, "{decide_outcome}");
         assert_eq!(decide_outcome["decide_ack_verified"], true);
+        assert_eq!(
+            decide_outcome["paired_mesh_session"]["desktop_ack_verified"],
+            true,
+            "decide_response_json with top-level desktop_signature_hex must NOT roll back paired session"
+        );
         assert_eq!(decide_outcome["idempotent_replay"], true);
         assert_eq!(decide_outcome["toctou_mode"], "closure");
         assert_eq!(decide_outcome["toctou_verified"], true);
@@ -9027,16 +9382,73 @@ mod tests {
             1_234_567_890_555u64
         );
 
-        // `"toctou_mode": "none"` (even if forged `toctou_verified: true`) and dishonest
-        // `"closure"` claiming `workspace_toctou_verified: true` MUST fail closed!
+        // Verify signed `poll_response_json` via `sw_mobile_record_network_outcome` (with top-level `desktop_signature_hex`)!
+        let card1 = VerifiedMeshPendingApprovalCard {
+            approval_id: "appr_0001".to_string(),
+            payload_sha256: payload_sha.clone(),
+            biometric_challenge_nonce: challenge_nonce.to_string(),
+            expires_at_ms: 1_234_567_950_000,
+            toctou_mode: MeshApprovalToctouMode::Closure,
+            tool_name: Some("shell_exec".to_string()),
+        };
+        let poll_digest = compute_poll_approvals_digest_sha256(std::slice::from_ref(&card1));
+        let poll_ack_tx = build_poll_approvals_ack_transcript(
+            "seeker-01",
+            1_234_567_891_000,
+            1_234_567_891_050,
+            1,
+            &poll_digest,
+        );
+        let poll_ack_sig_hex =
+            ed25519_mesh::hex_encode(&ed25519_sign(&desktop_sk, poll_ack_tx.as_bytes()));
+        let poll_resp_json = json!({
+            "approvals": [card1],
+            "count": 1,
+            "polled_at_unix_ms": 1_234_567_891_050u64,
+            "approvals_digest_sha256": poll_digest,
+            "desktop_public_key_hex": desktop_pk_hex,
+            "desktop_fingerprint_hex": desktop_fp_hex,
+            "desktop_signature_hex": poll_ack_sig_hex,
+            "cloud_bytes_sent": 0,
+        });
+        let poll_outcome_cstr = CString::new(
+            json!({
+                "purpose": "lan_pairing",
+                "url": "http://192.168.1.42:7777/api/mesh/approvals",
+                "resolved_ip": "192.168.1.42",
+                "status_code": 200,
+                "tx_bytes": 210,
+                "rx_bytes": 520,
+                "desktop_signature_hex": poll_ack_sig_hex,
+                "expected_poll_request_timestamp_ms": 1_234_567_891_000u64,
+                "poll_response_json": poll_resp_json,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let poll_outcome = take_c_json(unsafe {
+            ffi::sw_mobile_record_network_outcome(lan_handle, poll_outcome_cstr.as_ptr())
+        });
+        assert_eq!(poll_outcome["ok"], true, "{poll_outcome}");
+        assert_eq!(poll_outcome["poll_ack_verified"], true);
+        assert_eq!(poll_outcome["poll_count"], 1);
+        assert_eq!(
+            poll_outcome["paired_mesh_session"]["desktop_ack_verified"],
+            true
+        );
+
+        // `"toctou_mode": "none"` on `"once"` and dishonest `"closure"` claiming `workspace_toctou_verified: true` MUST fail closed!
         let mut forged_none = closure_decide_ack.clone();
         forged_none["toctou_mode"] = json!("none");
         assert!(parse_and_verify_mesh_decide_response(
             &forged_none.to_string(),
+            &desktop_pk_hex,
             Some("appr_0001"),
-            Some("seeker-01"),
+            "seeker-01",
             Some("once"),
             Some(&payload_sha),
+            None,
+            None,
         )
         .is_err());
 
@@ -9044,10 +9456,13 @@ mod tests {
         dishonest_closure["workspace_toctou_verified"] = json!(true);
         assert!(parse_and_verify_mesh_decide_response(
             &dishonest_closure.to_string(),
+            &desktop_pk_hex,
             Some("appr_0001"),
-            Some("seeker-01"),
+            "seeker-01",
             Some("once"),
             Some(&payload_sha),
+            None,
+            None,
         )
         .is_err());
 
@@ -9059,6 +9474,9 @@ mod tests {
                 "status_code": 200,
                 "tx_bytes": 100,
                 "rx_bytes": 100,
+                "expected_approval_id": "appr_0001",
+                "expected_decision": "once",
+                "expected_payload_sha256": payload_sha,
                 "decide_response_json": forged_none,
             })
             .to_string(),
@@ -9073,6 +9491,47 @@ mod tests {
             "approval_decide_response_unverified"
         );
         assert_eq!(bad_decide_out["toctou_verified"], false);
+
+        // Missing or empty `expected_approval_id`, `expected_decision`, or `expected_payload_sha256`
+        // MUST fail closed with `"missing_expected_decision_binding"` by default!
+        let missing_binding_cstr = CString::new(
+            json!({
+                "purpose": "lan_pairing",
+                "url": "http://192.168.1.42:7777/api/mesh/approvals/appr_0001/decide",
+                "resolved_ip": "192.168.1.42",
+                "status_code": 200,
+                "tx_bytes": 120,
+                "rx_bytes": 120,
+                "expected_approval_id": "appr_0001",
+                "expected_decision": "",
+                "expected_payload_sha256": payload_sha,
+                "decide_response_json": closure_decide_ack,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let missing_binding_out = take_c_json(unsafe {
+            ffi::sw_mobile_record_network_outcome(lan_handle, missing_binding_cstr.as_ptr())
+        });
+        assert_eq!(missing_binding_out["ok"], false, "{missing_binding_out}");
+        assert_eq!(
+            missing_binding_out["error"],
+            "missing_expected_decision_binding"
+        );
+        assert_eq!(missing_binding_out["decide_ack_verified"], false);
+
+        assert!(parse_and_verify_mesh_decide_response(
+            &closure_decide_ack.to_string(),
+            &desktop_pk_hex,
+            None,
+            "seeker-01",
+            Some("once"),
+            Some(&payload_sha),
+            None,
+            None,
+        )
+        .unwrap_err()
+        .contains("missing_expected_decision_binding"));
 
         assert_eq!(
             parse_mesh_pending_approval_card_toctou_mode(r#"{"toctou_mode":"workspace_files"}"#)
@@ -9233,14 +9692,14 @@ mod tests {
             cancel_on_second: bool,
             destroy_on_first: bool,
         }
-        unsafe extern "C" fn reentry_cb(token: *const c_char, user_data: *mut c_void) -> bool {
+        unsafe extern "C" fn reentry_cb(token: *const c_char, user_data: *mut c_void) -> i32 {
             assert!(!token.is_null());
             let ctx = unsafe { &mut *(user_data as *mut ReentryCtx) };
             ctx.calls += 1;
             if ctx.destroy_on_first {
                 // Same-thread callback destroy MUST NOT deadlock or UAF!
                 unsafe { ffi::sw_mobile_destroy(ctx.handle) };
-                return false;
+                return 0;
             }
             let ledger = take_c_json(unsafe { ffi::sw_mobile_privacy_ledger_json(ctx.handle) });
             assert_eq!(ledger["ok"], true);
@@ -9250,7 +9709,11 @@ mod tests {
                 unsafe { ffi::sw_mobile_on_lifecycle_event(ctx.handle, 0) },
                 0
             );
-            !(ctx.cancel_on_second && ctx.calls >= 2)
+            if ctx.cancel_on_second && ctx.calls >= 2 {
+                0
+            } else {
+                1
+            }
         }
 
         // First test clean `on_token_v2` cancellation (`0`): must abort before vault commit!
@@ -9306,14 +9769,14 @@ mod tests {
             .unwrap()
             .to_string();
         assert_eq!(built_v1["bundle"]["version"], 1);
-        assert_eq!(built_v1["op_generation"], 1);
+        assert_eq!(built_v1["op_generation"], 2);
 
-        // 2. Build a canonical fenced widget action via `sw_mobile_build_widget_action_json` (`op_generation=1, expected_version=1`).
+        // 2. Build a canonical fenced widget action via `sw_mobile_build_widget_action_json` (`op_generation=2, expected_version=1`).
         let widget_req_cstr = CString::new(
             json!({
                 "app_id": app_id,
                 "expected_version": 1,
-                "op_generation": 1,
+                "op_generation": 2,
                 "action_id": action_id,
                 "inputs": { "note": "first glass", "ml": 250 }
             })
@@ -9332,8 +9795,9 @@ mod tests {
             ffi::sw_mobile_dispatch_action(handle, app_id_cstr.as_ptr(), payload_cstr.as_ptr())
         });
         assert_eq!(disp_ok["ok"], true, "{disp_ok}");
+        assert_eq!(disp_ok["op_generation"], 3);
 
-        // Upgrade app to v2 -> advances `bundle.version = 2` and `op_generation = 2`!
+        // Upgrade app to v2 -> advances `bundle.version = 2` and `op_generation = 4`!
         let edit_cstr = CString::new("Add a 10 minute hydration reminder timer").unwrap();
         let built_v2 = take_c_json(unsafe {
             ffi::sw_mobile_build_or_edit_micro_app_v2(
@@ -9347,7 +9811,7 @@ mod tests {
         });
         assert_eq!(built_v2["ok"], true, "{built_v2}");
         assert_eq!(built_v2["bundle"]["version"], 2);
-        assert_eq!(built_v2["op_generation"], 2);
+        assert_eq!(built_v2["op_generation"], 4);
 
         // Stale v1 action payload (`expected_version=1, op_generation=1`) MUST now be rejected by the completion fence!
         let stale_disp = take_c_json(unsafe {

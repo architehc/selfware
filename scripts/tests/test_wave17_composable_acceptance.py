@@ -507,10 +507,11 @@ class Wave17ComposableAcceptanceTests(unittest.TestCase):
         self.assertNotIn("SovereignAppForgeSchemaSafety.lean", checked_models)
         self.assertIn("ComponentCompositionLatticeBounds.lean", checked_models)
         self.assertIn("MobileSubstrateP0P1SafetyInvariants.lean", checked_models)
+        self.assertIn("ClosedLoopPreferenceLearningBounds.lean", checked_models)
         self.assertEqual(
             len(checked_models),
-            37,
-            f"Expected scripts/check_formal.sh to check exact 37 Lean 4 models, found {len(checked_models)}: {sorted(checked_models)}",
+            38,
+            f"Expected scripts/check_formal.sh to check exact 38 Lean 4 models, found {len(checked_models)}: {sorted(checked_models)}",
         )
 
     def test_02_wave9_and_existing_studio_counts_preserved(self) -> None:

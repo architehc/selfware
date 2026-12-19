@@ -1362,10 +1362,16 @@ where
 
     match Cli::try_parse_from(&os_args) {
         Ok(mut cli) => {
-            if raw_wants_json && !is_structured_format(cli.output_format) {
+            let command_owns_domain_format_json =
+                matches!(cli.command, Some(Commands::Graph { .. }));
+            if raw_wants_json
+                && !command_owns_domain_format_json
+                && !is_structured_format(cli.output_format)
+            {
                 cli.output_format = HeadlessOutputFormat::Json;
             }
-            let json_requested = raw_wants_json || is_structured_format(cli.output_format);
+            let json_requested = is_structured_format(cli.output_format)
+                || (raw_wants_json && !command_owns_domain_format_json);
             EarlyCliParseOutcome::Parsed {
                 cli: Box::new(cli),
                 json_requested,
@@ -1455,11 +1461,16 @@ where
                 if rewritten != os_args {
                     match Cli::try_parse_from(&rewritten) {
                         Ok(mut cli) => {
-                            if raw_wants_json && !is_structured_format(cli.output_format) {
+                            let command_owns_domain_format_json =
+                                matches!(cli.command, Some(Commands::Graph { .. }));
+                            if raw_wants_json
+                                && !command_owns_domain_format_json
+                                && !is_structured_format(cli.output_format)
+                            {
                                 cli.output_format = HeadlessOutputFormat::Json;
                             }
-                            let json_requested =
-                                raw_wants_json || is_structured_format(cli.output_format);
+                            let json_requested = is_structured_format(cli.output_format)
+                                || (raw_wants_json && !command_owns_domain_format_json);
                             return EarlyCliParseOutcome::Parsed {
                                 cli: Box::new(cli),
                                 json_requested,

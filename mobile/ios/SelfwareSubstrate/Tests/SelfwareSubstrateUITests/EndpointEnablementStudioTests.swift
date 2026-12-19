@@ -8,7 +8,19 @@ import XCTest
 final class EndpointEnablementStudioTests: XCTestCase {
 
     func testEndpointRadarDiscoversAllSixTiersAndEnforcesEe1PerOriginCredentialIsolation() {
-        var state = EndpointEnablementStudioState(airGapLocked: true, jetsamBudgetMb: 2_400)
+        // Production default (`isPreviewSandbox == false`) starts honest/unmeasured with 0.0 latency & https:// loopback origins
+        let prodState = EndpointEnablementStudioState(airGapLocked: true, jetsamBudgetMb: 2_400)
+        XCTAssertFalse(prodState.isPreviewSandbox)
+        XCTAssertEqual(prodState.spawner.healthState, .unmeasured)
+        XCTAssertEqual(prodState.spawner.activeHealthUrl, "https://127.0.0.1:8787/health")
+        for ep in prodState.discoveredEndpoints {
+            XCTAssertFalse(ep.originTuple.hasPrefix("http://"), "Production studio/LAN defaults must use https:// (IO-11): \(ep.originTuple)")
+            XCTAssertEqual(ep.latencyMs, 0.0, accuracy: 0.001)
+            XCTAssertFalse(ep.isLiveSocketProbed)
+        }
+
+        // Preview Sandbox walkthrough (`isPreviewSandbox == true`, Rule-2 user-approved)
+        var state = EndpointEnablementStudioState(airGapLocked: true, jetsamBudgetMb: 2_400, isPreviewSandbox: true)
         XCTAssertEqual(state.postureBadgeLabel, "AIR-GAP · 0 B CLOUD")
         XCTAssertEqual(state.domainLoraLabel, "lora-domain-endpoint-enablement (3.82 MB)")
         XCTAssertEqual(state.discoveredEndpoints.count, 6)
@@ -60,7 +72,15 @@ final class EndpointEnablementStudioTests: XCTestCase {
         XCTAssertEqual(LocalInferenceRuntimeKind.allCases.count, 5)
         XCTAssertEqual(LocalInferenceModelKind.allCases.count, 4)
 
-        var state = EndpointEnablementStudioState(airGapLocked: true, jetsamBudgetMb: 2_400)
+        // Production default (`isPreviewSandbox == false`) refuses to fabricate 14.2 ms /health READY without a live probe!
+        let prodInitial = EndpointEnablementStudioState(airGapLocked: true, jetsamBudgetMb: 2_400, isPreviewSandbox: false)
+        let prodSpawnAttempt = EndpointEnablementEvaluator.spawnLocalStack(prodInitial)
+        XCTAssertEqual(prodSpawnAttempt.spawner.healthState, .unsupportedOnMobileSandbox)
+        XCTAssertFalse(prodSpawnAttempt.spawner.isRunning)
+        XCTAssertTrue(prodSpawnAttempt.spawner.summary.contains("iOS app sandbox forbids spawning external server daemons"))
+
+        // Explicit Preview Sandbox mode (`isPreviewSandbox == true`, Rule-2 user-approved)
+        var state = EndpointEnablementStudioState(airGapLocked: true, jetsamBudgetMb: 2_400, isPreviewSandbox: true)
         XCTAssertFalse(state.spawner.isRunning)
         XCTAssertTrue(state.spawner.kvFourBitLocked)
 
@@ -74,7 +94,7 @@ final class EndpointEnablementStudioTests: XCTestCase {
         XCTAssertFalse(refusedWildcard.spawner.isRunning)
         XCTAssertTrue(refusedWildcard.spawner.summary.contains(EndpointEnablementConstants.loopbackWildcardRefusalCode))
 
-        // Select MLX Server + Ouro-1.4B Looped and spawn on 127.0.0.1 -> /health READY
+        // Select MLX Server + Ouro-1.4B Looped and simulate spawn in Preview Sandbox -> /health READY
         state = EndpointEnablementEvaluator.selectRuntime(.mlxServer, on: state)
         state = EndpointEnablementEvaluator.selectModel(.ouro1_4bLooped, on: state)
         XCTAssertTrue(state.spawner.jetsamAdmissionFitsLocally)
@@ -84,9 +104,10 @@ final class EndpointEnablementStudioTests: XCTestCase {
         XCTAssertEqual(state.spawner.healthState, .ready)
         XCTAssertEqual(state.spawner.bindHost, "127.0.0.1")
         XCTAssertTrue(state.spawner.kvFourBitLocked)
-        XCTAssertEqual(state.spawner.activeHealthUrl, "http://127.0.0.1:8080/health")
+        XCTAssertEqual(state.spawner.activeHealthUrl, "https://127.0.0.1:8080/health")
         XCTAssertTrue(state.spawner.healthState.badgeLabel.contains("READY"))
         XCTAssertTrue(state.spawner.summary.contains("/health READY"))
+        XCTAssertTrue(state.spawner.summary.contains("PREVIEW SANDBOX · SIMULATED"))
 
         // Qwen4-35B-A3B GSQ-RCO --ple admission flagging on tight 1200 MB Jetsam budget
         var tightPhone = EndpointEnablementStudioState(airGapLocked: true, jetsamBudgetMb: 1_200)
@@ -146,7 +167,7 @@ final class EndpointEnablementStudioTests: XCTestCase {
     }
 
     func testRoutingMatrixEnforcesEe4SwcfgUndoRollbackEe5VaultLocalLockAndEe6FourHopAcyclicFailover() {
-        var state = EndpointEnablementStudioState(airGapLocked: false, jetsamBudgetMb: 2_400)
+        var state = EndpointEnablementStudioState(airGapLocked: false, jetsamBudgetMb: 2_400, isPreviewSandbox: true)
         state = EndpointEnablementEvaluator.connectOpenRouter(state)
         XCTAssertEqual(state.openRouter.connectionStatus, .connectedZdr)
 
@@ -155,7 +176,7 @@ final class EndpointEnablementStudioTests: XCTestCase {
         XCTAssertNotNil(vaultAssignment)
         XCTAssertEqual(vaultAssignment?.lockedLocalEe5, true)
         XCTAssertEqual(vaultAssignment?.privacyTier, .tier0InProcess)
-        XCTAssertEqual(vaultAssignment?.endpointOrigin, "http://127.0.0.1:8787")
+        XCTAssertEqual(vaultAssignment?.endpointOrigin, "https://127.0.0.1:8787")
 
         // EE5 negative test: attempting to assign Tier-3 cloud/broker endpoint to Vault L3 / Warden fails closed
         let attempt = EndpointEnablementEvaluator.attemptAssignWorkloadRoute(
@@ -301,7 +322,10 @@ final class EndpointEnablementStudioTests: XCTestCase {
 
     @MainActor
     func testStudioSheetViewModelAndAdaptiveBentoRenderFrom375ptIphone16eTo1024ptIpadAirWithZeroOverflow() throws {
-        let vm = EndpointEnablementStudioViewModel(airGapHardLock: true)
+        let vm = EndpointEnablementStudioViewModel(
+            initialState: EndpointEnablementStudioState(airGapLocked: true, isPreviewSandbox: true),
+            airGapHardLock: true
+        )
         vm.scanEndpoints()
         XCTAssertEqual(vm.state.radarScanCount, 1)
         vm.spawnStack()

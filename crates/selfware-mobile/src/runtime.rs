@@ -21,8 +21,10 @@ use thiserror::Error;
 use crate::layout::AppLayoutTemplate;
 use crate::micro_app::{
     check_identifier_field_for_runtime, check_safe_text_for_runtime, compute_local_summary,
-    evaluate_guardrails_with_records, validate_app_id, ExportFormat, MicroAppBundle, MicroAppError,
-    SwlAction, UiNode,
+    evaluate_guardrails_with_records, fsrs5_review_checked, validate_action_id_bounds,
+    validate_action_json_depth_and_fields, validate_app_id, ExportFormat, MicroAppBundle,
+    MicroAppError, SwlAction, UiNode, DEFAULT_MAX_RECORDS_PER_COLLECTION, MAX_ACTION_FIELDS,
+    MAX_ACTION_ID_BYTES, MAX_ACTION_STRING_BYTES, MAX_COLLECTIONS_PER_APP, MAX_STATE_KV_ENTRIES,
 };
 use crate::peripherals::{
     PeripheralCommand, PeripheralInterface, PeripheralPolicyEngine, PeripheralPolicyError,
@@ -138,6 +140,16 @@ pub struct FencedActionDispatchRequest {
     /// Expected handle operation/topology generation (`>= 1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op_generation: Option<u64>,
+    /// Optional client-assigned operation correlation identifier (strictly separated from authoritative `op_generation`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_op_id: Option<u64>,
+    /// Optional interactive widget kind propagated from [`crate::micro_app::build_widget_action_payload`] (`P1/P2 #8`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "widget_type"
+    )]
+    pub widget_kind: Option<String>,
 }
 
 /// Deterministic live state computed from `(MicroAppBundle, MicroAppDataStore, search_query, active_tab)`.
@@ -231,6 +243,8 @@ pub fn execute_action_with_peripherals(
         expected_version: None,
         expected_data_revision: None,
         op_generation: None,
+        client_op_id: None,
+        widget_kind: None,
     };
     execute_fenced_action_with_peripherals(
         vault,
@@ -318,6 +332,62 @@ pub fn execute_fenced_action_with_peripherals(
     }
 
     let req = &fenced.request;
+    validate_action_id_bounds(&req.action_id)?;
+    let serialized_len = serde_json::to_vec(fenced)
+        .map(|b| b.len())
+        .unwrap_or(usize::MAX);
+    if serialized_len > crate::ffi::MAX_ACTION_PAYLOAD_JSON_BYTES {
+        return Err(RuntimeError::InvalidInput {
+            field: "payload".to_string(),
+            reason: format!(
+                "action dispatch payload byte length ({serialized_len}) exceeds MAX_ACTION_PAYLOAD_JSON_BYTES ({})",
+                crate::ffi::MAX_ACTION_PAYLOAD_JSON_BYTES
+            ),
+        });
+    }
+    if req.inputs.len() > MAX_ACTION_FIELDS {
+        return Err(RuntimeError::InvalidInput {
+            field: "inputs".to_string(),
+            reason: format!(
+                "action inputs count ({}) exceeds MAX_ACTION_FIELDS ({MAX_ACTION_FIELDS})",
+                req.inputs.len()
+            ),
+        });
+    }
+    if let Some(ref sq) = req.search_query {
+        if sq.len() > MAX_ACTION_STRING_BYTES {
+            return Err(RuntimeError::InvalidInput {
+                field: "search_query".to_string(),
+                reason: format!(
+                    "search_query byte length ({}) exceeds MAX_ACTION_STRING_BYTES ({MAX_ACTION_STRING_BYTES})",
+                    sq.len()
+                ),
+            });
+        }
+    }
+    if let Some(ref tab) = req.active_tab {
+        if tab.len() > MAX_ACTION_ID_BYTES {
+            return Err(RuntimeError::InvalidInput {
+                field: "active_tab".to_string(),
+                reason: format!(
+                    "active_tab byte length ({}) exceeds MAX_ACTION_ID_BYTES ({MAX_ACTION_ID_BYTES})",
+                    tab.len()
+                ),
+            });
+        }
+    }
+    for (k, v) in &req.inputs {
+        if k.len() > MAX_ACTION_ID_BYTES {
+            return Err(RuntimeError::InvalidInput {
+                field: format!("inputs.{k}"),
+                reason: format!(
+                    "input key byte length ({}) exceeds MAX_ACTION_ID_BYTES ({MAX_ACTION_ID_BYTES})",
+                    k.len()
+                ),
+            });
+        }
+        validate_action_json_depth_and_fields(&format!("inputs.{k}"), v)?;
+    }
     if bundle.id == crate::medical_templates::MedicalTemplateId::ElderEobScamShield.as_str() {
         if let Err(crate::medical_templates::MedicalTemplateError::HalFirewallBlocked {
             target,
@@ -365,6 +435,7 @@ pub fn execute_fenced_action_with_peripherals(
             });
         }
     }
+    screen_runtime_action_request(req, privacy_mode)?;
 
     let mut store = vault.load_data(&bundle.id)?;
     let initial_revision = store.revision;
@@ -408,6 +479,17 @@ pub fn execute_fenced_action_with_peripherals(
                 record_map.insert("completed".to_string(), Value::Bool(true));
             }
 
+            if !store.records.contains_key(collection)
+                && store.records.len() >= MAX_COLLECTIONS_PER_APP
+            {
+                return Err(RuntimeError::MicroApp(MicroAppError::GuardrailRejected {
+                    rule_id: "max_collections_per_app".to_string(),
+                    reason: format!(
+                        "micro-app '{}' reached MAX_COLLECTIONS_PER_APP ({MAX_COLLECTIONS_PER_APP})",
+                        bundle.id
+                    ),
+                }));
+            }
             let existing_records = store
                 .records
                 .get(collection)
@@ -420,6 +502,24 @@ pub fn execute_fenced_action_with_peripherals(
                 existing_records,
                 None,
             )?;
+            if existing_records.len() >= DEFAULT_MAX_RECORDS_PER_COLLECTION
+                && !bundle.swl_workflow.guardrails.iter().any(|r| {
+                    matches!(
+                        &r.check,
+                        crate::micro_app::GuardrailCheck::MaxRecordsPerCollection {
+                            collection: target,
+                            ..
+                        } if target == collection
+                    )
+                })
+            {
+                return Err(RuntimeError::MicroApp(MicroAppError::GuardrailRejected {
+                    rule_id: "default_max_records_per_collection".to_string(),
+                    reason: format!(
+                        "collection '{collection}' reached default max limit of {DEFAULT_MAX_RECORDS_PER_COLLECTION} records"
+                    ),
+                }));
+            }
 
             store
                 .records
@@ -469,10 +569,28 @@ pub fn execute_fenced_action_with_peripherals(
                 }
             })?;
             let mut candidate = records[idx].as_object().cloned().unwrap_or_default();
+            let existing_snapshot = candidate.clone();
             for f in fields {
                 if let Some(new_v) = req.inputs.get(f) {
                     candidate.insert(f.clone(), new_v.clone());
                 }
+            }
+            if let Some((stab_field, diff_field, due_field)) = resolve_flashcard_deck_fields(
+                &bundle.ui_tree,
+                &req.action_id,
+                collection,
+                fenced.widget_kind.as_deref(),
+                &req.inputs,
+            ) {
+                apply_authoritative_flashcard_fsrs_update(
+                    &existing_snapshot,
+                    &mut candidate,
+                    &req.inputs,
+                    &stab_field,
+                    &diff_field,
+                    &due_field,
+                    now_ms,
+                )?;
             }
             evaluate_guardrails_with_records(
                 &bundle.swl_workflow,
@@ -614,6 +732,15 @@ pub fn execute_fenced_action_with_peripherals(
                     field: value_field.clone(),
                     reason: "SetStateValue requires value_field in inputs".to_string(),
                 })?;
+            if !store.kv.contains_key(key) && store.kv.len() >= MAX_STATE_KV_ENTRIES {
+                return Err(RuntimeError::MicroApp(MicroAppError::GuardrailRejected {
+                    rule_id: "max_state_kv_entries".to_string(),
+                    reason: format!(
+                        "micro-app '{}' reached MAX_STATE_KV_ENTRIES ({MAX_STATE_KV_ENTRIES})",
+                        bundle.id
+                    ),
+                }));
+            }
             store.kv.insert(key.clone(), val);
             store.revision = store.revision.saturating_add(1);
             mutated = true;
@@ -635,6 +762,15 @@ pub fn execute_fenced_action_with_peripherals(
                 .and_then(Value::as_str)
                 .or_else(|| infer_numeric_field(bundle, source_collection, target_metric));
             let val = compute_local_summary(records, numeric_field, *operation);
+            if !store.kv.contains_key(target_metric) && store.kv.len() >= MAX_STATE_KV_ENTRIES {
+                return Err(RuntimeError::MicroApp(MicroAppError::GuardrailRejected {
+                    rule_id: "max_state_kv_entries".to_string(),
+                    reason: format!(
+                        "micro-app '{}' reached MAX_STATE_KV_ENTRIES ({MAX_STATE_KV_ENTRIES})",
+                        bundle.id
+                    ),
+                }));
+            }
             store.kv.insert(target_metric.clone(), Value::from(val));
             store.revision = store.revision.saturating_add(1);
             mutated = true;
@@ -764,6 +900,15 @@ pub fn execute_fenced_action_with_peripherals(
             }
 
             if let Some(state_key) = target_state_key {
+                if !store.kv.contains_key(state_key) && store.kv.len() >= MAX_STATE_KV_ENTRIES {
+                    return Err(RuntimeError::MicroApp(MicroAppError::GuardrailRejected {
+                        rule_id: "max_state_kv_entries".to_string(),
+                        reason: format!(
+                            "micro-app '{}' reached MAX_STATE_KV_ENTRIES ({MAX_STATE_KV_ENTRIES})",
+                            bundle.id
+                        ),
+                    }));
+                }
                 store.kv.insert(
                     state_key.clone(),
                     serde_json::json!({
@@ -1373,6 +1518,336 @@ fn format_utc_date(unix_secs: u64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
     format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn screen_runtime_string(
+    field_path: &str,
+    s: &str,
+    privacy_mode: PrivacyMode,
+) -> Result<(), RuntimeError> {
+    let _ = privacy_mode;
+    if s.contains('\0') {
+        return Err(RuntimeError::MicroApp(MicroAppError::SecurityViolation {
+            field: field_path.to_string(),
+            reason: "blocked NUL byte in action payload".to_string(),
+        }));
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.contains("169.254.169.254")
+        || lower.contains("100.100.100.200")
+        || lower.contains("fd00:ec2::254")
+        || lower.contains("metadata.google.internal")
+        || crate::privacy::check_ssrf_metadata_url(s).is_some()
+    {
+        return Err(RuntimeError::MicroApp(MicroAppError::SecurityViolation {
+            field: field_path.to_string(),
+            reason: "blocked cloud metadata SSRF host in action payload".to_string(),
+        }));
+    }
+    if lower.contains("<script")
+        || lower.contains("javascript:")
+        || lower.contains("vbscript:")
+        || lower.contains("data:text/html")
+    {
+        return Err(RuntimeError::MicroApp(MicroAppError::SecurityViolation {
+            field: field_path.to_string(),
+            reason: "blocked script/URI injection in action payload".to_string(),
+        }));
+    }
+    if lower.contains("-----begin private key-----")
+        || lower.contains("-----begin rsa private key-----")
+        || lower.contains("-----begin ec private key-----")
+        || lower.contains("-----begin openssh private key-----")
+        || crate::privacy::contains_disallowed_secret_or_config_export(s)
+    {
+        return Err(RuntimeError::MicroApp(MicroAppError::SecurityViolation {
+            field: field_path.to_string(),
+            reason: "blocked raw secret, seed, or private key material in action payload"
+                .to_string(),
+        }));
+    }
+    Ok(())
+}
+
+fn screen_runtime_json_value(
+    field_path: &str,
+    val: &Value,
+    privacy_mode: PrivacyMode,
+) -> Result<(), RuntimeError> {
+    match val {
+        Value::String(s) => screen_runtime_string(field_path, s, privacy_mode),
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                screen_runtime_json_value(&format!("{field_path}[{idx}]"), item, privacy_mode)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                let child = format!("{field_path}.{k}");
+                screen_runtime_string(&child, k, privacy_mode)?;
+                screen_runtime_json_value(&child, v, privacy_mode)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn screen_runtime_action_request(
+    req: &ActionDispatchRequest,
+    privacy_mode: PrivacyMode,
+) -> Result<(), RuntimeError> {
+    screen_runtime_string("action_id", &req.action_id, privacy_mode)?;
+    if let Some(ref sq) = req.search_query {
+        screen_runtime_string("search_query", sq, privacy_mode)?;
+    }
+    if let Some(ref tab) = req.active_tab {
+        screen_runtime_string("active_tab", tab, privacy_mode)?;
+    }
+    for (k, v) in &req.inputs {
+        let path = format!("inputs.{k}");
+        screen_runtime_string(&path, k, privacy_mode)?;
+        screen_runtime_json_value(&path, v, privacy_mode)?;
+    }
+    Ok(())
+}
+
+fn find_flashcard_deck_in_ui_tree(
+    node: &UiNode,
+    action_id: &str,
+    collection: &str,
+    match_by_collection_only: bool,
+) -> Option<(String, String, String)> {
+    match node {
+        UiNode::FlashcardDeck {
+            collection: deck_col,
+            stability_field,
+            difficulty_field,
+            due_field,
+            review_action_id,
+            ..
+        } => {
+            let exact_action =
+                review_action_id.as_deref() == Some(action_id) && deck_col == collection;
+            let collection_match = match_by_collection_only && deck_col == collection;
+            if exact_action || collection_match {
+                return Some((
+                    stability_field.clone(),
+                    difficulty_field.clone(),
+                    due_field.clone(),
+                ));
+            }
+            None
+        }
+        UiNode::VStack { children, .. }
+        | UiNode::HStack { children, .. }
+        | UiNode::Grid { children, .. }
+        | UiNode::Card { children, .. }
+        | UiNode::Form { children, .. } => {
+            for child in children {
+                if let Some(found) = find_flashcard_deck_in_ui_tree(
+                    child,
+                    action_id,
+                    collection,
+                    match_by_collection_only,
+                ) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        UiNode::TabGroup { tabs, .. } => {
+            for tab in tabs {
+                if let Some(found) = find_flashcard_deck_in_ui_tree(
+                    &tab.content,
+                    action_id,
+                    collection,
+                    match_by_collection_only,
+                ) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        UiNode::List { item_template, .. } => find_flashcard_deck_in_ui_tree(
+            item_template,
+            action_id,
+            collection,
+            match_by_collection_only,
+        ),
+        _ => None,
+    }
+}
+
+fn resolve_flashcard_deck_fields(
+    ui_tree: &UiNode,
+    action_id: &str,
+    collection: &str,
+    fenced_widget_kind: Option<&str>,
+    inputs: &BTreeMap<String, Value>,
+) -> Option<(String, String, String)> {
+    if let Some(exact) = find_flashcard_deck_in_ui_tree(ui_tree, action_id, collection, false) {
+        return Some(exact);
+    }
+    let wk_raw = fenced_widget_kind.or_else(|| {
+        inputs
+            .get("widget_kind")
+            .or_else(|| inputs.get("widget_type"))
+            .and_then(Value::as_str)
+    });
+    let explicit_flashcard = wk_raw.is_some_and(|s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "flashcarddeck" | "flashcard_deck" | "flashcard"
+        )
+    });
+    let has_grade = ["rating", "fsrs_grade", "grade"]
+        .iter()
+        .any(|k| inputs.get(*k).is_some_and(|v| !v.is_null()));
+    if explicit_flashcard || has_grade {
+        if let Some(by_col) = find_flashcard_deck_in_ui_tree(ui_tree, action_id, collection, true) {
+            return Some(by_col);
+        }
+    }
+    if explicit_flashcard && has_grade {
+        return Some((
+            "stability_days".to_string(),
+            "difficulty".to_string(),
+            "due_day".to_string(),
+        ));
+    }
+    None
+}
+
+fn apply_authoritative_flashcard_fsrs_update(
+    existing_rec: &Map<String, Value>,
+    candidate: &mut Map<String, Value>,
+    inputs: &BTreeMap<String, Value>,
+    stab_field: &str,
+    diff_field: &str,
+    due_field: &str,
+    now_ms: u64,
+) -> Result<(), RuntimeError> {
+    let rating_val = ["rating", "fsrs_grade", "grade"]
+        .iter()
+        .find_map(|k| inputs.get(*k).filter(|v| !v.is_null()));
+    let Some(rv) = rating_val else {
+        return Ok(());
+    };
+    let raw_rating_u64 = rv.as_u64().ok_or_else(|| RuntimeError::InvalidInput {
+        field: "rating".to_string(),
+        reason: "FlashcardDeck review rating must be an integer in 1..=4".to_string(),
+    })?;
+    let raw_rating = u8::try_from(raw_rating_u64).map_err(|_| RuntimeError::InvalidInput {
+        field: "rating".to_string(),
+        reason: format!("FlashcardDeck review rating out of range ({raw_rating_u64})"),
+    })?;
+
+    let parse_u64_opt = |v: Option<&Value>| -> Option<u64> {
+        let v = v.filter(|x| !x.is_null())?;
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+    };
+    let parse_u32_opt =
+        |v: Option<&Value>| -> Option<u32> { parse_u64_opt(v).and_then(|n| u32::try_from(n).ok()) };
+    let parse_f64_opt = |v: Option<&Value>| -> Option<f64> {
+        v.filter(|x| !x.is_null())?
+            .as_f64()
+            .filter(|f| f.is_finite())
+    };
+
+    let stored_stab = parse_f64_opt(
+        existing_rec
+            .get(stab_field)
+            .or_else(|| existing_rec.get("stability_days"))
+            .or_else(|| existing_rec.get("stability")),
+    );
+    let stored_diff = parse_f64_opt(
+        existing_rec
+            .get(diff_field)
+            .or_else(|| existing_rec.get("difficulty")),
+    );
+    let stored_reps = parse_u32_opt(existing_rec.get("reps"));
+    let stored_lapses = parse_u32_opt(existing_rec.get("lapses"));
+    let stored_last_review_day = parse_u64_opt(existing_rec.get("last_review_day"));
+
+    let has_valid_stored_state = stored_stab.is_some_and(|s| s > 0.0)
+        && stored_diff.is_some_and(|d| (1.0..=10.0).contains(&d))
+        && stored_reps != Some(0);
+
+    let (prev_stab, prev_diff, prev_reps, prev_lapses) = if has_valid_stored_state {
+        (
+            stored_stab,
+            stored_diff,
+            Some(stored_reps.unwrap_or(1)),
+            Some(stored_lapses.unwrap_or(0)),
+        )
+    } else if stored_reps == Some(0) || stored_stab == Some(0.0) {
+        // Explicit unreviewed card in stored record (`reps == 0` / `stability == 0.0`) -> authoritative first review!
+        (None, None, None, None)
+    } else {
+        // Stored record had no FSRS state yet (brand-new unreviewed card); treat as authoritative first review.
+        (None, None, None, None)
+    };
+
+    let current_day = if let Some(cv) = inputs.get("current_day").filter(|v| !v.is_null()) {
+        parse_u64_opt(Some(cv)).ok_or_else(|| RuntimeError::InvalidInput {
+            field: "current_day".to_string(),
+            reason: "current_day must be an unsigned integer".to_string(),
+        })?
+    } else {
+        (now_ms / 1_000) / 86_400
+    };
+
+    let explicit_elapsed = parse_f64_opt(inputs.get("elapsed_days"));
+    let elapsed_days = if prev_stab.is_none() {
+        0.0
+    } else if let Some(prev_day) = stored_last_review_day {
+        if current_day > prev_day {
+            (current_day - prev_day) as f64
+        } else {
+            explicit_elapsed.unwrap_or(0.0).max(0.0)
+        }
+    } else {
+        explicit_elapsed.unwrap_or(0.0).max(0.0)
+    };
+
+    let outcome = fsrs5_review_checked(
+        raw_rating,
+        elapsed_days,
+        prev_stab,
+        prev_diff,
+        prev_reps,
+        prev_lapses,
+        0.9,
+    )?;
+    let due_day = current_day.saturating_add(u64::from(outcome.scheduled_days));
+    let stab_num =
+        serde_json::Number::from_f64(outcome.next_state.stability_days).ok_or_else(|| {
+            RuntimeError::InvalidInput {
+                field: stab_field.to_string(),
+                reason: "non-finite FSRS stability".to_string(),
+            }
+        })?;
+    let diff_num =
+        serde_json::Number::from_f64(outcome.next_state.difficulty).ok_or_else(|| {
+            RuntimeError::InvalidInput {
+                field: diff_field.to_string(),
+                reason: "non-finite FSRS difficulty".to_string(),
+            }
+        })?;
+
+    candidate.insert(stab_field.to_string(), Value::Number(stab_num.clone()));
+    candidate.insert("stability_days".to_string(), Value::Number(stab_num));
+    candidate.insert(diff_field.to_string(), Value::Number(diff_num.clone()));
+    candidate.insert("difficulty".to_string(), Value::Number(diff_num));
+    candidate.insert(due_field.to_string(), Value::from(due_day));
+    candidate.insert("due_day".to_string(), Value::from(due_day));
+    candidate.insert("reps".to_string(), Value::from(outcome.next_state.reps));
+    candidate.insert("lapses".to_string(), Value::from(outcome.next_state.lapses));
+    candidate.insert("last_review_day".to_string(), Value::from(current_day));
+    Ok(())
 }
 
 #[cfg(test)]

@@ -33,11 +33,14 @@ use crate::pq_identity::{verify_pq_signature, PqIdentityMaterial};
 use crate::vault::{
     atomic_write_file_confined, confined_path_exists, ensure_private_dir_confined,
     read_dir_confined, read_regular_file_confined, verify_confined_path_no_symlinks,
-    EncryptedVault, MicroAppDataStore, StoredBundleEnvelope, VaultError,
+    EncryptedVault, MicroAppDataStore, StoredBundleEnvelope, VaultError, VaultLockMode,
 };
 
 /// Schema version for persisted workspace registry, metadata, and commit objects.
 pub const WORKSPACE_SCHEMA_VERSION: u32 = 1;
+
+/// Canonical FIPS 204 `ML-DSA-65` domain separation context for signed workspace commits.
+pub const COMMIT_SIGNING_CONTEXT: &str = "selfware-ws-commit-v1";
 
 /// Default initial branch name created for every new workspace.
 pub const DEFAULT_BRANCH_NAME: &str = "main";
@@ -679,6 +682,7 @@ impl<'a> WorkspaceScm<'a> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
         let normalized_desc = normalize_optional_text("description", description)?;
+        let _flock = self.vault.acquire_flock(VaultLockMode::Exclusive)?;
 
         let mut registry = self.load_registry()?;
         let ws_dir = self.workspace_dir(workspace_id);
@@ -727,6 +731,7 @@ impl<'a> WorkspaceScm<'a> {
     /// List all workspaces and their branch/dirty summaries.
     pub fn list_workspaces(&self) -> Result<WorkspaceListSnapshot, WorkspaceScmError> {
         self.ensure_active_key()?;
+        let _flock = self.vault.acquire_flock(VaultLockMode::Shared)?;
         let registry = self.load_registry()?;
         let mut summaries = Vec::with_capacity(registry.workspace_ids.len());
         for ws_id in &registry.workspace_ids {
@@ -747,6 +752,7 @@ impl<'a> WorkspaceScm<'a> {
     ) -> Result<WorkspaceSummary, WorkspaceScmError> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
+        let _flock = self.vault.acquire_flock(VaultLockMode::Exclusive)?;
         let mut registry = self.load_registry()?;
         if !registry.workspace_ids.iter().any(|id| id == workspace_id) {
             return Err(WorkspaceScmError::WorkspaceNotFound {
@@ -777,6 +783,7 @@ impl<'a> WorkspaceScm<'a> {
             });
         }
         validate_app_id(app_id).map_err(VaultError::from)?;
+        let _flock = self.vault.acquire_flock(VaultLockMode::Exclusive)?;
         let registry = self.load_registry()?;
         let mut meta = self.load_meta(workspace_id)?;
         if !meta.linked_app_ids.iter().any(|id| id == app_id) {
@@ -815,6 +822,7 @@ impl<'a> WorkspaceScm<'a> {
             });
         }
 
+        let _flock = self.vault.acquire_flock(VaultLockMode::Exclusive)?;
         let mut meta = self.load_meta(workspace_id)?;
         if !meta.working_files.contains_key(&norm_path)
             && meta.working_files.len() >= MAX_FILES_PER_WORKSPACE
@@ -859,6 +867,7 @@ impl<'a> WorkspaceScm<'a> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
         let norm_path = normalize_virtual_path(rel_path)?;
+        let _flock = self.vault.acquire_flock(VaultLockMode::Shared)?;
         let meta = self.load_meta(workspace_id)?;
         let entry = meta.working_files.get(&norm_path).cloned().ok_or_else(|| {
             WorkspaceScmError::FileNotFound {
@@ -896,6 +905,7 @@ impl<'a> WorkspaceScm<'a> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
         let norm_path = normalize_virtual_path(rel_path)?;
+        let _flock = self.vault.acquire_flock(VaultLockMode::Exclusive)?;
         let mut meta = self.load_meta(workspace_id)?;
         let removed = meta.working_files.remove(&norm_path).is_some();
         if removed {
@@ -912,6 +922,7 @@ impl<'a> WorkspaceScm<'a> {
     ) -> Result<Vec<WorkspaceFileEntry>, WorkspaceScmError> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
+        let _flock = self.vault.acquire_flock(VaultLockMode::Shared)?;
         let meta = self.load_meta(workspace_id)?;
         Ok(meta.working_files.values().cloned().collect())
     }
@@ -963,6 +974,7 @@ impl<'a> WorkspaceScm<'a> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
         let norm_path = normalize_virtual_path(rel_path)?;
+        let _flock = self.vault.acquire_flock(VaultLockMode::Exclusive)?;
         let (entry, utf8) = self.read_utf8_file(workspace_id, &norm_path)?;
         let old_sha256 = entry.sha256.clone();
 
@@ -1087,6 +1099,7 @@ impl<'a> WorkspaceScm<'a> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
         let norm_msg = normalize_required_text("message", message)?;
+        let _flock = self.vault.acquire_flock(VaultLockMode::Exclusive)?;
 
         let mut meta = self.load_meta(workspace_id)?;
         meta.linked_app_ids
@@ -1148,7 +1161,7 @@ impl<'a> WorkspaceScm<'a> {
 
         let pq_attestation = if let Some(id) = pq_identity {
             let proof = id
-                .sign_challenge(commit_id.as_bytes(), "selfware-ws-commit-v1")
+                .sign_challenge(commit_id.as_bytes(), COMMIT_SIGNING_CONTEXT)
                 .map_err(|e| WorkspaceScmError::PqAttestationFailed {
                     workspace_id: workspace_id.to_string(),
                     reason: e.to_string(),
@@ -1202,13 +1215,43 @@ impl<'a> WorkspaceScm<'a> {
 
     /// Walk the active branch from `HEAD` back to root, verifying every commit
     /// hash, every referenced encrypted blob digest, and every attached FIPS 204
-    /// `ML-DSA-65` post-quantum attestation fail-closed.
+    /// `ML-DSA-65` post-quantum attestation pinned to the vault's persisted PQ identity
+    /// (when present in `self.vault`) and canonical [`COMMIT_SIGNING_CONTEXT`] fail-closed.
     pub fn verify_commit_chain(
         &self,
         workspace_id: &str,
     ) -> Result<CommitChainVerification, WorkspaceScmError> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
+        let _flock = self.vault.acquire_flock(VaultLockMode::Shared)?;
+        let persisted_vk = self.read_persisted_vault_dsa_vk_hex(workspace_id)?;
+        self.verify_commit_chain_pinned(workspace_id, persisted_vk.as_deref())
+    }
+
+    /// Walk the active branch from `HEAD` back to root, verifying every commit hash,
+    /// referenced blob digest, canonical [`COMMIT_SIGNING_CONTEXT`], and `ML-DSA-65` signature
+    /// pinned to `expected_dsa_vk_hex` (or enforcing single-key chain consistency when `None`).
+    pub fn verify_commit_chain_pinned(
+        &self,
+        workspace_id: &str,
+        expected_dsa_vk_hex: Option<&str>,
+    ) -> Result<CommitChainVerification, WorkspaceScmError> {
+        self.ensure_active_key()?;
+        validate_workspace_id(workspace_id)?;
+        let _flock = self.vault.acquire_flock(VaultLockMode::Shared)?;
+        let mut pinned_vk_norm: Option<String> = match expected_dsa_vk_hex {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(WorkspaceScmError::PqAttestationFailed {
+                        workspace_id: workspace_id.to_string(),
+                        reason: "expected_dsa_vk_hex must not be empty when Some".to_string(),
+                    });
+                }
+                Some(trimmed.to_ascii_lowercase())
+            }
+            None => None,
+        };
         let meta = self.load_meta(workspace_id)?;
         let branch = meta.active_branch.clone();
         let mut cursor = meta.branches.get(&branch).cloned().flatten();
@@ -1252,13 +1295,53 @@ impl<'a> WorkspaceScm<'a> {
                         reason: format!("attestation commit_id mismatch on '{cid}'"),
                     });
                 }
-                let vk_bytes = hex::decode(&att.mldsa_vk_hex).map_err(|e| {
+                if att.alg != "ML-DSA-65" {
+                    return Err(WorkspaceScmError::PqAttestationFailed {
+                        workspace_id: workspace_id.to_string(),
+                        reason: format!(
+                            "unexpected attestation algorithm '{}' on '{cid}' (expected 'ML-DSA-65')",
+                            att.alg
+                        ),
+                    });
+                }
+                if att.context != COMMIT_SIGNING_CONTEXT {
+                    return Err(WorkspaceScmError::PqAttestationFailed {
+                        workspace_id: workspace_id.to_string(),
+                        reason: format!(
+                            "unexpected attestation context '{}' on '{cid}' (expected '{COMMIT_SIGNING_CONTEXT}')",
+                            att.context
+                        ),
+                    });
+                }
+                let att_vk_norm = att.mldsa_vk_hex.trim().to_ascii_lowercase();
+                if let Some(ref expected_norm) = pinned_vk_norm {
+                    if !crate::ed25519_mesh::ct_eq(att_vk_norm.as_bytes(), expected_norm.as_bytes())
+                    {
+                        return Err(WorkspaceScmError::PqAttestationFailed {
+                            workspace_id: workspace_id.to_string(),
+                            reason: format!(
+                                "attestation mldsa_vk_hex on '{cid}' does not match pinned vault/device ML-DSA-65 identity"
+                            ),
+                        });
+                    }
+                } else {
+                    pinned_vk_norm = Some(att_vk_norm.clone());
+                }
+                let vk_bytes = hex::decode(att.mldsa_vk_hex.trim()).map_err(|e| {
                     WorkspaceScmError::PqAttestationFailed {
                         workspace_id: workspace_id.to_string(),
                         reason: format!("invalid ML-DSA vk hex on '{cid}': {e}"),
                     }
                 })?;
-                let sig_bytes = hex::decode(&att.mldsa_sig_hex).map_err(|e| {
+                if hex::encode(Sha256::digest(&vk_bytes))
+                    != att.mldsa_vk_sha256.trim().to_ascii_lowercase()
+                {
+                    return Err(WorkspaceScmError::PqAttestationFailed {
+                        workspace_id: workspace_id.to_string(),
+                        reason: format!("attestation mldsa_vk_sha256 mismatch on '{cid}'"),
+                    });
+                }
+                let sig_bytes = hex::decode(att.mldsa_sig_hex.trim()).map_err(|e| {
                     WorkspaceScmError::PqAttestationFailed {
                         workspace_id: workspace_id.to_string(),
                         reason: format!("invalid ML-DSA sig hex on '{cid}': {e}"),
@@ -1267,7 +1350,7 @@ impl<'a> WorkspaceScm<'a> {
                 let ok = verify_pq_signature(
                     &vk_bytes,
                     commit.commit_id.as_bytes(),
-                    &att.context,
+                    COMMIT_SIGNING_CONTEXT,
                     &sig_bytes,
                 )
                 .map_err(|e| WorkspaceScmError::PqAttestationFailed {
@@ -1295,6 +1378,41 @@ impl<'a> WorkspaceScm<'a> {
         })
     }
 
+    fn read_persisted_vault_dsa_vk_hex(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Option<String>, WorkspaceScmError> {
+        let id_path = self
+            .vault
+            .root_dir()
+            .join("identity")
+            .join("pq_root_v2.enc");
+        if !confined_path_exists(self.vault.root_dir(), &id_path)? {
+            return Ok(None);
+        }
+        let raw = read_regular_file_confined(self.vault.root_dir(), &id_path)?;
+        let plain = Zeroizing::new(self.vault.decrypt_scoped_bytes(
+            "selfware-mobile:v2:pq-identity:root",
+            &raw,
+            "pq_root_v2.enc",
+        )?);
+        if plain.len() != 32 {
+            return Err(WorkspaceScmError::PqAttestationFailed {
+                workspace_id: workspace_id.to_string(),
+                reason: "persisted vault PQ identity root has invalid byte length".to_string(),
+            });
+        }
+        let mut root = Zeroizing::new([0u8; 32]);
+        root.copy_from_slice(&plain);
+        let mat = PqIdentityMaterial::from_root_bytes(root).map_err(|e| {
+            WorkspaceScmError::PqAttestationFailed {
+                workspace_id: workspace_id.to_string(),
+                reason: format!("persisted vault PQ identity is invalid: {e}"),
+            }
+        })?;
+        Ok(Some(mat.public().dsa_public_key_hex.clone()))
+    }
+
     /// Create a new branch pointing at the current active branch's head commit without switching.
     pub fn create_branch(
         &self,
@@ -1304,6 +1422,7 @@ impl<'a> WorkspaceScm<'a> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
         validate_branch_name(branch_name)?;
+        let _flock = self.vault.acquire_flock(VaultLockMode::Exclusive)?;
         let registry = self.load_registry()?;
         let mut meta = self.load_meta(workspace_id)?;
         if meta.branches.contains_key(branch_name) {
@@ -1328,6 +1447,7 @@ impl<'a> WorkspaceScm<'a> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
         validate_branch_name(branch_name)?;
+        let _flock = self.vault.acquire_flock(VaultLockMode::Exclusive)?;
         let mut meta = self.load_meta(workspace_id)?;
         let Some(target_head) = meta.branches.get(branch_name).cloned() else {
             return Err(WorkspaceScmError::BranchNotFound {
@@ -1399,6 +1519,7 @@ impl<'a> WorkspaceScm<'a> {
     ) -> Result<BranchOrRollbackOutcome, WorkspaceScmError> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
+        let _flock = self.vault.acquire_flock(VaultLockMode::Exclusive)?;
         let mut meta = self.load_meta(workspace_id)?;
         let target_cid =
             self.resolve_rollback_target(workspace_id, &meta, target_commit_or_branch)?;
@@ -1471,6 +1592,7 @@ impl<'a> WorkspaceScm<'a> {
     pub fn log(&self, workspace_id: &str) -> Result<Vec<CommitLogEntry>, WorkspaceScmError> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
+        let _flock = self.vault.acquire_flock(VaultLockMode::Shared)?;
         let meta = self.load_meta(workspace_id)?;
         let mut cursor = meta.branches.get(&meta.active_branch).cloned().flatten();
         let mut out = Vec::new();
@@ -1510,6 +1632,7 @@ impl<'a> WorkspaceScm<'a> {
     pub fn active_branch(&self, workspace_id: &str) -> Result<String, WorkspaceScmError> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
+        let _flock = self.vault.acquire_flock(VaultLockMode::Shared)?;
         Ok(self.load_meta(workspace_id)?.active_branch)
     }
 
@@ -3125,5 +3248,86 @@ mod tests {
             vault.restore_checkpoint_bundle_and_data(&env, &bc_data),
             Err(VaultError::TamperDetected { .. })
         ));
+    }
+
+    #[test]
+    fn verify_commit_chain_enforces_canonical_context_and_pins_vault_mldsa65_identity() {
+        let dir = WsTempDir::new("pq_chain_pin_and_ctx");
+        let vault =
+            EncryptedVault::open_with_zeroizing_key(&dir.0, EncryptedVault::generate_device_key())
+                .expect("open vault");
+        let (vault_id, _) =
+            PqIdentityMaterial::load_or_create_in_vault(&vault).expect("vault pq identity");
+        let attacker_id = PqIdentityMaterial::generate_random().expect("attacker pq identity");
+
+        let scm = WorkspaceScm::new(&vault);
+        scm.create_workspace("ws_pin", Some("pinned pq commits"))
+            .expect("create ws");
+        scm.write_utf8_file("ws_pin", "src/lib.rs", "pub fn v() -> u32 { 1 }\n")
+            .expect("write file");
+        let c1 = scm
+            .commit_signed("ws_pin", "legit signed commit", &vault_id)
+            .expect("commit signed");
+        let ok_chain = scm
+            .verify_commit_chain("ws_pin")
+            .expect("verify legit chain");
+        assert!(ok_chain.valid);
+        assert_eq!(ok_chain.pq_signed_commits, 1);
+
+        // 1. Forged commit signed with valid ML-DSA-65 signature under a non-canonical context MUST fail closed!
+        let mut wrong_ctx_commit = scm.load_commit("ws_pin", &c1.commit_id).unwrap();
+        let bad_ctx_proof = vault_id
+            .sign_challenge(c1.commit_id.as_bytes(), "selfware-other-domain-v1")
+            .expect("sign wrong context");
+        if let Some(ref mut att) = wrong_ctx_commit.pq_attestation {
+            att.context = "selfware-other-domain-v1".to_string();
+            att.mldsa_sig_hex = bad_ctx_proof.signature_hex;
+        }
+        scm.save_commit("ws_pin", &wrong_ctx_commit).unwrap();
+        assert!(
+            matches!(
+                scm.verify_commit_chain("ws_pin"),
+                Err(WorkspaceScmError::PqAttestationFailed { .. })
+            ),
+            "arbitrary non-canonical attestation context must be rejected"
+        );
+
+        // Restore legit c1 and test attacker-signed commit when vault has a persisted PQ identity.
+        let legit_c1 = {
+            let mut restored = wrong_ctx_commit;
+            let good_proof = vault_id
+                .sign_challenge(c1.commit_id.as_bytes(), COMMIT_SIGNING_CONTEXT)
+                .unwrap();
+            if let Some(ref mut att) = restored.pq_attestation {
+                att.context = COMMIT_SIGNING_CONTEXT.to_string();
+                att.mldsa_sig_hex = good_proof.signature_hex;
+            }
+            restored
+        };
+        scm.save_commit("ws_pin", &legit_c1).unwrap();
+        assert!(scm.verify_commit_chain("ws_pin").unwrap().valid);
+
+        // 2. Commit signed by attacker's unpinned ML-DSA-65 key MUST fail `verify_commit_chain`!
+        scm.write_utf8_file("ws_pin", "src/lib.rs", "pub fn v() -> u32 { 2 }\n")
+            .unwrap();
+        scm.commit_signed("ws_pin", "attacker signed commit", &attacker_id)
+            .unwrap();
+        assert!(
+            matches!(
+                scm.verify_commit_chain("ws_pin"),
+                Err(WorkspaceScmError::PqAttestationFailed { .. })
+            ),
+            "attacker-signed commit must fail pinned verify_commit_chain"
+        );
+        assert!(
+            matches!(
+                scm.verify_commit_chain_pinned(
+                    "ws_pin",
+                    Some(&vault_id.public().dsa_public_key_hex),
+                ),
+                Err(WorkspaceScmError::PqAttestationFailed { .. })
+            ),
+            "verify_commit_chain_pinned must reject mismatched mldsa_vk_hex"
+        );
     }
 }

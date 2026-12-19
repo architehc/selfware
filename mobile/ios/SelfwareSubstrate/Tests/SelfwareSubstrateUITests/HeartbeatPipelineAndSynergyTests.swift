@@ -1,4 +1,5 @@
 import CoreGraphics
+import CryptoKit
 import Foundation
 @testable import SelfwareCoreBridge
 @testable import SelfwareSubstrateUI
@@ -124,11 +125,20 @@ final class HeartbeatPipelineAndSynergyTests: XCTestCase {
         XCTAssertEqual(taintedL1.llmTokensUsed, 0)
         XCTAssertFalse(taintedL1.mutatedLocalState)
 
+        let p256Key = P256.Signing.PrivateKey()
+        let verifiedReceipt = try! XCTUnwrap(
+            VerifiedHeartbeatBiometricReceipt.issueSignedReceipt(
+                challengeData: Data("hb1-tainted-l3-challenge".utf8),
+                privateKey: p256Key,
+                modality: "face_id"
+            )
+        )
         let taintedL3Bio = SovereignHeartbeatEvaluator.evaluate(
             SovereignHeartbeatContext(
                 inActiveHours: true, thermalState: 0, batteryPct: 90, pluggedIn: false,
                 prefilterDeltaDetected: true, taintPresent: true,
-                requestedLevel: .l3IrreversibleOrValue, liveHumanBiometricApproved: true, llmTokenCap: 256
+                requestedLevel: .l3IrreversibleOrValue, liveHumanBiometricApproved: true,
+                llmTokenCap: 256, biometricReceipt: verifiedReceipt
             )
         )
         XCTAssertEqual(taintedL3Bio.outcome, .blockedTaintInjection)
@@ -169,11 +179,56 @@ final class HeartbeatPipelineAndSynergyTests: XCTestCase {
         XCTAssertEqual(l0Active.llmTokensUsed, 0)
         XCTAssertFalse(l0Active.mutatedLocalState)
 
+        // Rule-2 Documented Security Tightening (#2 Fake Live-Biometric UI Toggle Removal):
+        // Setting `liveHumanBiometricApproved = true` alone WITHOUT a verified P-256 `VerifiedHeartbeatBiometricReceipt`
+        // MUST fail closed as `.blockedAutonomousL3` (`executedL3 == false`, `mutatedLocalState == false`).
+        let unverifiedToggleOnlyL3 = SovereignHeartbeatEvaluator.evaluate(
+            SovereignHeartbeatContext(
+                inActiveHours: true, thermalState: 0, batteryPct: 90, pluggedIn: false,
+                prefilterDeltaDetected: true, taintPresent: false,
+                requestedLevel: .l3IrreversibleOrValue, liveHumanBiometricApproved: true,
+                llmTokenCap: 256, biometricReceipt: nil
+            )
+        )
+        XCTAssertEqual(unverifiedToggleOnlyL3.outcome, .blockedAutonomousL3)
+        XCTAssertEqual(unverifiedToggleOnlyL3.llmTokensUsed, 0)
+        XCTAssertFalse(unverifiedToggleOnlyL3.mutatedLocalState)
+        XCTAssertFalse(unverifiedToggleOnlyL3.executedL3)
+        XCTAssertFalse(unverifiedToggleOnlyL3.secondaryReasonBadge.contains("L3 BIOMETRIC-VERIFIED"))
+
+        // Forged / tampered signature or malformed challenge hex MUST return nil in VerifiedHeartbeatBiometricReceipt
+        XCTAssertNil(
+            VerifiedHeartbeatBiometricReceipt(
+                challengeSha256Hex: "not_64_hex",
+                publicKeyHex: verifiedReceipt.publicKeyHex,
+                signatureHex: verifiedReceipt.signatureHex
+            )
+        )
+        XCTAssertNil(
+            VerifiedHeartbeatBiometricReceipt(
+                challengeSha256Hex: String(repeating: "a", count: 64),
+                publicKeyHex: verifiedReceipt.publicKeyHex,
+                signatureHex: verifiedReceipt.signatureHex
+            )
+        )
+
+        // Both DER and 64-byte raw P-256 signed receipts verify cryptographically and authorize untainted local L3
+        let rawSigReceipt = try! XCTUnwrap(
+            VerifiedHeartbeatBiometricReceipt.issueSignedReceipt(
+                challengeData: Data("hb1-untainted-l3-raw-sig".utf8),
+                privateKey: p256Key,
+                modality: "touch_id",
+                useDerSignature: false
+            )
+        )
+        XCTAssertTrue(rawSigReceipt.isVerified)
+
         let liveBioL3 = SovereignHeartbeatEvaluator.evaluate(
             SovereignHeartbeatContext(
                 inActiveHours: true, thermalState: 0, batteryPct: 90, pluggedIn: false,
                 prefilterDeltaDetected: true, taintPresent: false,
-                requestedLevel: .l3IrreversibleOrValue, liveHumanBiometricApproved: true, llmTokenCap: 256
+                requestedLevel: .l3IrreversibleOrValue, liveHumanBiometricApproved: true,
+                llmTokenCap: 256, biometricReceipt: verifiedReceipt
             )
         )
         XCTAssertEqual(liveBioL3.outcome, .executedLocalZeroEgress)
@@ -182,7 +237,38 @@ final class HeartbeatPipelineAndSynergyTests: XCTestCase {
         XCTAssertTrue(liveBioL3.mutatedLocalState)
         XCTAssertTrue(liveBioL3.executedL3)
 
-        // 7. All 4 One-Tap Quick-Test Presets match their exact expected outcomes
+        // 7. UI state toggle attempts without live hardware LAContext evaluation NEVER flip liveHumanBiometricApproved
+        //    to true, NEVER produce executedL3 == true, and NEVER render fake confirmation copy.
+        var gatedStudio = HeartbeatPipelineAndSynergyState.sampleDeterministicState()
+        gatedStudio.heartbeatContext.prefilterDeltaDetected = true
+        gatedStudio.heartbeatContext.requestedLevel = .l3IrreversibleOrValue
+        gatedStudio.attemptUiBiometricToggleWithoutHardware()
+        XCTAssertFalse(gatedStudio.heartbeatContext.liveHumanBiometricApproved)
+        XCTAssertFalse(gatedStudio.heartbeatContext.hasVerifiedBiometricReceipt)
+        XCTAssertFalse(gatedStudio.heartbeatResult.executedL3)
+        XCTAssertEqual(gatedStudio.heartbeatResult.outcome, .blockedAutonomousL3)
+        XCTAssertEqual(
+            gatedStudio.biometricGateSubtitle,
+            "Locked — requires live Face ID / Touch ID hardware prompt (no UI toggle override)"
+        )
+        XCTAssertFalse(gatedStudio.biometricGateSubtitle.contains("Face ID / Touch ID live presence confirmed"))
+        let mdLocked = SovereignHeartbeatEvaluator.renderHeartbeatMarkdownSpec(
+            for: gatedStudio.heartbeatContext,
+            result: gatedStudio.heartbeatResult
+        )
+        XCTAssertTrue(mdLocked.contains("LOCKED_NO_HEADLESS_L3"))
+        XCTAssertFalse(mdLocked.contains("LIVE_HUMAN_APPROVED"))
+
+        // Applying a real verified P-256 receipt unlocks L3, and tapping the UI gate again revokes it cleanly
+        XCTAssertTrue(gatedStudio.applyVerifiedBiometricReceipt(rawSigReceipt))
+        XCTAssertTrue(gatedStudio.heartbeatContext.hasVerifiedBiometricReceipt)
+        XCTAssertTrue(gatedStudio.heartbeatResult.executedL3)
+        gatedStudio.attemptUiBiometricToggleWithoutHardware()
+        XCTAssertFalse(gatedStudio.heartbeatContext.liveHumanBiometricApproved)
+        XCTAssertFalse(gatedStudio.heartbeatContext.hasVerifiedBiometricReceipt)
+        XCTAssertFalse(gatedStudio.heartbeatResult.executedL3)
+
+        // 8. All 4 One-Tap Quick-Test Presets match their exact expected outcomes
         XCTAssertEqual(HeartbeatQuickTestPreset.allCases.count, 4)
         var studio = HeartbeatPipelineAndSynergyState.sampleDeterministicState()
         for preset in HeartbeatQuickTestPreset.allCases {

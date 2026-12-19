@@ -33,8 +33,14 @@ TEST_APK_RAW_ARG=""
 TEST_APK_ARG=""
 EXPLICIT_TEST_APK=0
 EXPLICIT_TEST_APK_SHA256=""
+XCFRAMEWORK_RAW_ARG=""
 XCFRAMEWORK_ARG=""
+EXPLICIT_XCFRAMEWORK=0
+EXPLICIT_XCFRAMEWORK_SHA256=""
+IPA_RAW_ARG=""
 IPA_ARG=""
+EXPLICIT_IPA=0
+EXPLICIT_IPA_SHA256=""
 BROWSERSTACK_RECEIPTS=""
 JSON_OUT_RECEIPT=""
 OUT_REPORT=""
@@ -56,8 +62,8 @@ while [[ $# -gt 0 ]]; do
     --with-ios) RUN_IOS=1; shift ;;
     --apk) require_opt_arg "$1" "$#"; EXPLICIT_APK=1; APK_RAW_ARG="$2"; shift 2 ;;
     --test-apk) require_opt_arg "$1" "$#"; EXPLICIT_TEST_APK=1; TEST_APK_RAW_ARG="$2"; shift 2 ;;
-    --xcframework) require_opt_arg "$1" "$#"; XCFRAMEWORK_ARG="$2"; shift 2 ;;
-    --ipa) require_opt_arg "$1" "$#"; IPA_ARG="$2"; shift 2 ;;
+    --xcframework) require_opt_arg "$1" "$#"; EXPLICIT_XCFRAMEWORK=1; XCFRAMEWORK_RAW_ARG="$2"; shift 2 ;;
+    --ipa) require_opt_arg "$1" "$#"; EXPLICIT_IPA=1; IPA_RAW_ARG="$2"; shift 2 ;;
     --browserstack-receipts) require_opt_arg "$1" "$#"; BROWSERSTACK_RECEIPTS="$2"; shift 2 ;;
     --json-out) require_opt_arg "$1" "$#"; JSON_OUT_RECEIPT="$2"; shift 2 ;;
     --out) require_opt_arg "$1" "$#"; OUT_REPORT="$2"; shift 2 ;;
@@ -209,6 +215,167 @@ PY
   printf '%s|%s\n' "${resolved_path}" "${py_sha}"
 }
 
+validate_and_hash_explicit_xcframework() {
+  local raw_input="$1"
+  local expected_hex="${2:-}"
+  local flag_label="${3:---xcframework}"
+  local py_out resolved_path py_sha
+
+  if [[ -z "${raw_input}" ]]; then
+    echo "FAIL: explicit ${flag_label} path must not be empty" >&2
+    return 1
+  fi
+
+  py_out="$(python3 - "${raw_input}" "${expected_hex}" "${flag_label}" <<'PY'
+import hashlib, os, pathlib, re, stat, sys
+
+raw_input, expected_raw, flag_label = sys.argv[1], sys.argv[2].strip().lower(), sys.argv[3]
+if expected_raw and (not re.match(r"^[0-9a-f]{64}$", expected_raw) or expected_raw == ("0" * 64)):
+    print(f"FAIL: invalid expected SHA-256 digest for {flag_label}: {expected_raw}", file=sys.stderr)
+    sys.exit(2)
+
+raw_path = pathlib.Path(raw_input)
+if ".." in raw_path.parts:
+    print(f"FAIL: refusing {flag_label} path containing '..' traversal: {raw_input}", file=sys.stderr)
+    sys.exit(1)
+
+if raw_path.is_absolute():
+    anchor = pathlib.Path(raw_path.anchor or "/")
+    rel_parts = list(raw_path.parts[1:])
+else:
+    cwd_path = pathlib.Path(os.getcwd())
+    anchor = pathlib.Path(cwd_path.anchor or "/")
+    rel_parts = list(cwd_path.parts[1:]) + [pt for pt in raw_path.parts if pt not in ("", ".")]
+
+firmlink_targets = {
+    "/var": ("private/var", "/private/var"),
+    "/tmp": ("private/tmp", "/private/tmp"),
+    "/etc": ("private/etc", "/private/etc"),
+}
+
+cur = anchor
+for idx, part in enumerate(rel_parts):
+    cur = cur / part
+    is_leaf = idx == (len(rel_parts) - 1)
+    try:
+        st = os.lstat(cur)
+    except FileNotFoundError:
+        print(f"FAIL: explicit {flag_label} path does not exist: {raw_input}", file=sys.stderr)
+        sys.exit(1)
+    except OSError as exc:
+        print(f"FAIL: explicit {flag_label} path cannot be stat'd ({raw_input}): {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    if stat.S_ISLNK(st.st_mode):
+        cur_str = os.fspath(cur)
+        allowed = firmlink_targets.get(cur_str) if (sys.platform == "darwin" and not is_leaf) else None
+        link_target = os.readlink(cur)
+        if allowed is None or link_target not in allowed:
+            print(
+                f"FAIL: refusing symlink in explicit {flag_label} path ('{cur}' -> '{link_target}') escaping expected paths",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+target_abs = os.path.abspath(os.fspath(cur))
+real_abs = os.path.realpath(target_abs)
+allowed_real = {target_abs}
+if sys.platform == "darwin":
+    for prefix in ("/var/", "/tmp/", "/etc/"):
+        if target_abs.startswith(prefix):
+            allowed_real.add("/private" + target_abs)
+if real_abs not in allowed_real:
+    print(
+        f"FAIL: explicit {flag_label} resolved path '{real_abs}' escapes lexical path '{target_abs}'",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+root_p = pathlib.Path(target_abs)
+final_st = os.lstat(root_p)
+if stat.S_ISLNK(final_st.st_mode) or not stat.S_ISDIR(final_st.st_mode):
+    print(f"FAIL: explicit {flag_label} must be a non-symlink bundle directory: {target_abs}", file=sys.stderr)
+    sys.exit(1)
+if not os.access(target_abs, os.R_OK | os.X_OK):
+    print(f"FAIL: explicit {flag_label} directory is not readable: {target_abs}", file=sys.stderr)
+    sys.exit(1)
+info_plist = root_p / "Info.plist"
+if not info_plist.exists() or info_plist.is_symlink() or not info_plist.is_file():
+    print(f"FAIL: explicit {flag_label} missing regular Info.plist: {info_plist}", file=sys.stderr)
+    sys.exit(1)
+
+open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+entries = []
+stack = [root_p]
+try:
+    while stack:
+        cur_dir = stack.pop()
+        for name in sorted(os.listdir(cur_dir)):
+            child = cur_dir / name
+            cst = os.lstat(child)
+            if stat.S_ISLNK(cst.st_mode):
+                raise ValueError(f"refusing symlink inside {flag_label} bundle: {child}")
+            if stat.S_ISDIR(cst.st_mode):
+                stack.append(child)
+            elif stat.S_ISREG(cst.st_mode):
+                entries.append((child.relative_to(root_p).as_posix(), child))
+            else:
+                raise ValueError(
+                    f"refusing non-regular/non-directory entry inside {flag_label} bundle '{root_p}': {child}"
+                )
+except ValueError as exc:
+    print(f"FAIL: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+if not entries:
+    print(f"FAIL: explicit {flag_label} bundle directory has 0 regular files: {target_abs}", file=sys.stderr)
+    sys.exit(1)
+
+entries.sort(key=lambda item: item[0])
+bh = hashlib.sha256()
+bh.update(b"SELFWARE_DIR_BUNDLE_SHA256_V1\x00")
+total_bytes = 0
+for rel_posix, fp in entries:
+    fh_sha = hashlib.sha256()
+    fbytes = 0
+    try:
+        fd = os.open(os.fspath(fp), open_flags)
+    except OSError as exc:
+        print(f"FAIL: explicit {flag_label} file could not be opened O_NOFOLLOW ({fp}): {exc}", file=sys.stderr)
+        sys.exit(1)
+    with os.fdopen(fd, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            fbytes += len(chunk)
+            fh_sha.update(chunk)
+    if fbytes <= 0:
+        print(f"FAIL: refusing empty 0-byte file inside {flag_label} bundle: {fp}", file=sys.stderr)
+        sys.exit(1)
+    total_bytes += fbytes
+    bh.update(f"{rel_posix}\x00{fbytes}\x00{fh_sha.hexdigest()}\n".encode("utf-8"))
+
+digest = bh.hexdigest()
+if expected_raw and digest != expected_raw:
+    print(
+        f"FAIL: explicit {flag_label} SHA-256 mismatch for {target_abs}: measured {digest} != pinned {expected_raw}",
+        file=sys.stderr,
+    )
+    sys.exit(3)
+
+print(f"{target_abs}|{digest}")
+PY
+)" || return $?
+
+  IFS='|' read -r resolved_path py_sha <<< "${py_out}"
+  if [[ -z "${resolved_path}" ]] || [[ ! "${py_sha}" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "FAIL: internal SHA-256 measurement failure for ${flag_label} (${raw_input})" >&2
+    return 1
+  fi
+  printf '%s|%s\n' "${resolved_path}" "${py_sha}"
+}
+
 if [[ "${EXPLICIT_APK}" -eq 1 ]]; then
   PINNED_APK_INFO="$(validate_and_hash_explicit_apk "${APK_RAW_ARG}" "" "--apk")" || exit 1
   IFS='|' read -r APK_ARG EXPLICIT_APK_SHA256 <<< "${PINNED_APK_INFO}"
@@ -219,6 +386,21 @@ if [[ "${EXPLICIT_TEST_APK}" -eq 1 ]]; then
   IFS='|' read -r TEST_APK_ARG EXPLICIT_TEST_APK_SHA256 <<< "${PINNED_TEST_APK_INFO}"
 fi
 
+if [[ "${EXPLICIT_XCFRAMEWORK}" -eq 1 ]]; then
+  PINNED_XCFW_INFO="$(validate_and_hash_explicit_xcframework "${XCFRAMEWORK_RAW_ARG}" "" "--xcframework")" || exit 1
+  IFS='|' read -r XCFRAMEWORK_ARG EXPLICIT_XCFRAMEWORK_SHA256 <<< "${PINNED_XCFW_INFO}"
+fi
+
+if [[ "${EXPLICIT_IPA}" -eq 1 ]]; then
+  PINNED_IPA_INFO="$(validate_and_hash_explicit_apk "${IPA_RAW_ARG}" "" "--ipa")" || exit 1
+  IFS='|' read -r IPA_ARG EXPLICIT_IPA_SHA256 <<< "${PINNED_IPA_INFO}"
+fi
+
+if [[ "${RUN_IOS}" -eq 1 ]] && [[ "${EXPLICIT_IPA}" -ne 1 ]]; then
+  echo "FAIL: release --with-ios validation requires --ipa <path> so the signed .ipa SHA-256 is pinned and verified" >&2
+  exit 1
+fi
+
 PKG_VERSION="$(python3 -c '
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -227,6 +409,7 @@ print(resolve_release.cargo_package_version(sys.argv[2]))
 ' "${SCRIPT_DIR}" "${REPO_ROOT}/Cargo.toml")"
 RELEASE_TAG="${RELEASE_TAG:-v${PKG_VERSION}}"
 GIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short=12 HEAD)"
+GIT_COMMIT_SHA="$(git -C "${REPO_ROOT}" rev-parse HEAD)"
 
 echo "=== Selfware Multi-Device Release Validation ==="
 echo "  Tag       : ${RELEASE_TAG}"
@@ -272,24 +455,88 @@ echo "  Binary SHA-256 : ${SELFWARE_BIN_SHA256}"
 verify_mobile_report_json() {
   local report_path="$1"
   local platform_kind="$2"
-  local require_ipa="${3:-0}"
+  local require_ipa="${3:-1}"
   python3 - "${report_path}" "${platform_kind}" "${require_ipa}" <<'PY'
-import json, re, sys
+import hashlib, json, os, re, stat, sys
 
-report_path, platform_kind, require_ipa = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+report_path, platform_kind, _require_ipa = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
 r = json.load(open(report_path, encoding="utf-8"))
 if r.get("overall_status") != "PASS" or r.get("verified") is not True:
     print(f"FAIL: mobile report overall_status={r.get('overall_status')!r} verified={r.get('verified')!r}", file=sys.stderr)
     sys.exit(1)
+
+def as_strict_int(v):
+    if isinstance(v, bool) or not isinstance(v, int):
+        return None
+    return v
+
+placeholder_ids = {
+    "dry_run", "dry-run", "skipped", "unexecuted", "simulated", "unverified",
+    "none", "null", "placeholder", "mock", "todo", "tbd", "unknown", "fake",
+}
+
+def valid_id(v):
+    return isinstance(v, str) and bool(v.strip()) and v.strip().lower() not in placeholder_ids and all(ord(c) >= 0x20 for c in v)
+
 summary = r.get("summary") or {}
-passed = int(summary.get("passed", 0))
-failed = int(summary.get("failed", -1))
-skipped = int(summary.get("skipped", -1))
-if passed <= 0 or failed != 0 or skipped != 0:
-    print(f"FAIL: mobile report summary invalid (passed={passed}, failed={failed}, skipped={skipped})", file=sys.stderr)
+passed = as_strict_int(summary.get("passed"))
+failed = as_strict_int(summary.get("failed"))
+skipped = as_strict_int(summary.get("skipped"))
+if passed is None or passed <= 0 or failed != 0 or skipped != 0:
+    print(f"FAIL: mobile report summary invalid (passed={passed!r}, failed={failed!r}, skipped={skipped!r})", file=sys.stderr)
     sys.exit(1)
-arts = r.get("artifacts") or {}
+
+exec_tests = as_strict_int(r.get("executed_tests"))
+pass_tests = as_strict_int(r.get("passed_tests"))
+fail_tests = as_strict_int(r.get("failed_tests", 0))
+if exec_tests is None or exec_tests <= 0 or pass_tests is None or pass_tests <= 0 or pass_tests > exec_tests or fail_tests != 0:
+    print(
+        f"FAIL: mobile report missing positive integer test counts (executed_tests={r.get('executed_tests')!r}, passed_tests={r.get('passed_tests')!r}, failed_tests={r.get('failed_tests')!r})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+if not valid_id(r.get("session_id")):
+    print(f"FAIL: mobile report missing or invalid session_id: {r.get('session_id')!r}", file=sys.stderr)
+    sys.exit(1)
+
 sha_re = re.compile(r"^[0-9a-f]{64}$")
+log_sha = str(r.get("session_log_sha256") or "").strip().lower()
+if not sha_re.match(log_sha) or log_sha == ("0" * 64):
+    print(f"FAIL: mobile report missing or invalid session_log_sha256: {r.get('session_log_sha256')!r}", file=sys.stderr)
+    sys.exit(1)
+log_path = r.get("session_log_path")
+if isinstance(log_path, str) and log_path.strip() and os.path.exists(log_path):
+    lst = os.lstat(log_path)
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode) or lst.st_size <= 0:
+        print(f"FAIL: mobile report session_log_path is empty/symlink/non-regular: {log_path}", file=sys.stderr)
+        sys.exit(1)
+    with open(log_path, "rb") as lfh:
+        raw_log = lfh.read()
+    if not raw_log.decode("utf-8", errors="replace").strip() or hashlib.sha256(raw_log).hexdigest() != log_sha:
+        print(f"FAIL: mobile report session_log_path SHA-256 mismatch for {log_path}", file=sys.stderr)
+        sys.exit(1)
+
+suite_ev = r.get("suite_evidence")
+if not isinstance(suite_ev, dict) or not suite_ev:
+    print("FAIL: mobile report missing non-empty suite_evidence", file=sys.stderr)
+    sys.exit(1)
+for s_name, s_obj in suite_ev.items():
+    if not isinstance(s_obj, dict):
+        print(f"FAIL: suite_evidence.{s_name} is not an object", file=sys.stderr)
+        sys.exit(1)
+    se = as_strict_int(s_obj.get("executed_tests"))
+    sp = as_strict_int(s_obj.get("passed_tests"))
+    sf = as_strict_int(s_obj.get("failed_tests", 0))
+    slsha = str(s_obj.get("session_log_sha256") or "").strip().lower()
+    if s_obj.get("status") != "passed" or se is None or se <= 0 or sp is None or sp <= 0 or sf != 0:
+        print(f"FAIL: suite_evidence.{s_name} lacks positive passing integer counts: {s_obj!r}", file=sys.stderr)
+        sys.exit(1)
+    if not valid_id(s_obj.get("session_id")) or not sha_re.match(slsha) or slsha == ("0" * 64):
+        print(f"FAIL: suite_evidence.{s_name} missing session_id or session_log_sha256", file=sys.stderr)
+        sys.exit(1)
+
+arts = r.get("artifacts") or {}
 
 def check_sha(key: str, required: bool) -> str:
     entry = arts.get(key)
@@ -305,15 +552,19 @@ def check_sha(key: str, required: bool) -> str:
     return digest
 
 if platform_kind == "android":
+    if not valid_id(r.get("device_serial")):
+        print(f"FAIL: Android mobile report missing valid device_serial: {r.get('device_serial')!r}", file=sys.stderr)
+        sys.exit(1)
     apk_sha = check_sha("apk", True)
-    test_apk_sha = check_sha("android_test_apk", False)
-    suffix = f", androidTest_sha256={test_apk_sha}" if test_apk_sha else ""
-    print(f"{passed} stage(s) passed · apk_sha256={apk_sha}{suffix}")
+    test_apk_sha = check_sha("android_test_apk", True)
+    print(f"{passed} stage(s) / {pass_tests} test(s) passed · apk_sha256={apk_sha}, androidTest_sha256={test_apk_sha}")
 elif platform_kind == "ios":
+    if not (valid_id(r.get("simulator_udid")) or valid_id(r.get("device_udid"))):
+        print("FAIL: iOS mobile report missing valid simulator_udid or device_udid", file=sys.stderr)
+        sys.exit(1)
     xcfw_sha = check_sha("xcframework", True)
-    ipa_sha = check_sha("ipa", require_ipa)
-    suffix = f", ipa_sha256={ipa_sha}" if ipa_sha else ""
-    print(f"{passed} stage(s) passed · xcframework_sha256={xcfw_sha}{suffix}")
+    ipa_sha = check_sha("ipa", True)
+    print(f"{passed} stage(s) / {pass_tests} test(s) passed · xcframework_sha256={xcfw_sha}, ipa_sha256={ipa_sha}")
 else:
     sys.exit(2)
 PY
@@ -438,6 +689,8 @@ fi
 
 ADB_STATUS="NOT ATTACHED (no USB/wireless Android device in adb devices)"
 ANDROID_REPORT_JSON=""
+RESOLVED_APK_SHA=""
+RESOLVED_TEST_APK_SHA=""
 if [[ "${RUN_ANDROID}" -eq 1 ]]; then
   echo "--- [Device 4] Android Device / Emulator: mobile_simulator_validation.sh --android ---"
   ANDROID_EXTRA_ARGS=()
@@ -451,6 +704,7 @@ if [[ "${RUN_ANDROID}" -eq 1 ]]; then
   fi
   if bash "${SCRIPT_DIR}/mobile_simulator_validation.sh" --android --strict --artifacts-dir "${WORK_DIR}/mobile-val-android" "${ANDROID_EXTRA_ARGS[@]+"${ANDROID_EXTRA_ARGS[@]}"}"; then
     ANDROID_REPORT_JSON="${WORK_DIR}/mobile-val-android/mobile_validation_report.json"
+    ANDROID_RECEIPT_JSON="${WORK_DIR}/mobile-val-android/mobile_artifact_bound_receipt.json"
     if [[ "${EXPLICIT_APK}" -eq 1 ]]; then
       validate_and_hash_explicit_apk "${APK_RAW_ARG}" "${EXPLICIT_APK_SHA256}" "--apk" >/dev/null || exit 1
       python3 - "${ANDROID_REPORT_JSON}" "${EXPLICIT_APK_SHA256}" <<'PY'
@@ -475,7 +729,24 @@ if got != exp:
     sys.exit(1)
 PY
     fi
-    ANDROID_VERIFIED_SUMMARY="$(verify_mobile_report_json "${ANDROID_REPORT_JSON}" "android" "0")"
+    ANDROID_VERIFIED_SUMMARY="$(verify_mobile_report_json "${ANDROID_REPORT_JSON}" "android" "1")"
+    ANDROID_PARSED_ARTS="$(python3 - "${ANDROID_REPORT_JSON}" <<'PY'
+import json, sys
+arts = json.load(open(sys.argv[1], encoding="utf-8"))["artifacts"]
+print(f"{arts['apk']['path']}|{arts['apk']['sha256']}|{arts['android_test_apk']['path']}|{arts['android_test_apk']['sha256']}")
+PY
+)"
+    IFS='|' read -r RESOLVED_APK_PATH RESOLVED_APK_SHA RESOLVED_TEST_APK_PATH RESOLVED_TEST_APK_SHA <<< "${ANDROID_PARSED_ARTS}"
+    python3 "${SCRIPT_DIR}/verify_mobile_artifact_bound_evidence.py" \
+      --verify-receipt "${ANDROID_RECEIPT_JSON}" \
+      --require-release-grade-evidence \
+      --strict-provenance \
+      --expected-commit-sha "${GIT_COMMIT_SHA}" \
+      --required-artifacts apk,android_test_apk \
+      --artifact "apk=${RESOLVED_APK_PATH}" \
+      --artifact "android_test_apk=${RESOLVED_TEST_APK_PATH}" \
+      --expected-artifact-sha256 "apk=${RESOLVED_APK_SHA}" \
+      --expected-artifact-sha256 "android_test_apk=${RESOLVED_TEST_APK_SHA}" >/dev/null
     ADB_STATUS="PASS (mobile_simulator_validation.sh --android --strict · ${ANDROID_VERIFIED_SUMMARY})"
   else
     ADB_STATUS="FAIL (mobile_simulator_validation.sh --android --strict)"
@@ -483,7 +754,8 @@ PY
   fi
 else
   if command -v adb >/dev/null 2>&1; then
-    DEV_COUNT="$(adb devices | awk 'NR>1 && $2=="device" {c++} END {print c+0}')"
+    ADB_DEV_RAW="$(adb devices)"
+    DEV_COUNT="$(printf '%s\n' "${ADB_DEV_RAW}" | awk 'NR>1 && $2=="device" {c++} END {print c+0}')"
     if [[ "${DEV_COUNT}" -gt 0 ]]; then
       ADB_STATUS="ATTACHED (${DEV_COUNT} Android device(s) detected via adb; validation not executed — pass --with-android)"
       SKIPPED_STAGES+=("adb:unvalidated")
@@ -497,26 +769,70 @@ else
 fi
 
 IOS_REPORT_JSON=""
+RESOLVED_XCFW_SHA=""
+RESOLVED_IPA_SHA=""
 if [[ "${RUN_IOS}" -eq 1 ]]; then
   echo "--- [Device 5] iOS Simulator / Device: mobile_simulator_validation.sh --ios ---"
   IOS_EXTRA_ARGS=()
-  IOS_REQUIRE_IPA="0"
-  if [[ -n "${XCFRAMEWORK_ARG}" ]]; then IOS_EXTRA_ARGS+=(--xcframework "${XCFRAMEWORK_ARG}"); fi
-  if [[ -n "${IPA_ARG}" ]]; then
-    IOS_EXTRA_ARGS+=(--ipa "${IPA_ARG}")
-    IOS_REQUIRE_IPA="1"
+  if [[ "${EXPLICIT_XCFRAMEWORK}" -eq 1 ]]; then
+    validate_and_hash_explicit_xcframework "${XCFRAMEWORK_RAW_ARG}" "${EXPLICIT_XCFRAMEWORK_SHA256}" "--xcframework" >/dev/null || exit 1
+    IOS_EXTRA_ARGS+=(--xcframework "${XCFRAMEWORK_ARG}" --expected-xcframework-sha256 "${EXPLICIT_XCFRAMEWORK_SHA256}")
   fi
+  validate_and_hash_explicit_apk "${IPA_RAW_ARG}" "${EXPLICIT_IPA_SHA256}" "--ipa" >/dev/null || exit 1
+  IOS_EXTRA_ARGS+=(--ipa "${IPA_ARG}" --expected-ipa-sha256 "${EXPLICIT_IPA_SHA256}")
   if bash "${SCRIPT_DIR}/mobile_simulator_validation.sh" --ios --strict --artifacts-dir "${WORK_DIR}/mobile-val-ios" "${IOS_EXTRA_ARGS[@]+"${IOS_EXTRA_ARGS[@]}"}"; then
     IOS_REPORT_JSON="${WORK_DIR}/mobile-val-ios/mobile_validation_report.json"
-    IOS_VERIFIED_SUMMARY="$(verify_mobile_report_json "${IOS_REPORT_JSON}" "ios" "${IOS_REQUIRE_IPA}")"
+    IOS_RECEIPT_JSON="${WORK_DIR}/mobile-val-ios/mobile_artifact_bound_receipt.json"
+    if [[ "${EXPLICIT_XCFRAMEWORK}" -eq 1 ]]; then
+      validate_and_hash_explicit_xcframework "${XCFRAMEWORK_RAW_ARG}" "${EXPLICIT_XCFRAMEWORK_SHA256}" "--xcframework" >/dev/null || exit 1
+      python3 - "${IOS_REPORT_JSON}" "${EXPLICIT_XCFRAMEWORK_SHA256}" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1], encoding="utf-8"))
+got = str(((rep.get("artifacts") or {}).get("xcframework") or {}).get("sha256") or "").strip().lower()
+exp = sys.argv[2].strip().lower()
+if got != exp:
+    print(f"FAIL: iOS report xcframework.sha256 ({got!r}) != pinned EXPLICIT_XCFRAMEWORK_SHA256 ({exp!r})", file=sys.stderr)
+    sys.exit(1)
+PY
+    fi
+    validate_and_hash_explicit_apk "${IPA_RAW_ARG}" "${EXPLICIT_IPA_SHA256}" "--ipa" >/dev/null || exit 1
+    python3 - "${IOS_REPORT_JSON}" "${EXPLICIT_IPA_SHA256}" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1], encoding="utf-8"))
+got = str(((rep.get("artifacts") or {}).get("ipa") or {}).get("sha256") or "").strip().lower()
+exp = sys.argv[2].strip().lower()
+if got != exp:
+    print(f"FAIL: iOS report ipa.sha256 ({got!r}) != pinned EXPLICIT_IPA_SHA256 ({exp!r})", file=sys.stderr)
+    sys.exit(1)
+PY
+    IOS_VERIFIED_SUMMARY="$(verify_mobile_report_json "${IOS_REPORT_JSON}" "ios" "1")"
+    IOS_PARSED_ARTS="$(python3 - "${IOS_REPORT_JSON}" <<'PY'
+import json, sys
+arts = json.load(open(sys.argv[1], encoding="utf-8"))["artifacts"]
+print(f"{arts['xcframework']['path']}|{arts['xcframework']['sha256']}|{arts['ipa']['path']}|{arts['ipa']['sha256']}")
+PY
+)"
+    IFS='|' read -r RESOLVED_XCFW_PATH RESOLVED_XCFW_SHA RESOLVED_IPA_PATH RESOLVED_IPA_SHA <<< "${IOS_PARSED_ARTS}"
+    VER_XCFW_PATH="${XCFRAMEWORK_ARG:-${RESOLVED_XCFW_PATH}}"
+    python3 "${SCRIPT_DIR}/verify_mobile_artifact_bound_evidence.py" \
+      --verify-receipt "${IOS_RECEIPT_JSON}" \
+      --require-release-grade-evidence \
+      --strict-provenance \
+      --expected-commit-sha "${GIT_COMMIT_SHA}" \
+      --required-artifacts xcframework,ipa \
+      --artifact "xcframework=${VER_XCFW_PATH}" \
+      --artifact "ipa=${RESOLVED_IPA_PATH}" \
+      --expected-artifact-sha256 "xcframework=${RESOLVED_XCFW_SHA}" \
+      --expected-artifact-sha256 "ipa=${RESOLVED_IPA_SHA}" >/dev/null
     IOS_STATUS="PASS (mobile_simulator_validation.sh --ios --strict · ${IOS_VERIFIED_SUMMARY})"
   else
     IOS_STATUS="FAIL (mobile_simulator_validation.sh --ios --strict)"
     exit 1
   fi
 else
-  if xcodebuild -version >/dev/null 2>&1; then
-    IOS_STATUS="TOOLCHAIN ONLY ($(xcodebuild -version | head -n 1); validation not executed — pass --with-ios)"
+  if XCODE_VER_RAW="$(xcodebuild -version 2>/dev/null)"; then
+    XCODE_VER_FIRST="${XCODE_VER_RAW%%$'\n'*}"
+    IOS_STATUS="TOOLCHAIN ONLY (${XCODE_VER_FIRST}; validation not executed — pass --with-ios)"
     SKIPPED_STAGES+=("ios:toolchain_only")
   else
     IOS_STATUS="NOT INSTALLED (CommandLineTools only; full Xcode/simctl required)"
@@ -529,8 +845,23 @@ BROWSERSTACK_STATUS=""
 BS_INGEST_JSON=""
 if [[ -n "${BROWSERSTACK_RECEIPTS}" ]]; then
   echo "--- [Device 6] BrowserStack Artifact-Bound Receipts: mobile_device_matrix.py ingest-browserstack ---"
+  EFF_APK_SHA="${EXPLICIT_APK_SHA256:-${RESOLVED_APK_SHA}}"
+  EFF_TEST_APK_SHA="${EXPLICIT_TEST_APK_SHA256:-${RESOLVED_TEST_APK_SHA}}"
+  EFF_IPA_SHA="${EXPLICIT_IPA_SHA256:-${RESOLVED_IPA_SHA}}"
+  EFF_XCFW_SHA="${EXPLICIT_XCFRAMEWORK_SHA256:-${RESOLVED_XCFW_SHA}}"
+  if [[ -z "${EFF_APK_SHA}" ]] || [[ -z "${EFF_TEST_APK_SHA}" ]] || [[ -z "${EFF_IPA_SHA}" ]] || [[ -z "${EFF_XCFW_SHA}" ]]; then
+    echo "FAIL: --browserstack-receipts requires pinned/measured SHA-256 digests for all 4 release artifacts (--apk, --test-apk, --ipa, --xcframework)" >&2
+    exit 1
+  fi
   BS_INGEST_JSON="${WORK_DIR}/browserstack-ingest.json"
-  if python3 "${SCRIPT_DIR}/mobile_device_matrix.py" ingest-browserstack "${BROWSERSTACK_RECEIPTS}" --require-artifact-sha256 --json > "${BS_INGEST_JSON}"; then
+  if python3 "${SCRIPT_DIR}/mobile_device_matrix.py" ingest-browserstack "${BROWSERSTACK_RECEIPTS}" \
+      --require-artifact-sha256 \
+      --require-release-grade-evidence \
+      --expected-artifact-sha256 "apk=${EFF_APK_SHA}" \
+      --expected-artifact-sha256 "android_test_apk=${EFF_TEST_APK_SHA}" \
+      --expected-artifact-sha256 "ipa=${EFF_IPA_SHA}" \
+      --expected-artifact-sha256 "xcframework=${EFF_XCFW_SHA}" \
+      --json > "${BS_INGEST_JSON}"; then
     BS_SUMMARY="$(python3 - "${BS_INGEST_JSON}" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -544,7 +875,7 @@ PY
 )"
     BROWSERSTACK_STATUS="${BS_SUMMARY}"
   else
-    BROWSERSTACK_STATUS="FAIL (ingest-browserstack --require-artifact-sha256 rejected receipts)"
+    BROWSERSTACK_STATUS="FAIL (ingest-browserstack --require-artifact-sha256 --require-release-grade-evidence rejected receipts)"
     exit 1
   fi
 fi
@@ -580,11 +911,17 @@ if [[ -n "${JSON_OUT_RECEIPT}" ]]; then
   if [[ "${EXPLICIT_TEST_APK}" -eq 1 ]]; then
     validate_and_hash_explicit_apk "${TEST_APK_RAW_ARG}" "${EXPLICIT_TEST_APK_SHA256}" "--test-apk" >/dev/null || exit 1
   fi
-  python3 - "${JSON_OUT_RECEIPT}" "${RELEASE_TAG}" "${GIT_SHA}" "${SELFWARE_BIN}" "${SELFWARE_BIN_SHA256}" \
+  if [[ "${EXPLICIT_XCFRAMEWORK}" -eq 1 ]]; then
+    validate_and_hash_explicit_xcframework "${XCFRAMEWORK_RAW_ARG}" "${EXPLICIT_XCFRAMEWORK_SHA256}" "--xcframework" >/dev/null || exit 1
+  fi
+  if [[ "${EXPLICIT_IPA}" -eq 1 ]]; then
+    validate_and_hash_explicit_apk "${IPA_RAW_ARG}" "${EXPLICIT_IPA_SHA256}" "--ipa" >/dev/null || exit 1
+  fi
+  SELFWARE_RELEASE_GIT_COMMIT_SHA="${GIT_COMMIT_SHA}" python3 - "${JSON_OUT_RECEIPT}" "${RELEASE_TAG}" "${GIT_SHA}" "${SELFWARE_BIN}" "${SELFWARE_BIN_SHA256}" \
     "${SKIPPED_OR_UNATTACHED_COUNT}" "${LOCAL_SUMMARY}" "${DOCKER_STATUS}" "${EPYC_STATUS}" \
     "${ADB_STATUS}" "${IOS_STATUS}" "${BROWSERSTACK_STATUS}" \
     "${ANDROID_REPORT_JSON}" "${IOS_REPORT_JSON}" "${BS_INGEST_JSON}" "${SKIPPED_STAGES[*]:-}" \
-    "${EXPLICIT_APK_SHA256}" "${EXPLICIT_TEST_APK_SHA256}" <<'PY'
+    "${EXPLICIT_APK_SHA256}" "${EXPLICIT_TEST_APK_SHA256}" "${EXPLICIT_XCFRAMEWORK_SHA256}" "${EXPLICIT_IPA_SHA256}" <<'PY'
 import datetime, json, os, sys
 
 (
@@ -606,6 +943,8 @@ import datetime, json, os, sys
     skipped_list_raw,
     pinned_apk_sha,
     pinned_test_apk_sha,
+    pinned_xcfw_sha,
+    pinned_ipa_sha,
 ) = sys.argv[1:]
 skipped_count = int(skipped_raw)
 all_verified = skipped_count == 0
@@ -631,6 +970,14 @@ if ios_json_path and os.path.isfile(ios_json_path):
     for k in ("xcframework", "ipa"):
         if (ir.get("artifacts") or {}).get(k):
             artifacts[k] = ir["artifacts"][k]
+if pinned_xcfw_sha and "xcframework" in artifacts:
+    if str(artifacts["xcframework"].get("sha256", "")).strip().lower() != pinned_xcfw_sha.strip().lower():
+        print("FAIL: receipt xcframework.sha256 drifted from pinned EXPLICIT_XCFRAMEWORK_SHA256", file=sys.stderr)
+        sys.exit(1)
+if pinned_ipa_sha and "ipa" in artifacts:
+    if str(artifacts["ipa"].get("sha256", "")).strip().lower() != pinned_ipa_sha.strip().lower():
+        print("FAIL: receipt ipa.sha256 drifted from pinned EXPLICIT_IPA_SHA256", file=sys.stderr)
+        sys.exit(1)
 if bs_json_path and os.path.isfile(bs_json_path):
     br = json.load(open(bs_json_path, encoding="utf-8"))
     artifacts["browserstack_verified_hashes"] = (br.get("ingestion") or {}).get("verified_artifact_hashes", {})
@@ -640,6 +987,7 @@ receipt = {
     "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "release_tag": tag,
     "git_commit": git_sha,
+    "git_commit_sha": os.environ.get("SELFWARE_RELEASE_GIT_COMMIT_SHA", "").strip().lower() or None,
     "status": "passed" if all_verified else "incomplete",
     "verified": all_verified,
     "skipped_or_unattached_count": skipped_count,

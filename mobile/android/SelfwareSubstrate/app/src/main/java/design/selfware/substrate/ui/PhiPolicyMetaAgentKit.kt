@@ -66,6 +66,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -1074,11 +1075,94 @@ private fun PhiMetaStampChip(
         fontSize = 11.sp,
         fontWeight = FontWeight.Bold,
         color = fg,
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Ellipsis,
         modifier = Modifier
             .background(bg, shape)
             .border(BorderStroke(1.dp, tokens.frameColor), shape)
             .padding(horizontal = 8.dp, vertical = 4.dp)
     )
+}
+
+@Composable
+private fun PhiMetaHeaderBadgeStamp(
+    text: String,
+    textColor: Color,
+    palette: PhiMetaPalette
+) {
+    val tokens = palette.base
+    val shape = RoundedCornerShape(tokens.stampCornerRadiusDp.dp)
+    Text(
+        text = text,
+        style = PhiMetaMonospaceStyle,
+        fontSize = 10.sp,
+        fontWeight = FontWeight.Bold,
+        color = textColor,
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier
+            .background(tokens.wellColor, shape)
+            .border(BorderStroke(1.dp, tokens.frameColor), shape)
+            .padding(horizontal = 7.dp, vertical = 3.dp)
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PhiMetaSectionHeaderRow(
+    title: String,
+    titleColor: Color,
+    badgeText: String,
+    badgeTextColor: Color,
+    palette: PhiMetaPalette,
+    isHeading: Boolean = true
+) {
+    val isLargeFont = LocalDensity.current.fontScale >= 1.35f
+    if (isLargeFont) {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = title,
+                style = PhiMetaMonospaceStyle,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = titleColor,
+                modifier = if (isHeading) Modifier.semantics { heading() } else Modifier
+            )
+            PhiMetaHeaderBadgeStamp(
+                text = badgeText,
+                textColor = badgeTextColor,
+                palette = palette
+            )
+        }
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = title,
+                style = PhiMetaMonospaceStyle,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = titleColor,
+                modifier = Modifier
+                    .weight(1f)
+                    .let { base -> if (isHeading) base.semantics { heading() } else base }
+            )
+            PhiMetaHeaderBadgeStamp(
+                text = badgeText,
+                textColor = badgeTextColor,
+                palette = palette
+            )
+        }
+    }
 }
 
 // ============================================================================
@@ -1382,27 +1466,13 @@ private fun PhiMetaFourTabNavigationPlate(
     val tokens = palette.base
     KaleidoFolioPlateCard(tokens = tokens) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(
-                    text = "FOLIO REGISTER · 4 SOVEREIGN GOVERNOR STUDIOS",
-                    style = PhiMetaMonospaceStyle,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = tokens.accentInkColor,
-                    modifier = Modifier.semantics { heading() }
-                )
-                Text(
-                    text = if (state.simplexTaintMode.isTainted) "SIMPLEX CLAMPED" else "LEAN #35 VERIFIED",
-                    style = PhiMetaMonospaceStyle,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = if (state.simplexTaintMode.isTainted) palette.alertInkColor else tokens.verifiedInkColor
-                )
-            }
+            PhiMetaSectionHeaderRow(
+                title = "FOLIO REGISTER · 4 SOVEREIGN GOVERNOR STUDIOS",
+                titleColor = tokens.accentInkColor,
+                badgeText = if (state.simplexTaintMode.isTainted) "SIMPLEX CLAMPED" else "LEAN #35 VERIFIED",
+                badgeTextColor = if (state.simplexTaintMode.isTainted) palette.alertInkColor else tokens.verifiedInkColor,
+                palette = palette
+            )
 
             if (isLargeFontScale) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1533,27 +1603,13 @@ private fun PhiVocEscalationTierCard(
             .testTag(PhiMetaStudioConstants.PHI_VOC_TIER_CARD)
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(
-                    text = "I-A. VoC COMPUTE ESCALATION LADDER",
-                    style = PhiMetaMonospaceStyle,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = tokens.accentInkColor,
-                    modifier = Modifier.semantics { heading() }
-                )
-                Text(
-                    text = "${step.zCtxLatencyMicros} µs < 100 µs · ${step.tier.decodeTokens} TOK",
-                    style = PhiMetaMonospaceStyle,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = tokens.verifiedInkColor
-                )
-            }
+            PhiMetaSectionHeaderRow(
+                title = "I-A. VoC COMPUTE ESCALATION LADDER",
+                titleColor = tokens.accentInkColor,
+                badgeText = "${step.zCtxLatencyMicros} µs < 100 µs · ${step.tier.decodeTokens} TOK",
+                badgeTextColor = tokens.verifiedInkColor,
+                palette = palette
+            )
 
             KaleidoDoubleHairlineRule(tokens = tokens)
 
@@ -1635,27 +1691,13 @@ private fun PhiSimplexSafetyShieldCard(
             .testTag(PhiMetaStudioConstants.PHI_SIMPLEX_SHIELD_CARD)
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(
-                    text = "I-B. LEAN #35 SIMPLEX SAFETY SHIELD",
-                    style = PhiMetaMonospaceStyle,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = if (taint.isTainted) palette.alertInkColor else tokens.accentInkColor,
-                    modifier = Modifier.semantics { heading() }
-                )
-                Text(
-                    text = if (taint.isTainted) "TAINT QUARANTINED" else "TOOLS ARMED",
-                    style = PhiMetaMonospaceStyle,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = if (taint.isTainted) palette.alertInkColor else tokens.verifiedInkColor
-                )
-            }
+            PhiMetaSectionHeaderRow(
+                title = "I-B. LEAN #35 SIMPLEX SAFETY SHIELD",
+                titleColor = if (taint.isTainted) palette.alertInkColor else tokens.accentInkColor,
+                badgeText = if (taint.isTainted) "TAINT QUARANTINED" else "TOOLS ARMED",
+                badgeTextColor = if (taint.isTainted) palette.alertInkColor else tokens.verifiedInkColor,
+                palette = palette
+            )
 
             KaleidoDoubleHairlineRule(tokens = tokens)
 
@@ -1770,27 +1812,13 @@ private fun PhiLoraSubspaceRouterCard(
             .testTag(PhiMetaStudioConstants.PHI_LORA_SUBSPACE_CARD)
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(
-                    text = "II-A. 18-LoRA GRASSMANNIAN SUBSPACE ROUTER",
-                    style = PhiMetaMonospaceStyle,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = tokens.accentInkColor,
-                    modifier = Modifier.semantics { heading() }
-                )
-                Text(
-                    text = "RANK-8 BF16 · Σ=${projection.totalPermille}‰",
-                    style = PhiMetaMonospaceStyle,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = tokens.verifiedInkColor
-                )
-            }
+            PhiMetaSectionHeaderRow(
+                title = "II-A. 18-LoRA GRASSMANNIAN SUBSPACE ROUTER",
+                titleColor = tokens.accentInkColor,
+                badgeText = "RANK-8 BF16 · Σ=${projection.totalPermille}‰",
+                badgeTextColor = tokens.verifiedInkColor,
+                palette = palette
+            )
 
             Text(
                 text = projection.intentHeadline,
@@ -1811,24 +1839,28 @@ private fun PhiLoraSubspaceRouterCard(
                         .padding(9.dp),
                     verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    FlowRow(
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
                             text = item.subspaceLabel,
                             fontFamily = FontFamily.Serif,
                             fontWeight = FontWeight.Bold,
                             fontSize = 13.sp,
-                            color = tokens.primaryInkColor
+                            color = tokens.primaryInkColor,
+                            modifier = Modifier.weight(1f)
                         )
                         Text(
                             text = "${item.formattedWeight} · ⊥b08 ${String.format(Locale.US, "%.2f%%", item.b08OrthogonalityPct)}",
                             style = PhiMetaMonospaceStyle,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            color = tokens.verifiedInkColor
+                            color = tokens.verifiedInkColor,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     PhiMetaEngravedVernierBar(
@@ -1998,27 +2030,13 @@ private fun PhiPortfolioGeneSpliceCard(
             .testTag(PhiMetaStudioConstants.PHI_PORTFOLIO_GOVERNOR_CARD)
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(
-                    text = "III-A. GEAR-3 CROSS-APP GENE-SPLICE STUDIO",
-                    style = PhiMetaMonospaceStyle,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = tokens.accentInkColor,
-                    modifier = Modifier.semantics { heading() }
-                )
-                Text(
-                    text = "DEPTH 2 <= ${PhiMetaStudioConstants.MAX_GENE_SPLICE_DEPTH} · 0 B",
-                    style = PhiMetaMonospaceStyle,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = tokens.verifiedInkColor
-                )
-            }
+            PhiMetaSectionHeaderRow(
+                title = "III-A. GEAR-3 CROSS-APP GENE-SPLICE STUDIO",
+                titleColor = tokens.accentInkColor,
+                badgeText = "DEPTH 2 <= ${PhiMetaStudioConstants.MAX_GENE_SPLICE_DEPTH} · 0 B",
+                badgeTextColor = tokens.verifiedInkColor,
+                palette = palette
+            )
 
             KaleidoDoubleHairlineRule(tokens = tokens)
 
@@ -2091,27 +2109,13 @@ private fun PhiPortfolioHibernateCard(
             .testTag(PhiMetaStudioConstants.PHI_PORTFOLIO_HIBERNATE_CARD)
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(
-                    text = "III-B. ZERO-LOSS 21-DAY DORMANT HIBERNATION",
-                    style = PhiMetaMonospaceStyle,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = tokens.chronometerInkColor,
-                    modifier = Modifier.semantics { heading() }
-                )
-                Text(
-                    text = "RULE 2 · ${state.silentDeletionsCount} SILENT DELETES",
-                    style = PhiMetaMonospaceStyle,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = tokens.verifiedInkColor
-                )
-            }
+            PhiMetaSectionHeaderRow(
+                title = "III-B. ZERO-LOSS 21-DAY DORMANT HIBERNATION",
+                titleColor = tokens.chronometerInkColor,
+                badgeText = "RULE 2 · ${state.silentDeletionsCount} SILENT DELETES",
+                badgeTextColor = tokens.verifiedInkColor,
+                palette = palette
+            )
 
             KaleidoDoubleHairlineRule(tokens = tokens)
 
@@ -2233,27 +2237,13 @@ private fun PhiBanditTrustCapitalCard(
             .testTag(PhiMetaStudioConstants.PHI_BANDIT_TRUST_CARD)
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(
-                    text = "IV-A. < 16 KiB RAM-ENCRYPTED CONTEXTUAL BANDIT",
-                    style = PhiMetaMonospaceStyle,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = tokens.accentInkColor,
-                    modifier = Modifier.semantics { heading() }
-                )
-                Text(
-                    text = "$footprintKib < 16 KiB · 0 B EGRESS",
-                    style = PhiMetaMonospaceStyle,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = tokens.verifiedInkColor
-                )
-            }
+            PhiMetaSectionHeaderRow(
+                title = "IV-A. < 16 KiB RAM-ENCRYPTED CONTEXTUAL BANDIT",
+                titleColor = tokens.accentInkColor,
+                badgeText = "$footprintKib < 16 KiB · 0 B EGRESS",
+                badgeTextColor = tokens.verifiedInkColor,
+                palette = palette
+            )
 
             KaleidoDoubleHairlineRule(tokens = tokens)
 
@@ -2364,27 +2354,13 @@ private fun PhiAttentionSovereigntyCard(
             .testTag(PhiMetaStudioConstants.PHI_ATTENTION_SOVEREIGNTY_CARD)
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(
-                    text = "IV-B. FOCUS & <= 75 dBA ATTENTION SHIELD",
-                    style = PhiMetaMonospaceStyle,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = tokens.chronometerInkColor,
-                    modifier = Modifier.semantics { heading() }
-                )
-                Text(
-                    text = "POPUPS: ${state.maxAllowedPopups}",
-                    style = PhiMetaMonospaceStyle,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = tokens.verifiedInkColor
-                )
-            }
+            PhiMetaSectionHeaderRow(
+                title = "IV-B. FOCUS & <= 75 dBA ATTENTION SHIELD",
+                titleColor = tokens.chronometerInkColor,
+                badgeText = "POPUPS: ${state.maxAllowedPopups}",
+                badgeTextColor = tokens.verifiedInkColor,
+                palette = palette
+            )
 
             KaleidoDoubleHairlineRule(tokens = tokens)
 

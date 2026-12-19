@@ -255,7 +255,7 @@ data class DeviceCompatibilityMetrics(
     val freeStorageMb: Long = 0L,
     val soc: String? = null,
     val accelerators: List<String> = emptyList(),
-    val thermalState: String = "nominal",
+    val thermalState: String = "Unmeasured",
     val medgemmaResidencyTier: MedGemmaResidencyTier = MedGemmaResidencyTier.UNSUPPORTED_INSUFFICIENT_RAM
 )
 
@@ -730,7 +730,7 @@ object WorkspaceAndCompatibilityJsonParser {
             freeStorageMb = dm.optLong("free_storage_mb", 0L),
             soc = dm.optNullable("soc"),
             accelerators = dm.optJSONArray("accelerators").toStringList(),
-            thermalState = dm.optString("thermal_state", "nominal"),
+            thermalState = dm.optNullable("thermal_state") ?: "Unmeasured",
             medgemmaResidencyTier = MedGemmaResidencyTier.fromWire(dm.optNullable("medgemma_residency_tier"))
         )
         val arr = obj.optJSONArray("models") ?: JSONArray()
